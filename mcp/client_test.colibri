@@ -364,7 +364,15 @@ time.sleep(60)
     assert(!alive(pid))
 }
 
+/// Whether the process `pid` still exists (`kill -0`; `tasklist` on Windows).
+@when(os != "windows")
 fn alive(pid: str) -> bool {
     let r = process.run("kill", ["-0", pid])
     return r.is_ok() && r.expect("run").status == 0
+}
+
+@when(os == "windows")
+fn alive(pid: str) -> bool {
+    let r = process.run("tasklist", ["/FI", "PID eq {pid}", "/NH", "/FO", "CSV"])
+    return r.is_ok() && r.expect("run").stdout.contains("\"{pid}\"")
 }

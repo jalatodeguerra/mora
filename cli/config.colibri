@@ -3,6 +3,7 @@
 /// ```json
 /// {
 ///   "default_model": "opencode-go/deepseek-v4.1-flash",
+///   "shell": "C:\\Program Files\\Git\\bin\\bash.exe",
 ///   "context_window": 128000,
 ///   "context_windows": {"opencode-go/deepseek-v4.1-flash": 200000},
 ///   "compaction": {"enabled": true, "reserve_tokens": 16384, "keep_recent_tokens": 20000},
@@ -26,6 +27,8 @@ pub struct Config {
     pub default_model: str? = none
     /// `hashline` or `replace`.
     pub edit_mode: str? = none
+    /// Shell program for the `bash` tool (`$MORA_SHELL` takes precedence).
+    pub shell: str? = none
     pub providers: List[providers.ProviderSpec] = []
     /// Context window for models without an entry in `context_windows`.
     pub context_window: int? = none
@@ -77,6 +80,7 @@ pub fn parse(text: str) -> Result[Config] {
         Config {
             default_model: jsonx.get_str(v, "default_model"),
             edit_mode: jsonx.get_str(v, "edit_mode"),
+            shell: jsonx.get_str(v, "shell"),
             providers: specs,
             context_window: jsonx.get_int(v, "context_window"),
             context_windows: windows,
@@ -120,6 +124,7 @@ test "config reads context windows and compaction settings" {
     assert(!c.compaction_enabled)
     assert_eq(c.reserve_tokens, some(1000))
     assert_eq(c.keep_recent_tokens, some(5000))
+    assert_eq(parse(r#"{"shell":"/bin/zsh"}"#).expect("parses").shell, some("/bin/zsh"))
     let d = parse("{{}}").expect("parses")
     assert_eq(context_window_for(d, "x/y"), 128000)
     assert(d.compaction_enabled)

@@ -4,6 +4,7 @@ import process
 import time
 import agent.tool
 import tools.support
+import util.platform
 
 /// Longest output kept (the tail is kept: errors are usually at the end).
 pub const MAX_OUTPUT = 30000
@@ -11,9 +12,18 @@ pub const MAX_OUTPUT = 30000
 /// Default timeout in seconds.
 pub const DEFAULT_TIMEOUT = 120
 
-/// Runs `sh -c <command>` in the working directory. Standard error is merged into standard
+/// Runs the command in the platform shell (`sh -c`; Git Bash or PowerShell on Windows, see
+/// `platform.resolve_shell`) in the working directory. Standard error is merged into standard
 /// output; the process group is killed on timeout or abort, so background children go too.
 pub class BashTool {}
+
+/// What the model is told about the shell.
+pub fn shell_note(sh: platform.Shell) -> str {
+    if sh.posix {
+        return "{sh.label} ({sh.program} -c; POSIX syntax)"
+    }
+    return "{sh.label} (not a POSIX shell: use {sh.label} syntax, not bash)"
+}
 
 /// Formats finished-command output: tail-truncated, with the exit code when it is not 0.
 pub fn format_output(output: str, status: int) -> tool.ToolResult {
@@ -31,7 +41,8 @@ impl tool.Tool for BashTool {
     fn sequential(self) -> bool => true
 
     fn description(self) -> str {
-        return "Run a shell command (sh -c) in the working directory and return combined stdout and stderr. Output is truncated to the last 30000 bytes. Commands time out after 120 seconds unless timeout is given."
+        let sh = platform.resolve_shell()
+        return "Run a command with {shell_note(sh)} in the working directory and return combined stdout and stderr. Output is truncated to the last 30000 bytes. Commands time out after 120 seconds unless timeout is given."
     }
 
     fn schema(self) -> json.Value {
@@ -51,8 +62,14 @@ impl tool.Tool for BashTool {
         let mut opts = process.options()
         opts.cwd = some(ctx.cwd)
         opts.group = true
-        // `exec 2>&1` merges the streams in the shell so their interleaving is preserved.
-        let child = match process.spawn_with("sh", ["-c", "exec 2>&1\n{command}"], opts) {
+        // `exec 2>&1` merges the streams in a POSIX shell so their interleaving is preserved.
+        let sh = platform.resolve_shell()
+        let argv: List[str] = []
+        for a in sh.args {
+            argv.push(a)
+        }
+        argv.push(platform.command_text(sh, command))
+        let child = match process.spawn_with(sh.program, argv, opts) {
             ok(c)  => c
             err(e) => return ok(tool.ToolResult.error("Cannot start the shell: {e.message()}"))
         }

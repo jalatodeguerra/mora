@@ -135,10 +135,15 @@ test "bash: output, merged stderr, exit status, cwd" {
     let dir = sandbox()
     defer fs.remove_tree(dir)
     let b = bash.BashTool {}
-    let r = b.run(args([("command", s("echo out; echo err >&2; pwd"))]), ctx(dir)).expect("run")
+    let r = b.run(
+        args([("command", s("echo out; echo err >&2; echo here > marker.txt; pwd"))]),
+        ctx(dir),
+    )
+        .expect("run")
     assert(!r.is_error)
     assert(r.content.starts_with("out\nerr\n"))
-    assert(r.content.contains(dir))
+    // `pwd` prints /c/... under Git Bash, so check where the shell really ran instead
+    assert(fs.exists("{dir}/marker.txt"))
     let bad = b.run(args([("command", s("echo boom; exit 3"))]), ctx(dir)).expect("run")
     assert(bad.is_error)
     assert_eq(bad.content, "boom\n[exit code 3]")

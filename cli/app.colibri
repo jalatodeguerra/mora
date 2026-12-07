@@ -24,6 +24,7 @@ import session.jsonl
 import subagent.agents
 import subagent.task_tool
 import tools.all
+import util.platform
 
 /// Model run in print mode when nothing else is configured: see `config.DEFAULT_MODEL`.
 pub const MAX_STEPS_DEFAULT = 50
@@ -146,6 +147,11 @@ pub fn run() -> int {
     let cfg = match config.load(home) {
         ok(c)  => c
         err(e) => return fail("{e}")
+    }
+    if let some(sh) = cfg.shell {
+        if os.env("MORA_SHELL") == none && !sh.is_empty() {
+            os.set_env("MORA_SHELL", sh)
+        }
     }
     let reg = providers.Registry.new()
     for s in cfg.providers {
@@ -381,7 +387,7 @@ fn add_ecosystem_tools(
     }
     let depth = parsed.int_option("subagent-depth") or 1
     if depth > 0 {
-        let found = agents.discover(home, os.env("HOME") or ".", cwd)
+        let found = agents.discover(home, platform.user_home(), cwd)
         for w in found.warnings {
             io.eprintln("mora: warning: {w}")
         }
