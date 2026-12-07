@@ -3,6 +3,7 @@
 /// Newline-delimited JSON-RPC 2.0. This module is pure: it builds and parses messages and maps
 /// mora's events, tool calls and sessions onto ACP's shapes. `acp.server` does the talking.
 import json
+import agent.compaction
 import agent.events
 import agent.todo
 import ai.types
@@ -498,7 +499,18 @@ pub fn parse_mcp_servers(servers: List[json.Value]) -> (List[config.ServerConfig
     return (out, warnings)
 }
 
-/// `session/update` payloads that replay a stored conversation (for `session/load`).
+/// Whether a stored user message was written by mora itself (a rule reminder, advisor guidance,
+/// the summary a compaction left), not by the user. They are all `<system-reminder>` messages
+/// or the compaction summary; session files carry no separate flag.
+pub fn is_internal_user(m: types.Message) -> bool {
+    return match m {
+        User(t) => t.starts_with("<system-reminder>") || compaction.is_summary(m)
+        _       => false
+    }
+}
+
+/// `session/update` payloads that replay a stored conversation (for `session/load`). Messages
+/// mora wrote itself come back as thoughts, never as something the user said.
 pub fn replay_updates(messages: List[types.Message], cwd: str) -> List[json.Value] {
     let results = Map[str, types.Message]()
     for m in messages {
@@ -509,7 +521,14 @@ pub fn replay_updates(messages: List[types.Message], cwd: str) -> List[json.Valu
     let out: List[json.Value] = []
     for m in messages {
         match m {
-            User(t) => out.push(text_chunk("user_message_chunk", t))
+            User(t) => {
+                let kind = if is_internal_user(m) {
+                    "agent_thought_chunk"
+                } else {
+                    "user_message_chunk"
+                }
+                out.push(text_chunk(kind, t))
+            }
             Assistant(msg) => {
                 if !msg.thinking.is_empty() {
                     out.push(text_chunk("agent_thought_chunk", msg.thinking))

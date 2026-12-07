@@ -116,8 +116,17 @@ class Session {
     waiting: List[str] = []
     /// The diff announced with a call, by ACP tool call id.
     diffs: Map[str, json.Value] = Map[str, json.Value]()
-    /// ACP id of a subagent's tool call by the model's call id (the hook sees only the latter).
-    alias: Map[str, str] = Map[str, str]()
+    /// ACP ids of subagents' tool calls by the model's call id (the hook sees only the latter),
+    /// oldest first: two children may use the same call id at the same time.
+    alias: Map[str, List[str]] = Map[str, List[str]]()
+    /// Alias ids a permission hook has already taken, so a second call with the same model id
+    /// gets the next one.
+    claimed: List[str] = []
+    /// Prompt turns so far; part of every tool call id, so ids are unique in the session even
+    /// when the model (or a gateway) reuses its own (`call_0`, ...).
+    turn: int = 0
+    /// Last use (a counter of the server), for closing the least recently used session.
+    used: int = 0
 }
 
 /// Asks the client before a file is changed or a command runs.
@@ -227,7 +236,12 @@ pub class Server {
     next_id: int = 0
     client_read: bool = false
     client_write: bool = false
+    clock: int = 0
 }
+
+/// Sessions kept open at once; opening one more closes the least recently used idle one (its
+/// language servers and MCP clients), which `session/load` can bring back from its file.
+pub const MAX_SESSIONS = 4
 
 /// The modes `session/set_mode` accepts.
 fn modes_value(current: str) -> json.Value {
@@ -374,6 +388,7 @@ impl Server {
             "session/load"     => self.on_load(id, params)
             "session/prompt"   => self.on_prompt(id, params)
             "session/set_mode" => self.on_set_mode(id, params)
+            "session/close"    => self.on_close(id, params)
             _ => self.reply_err(
                 id,
                 proto.METHOD_NOT_FOUND,
@@ -399,6 +414,9 @@ impl Server {
         mcp.bool("sse", false)
         let agent_caps = jsonx.obj()
         agent_caps.bool("loadSession", true)
+        let session_caps = jsonx.obj()
+        session_caps.val("close", jsonx.empty_obj())
+        agent_caps.val("sessionCapabilities", session_caps.build())
         agent_caps.val("promptCapabilities", prompt.build())
         agent_caps.val("mcpCapabilities", mcp.build())
         let info = jsonx.obj()
@@ -478,8 +496,66 @@ impl Server {
             },
         )
         let s = Session { id: sid, cwd: cwd, st: st, built: built, agent: agent }
+        s.used = self.tick()
         self.sessions[sid] = s
+        self.evict_idle(sid)
         return s
+    }
+
+    fn tick(self) -> int {
+        self.clock += 1
+        return self.clock
+    }
+
+    /// Closes a session: its tools' resources (LSP servers, MCP clients) are released and the
+    /// id is forgotten. Its file stays, so `session/load` can open it again.
+    fn close_session(self, s: Session) {
+        let _ = self.sessions.remove(s.id)
+        let close = s.built.close
+        close()
+    }
+
+    /// Keeps at most `MAX_SESSIONS` sessions open: closes the least recently used idle ones other
+    /// than `keep`. Only when sessions can be loaded again (files are kept).
+    fn evict_idle(self, keep: str) {
+        if self.env.home.is_none() {
+            return
+        }
+        while self.sessions.len() > MAX_SESSIONS {
+            let mut victim: Session? = none
+            for sid in self.sessions.keys() {
+                let c = self.sessions.get(sid) or continue
+                if c.running || sid == keep {
+                    continue
+                }
+                let better = match victim {
+                    some(v) => c.used < v.used
+                    none    => true
+                }
+                if better {
+                    victim = some(c)
+                }
+            }
+            let v = victim or break
+            self.close_session(v)
+        }
+    }
+
+    fn on_close(self, id: json.Value, params: json.Value) {
+        let sid = jsonx.get_str(params, "sessionId") or ""
+        let s = self.sessions.get(sid) or {
+            return self.reply_err(id, proto.RESOURCE_NOT_FOUND, "session not found: {sid}")
+        }
+        if s.running {
+            self.cancel(s)
+            let mut waited = 0.0
+            while s.running && waited < 10.0 {
+                wait(0.01)
+                waited += 0.01
+            }
+        }
+        self.close_session(s)
+        self.reply_ok(id, jsonx.empty_obj())
     }
 
     fn wrap_tool(self, sid: str, t: tool.Tool) -> tool.Tool {
@@ -579,6 +655,7 @@ impl Server {
                 made
             }
         }
+        s.used = self.tick()
         for u in proto.replay_updates(s.agent.messages(), s.cwd) {
             self.notify(sid, u)
         }
@@ -622,9 +699,13 @@ impl Server {
         }
         s.running = true
         s.cancelled = false
+        s.turn += 1
+        s.used = self.tick()
         let outcome = s.agent.run(text)
         s.running = false
-        let stop = if s.cancelled && outcome.stop != types.StopReason.Stop {
+        // After `session/cancel` the answer is always `cancelled` (what the client asked for),
+        // whatever way the run ended.
+        let stop = if s.cancelled {
             some("cancelled")
         } else {
             proto.stop_reason(outcome)
@@ -689,7 +770,7 @@ impl Server {
     /// "always" answer is remembered for the group (edit / execute) for the rest of the session.
     pub fn before_tool(self, sid: str, call: types.ToolCall) -> hooks.ToolDecision {
         let s = self.sessions.get(sid) or return hooks.ToolDecision.Allow
-        let tid = s.alias.get(call.id) or call.id
+        let tid = self.claim_id(s, call)
         if s.cancelled {
             return hooks.ToolDecision.Deny(reason: "the turn was cancelled")
         }
@@ -770,14 +851,14 @@ impl Server {
             }
             ToolStart(call) => self.announce(s, prefix, label, call)
             ToolEnd(call, result) => {
-                let tid = "{prefix}{call.id}"
+                let tid = self.call_tid(s, prefix, call)
                 let diff = s.diffs.get(tid)
                 self.notify(
                     s.id,
                     proto.tool_result_update(tid, result.content, result.is_error, diff),
                 )
                 let _ = s.diffs.remove(tid)
-                let _ = s.alias.remove(call.id)
+                self.forget_alias(s, call.id, tid)
             }
             TodoUpdate(items) => {
                 if prefix.is_empty() {
@@ -805,10 +886,40 @@ impl Server {
         }
     }
 
+    /// The ACP `toolCallId` of a call: unique in the session (turn number, subagent path, the
+    /// model's id).
+    fn call_tid(self, s: Session, prefix: str, call: types.ToolCall) -> str {
+        return "t{s.turn}:{prefix}{call.id}"
+    }
+
+    /// The id for a call seen by a permission hook, which knows only the model's call id: a
+    /// subagent call's announced id (the first one no hook has taken yet), else a top-level one.
+    fn claim_id(self, s: Session, call: types.ToolCall) -> str {
+        for tid in s.alias.get(call.id) or [] {
+            if !s.claimed.contains(tid) {
+                s.claimed.push(tid)
+                return tid
+            }
+        }
+        return self.call_tid(s, "", call)
+    }
+
+    fn forget_alias(self, s: Session, call_id: str, tid: str) {
+        let queue = (s.alias.get(call_id) or []).filter(fn(t) => t != tid)
+        if queue.is_empty() {
+            let _ = s.alias.remove(call_id)
+        } else {
+            s.alias[call_id] = queue
+        }
+        s.claimed = s.claimed.filter(fn(t) => t != tid)
+    }
+
     fn announce(self, s: Session, prefix: str, label: str, call: types.ToolCall) {
-        let tid = "{prefix}{call.id}"
+        let tid = self.call_tid(s, prefix, call)
         if !prefix.is_empty() {
-            s.alias[call.id] = tid
+            let queue = s.alias.get(call.id) or []
+            queue.push(tid)
+            s.alias[call.id] = queue
         }
         let mut old: str? = none
         if call.name == "write" {

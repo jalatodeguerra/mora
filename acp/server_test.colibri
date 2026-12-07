@@ -22,6 +22,8 @@ import util.jsonx
 class Script {
     steps: List[types.AssistantMessage]
     hang: bool = false
+    /// With `hang`: after the abort the model answers normally instead of reporting the abort.
+    finish_anyway: bool = false
 }
 
 impl provider.ModelBackend for Script {
@@ -35,6 +37,9 @@ impl provider.ModelBackend for Script {
             on_event(types.StreamEvent.TextDelta(text: "partial "))
             while !ab.is_aborted() {
                 wait(0.01)
+            }
+            if self.finish_anyway {
+                return ok(say("finished anyway"))
             }
             return ok(types.AssistantMessage { stop: types.StopReason.Aborted })
         }
@@ -81,17 +86,26 @@ fn rig(
     max_steps: int = 20,
     extra: hooks.Hooks = hooks.NoHooks {},
     rule_list: List[rules.Rule] = [],
+    home: str? = none,
+    closed: List[str] = [],
 ) -> Rig {
     let lines: List[str] = []
     let inbox = Channel[str]()
     let env = server.Env {
         models: [types.ModelRef.parse("p/m").expect("model")],
         backend: backend,
-        home: none,
+        home: home,
         max_steps: max_steps,
         build: fn(a) {
             let mine = tools.map(fn(t) => a.wrap(t))
-            return server.Built { tools: mine, system: "sys", hooks: extra, rules: rule_list }
+            let sid = a.session_id
+            return server.Built {
+                tools: mine,
+                system: "sys",
+                hooks: extra,
+                rules: rule_list,
+                close: fn() { closed.push(sid) },
+            }
         },
     }
     let srv = server.Server.new(env, fn(l) { lines.push(l) }, fn() => inbox.recv(), concurrent)
@@ -321,7 +335,7 @@ test "write asks the client first: allow_once writes, with a diff in the request
     let p = ask.get("params") or jsonx.empty_obj()
     assert_eq(jsonx.get_str(p, "sessionId"), some(sid))
     let tc = p.get("toolCall") or jsonx.empty_obj()
-    assert_eq(jsonx.get_str(tc, "toolCallId"), some("w1"))
+    assert_eq(jsonx.get_str(tc, "toolCallId"), some("t1:w1"))
     assert_eq(jsonx.get_str(tc, "kind"), some("edit"))
     assert_eq(jsonx.get_str(((jsonx.get_list(tc, "content") or [])[0]), "type"), some("diff"))
     assert_eq((jsonx.get_list(p, "options") or []).len(), 4)
@@ -387,6 +401,95 @@ test "session/cancel releases a pending permission request and ends the turn as 
     assert_eq(stop_reason(response(r, 3)), "cancelled")
     assert(!fs.exists("{dir}/out.txt"))
     finish(r)
+}
+
+test "after session/cancel the stop reason is cancelled even when the model finished anyway" {
+    let r = rig(Script { steps: [], hang: true, finish_anyway: true }, [])
+    let sid = open(r, here())
+    prompt(r, 3, sid, "hang")
+    let _ = await_line(
+        r,
+        "partial text",
+        fn(m) => jsonx.get_str(m, "method") == some("session/update"),
+    )
+    send(
+        r,
+        "\{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":\{\"sessionId\":\"{sid}\"\}\}",
+    )
+    assert_eq(stop_reason(response(r, 3)), "cancelled")
+    finish(r)
+}
+
+test "tool call ids are unique per session even when the model reuses its call ids" {
+    let dir = fs.make_temp_dir("mora-acp-u-").expect("tmp")
+    defer fs.remove_tree(dir)
+    fs.write("{dir}/a.txt", "alpha\n").expect("write")
+    let script = Script {
+        steps: [
+            calls("", [call("call_0", "read", r#"{"path":"a.txt"}"#)]),
+            say("one"),
+            calls("", [call("call_0", "read", r#"{"path":"a.txt"}"#)]),
+            say("two"),
+        ],
+    }
+    let r = rig(script, [DummyRead {}])
+    let sid = open(r, dir)
+    prompt(r, 3, sid, "first")
+    assert_eq(stop_reason(response(r, 3)), "end_turn")
+    prompt(r, 4, sid, "second")
+    assert_eq(stop_reason(response(r, 4)), "end_turn")
+    let ids: List[str] = []
+    for u in updates(r) {
+        if jsonx.get_str(u, "sessionUpdate") == some("tool_call") {
+            ids.push(jsonx.get_str(u, "toolCallId") or "")
+        }
+    }
+    assert_eq(ids, ["t1:call_0", "t2:call_0"])
+    finish(r)
+}
+
+test "session/close releases the session's resources; the session is gone afterwards" {
+    let closed: List[str] = []
+    let r = rig(Script { steps: [] }, [], closed: closed)
+    let sid = open(r, here())
+    req(r, 5, "session/close", "\{\"sessionId\":\"{sid}\"\}")
+    assert(response(r, 5).get("error").is_none())
+    assert_eq(closed, [sid])
+    prompt(r, 6, sid, "hello?")
+    assert_eq(jsonx.get_int(response(r, 6).get("error") or jsonx.empty_obj(), "code"), some(-32002))
+    req(r, 7, "session/close", "\{\"sessionId\":\"{sid}\"\}")
+    assert_eq(jsonx.get_int(response(r, 7).get("error") or jsonx.empty_obj(), "code"), some(-32002))
+    finish(r)
+    // not closed a second time at shutdown
+    assert_eq(closed, [sid])
+}
+
+test "opening more than MAX_SESSIONS sessions closes the least recently used idle one" {
+    let home = fs.make_temp_dir("mora-acp-h-").expect("tmp")
+    defer fs.remove_tree(home)
+    let closed: List[str] = []
+    let r = rig(Script { steps: [] }, [], home: some(home), closed: closed)
+    req(r, 1, "initialize", "\{\"protocolVersion\":1\}")
+    let _ = response(r, 1)
+    let sids: List[str] = []
+    for i in 0..server.MAX_SESSIONS {
+        req(r, 10 + i, "session/new", "\{\"cwd\":\"{here()}\",\"mcpServers\":[]\}")
+        sids.push(
+            jsonx.get_str(response(r, 10 + i).get("result") or jsonx.empty_obj(), "sessionId")
+                or "",
+        )
+    }
+    assert(closed.is_empty())
+    // using the oldest makes the second one the least recently used
+    prompt(r, 30, sids[0], "hi")
+    assert_eq(stop_reason(response(r, 30)), "end_turn")
+    req(r, 40, "session/new", "\{\"cwd\":\"{here()}\",\"mcpServers\":[]\}")
+    let _ = response(r, 40)
+    assert_eq(closed, [sids[1]])
+    finish(r)
+    // shutdown closes the ones that were still open, not the evicted one again
+    assert_eq(closed.len(), server.MAX_SESSIONS + 1)
+    assert_eq(closed.filter(fn(c) => c == sids[1]).len(), 1)
 }
 
 test "session/cancel aborts a hanging model stream" {
@@ -485,7 +588,7 @@ test "client file access: read and write go through the client when it offers th
     // the client did the write, not mora
     assert(!fs.exists("{dir}/doc.txt"))
     let read_result = updates(r).filter(
-        fn(u) => jsonx.get_str(u, "toolCallId") == some("r1")
+        fn(u) => jsonx.get_str(u, "toolCallId") == some("t1:r1")
             && jsonx.get_str(u, "status") == some("completed"),
     )
     assert(read_result[0].to_json().expect("json").contains("buffer text"))
@@ -538,10 +641,10 @@ test "subagent tool calls are announced with prefixed ids; their text is not str
     )
     let us = updates(r)
     assert_eq(us.len(), 2)
-    assert_eq(jsonx.get_str(us[0], "toolCallId"), some("t1:k1"))
+    assert_eq(jsonx.get_str(us[0], "toolCallId"), some("t0:t1:k1"))
     assert_eq(jsonx.get_str(us[0], "title"), some("[general] Search for TODO"))
     assert_eq(jsonx.get_str(us[0], "kind"), some("search"))
-    assert_eq(jsonx.get_str(us[1], "toolCallId"), some("t1:k1"))
+    assert_eq(jsonx.get_str(us[1], "toolCallId"), some("t0:t1:k1"))
     assert_eq(jsonx.get_str(us[1], "status"), some("completed"))
     finish(r)
 }

@@ -1,4 +1,8 @@
 import json
+import regex
+import agent.advisor
+import agent.compaction
+import agent.rules
 import agent.events
 import agent.todo
 import ai.types
@@ -275,6 +279,25 @@ test "mcpServers of session/new become client configs" {
         _ => assert(false, "not http")
     }
     assert(warnings[0].contains("old"))
+}
+
+test "internal user messages replay as thoughts, not as something the user said" {
+    let rule = rules.Rule {
+        name: "r",
+        patterns: [regex.compile("x").expect("regex")],
+        body: "no x",
+    }
+    let msgs = [
+        types.Message.user("real question"),
+        types.Message.user(rules.reminder(rule)),
+        types.Message.user(advisor.reminder("check the tests")),
+        compaction.summary_message("things happened"),
+    ]
+    let ups = proto.replay_updates(msgs, "/w")
+    assert_eq(
+        ups.map(fn(u) => jsonx.get_str(u, "sessionUpdate") or ""),
+        ["user_message_chunk", "agent_thought_chunk", "agent_thought_chunk", "agent_thought_chunk"],
+    )
 }
 
 test "a stored conversation replays as updates, results folded into their calls" {
