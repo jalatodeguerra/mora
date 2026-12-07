@@ -169,3 +169,26 @@ jalatodeguerra/Colibri#216. Workaround: `tools/support.colibri` `model_path(p, w
 `\` to `/` (and `E:f` to `E:/f`) before `resolve` checks or joins; it is a pure function with an
 explicit `windows` flag so it is unit-tested on any platform. Once `is_absolute`/`normalize` accept
 backslashes natively the helper can go.
+
+## 19. Found while writing the LSP client (`lsp/`)
+
+Papercuts, each with a workaround; nothing blocked.
+
+- **`wait_for(signal)` only works in a coroutine started with `go`**, not in `main` or a test body, so a
+  `Signal` cannot be the "diagnostics arrived" notification of a library that may be called from either.
+  `Connection.check_document` polls a publication counter with `wait(0.01)` instead.
+- **No `Child.wait()` again** (see 2 and 17): `Connection.close` polls `try_wait` for the server's exit.
+- **Closures cannot call themselves** (no way to name the closure inside its own body, and passing it to itself
+  fails the type check), so the recursive symbol outline is a top-level function plus a small class holding the
+  state it would have captured.
+- **`Iter` has no `rev()`, and `fn(_) => ..` is not a valid closure parameter** (use a name). Undoing already
+  written files in reverse order is an index loop.
+- **No `which`/PATH lookup in `os` or `process`**: `lsp/servers.colibri` splits `PATH` itself (`;` on Windows,
+  with `.exe/.cmd/.bat/.com` candidates) and checks `fs.is_file`. A `process.find("name")` would remove ~40 lines
+  and the Windows guesswork.
+- **No `Bytes` concatenation operator**: `lsp/frame.colibri` joins chunks with a `BytesBuilder`. The framing
+  `Decoder` reads with `Stream.read(n)` and parses itself rather than `read_until` + `read_exact`, because that
+  makes it testable without a process.
+- `url.encode_path` leaves characters such as `:`, `@` and `+` alone, which is right for URL paths but not what
+  some language servers expect in a `file://` URI, so `lsp/uri.colibri` has its own percent-encoder (keeps only
+  `A-Za-z0-9-._~/`).

@@ -52,7 +52,7 @@ echo "hello from mora" > "$PROJ/hello.txt"
 export MORA_HOME="$WORK/home"
 export MOCK_KEY="secret-key"
 
-mora() { "$COLIBRI" run "$ROOT" -- --cwd "$PROJ" --base-url "$BASE" --api-key-env MOCK_KEY --edit-mode "${EDIT_MODE:-replace}" "$@"; }
+mora() { "$COLIBRI" run "$ROOT" -- --cwd "$PROJ" --base-url "$BASE" --api-key-env MOCK_KEY --edit-mode "${EDIT_MODE:-replace}" --no-lsp "$@"; }
 requests() { "${PY[@]}" -c '
 import json,sys
 for l in open(sys.argv[1]):
@@ -249,6 +249,24 @@ assert "agent_start" in inner and "agent_end" in inner and "text_delta" in inner
 : > "$WORK/requests.jsonl"
 mora -p "hello" --model mock/default --no-session --subagent-depth 0 >/dev/null 2>&1
 [ "$(req_query '"task" in [t["function"]["name"] for t in posts[0]["body"]["tools"]]')" = "False" ] && ok "--subagent-depth 0 removes the task tool" || bad "--subagent-depth 0"
+
+echo "== LSP: diagnostics after an edit, --no-lsp"
+LSPPROJ="$WORK/lspproj"
+mkdir -p "$LSPPROJ" "$WORK/lsphome"
+cat > "$WORK/lsphome/config.json" <<JSON
+{"lsp": {"servers": {"fake": {"command": "$PYCMD", "args": ["-I", "-X", "utf8", "$ROOT/tests/fixtures/lsp_server.py"], "extensions": ["fx"]}}}}
+JSON
+: > "$WORK/requests.jsonl"
+OUT="$(MORA_HOME="$WORK/lsphome" "$COLIBRI" run "$ROOT" -- --cwd "$LSPPROJ" --base-url "$BASE" --api-key-env MOCK_KEY -p "write it" --model mock/lspedit --no-session 2>"$WORK/err9")"
+contains "$OUT" "LSP diagnostics after edit (fake): 1 error, 0 warnings" && ok "edit result carries LSP diagnostics" || bad "lsp stdout: $OUT $(cat "$WORK/err9")"
+contains "$OUT" "sample.fx:2:1 error: found BAD [fake]" && ok "diagnostic shows line:col, severity and message" || bad "lsp diagnostic line"
+[ "$(cat "$LSPPROJ/sample.fx")" = "$(printf 'ok line\nBAD line')" ] && ok "the edit itself was applied" || bad "sample.fx content"
+contains "$(req_query 'posts[1]["body"]["messages"][-1]["content"]')" "LSP diagnostics after edit" && ok "diagnostics are in the tool result sent back to the model" || bad "diagnostics in tool message"
+[ "$(req_query '"lsp" in [t["function"]["name"] for t in posts[0]["body"]["tools"]]')" = "True" ] && ok "lsp tool offered when a server is configured" || bad "lsp tool offered"
+rm -f "$LSPPROJ/sample.fx"
+: > "$WORK/requests.jsonl"
+OUT="$(MORA_HOME="$WORK/lsphome" "$COLIBRI" run "$ROOT" -- --cwd "$LSPPROJ" --base-url "$BASE" --api-key-env MOCK_KEY -p "write it" --model mock/lspedit --no-session --no-lsp 2>/dev/null)"
+! contains "$OUT" "LSP diagnostics" && [ "$(req_query '"lsp" in [t["function"]["name"] for t in posts[0]["body"]["tools"]]')" = "False" ] && ok "--no-lsp: no tool, no diagnostics" || bad "--no-lsp: $OUT"
 
 echo
 echo "e2e: $PASS passed, $FAIL failed"

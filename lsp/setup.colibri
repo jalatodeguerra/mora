@@ -1,0 +1,54 @@
+/// Hooking the LSP integration into the CLI: reads the config, decides whether there is anything
+/// to start, adds the `lsp` tool and wraps the hooks.
+import json
+import agent.hooks
+import agent.tool
+import lsp.lsptool
+import lsp.manager
+import lsp.posthook
+import lsp.servers
+
+/// What `install` produced.
+pub struct Installed {
+    /// The server manager, `none` when LSP is off or no server is installed.
+    pub manager: manager.Manager?
+    /// The hooks for the agent: `inner` wrapped so that edit results carry diagnostics.
+    pub hooks: hooks.Hooks
+}
+
+/// Sets up LSP for a run in `cwd`. `raw` is the `lsp` value of `config.json`, `disabled` is
+/// `--no-lsp`. When LSP is enabled and at least one server (configured or built in) can be found
+/// the `lsp` tool is appended to `tool_list` and `inner` is wrapped; otherwise nothing changes.
+pub fn install(
+    tool_list: List[tool.Tool],
+    raw: json.Value?,
+    cwd: str,
+    disabled: bool,
+    inner: hooks.Hooks,
+) -> Result[Installed, str] {
+    let settings = match raw {
+        some(v) => servers.parse_settings(v).map_err(fn(e) => "config.json: {e}")?
+        none    => servers.Settings {}
+    }
+    if disabled || !settings.enabled {
+        return ok(Installed { manager: none, hooks: inner })
+    }
+    let mgr = manager.Manager.new(settings, cwd)
+    if mgr.available_servers().is_empty() {
+        return ok(Installed { manager: none, hooks: inner })
+    }
+    tool_list.push(lsptool.LspTool { manager: mgr })
+    return ok(
+        Installed {
+            manager: some(mgr),
+            hooks: posthook.LspHooks { inner: inner, manager: mgr },
+        },
+    )
+}
+
+/// Shuts the language servers down.
+pub fn close(i: Installed) {
+    if let some(m) = i.manager {
+        m.close_all()
+    }
+}

@@ -1,0 +1,182 @@
+/// Tests of the LSP client against tests/fixtures/lsp_server.py.
+import fs
+import json
+import os
+import lsp.conn
+import util.jsonx
+import util.platform
+
+fn fixture() -> str => "{os.cwd().expect("cwd")}/tests/fixtures/lsp_server.py"
+
+/// Start-up of a process can take many seconds on native Windows.
+fn ready() -> float => if platform.is_windows() { 30.0 } else { 10.0 }
+
+fn start(dir: str, opts: List[str] = []) -> conn.Connection {
+    let args = ["-I", "-X", "utf8", fixture()]
+    for o in opts {
+        args.push(o)
+    }
+    let spec = conn.StartSpec {
+        name: "fake",
+        command: "python3",
+        args: args,
+        root: dir,
+        startup_timeout: ready(),
+        windows: platform.is_windows(),
+    }
+    return conn.Connection.connect(spec).expect("connect")
+}
+
+fn sandbox() -> str => platform.normalize(fs.make_temp_dir("mora-lsp-conn-").expect("tmp"))
+
+fn pos(line: int, col: int) -> json.Value {
+    let p = jsonx.obj()
+    p.int("line", line)
+    p.int("character", col)
+    return p.build()
+}
+
+fn doc_pos(c: conn.Connection, file: str, line: int, col: int) -> json.Value {
+    let td = jsonx.obj()
+    td.str("uri", c.uri_of(file))
+    let p = jsonx.obj()
+    p.val("textDocument", td.build())
+    p.val("position", pos(line, col))
+    return p.build()
+}
+
+test "handshake answers the server's requests and diagnostics follow open and change" {
+    let dir = sandbox()
+    defer fs.remove_tree(dir)
+    let log = "{dir}/log.txt"
+    let c = start(dir, ["log={log}"])
+    defer c.close()
+    assert(c.alive())
+    assert_eq(jsonx.get_bool(c.capabilities, "hoverProvider"), some(true))
+    let file = "{dir}/a.txt"
+    let r = c.check_document(file, "fine\nBAD here\nWARN too\n", 5.0, 0.05).expect("check")
+    assert(r.fresh)
+    assert_eq(r.items.len(), 2)
+    assert_eq(r.items[0].severity, 1)
+    assert_eq(r.items[0].line, 1)
+    assert_eq(r.items[0].message, "found BAD")
+    assert_eq(r.items[1].severity, 2)
+    assert_eq(r.items[1].line, 2)
+
+    // didChange (version 2) with the problem removed: an empty, fresh list
+    let fixed = c.check_document(file, "fine\nall good\n", 5.0, 0.05).expect("check")
+    assert(fixed.fresh)
+    assert(fixed.items.is_empty())
+    // the same text again returns at once, without a new publication
+    let n = c.publish_count(file)
+    let same = c.check_document(file, "fine\nall good\n", 0.5, 0.05).expect("check")
+    assert_eq(c.publish_count(file), n)
+    assert(same.items.is_empty())
+
+    c.close()
+    let seen = fs.read(log).expect("log")
+    assert(seen.contains("response wd-1 null"), seen)
+    assert(seen.contains("response 90 null"), seen)
+    assert(seen.contains("response 91 [null, null]"), seen)
+    assert(seen.contains("textDocument/didOpen"), seen)
+    assert(seen.contains("textDocument/didChange"), seen)
+    assert(seen.contains("shutdown"), seen)
+    assert(seen.contains("exit"), seen)
+    assert(seen.contains("root file://"), seen)
+}
+
+test "diagnostic columns are UTF-16 units" {
+    let dir = sandbox()
+    defer fs.remove_tree(dir)
+    let c = start(dir)
+    defer c.close()
+    // two emoji (two units each) and an accent before BAD: character column 3, UTF-16 column 5
+    let r = c.check_document("{dir}/u.txt", "😀é BAD\n", 5.0, 0.05).expect("check")
+    assert_eq(r.items.len(), 1)
+    assert_eq(r.items[0].col, 4)
+}
+
+test "requests: definition, references, hover, symbols and rename" {
+    let dir = sandbox()
+    defer fs.remove_tree(dir)
+    let c = start(dir)
+    defer c.close()
+    let file = "{dir}/s.txt"
+    let text = "class Box\n    def area\ndef main\ncall area\ncall area\n"
+    c.sync_document(file, text).expect("sync")
+
+    let d = c.request("textDocument/definition", doc_pos(c, file, 3, 6), 5.0).expect("def")
+    assert_eq(jsonx.get_str(d, "uri"), some(c.uri_of(file)))
+    assert_eq(
+        jsonx.get_int(d.get("range").expect("range").get("start").expect("s"), "line"),
+        some(1),
+    )
+
+    let refs = c.request("textDocument/references", doc_pos(c, file, 3, 6), 5.0).expect("refs")
+    assert_eq(refs.len(), 3)
+
+    let h = c.request("textDocument/hover", doc_pos(c, file, 3, 6), 5.0).expect("hover")
+    assert_eq(jsonx.get_str(h.get("contents").expect("c"), "value"), some("**area** at 3:6"))
+
+    let td = jsonx.obj()
+    td.str("uri", c.uri_of(file))
+    let sp = jsonx.obj()
+    sp.val("textDocument", td.build())
+    let syms = c.request("textDocument/documentSymbol", sp.build(), 5.0).expect("symbols")
+    assert_eq(syms.len(), 2)
+    assert_eq(jsonx.get_str(syms.at(0).expect("0"), "name"), some("Box"))
+
+    let nothing = c.request("textDocument/definition", doc_pos(c, file, 0, 0), 5.0).expect("def")
+    assert(nothing.is_null())
+    assert(c.request("textDocument/noSuchMethod", sp.build(), 5.0).is_err())
+}
+
+test "a slow server hits the diagnostics timeout and a late publication is not lost" {
+    let dir = sandbox()
+    defer fs.remove_tree(dir)
+    let c = start(dir, ["delay=0.6"])
+    defer c.close()
+    let file = "{dir}/slow.txt"
+    let r = c.check_document(file, "BAD\n", 0.2, 0.05).expect("check")
+    assert(!r.fresh)
+    wait(1.0)
+    assert_eq(c.diagnostics_of(file).len(), 1)
+}
+
+test "several publications in a row settle on the last" {
+    let dir = sandbox()
+    defer fs.remove_tree(dir)
+    let c = start(dir, ["twice=1"])
+    defer c.close()
+    let r = c.check_document("{dir}/t.txt", "BAD\n", 5.0, 0.3).expect("check")
+    assert_eq(r.items.len(), 1)
+}
+
+test "a server that cannot start, and a server that dies, are reported" {
+    let dir = sandbox()
+    defer fs.remove_tree(dir)
+    let ghost = conn.StartSpec {
+        name: "ghost",
+        command: "definitely-not-a-program-xyz",
+        root: dir,
+        startup_timeout: 2.0,
+    }
+    assert(conn.Connection.connect(ghost).is_err())
+    let quits = conn.StartSpec {
+        name: "quits",
+        command: "python3",
+        args: ["-I", "-c", "import sys; sys.stderr.write('boom\\n')"],
+        root: dir,
+        startup_timeout: ready(),
+    }
+    let r = conn.Connection.connect(quits)
+    assert(r.is_err())
+    assert(r.err().expect("err").message().contains("initialize failed"))
+}
+
+test "language ids follow the extension" {
+    assert_eq(conn.language_id_for("/x/a.rs"), "rust")
+    assert_eq(conn.language_id_for("C:\\x\\A.TSX"), "typescriptreact")
+    assert_eq(conn.language_id_for("/x/Makefile"), "plaintext")
+    assert_eq(conn.language_id_for("/x/m.colibri"), "colibri")
+}

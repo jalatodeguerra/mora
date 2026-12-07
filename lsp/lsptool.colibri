@@ -1,0 +1,274 @@
+/// The `lsp` tool: diagnostics, definition, references, hover, symbols and rename, answered by a
+/// language server. Lines and columns are 1-based for the model (the column counts characters);
+/// they become 0-based UTF-16 positions on the way to the server and back.
+import fs
+import json
+import agent.tool
+import lsp.conn
+import lsp.edits
+import lsp.manager
+import lsp.report
+import lsp.servers
+import lsp.uri
+import tools.support
+import util.jsonx
+import util.platform
+
+const MAX_PLACES = 50
+
+/// The tool the model calls.
+pub class LspTool {
+    pub manager: manager.Manager
+}
+
+fn fail(msg: str) -> Result[tool.ToolResult] => ok(tool.ToolResult.error(msg))
+
+fn int_arg(args: json.Value, names: List[str]) -> int? {
+    for n in names {
+        if let some(v) = support.arg_int(args, n) {
+            return some(v)
+        }
+    }
+    return none
+}
+
+fn str_arg(args: json.Value, names: List[str]) -> str? {
+    for n in names {
+        if let some(v) = jsonx.get_str(args, n) {
+            return some(v)
+        }
+    }
+    return none
+}
+
+/// The 0-based UTF-16 position for a 1-based `line` / character `col` in `lines`, or the
+/// message to give the model.
+pub fn to_position(lines: List[str], line: int, col: int) -> Result[(int, int), str] {
+    if line < 1 || line > lines.len() {
+        return err("line {line} is outside the file (it has {lines.len()} lines)")
+    }
+    let text = lines[line - 1]
+    let width = text.char_count()
+    if col < 1 || col > width + 1 {
+        return err(
+            "column {col} is outside line {line} (it has {width} characters; columns start at 1)",
+        )
+    }
+    return ok((line - 1, uri.utf16_of_char_col(text, col - 1)))
+}
+
+fn position_params(c: conn.Connection, file: str, line0: int, col16: int) -> jsonx.Obj {
+    let td = jsonx.obj()
+    td.str("uri", c.uri_of(file))
+    let pos = jsonx.obj()
+    pos.int("line", line0)
+    pos.int("character", col16)
+    let p = jsonx.obj()
+    p.val("textDocument", td.build())
+    p.val("position", pos.build())
+    return p
+}
+
+/// Lists places with the source line of each (files are read once).
+fn describe_places(ps: List[report.Place], cwd: str) -> str {
+    let cache = Map[str, List[str]]()
+    let sb = StrBuilder()
+    let windows = platform.is_windows()
+    for (i, p) in ps.iter().enumerate() {
+        if i >= MAX_PLACES {
+            sb.push("... {ps.len() - MAX_PLACES} more not shown\n")
+            break
+        }
+        if !cache.contains_key(p.path) {
+            cache[p.path] = report.lines_of(fs.read(p.path).ok() or "")
+        }
+        let lines = cache[p.path]
+        let src = if p.line >= 0 && p.line < lines.len() { lines[p.line].trim() } else { "" }
+        let label = report.display_path(cwd, p.path, windows)
+        sb.push("{label}:{p.line + 1}:{report.col1(lines, p.line, p.col)}")
+        sb.push(if src.is_empty() { "\n" } else { "  {src}\n" })
+    }
+    return sb.to_str()
+}
+
+impl tool.Tool for LspTool {
+    fn name(self) -> str => "lsp"
+
+    fn sequential(self) -> bool => true
+
+    fn description(self) -> str {
+        return "Ask a language server about code. ops: diagnostics(path) lists errors and warnings; definition(path, line, col), references(path, line, col) and hover(path, line, col) answer about the symbol at a position; symbols(path) outlines a file; rename(path, line, col, new_name) renames a symbol everywhere and writes the changed files. line and col are 1-based (col counts characters). Works for files with a configured or installed language server; other files get an error."
+    }
+
+    fn schema(self) -> json.Value {
+        return support.object_schema(
+            [
+                support.req(
+                    "op",
+                    "string",
+                    "diagnostics | definition | references | hover | symbols | rename",
+                ),
+                support.req("path", "string", "File to ask about"),
+                support.opt(
+                    "line",
+                    "integer",
+                    "1-based line (definition, references, hover, rename)",
+                ),
+                support.opt("col", "integer", "1-based column in characters (same ops)"),
+                support.opt("new_name", "string", "The new name (rename)"),
+            ],
+        )
+    }
+
+    fn run(self, args: json.Value, ctx: tool.ToolContext) -> Result[tool.ToolResult] {
+        let op = support.arg_str(args, "op") or |r| {
+            return ok(r)
+        }
+        let p = support.arg_str(args, "path") or |r| {
+            return ok(r)
+        }
+        let known = ["diagnostics", "definition", "references", "hover", "symbols", "rename"]
+        if !known.contains(op) {
+            return fail("Unknown op `{op}`. Use one of: {known.join(", ")}.")
+        }
+        let file = support.resolve(ctx.cwd, p)
+        if !fs.is_file(file) {
+            return fail("`{p}` is not a file.")
+        }
+        let text = fs.read(file) or |e| {
+            return fail("Cannot read `{p}`: {e.message()}")
+        }
+        let lines = report.lines_of(text)
+        let mgr = self.manager
+        let c = match mgr.connection_for(file) {
+            ok(some(c)) => c
+            ok(none) => {
+                let ext = lsp_ext(p)
+                return fail(
+                    "No language server is configured for `{ext}` files. Available: {describe_available(mgr)}.",
+                )
+            }
+            err(e) => return fail("Language server unavailable: {e}")
+        }
+        let timeout = mgr.settings.request_timeout
+        let label = report.display_path(ctx.cwd, file, platform.is_windows())
+
+        if op == "diagnostics" {
+            let r = c.check_document(
+                file,
+                text,
+                mgr.settings.diagnostics_timeout * 2.0,
+                0.15,
+            ) or |e| {
+                return fail("lsp: {e.message()}")
+            }
+            let body = report.format_diagnostics(label, r.items, lines, MAX_PLACES, true)
+            let note = if r.fresh {
+                ""
+            } else {
+                "\n(the server had not answered yet; this list may be out of date)"
+            }
+            return ok(
+                tool.ToolResult.text("{body or "No diagnostics for {label}.\n"}{note}".trim_end()),
+            )
+        }
+        c.sync_document(file, text) or |e| {
+            return fail("lsp: {e.message()}")
+        }
+        if op == "symbols" {
+            let td = jsonx.obj()
+            td.str("uri", c.uri_of(file))
+            let params = jsonx.obj()
+            params.val("textDocument", td.build())
+            let res = c.request("textDocument/documentSymbol", params.build(), timeout) or |e| {
+                return fail("lsp symbols: {e.message()}")
+            }
+            let out = report.symbol_outline(res, 200)
+            return ok(
+                tool.ToolResult.text(
+                    if out.is_empty() { "No symbols in {label}." } else { out.trim_end() },
+                ),
+            )
+        }
+
+        let line = int_arg(args, ["line"]) or {
+            return fail("`{op}` needs `line` (1-based).")
+        }
+        let col = int_arg(args, ["col", "column", "character"]) or {
+            return fail("`{op}` needs `col` (1-based).")
+        }
+        let (line0, col16) = to_position(lines, line, col) or |m| {
+            return fail(m)
+        }
+        let params = position_params(c, file, line0, col16)
+        if op == "hover" {
+            let res = c.request("textDocument/hover", params.build(), timeout) or |e| {
+                return fail("lsp hover: {e.message()}")
+            }
+            let t = report.hover_text(res)
+            return ok(
+                tool.ToolResult.text(
+                    if t.is_empty() { "No hover information at {label}:{line}:{col}." } else { t },
+                ),
+            )
+        }
+        if op == "definition" {
+            let res = c.request("textDocument/definition", params.build(), timeout) or |e| {
+                return fail("lsp definition: {e.message()}")
+            }
+            let ps = report.places_of(res, platform.is_windows())
+            if ps.is_empty() {
+                return ok(tool.ToolResult.text("No definition found at {label}:{line}:{col}."))
+            }
+            return ok(tool.ToolResult.text(describe_places(ps, ctx.cwd).trim_end()))
+        }
+        if op == "references" {
+            let ctxo = jsonx.obj()
+            ctxo.bool("includeDeclaration", true)
+            params.val("context", ctxo.build())
+            let res = c.request("textDocument/references", params.build(), timeout) or |e| {
+                return fail("lsp references: {e.message()}")
+            }
+            let ps = report.places_of(res, platform.is_windows())
+            if ps.is_empty() {
+                return ok(tool.ToolResult.text("No references found at {label}:{line}:{col}."))
+            }
+            let head = "{ps.len()} reference(s):\n"
+            return ok(tool.ToolResult.text("{head}{describe_places(ps, ctx.cwd)}".trim_end()))
+        }
+        // rename
+        let new_name = str_arg(args, ["new_name", "newName"]) or {
+            return fail("`rename` needs `new_name`.")
+        }
+        params.str("newName", new_name)
+        let res = c.request("textDocument/rename", params.build(), timeout) or |e| {
+            return fail("lsp rename: {e.message()}")
+        }
+        if res.is_null() {
+            return fail("The server cannot rename the symbol at {label}:{line}:{col}.")
+        }
+        let changes = edits.apply_workspace_edit(res) or |m| {
+            return fail("Rename not applied: {m}")
+        }
+        mgr.refresh(changes)
+        if changes.is_empty() {
+            return ok(tool.ToolResult.text("Rename to `{new_name}` changed no files."))
+        }
+        let sb = StrBuilder()
+        sb.push("Renamed to `{new_name}`; changed {changes.len()} file(s):\n")
+        for ch in changes {
+            sb.push("  {report.display_path(ctx.cwd, ch.path, platform.is_windows())}\n")
+        }
+        return ok(tool.ToolResult.text(sb.to_str().trim_end()))
+    }
+}
+
+fn lsp_ext(p: str) -> str {
+    let e = servers.extension_of(p)
+    return if e.is_empty() { p } else { ".{e}" }
+}
+
+fn describe_available(m: manager.Manager) -> str {
+    let names = m.available_servers()
+    return if names.is_empty() { "no language servers found" } else { names.join(", ") }
+}

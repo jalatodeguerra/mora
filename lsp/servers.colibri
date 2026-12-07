@@ -1,0 +1,360 @@
+/// Which language servers mora can start: the built-in defaults, the `lsp` section of
+/// `config.json`, finding executables on `PATH` (with `.exe`/`.cmd` on Windows) and picking the
+/// project root of a file.
+import fs
+import json
+import os
+import path
+import str
+import util.jsonx
+import util.platform
+
+/// A language server: how to start it and which files it is for.
+pub struct ServerSpec {
+    pub name: str
+    pub command: str
+    pub args: List[str] = []
+    /// File extensions without the dot, lower case.
+    pub extensions: List[str] = []
+    /// Files or directories whose presence marks a project root.
+    pub root_markers: List[str] = []
+    pub env: Map[str, str] = Map[str, str]()
+    pub language_id: str? = none
+    pub init_options: json.Value? = none
+}
+
+/// The `lsp` section of `config.json`.
+pub struct Settings {
+    pub enabled: bool = true
+    /// Servers from the config; they win over the defaults for their extensions.
+    pub servers: List[ServerSpec] = []
+    /// Seconds to wait for diagnostics after an edit.
+    pub diagnostics_timeout: float = 1.5
+    /// Most diagnostics appended to an edit result.
+    pub max_diagnostics: int = 20
+    /// Seconds to wait for a server to answer `initialize`.
+    pub startup_timeout: float = 10.0
+    /// Seconds to wait for the answer to a `lsp` tool request.
+    pub request_timeout: float = 15.0
+}
+
+fn spec(
+    name: str,
+    command: str,
+    args: List[str],
+    exts: List[str],
+    markers: List[str],
+) -> ServerSpec {
+    return ServerSpec {
+        name: name,
+        command: command,
+        args: args,
+        extensions: exts,
+        root_markers: markers,
+    }
+}
+
+/// The built-in servers, in the order they are tried for an extension.
+pub fn defaults() -> List[ServerSpec] {
+    return [
+        spec("rust-analyzer", "rust-analyzer", [], ["rs"], ["Cargo.toml", "rust-project.json"]),
+        spec("gopls", "gopls", [], ["go"], ["go.work", "go.mod"]),
+        spec(
+            "typescript-language-server",
+            "typescript-language-server",
+            ["--stdio"],
+            ["ts", "tsx", "js", "jsx", "mjs", "cjs"],
+            ["tsconfig.json", "jsconfig.json", "package.json"],
+        ),
+        spec(
+            "pyright",
+            "pyright-langserver",
+            ["--stdio"],
+            ["py"],
+            ["pyproject.toml", "pyrightconfig.json", "setup.py", "setup.cfg", "requirements.txt"],
+        ),
+        spec(
+            "pylsp",
+            "pylsp",
+            [],
+            ["py"],
+            ["pyproject.toml", "setup.py", "setup.cfg", "requirements.txt"],
+        ),
+        spec(
+            "clangd",
+            "clangd",
+            [],
+            ["c", "h", "cc", "cpp", "cxx", "hpp", "hh"],
+            ["compile_commands.json", "compile_flags.txt", ".clangd", "CMakeLists.txt"],
+        ),
+        spec("colibri", "colibri", ["lsp"], ["colibri"], ["colibri.toml"]),
+    ]
+}
+
+fn strings_of(v: json.Value, key: str) -> List[str] {
+    let out: List[str] = []
+    for x in jsonx.get_list(v, key) or [] {
+        if let some(s) = x.as_str() {
+            out.push(s)
+        }
+    }
+    return out
+}
+
+fn clean_ext(e: str) -> str {
+    let t = e.trim().to_lower()
+    return if t.starts_with(".") { t[1..t.len()] } else { t }
+}
+
+/// Reads the `lsp` value of `config.json` (`{enabled, servers: {name: {command, args,
+/// extensions, root_markers, env, language_id, init_options}}, diagnostics_timeout,
+/// max_diagnostics, startup_timeout, request_timeout}`).
+pub fn parse_settings(v: json.Value) -> Result[Settings, str] {
+    let mut s = Settings {}
+    if v.kind() != "map" {
+        return err("`lsp` must be an object")
+    }
+    s.enabled = jsonx.get_bool(v, "enabled") or true
+    s.diagnostics_timeout = jsonx.get_float(v, "diagnostics_timeout") or s.diagnostics_timeout
+    s.max_diagnostics = jsonx.get_int(v, "max_diagnostics") or s.max_diagnostics
+    s.startup_timeout = jsonx.get_float(v, "startup_timeout") or s.startup_timeout
+    s.request_timeout = jsonx.get_float(v, "request_timeout") or s.request_timeout
+    if s.max_diagnostics < 1 {
+        return err("lsp.max_diagnostics must be at least 1")
+    }
+    if let some(servers) = v.get("servers") {
+        for name in servers.keys() {
+            let o = servers.get(name) or continue
+            if jsonx.get_bool(o, "enabled") == some(false) {
+                continue
+            }
+            let command = jsonx.get_str(o, "command") or {
+                return err("lsp server `{name}` needs a `command`")
+            }
+            let exts = strings_of(o, "extensions").map(fn(e) => clean_ext(e))
+            if exts.is_empty() {
+                return err("lsp server `{name}` needs `extensions`")
+            }
+            let env = Map[str, str]()
+            if let some(e) = o.get("env") {
+                for k in e.keys() {
+                    if let some(val) = jsonx.get_str(e, k) {
+                        env[k] = val
+                    }
+                }
+            }
+            s.servers.push(
+                ServerSpec {
+                    name: name,
+                    command: command,
+                    args: strings_of(o, "args"),
+                    extensions: exts,
+                    root_markers: strings_of(o, "root_markers"),
+                    env: env,
+                    language_id: jsonx.get_str(o, "language_id"),
+                    init_options: o.get("init_options"),
+                },
+            )
+        }
+    }
+    return ok(s)
+}
+
+/// Configured servers first, then the defaults whose name was not redefined.
+pub fn all_specs(s: Settings) -> List[ServerSpec] {
+    let out: List[ServerSpec] = []
+    for x in s.servers {
+        out.push(x)
+    }
+    for d in defaults() {
+        if s.servers.find_index(fn(x) => x.name == d.name).is_none() {
+            out.push(d)
+        }
+    }
+    return out
+}
+
+/// The lower-case extension of a file name (`a.TS` gives `ts`), or empty.
+pub fn extension_of(file: str) -> str {
+    let name = (file.replace("\\", "/").rsplit_once("/") or ("", file)).1
+    return match name.rsplit_once(".") {
+        some(pair) => pair.1.to_lower()
+        none       => ""
+    }
+}
+
+/// Specs for `file`, in the order they should be tried.
+pub fn specs_for(specs: List[ServerSpec], file: str) -> List[ServerSpec] {
+    let ext = extension_of(file)
+    return specs.filter(fn(x) => x.extensions.contains(ext))
+}
+
+/// Finds `command`: an explicit path as it is (plus the Windows executable extensions), a bare
+/// name by searching the `path_var` directories. `is_file` is injected for tests.
+pub fn find_executable_with(
+    command: str,
+    windows: bool,
+    path_var: str,
+    is_file: fn(str) -> bool,
+) -> str? {
+    let exts = if windows { [".exe", ".cmd", ".bat", ".com"] } else { [] }
+    let cmd = if windows { command.replace("\\", "/") } else { command }
+    let try_in = fn(dir: str) -> str? {
+        let base = if dir.is_empty() { cmd } else { "{dir}/{cmd}" }
+        if is_file(base) && (!windows || has_exec_ext(base)) {
+            return some(base)
+        }
+        for e in exts {
+            if is_file("{base}{e}") {
+                return some("{base}{e}")
+            }
+        }
+        return none
+    }
+    if command.contains("/") || (windows && command.contains("\\")) {
+        return try_in("")
+    }
+    for raw in path_var.split(if windows { ";" } else { ":" }) {
+        let dir = raw.trim().trim_matches("\"")
+        if dir.is_empty() {
+            continue
+        }
+        let dirn = if windows { dir.replace("\\", "/") } else { dir }
+        if let some(f) = try_in(dirn) {
+            return some(f)
+        }
+    }
+    return none
+}
+
+fn has_exec_ext(p: str) -> bool {
+    let l = p.to_lower()
+    return l.ends_with(".exe") || l.ends_with(".cmd") || l.ends_with(".bat") || l.ends_with(".com")
+}
+
+/// `find_executable_with` against this process (`PATH`, or `Path` on Windows).
+pub fn find_executable(command: str) -> str? {
+    let windows = platform.is_windows()
+    let pv = os.env("PATH") or (os.env("Path") or "")
+    return find_executable_with(command, windows, pv, fn(p) => fs.is_file(p))
+}
+
+fn same_dir(a: str, b: str, windows: bool) -> bool {
+    return if windows { a.to_lower() == b.to_lower() } else { a == b }
+}
+
+/// Whether `file` is inside `dir` (both normalized, forward slashes).
+pub fn is_inside(file: str, dir: str, windows: bool) -> bool {
+    let f = if windows { file.to_lower() } else { file }
+    let d = if windows { dir.to_lower() } else { dir }
+    let d2 = if d.ends_with("/") { d } else { "{d}/" }
+    return f.starts_with(d2)
+}
+
+/// The project root of `file`: the nearest directory (from the file's up to `cwd`) holding one
+/// of `markers`, else `cwd`. A file outside `cwd` is searched up to the filesystem root and falls
+/// back to its own directory.
+pub fn find_root_with(
+    file: str,
+    cwd: str,
+    markers: List[str],
+    windows: bool,
+    exists: fn(str) -> bool,
+) -> str {
+    let inside = is_inside(file, cwd, windows)
+    let mut dir = path.parent(file) or cwd
+    let start = dir
+    for _ in 0..64 {
+        for m in markers {
+            if exists("{dir}/{m}") {
+                return dir
+            }
+        }
+        if inside && same_dir(dir, cwd, windows) {
+            break
+        }
+        let up = path.parent(dir) or break
+        if up.is_empty() || up == dir {
+            break
+        }
+        dir = up
+    }
+    return if inside { cwd } else { start }
+}
+
+test "defaults cover the common languages" {
+    let names = defaults().map(fn(s) => s.name)
+    assert(names.contains("rust-analyzer"))
+    assert(names.contains("colibri"))
+    let py = specs_for(defaults(), "/x/app.PY")
+    assert_eq(py.map(fn(s) => s.name), ["pyright", "pylsp"])
+    assert_eq(
+        specs_for(defaults(), "/x/a.tsx").map(fn(s) => s.name),
+        ["typescript-language-server"],
+    )
+    assert(specs_for(defaults(), "/x/README").is_empty())
+}
+
+test "settings: servers, extensions with a dot, overrides and bad input" {
+    let v = json.parse(
+        r#"{"enabled": true, "diagnostics_timeout": 2.5, "max_diagnostics": 5,
+            "servers": {"pyright": {"command": "my-pyright", "args": ["--x"], "extensions": [".py", "PYI"]},
+                        "off": {"command": "x", "extensions": ["zz"], "enabled": false}}}"#,
+    )
+        .expect("json")
+    let s = parse_settings(v).expect("settings")
+    assert_eq(s.diagnostics_timeout, 2.5)
+    assert_eq(s.max_diagnostics, 5)
+    assert_eq(s.servers.len(), 1)
+    assert_eq(s.servers[0].extensions, ["py", "pyi"])
+    let all = all_specs(s)
+    // the configured pyright replaces the default one and comes first
+    assert_eq(specs_for(all, "a.py").map(fn(x) => x.command), ["my-pyright", "pylsp"])
+    assert(
+        parse_settings(
+            json.parse(r#"{"servers": {"a": {"extensions": ["x"]}}}"#).expect("j"),
+        ).is_err(),
+    )
+    assert(
+        parse_settings(json.parse(r#"{"servers": {"a": {"command": "c"}}}"#).expect("j")).is_err(),
+    )
+    assert(!parse_settings(json.parse(r#"{"enabled": false}"#).expect("j")).expect("s").enabled)
+}
+
+test "executables are found on PATH, with Windows extensions" {
+    let files = [
+        "/usr/bin/gopls",
+        "C:/tools/bin/clangd.exe",
+        "C:/tools/bin/pylsp.cmd",
+        "C:/tools/x/foo.exe",
+    ]
+    let has = fn(p: str) -> bool => files.contains(p)
+    assert_eq(find_executable_with("gopls", false, "/nope:/usr/bin", has), some("/usr/bin/gopls"))
+    assert_eq(find_executable_with("rust-analyzer", false, "/usr/bin", has), none)
+    let wpath = "C:\\other;C:\\tools\\bin"
+    assert_eq(find_executable_with("clangd", true, wpath, has), some("C:/tools/bin/clangd.exe"))
+    assert_eq(find_executable_with("pylsp", true, wpath, has), some("C:/tools/bin/pylsp.cmd"))
+    assert_eq(find_executable_with("gopls", true, wpath, has), none)
+    assert_eq(find_executable_with("C:\\tools\\x\\foo", true, "", has), some("C:/tools/x/foo.exe"))
+    assert_eq(find_executable_with("/usr/bin/gopls", false, "", has), some("/usr/bin/gopls"))
+}
+
+test "root: nearest marker up to cwd, else cwd; outside files use their own directory" {
+    let present = ["/w/proj/crates/a/Cargo.toml", "/w/proj/package.json", "/other/pkg/go.mod"]
+    let exists = fn(p: str) -> bool => present.contains(p)
+    let markers = ["Cargo.toml", "go.mod"]
+    assert_eq(
+        find_root_with("/w/proj/crates/a/src/lib.rs", "/w/proj", markers, false, exists),
+        "/w/proj/crates/a",
+    )
+    assert_eq(find_root_with("/w/proj/src/x.rs", "/w/proj", markers, false, exists), "/w/proj")
+    assert_eq(
+        find_root_with("/other/pkg/sub/m.go", "/w/proj", markers, false, exists),
+        "/other/pkg",
+    )
+    assert_eq(
+        find_root_with("/elsewhere/q/m.go", "/w/proj", markers, false, exists),
+        "/elsewhere/q",
+    )
+    assert_eq(find_root_with("c:/W/proj/src/x.rs", "C:/w/proj", markers, true, exists), "C:/w/proj")
+}
