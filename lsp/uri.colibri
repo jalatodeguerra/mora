@@ -33,10 +33,12 @@ pub fn encode_path(p: str) -> str {
 }
 
 fn is_drive(p: str) -> bool {
-    return p.len() >= 2
-        && p[1..2] == ":"
-        && p[0..1].is_ascii()
-        && p[0..1].to_upper() != p[0..1].to_lower()
+    // Byte slices panic inside a multi-byte character, so check the boundaries first.
+    if p.len() < 2 || !p.is_char_boundary(1) || !p.is_char_boundary(2) {
+        return false
+    }
+    let first = p[0..1]
+    return p[1..2] == ":" && first.is_ascii() && first.to_upper() != first.to_lower()
 }
 
 /// The `file://` URI of an absolute path. With `windows`, backslashes are slashes, `C:/x` becomes
@@ -150,6 +152,15 @@ test "file URIs become paths" {
     assert_eq(uri_to_path_for("FILE:///tmp/x", false), some("/tmp/x"))
     assert_eq(uri_to_path_for("untitled:Untitled-1", false), none)
     assert_eq(uri_to_path_for("file:///bad%zz", false), none)
+}
+
+test "drive detection survives multi-byte first characters" {
+    assert(!is_drive("é:/x"))
+    assert(!is_drive("日:x"))
+    assert(!is_drive("aé"))
+    assert(is_drive("C:/x"))
+    assert_eq(path_to_uri_for("é:/x", true), "file:///%C3%A9%3A/x")
+    assert_eq(uri_to_path_for("file:///%C3%A9:/x", true), some("/é:/x"))
 }
 
 test "path -> uri -> path round trips" {

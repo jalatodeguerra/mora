@@ -65,7 +65,7 @@ fn offset_of(text: str, starts: List[int], line: int, col: int) -> int {
     }
     let s = starts[line]
     let mut e = if line + 1 < starts.len() { starts[line + 1] - 1 } else { text.len() }
-    if e > s && text[e - 1..e] == "\r" && line + 1 < starts.len() {
+    if e > s && line + 1 < starts.len() && text[s..e].ends_with("\r") {
         e -= 1
     }
     return s + uri.byte_of_utf16(text[s..e], col)
@@ -289,6 +289,11 @@ test "columns are UTF-16 units, CRLF is kept and ends past the line clamp" {
     assert_eq(apply_edits("ab", edits_of([te(5, 0, 5, 0, "!")])), ok("ab!"))
     // a multi-line range
     assert_eq(apply_edits("a\nb\nc", edits_of([te(0, 1, 2, 0, "-")])), ok("a-c"))
+}
+
+test "a line ending in a multi-byte character does not panic" {
+    assert_eq(apply_edits("aé\nb", edits_of([te(0, 0, 0, 5, "X")])), ok("X\nb"))
+    assert_eq(apply_edits("a日\r\nb", edits_of([te(0, 1, 0, 5, "X")])), ok("aX\r\nb"))
 }
 
 fn uri_of(p: str) -> str => uri.path_to_uri_for(p, platform.is_windows())
