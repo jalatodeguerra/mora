@@ -86,6 +86,12 @@ pub fn event_to_json(ev: events.Event) -> json.Value {
             o.str("type", "todo_update")
             o.list("items", items.map(fn(it) => it.to_value()))
         }
+        Subagent(task_id, agent, inner) => {
+            o.str("type", "subagent")
+            o.str("task_id", task_id)
+            o.str("agent", agent)
+            o.val("event", event_to_json(inner))
+        }
         AgentEnd(out) => {
             o.str("type", "agent_end")
             o.str("text", out.text)
@@ -107,6 +113,26 @@ pub class Renderer {
 impl Renderer {
     /// A renderer with the given style.
     pub fn new(style: Style) -> Renderer => Renderer { style: style }
+
+    /// Subagent activity goes to stderr, indented and tagged with the task id.
+    fn show_subagent(self, task_id: str, agent: str, ev: events.Event) {
+        let tag = "  [{task_id} {agent}]"
+        match ev {
+            ToolStart(c) => io.eprintln("{tag} [{c.name}] {summarize_call(c)}")
+            ToolEnd(c, r) => {
+                let first = r.content.lines().first() or ""
+                let shown = if first.len() > 100 { "{first[0..97]}..." } else { first }
+                io.eprintln("{tag}   {if r.is_error { "error" } else { "ok" }}: {shown}")
+            }
+            ThinkingDelta(t) => {
+                if self.style.verbose {
+                    io.eprint(t)
+                }
+            }
+            Subagent(id2, agent2, inner) => self.show_subagent("{task_id}/{id2}", agent2, inner)
+            _                            => {}
+        }
+    }
 
     /// Shows one event.
     pub fn show(self, ev: events.Event) {
@@ -156,6 +182,7 @@ impl Renderer {
                     io.eprintln("  {mark} {it.id}. {it.content}")
                 }
             }
+            Subagent(task_id, agent, inner) => self.show_subagent(task_id, agent, inner)
             AgentEnd(out) => {
                 if !self.at_line_start {
                     io.write("\n")

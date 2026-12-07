@@ -1,0 +1,481 @@
+/// MCP client: stdio and Streamable HTTP transports behind one `Client`.
+///
+/// Stdio: the server is a child process (own process group) talking newline-delimited JSON-RPC.
+/// A reader coroutine owns the child's stdout and routes each response to the coroutine that is
+/// waiting for its request id, so many calls can be in flight at once. HTTP: each request is a
+/// POST; the reply is JSON or an SSE stream, and `Mcp-Session-Id` is kept between calls.
+import http
+import json
+import process
+import time
+import mcp.config
+import mcp.jsonrpc
+import util.abort
+import util.jsonx
+
+/// Protocol revision sent in `initialize`. The server answers with the one it speaks.
+pub const PROTOCOL_VERSION = "2025-06-18"
+
+/// A tool as listed by the server.
+pub struct ToolInfo {
+    pub name: str
+    pub description: str
+    pub schema: json.Value
+}
+
+/// A connected server.
+pub class Client {
+    pub name: str
+    pub cfg: config.ServerConfig
+    /// The version the server agreed to in `initialize`.
+    pub protocol: str = PROTOCOL_VERSION
+    /// Last lines the server wrote to stderr (diagnostics for error messages).
+    pub stderr_tail: str = ""
+    closed: bool = false
+    next_id: int = 1
+    pending: Map[int, Channel[str]] = Map[int, Channel[str]]()
+    child: process.Child? = none
+    stdin: process.Stdin? = none
+    group: CoGroup = CoGroup()
+    web: http.Client? = none
+    url: str = ""
+    headers: Map[str, str] = Map[str, str]()
+    session_id: str? = none
+}
+
+fn tail_of(s: str, max: int) -> str {
+    if s.len() <= max {
+        return s
+    }
+    let mut from = s.len() - max
+    while from < s.len() && !s.is_char_boundary(from) {
+        from += 1
+    }
+    return s[from..s.len()]
+}
+
+fn describe(e: Error) -> str => e.message()
+
+impl Client {
+    /// Starts the transport and performs the `initialize` handshake.
+    pub fn connect(cfg: config.ServerConfig) -> Result[Client] {
+        let c = Client { name: cfg.name, cfg: cfg }
+        match cfg.transport {
+            Stdio(command, args, env, cwd) => {
+                let mut opts = process.options()
+                opts.group = true
+                opts.piped = true
+                opts.cwd = cwd
+                opts.env = env
+                let child = process.spawn_with(command, args, opts).map_err(
+                    fn(e) => error("cannot start `{command}`: {describe(e)}"),
+                )?
+                c.child = some(child)
+                let stdout = child.stdout()?
+                let stderr = child.stderr()?
+                c.stdin = some(child.stdin()?)
+                c.group.go(c.read_loop(stdout))
+                c.group.go(c.drain_stderr(stderr))
+            }
+            Http(url, headers) => {
+                let web = http.client()
+                web.set_timeout(cfg.startup_timeout)
+                c.web = some(web)
+                c.url = url
+                c.headers = headers
+            }
+        }
+        let init = jsonx.obj()
+        init.str("protocolVersion", PROTOCOL_VERSION)
+        init.val("capabilities", jsonx.empty_obj())
+        let info = jsonx.obj()
+        info.str("name", "mora")
+        info.str("version", "0.1.0")
+        init.val("clientInfo", info.build())
+        let res = match c.request("initialize", init.build(), cfg.startup_timeout, none) {
+            ok(r) => r
+            err(e) => {
+                c.close()
+                return err("initialize failed: {e.message()}")
+            }
+        }
+        if let some(v) = jsonx.get_str(res, "protocolVersion") {
+            c.protocol = v
+        }
+        if let err(e) = c.notify("notifications/initialized", jsonx.empty_obj()) {
+            c.close()
+            return err("initialized notification failed: {e.message()}")
+        }
+        return ok(c)
+    }
+
+    /// Lists every tool, following `nextCursor` pagination.
+    pub fn list_tools(self) -> Result[List[ToolInfo]] {
+        let out: List[ToolInfo] = []
+        let mut cursor: str? = none
+        for _ in 0..100 {
+            let p = jsonx.obj()
+            p.str_opt("cursor", cursor)
+            let res = self.request("tools/list", p.build(), self.cfg.startup_timeout, none)?
+            for t in jsonx.get_list(res, "tools") or [] {
+                let name = jsonx.get_str(t, "name") or continue
+                out.push(
+                    ToolInfo {
+                        name: name,
+                        description: jsonx.get_str(t, "description") or "",
+                        schema: t.get("inputSchema") or jsonx.empty_obj(),
+                    },
+                )
+            }
+            match jsonx.get_str(res, "nextCursor") {
+                some(nc) => {
+                    if nc.is_empty() {
+                        break
+                    }
+                    cursor = some(nc)
+                }
+                none => break
+            }
+        }
+        return ok(out)
+    }
+
+    /// Calls a tool. Returns the flattened text and whether the server flagged an error. A
+    /// protocol-level failure (timeout, dead server, JSON-RPC error) is an `err`.
+    pub fn call_tool(
+        self,
+        tool_name: str,
+        arguments: json.Value,
+        ab: abort.Abort? = none,
+    ) -> Result[(str, bool)] {
+        let p = jsonx.obj()
+        p.str("name", tool_name)
+        p.val("arguments", arguments)
+        let res = self.request("tools/call", p.build(), self.cfg.call_timeout, ab)?
+        return ok(jsonrpc.tool_result(res))
+    }
+
+    /// Sends a request and waits for its response (`result`), up to `timeout` seconds.
+    pub fn request(
+        self,
+        method: str,
+        params: json.Value,
+        timeout: float,
+        ab: abort.Abort?,
+    ) -> Result[json.Value] {
+        if self.closed {
+            return err("MCP server `{self.name}` is closed")
+        }
+        let id = self.next_id
+        self.next_id += 1
+        let line = jsonrpc.request_line(id, method, params)
+        if self.web.is_some() {
+            return self.http_request(id, line, timeout, ab)
+        }
+        return self.stdio_request(id, line, timeout, ab)
+    }
+
+    /// Sends a notification (no response expected).
+    pub fn notify(self, method: str, params: json.Value) -> Result[()] {
+        let line = jsonrpc.notification_line(method, params)
+        if self.web.is_some() {
+            let _ = self.http_post(line, self.cfg.startup_timeout, none)?
+            return ok(())
+        }
+        return self.send_line(line)
+    }
+
+    /// Shuts the connection down: closes stdin, gives the server a moment to exit, then kills its
+    /// process group. Pending calls fail. Safe to call twice.
+    pub fn close(self) {
+        if self.closed {
+            return
+        }
+        self.closed = true
+        self.fail_all("MCP server `{self.name}` was closed")
+        if let some(s) = self.stdin {
+            s.close()
+        }
+        if let some(child) = self.child {
+            let started = time.now()
+            while time.now() - started < 0.5 {
+                match child.try_wait() {
+                    ok(some(_)) => break
+                    ok(none)    => wait(0.01)
+                    err(_)      => break
+                }
+            }
+            let _ = child.kill()
+        }
+        self.group.cancel()
+        if let some(web) = self.web {
+            if let some(sid) = self.session_id {
+                let mut o = http.options()
+                o.headers = self.request_headers()
+                o.headers["Mcp-Session-Id"] = sid
+                o.timeout = some(2.0)
+                let _ = web.request("DELETE", self.url, o)
+            }
+        }
+    }
+
+    // ---- stdio ----
+
+    fn send_line(self, line: str) -> Result[()] {
+        let s = self.stdin or return err("MCP server `{self.name}` has no stdin")
+        s.write_line(line).map_err(fn(e) => error("cannot write to `{self.name}`: {describe(e)}"))?
+        return ok(())
+    }
+
+    fn stdio_request(
+        self,
+        id: int,
+        line: str,
+        timeout: float,
+        ab: abort.Abort?,
+    ) -> Result[json.Value] {
+        let ch = Channel[str]()
+        self.pending[id] = ch
+        if let err(e) = self.send_line(line) {
+            self.pending.remove(id)
+            return err(e)
+        }
+        let mut token = 0
+        if let some(a) = ab {
+            token = a.on_abort(
+                fn() {
+                    if self.pending.remove(id).is_some() {
+                        ch.send("")
+                    }
+                },
+            )
+        }
+        let got = task.select([ch], timeout: timeout)
+        if let some(a) = ab {
+            a.remove(token)
+        }
+        let text = match got {
+            some((_, some(t))) => t
+            some((_, none))    => return err("MCP server `{self.name}` closed the call")
+            none => {
+                self.pending.remove(id)
+                let _ = self.notify_cancel(id, "timeout")
+                return err("MCP call `{id}` to `{self.name}` timed out after {timeout}s")
+            }
+        }
+        if text.is_empty() {
+            let _ = self.notify_cancel(id, "aborted")
+            return err("aborted")
+        }
+        return self.unwrap_response(text)
+    }
+
+    fn notify_cancel(self, id: int, why: str) -> Result[()] {
+        let p = jsonx.obj()
+        p.int("requestId", id)
+        p.str("reason", why)
+        return self.notify("notifications/cancelled", p.build())
+    }
+
+    fn unwrap_response(self, text: str) -> Result[json.Value] {
+        let m = jsonrpc.parse_message(text)?
+        if let some(e) = m.error {
+            return err("MCP error {e.code}: {e.message}")
+        }
+        return ok(m.result or jsonx.empty_obj())
+    }
+
+    /// Fails every waiting request with a synthetic error response.
+    fn fail_all(self, why: str) {
+        let ids = self.pending.keys()
+        for id in ids {
+            if let some(ch) = self.pending.get(id) {
+                self.pending.remove(id)
+                ch.send(jsonrpc.error_line(id, -32000, why))
+            }
+        }
+    }
+
+    fn read_loop(self, out: process.Stream) {
+        while true {
+            let line = match out.read_line() {
+                ok(some(l)) => l
+                _           => break
+            }
+            if line.trim().is_empty() {
+                continue
+            }
+            let m = match jsonrpc.parse_message(line) {
+                ok(m)  => m
+                err(_) => continue
+            }
+            if m.is_response() {
+                let id = m.id or continue
+                if let some(ch) = self.pending.get(id) {
+                    self.pending.remove(id)
+                    ch.send(line)
+                }
+            } else if m.is_server_request() {
+                let id = m.id or continue
+                let reply = if m.method == some("ping") {
+                    jsonrpc.result_line(id, jsonx.empty_obj())
+                } else {
+                    jsonrpc.error_line(id, -32601, "mora does not support this request")
+                }
+                let _ = self.send_line(reply)
+            }
+        }
+        if !self.closed {
+            // let the stderr reader deliver what the server printed before it died
+            wait(0.05)
+            let tail = self.stderr_tail.trim()
+            let extra = if tail.is_empty() { "" } else { ": {tail}" }
+            self.fail_all("MCP server `{self.name}` exited{extra}")
+            self.closed = true
+        }
+    }
+
+    fn drain_stderr(self, err_stream: process.Stream) {
+        while true {
+            match err_stream.read_line() {
+                ok(some(l)) => self.stderr_tail = tail_of("{self.stderr_tail}{l}\n", 2000)
+                _           => break
+            }
+        }
+    }
+
+    // ---- http ----
+
+    fn request_headers(self) -> Map[str, str] {
+        let h = Map[str, str]()
+        for k in self.headers.keys() {
+            h[k] = self.headers[k]
+        }
+        h["Content-Type"] = "application/json"
+        h["Accept"] = "application/json, text/event-stream"
+        if let some(sid) = self.session_id {
+            h["Mcp-Session-Id"] = sid
+        }
+        if self.session_id.is_some() || self.protocol != PROTOCOL_VERSION {
+            h["MCP-Protocol-Version"] = self.protocol
+        }
+        return h
+    }
+
+    /// POSTs one message. On a 2xx answer returns the open response; HTTP errors become `err`.
+    fn http_post(self, line: str, timeout: float, ab: abort.Abort?) -> Result[http.StreamResponse] {
+        let web = self.web or return err("no http client")
+        let mut o = http.options()
+        o.headers = self.request_headers()
+        o.body = line
+        o.timeout = some(timeout)
+        let r = web.request_stream("POST", self.url, o).map_err(
+            fn(e) => error("MCP http request to `{self.name}` failed: {describe(e)}"),
+        )?
+        if let some(sid) = r.headers.get("mcp-session-id") {
+            if !sid.trim().is_empty() {
+                self.session_id = some(sid.trim())
+            }
+        }
+        if r.status >= 400 {
+            let detail = read_all(r.body, 1000).ok() or ""
+            r.body.close()
+            return err("MCP http {r.status} from `{self.name}`: {tail_of(detail.trim(), 300)}")
+        }
+        return ok(r)
+    }
+
+    fn http_request(
+        self,
+        id: int,
+        line: str,
+        timeout: float,
+        ab: abort.Abort?,
+    ) -> Result[json.Value] {
+        let r = self.http_post(line, timeout, ab)?
+        let body = r.body
+        body.set_timeout(timeout)
+        let mut token = 0
+        if let some(a) = ab {
+            token = a.on_abort(fn() { body.close() })
+        }
+        defer {
+            if let some(a) = ab {
+                a.remove(token)
+            }
+            body.close()
+        }
+        let ctype = (r.headers.get("content-type") or "").to_lower()
+        if ctype.contains("text/event-stream") {
+            let p = jsonrpc.SseParser.new()
+            while true {
+                let l = match body.read_line() {
+                    ok(some(l)) => l
+                    ok(none)    => break
+                    err(e) => {
+                        if ab.map(fn(a) => a.is_aborted()) == some(true) {
+                            return err("aborted")
+                        }
+                        return err("MCP stream from `{self.name}` failed: {describe(e)}")
+                    }
+                }
+                if let some(ev) = p.feed(l) {
+                    if let some(res) = self.match_event(ev, id) {
+                        return res
+                    }
+                }
+            }
+            if let some(ev) = p.flush() {
+                if let some(res) = self.match_event(ev, id) {
+                    return res
+                }
+            }
+            return err("MCP stream from `{self.name}` ended without a response to request {id}")
+        }
+        let text = match read_all(body, 64 * 1024 * 1024) {
+            ok(t) => t
+            err(e) => {
+                if ab.map(fn(a) => a.is_aborted()) == some(true) {
+                    return err("aborted")
+                }
+                return err("MCP reply from `{self.name}` failed: {describe(e)}")
+            }
+        }
+        let m = jsonrpc.find_response(text, ctype, id)?
+        if let some(e) = m.error {
+            return err("MCP error {e.code}: {e.message}")
+        }
+        return ok(m.result or jsonx.empty_obj())
+    }
+
+    /// `some(result)` when `ev` is the response to `id`; `none` for anything else.
+    fn match_event(self, ev: str, id: int) -> Result[json.Value]? {
+        let m = match jsonrpc.parse_message(ev) {
+            ok(m)  => m
+            err(_) => return none
+        }
+        if !m.is_response() || m.id != some(id) {
+            return none
+        }
+        if let some(e) = m.error {
+            return some(err("MCP error {e.code}: {e.message}"))
+        }
+        return some(ok(m.result or jsonx.empty_obj()))
+    }
+}
+
+/// Reads a body to its end (at most `max` bytes) as text.
+fn read_all(body: http.Body, max: int) -> Result[str] {
+    let lines: List[str] = []
+    let mut total = 0
+    while total < max {
+        match body.read_line()? {
+            some(l) => {
+                lines.push(l)
+                total += l.len() + 1
+            }
+            none => break
+        }
+    }
+    return ok(lines.join("\n"))
+}

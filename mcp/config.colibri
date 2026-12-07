@@ -1,0 +1,282 @@
+/// MCP server configuration: `mcp.json` files in mora's own format and the `.mcp.json` /
+/// `.cursor/mcp.json` format of Claude Code and Cursor.
+///
+/// ```json
+/// {"mcpServers": {
+///   "files": {"command": "npx", "args": ["-y", "some-mcp"], "env": {"TOKEN": "${TOKEN}"}, "cwd": "."},
+///   "remote": {"url": "https://example.com/mcp", "headers": {"Authorization": "Bearer ${KEY}"}}
+/// }}
+/// ```
+///
+/// `${VAR}` in strings is replaced from the environment. `"disabled": true` skips an entry.
+/// A `"timeout"` (seconds per call) and `"startup_timeout"` are optional.
+import fs
+import json
+import os
+import path
+import util.jsonx
+
+/// Seconds a tool call may take unless the server entry says otherwise.
+pub const DEFAULT_CALL_TIMEOUT = 120.0
+
+/// Seconds the connect + handshake + tool listing may take.
+pub const DEFAULT_STARTUP_TIMEOUT = 30.0
+
+/// How to reach a server.
+pub enum Transport {
+    Stdio(command: str, args: List[str], env: Map[str, str], cwd: str?)
+    Http(url: str, headers: Map[str, str])
+}
+
+/// One configured server.
+pub struct ServerConfig {
+    pub name: str
+    pub transport: Transport
+    pub call_timeout: float = DEFAULT_CALL_TIMEOUT
+    pub startup_timeout: float = DEFAULT_STARTUP_TIMEOUT
+}
+
+/// Replaces `${VAR}` (and `${VAR:-default}`) with environment values; unknown variables become
+/// empty text. `lookup` is injectable for tests.
+pub fn expand_with(s: str, lookup: fn(str) -> str?) -> str {
+    if !s.contains("$\{") {
+        return s
+    }
+    let sb = StrBuilder()
+    let mut rest = s
+    while true {
+        let start = match rest.find("$\{") {
+            some(i) => i
+            none => {
+                sb.push(rest)
+                break
+            }
+        }
+        let after = rest[start + 2..rest.len()]
+        let end = match after.find("\}") {
+            some(i) => i
+            none => {
+                sb.push(rest)
+                break
+            }
+        }
+        sb.push(rest[0..start])
+        let spec = after[0..end]
+        let (name, fallback) = match spec.split_once(":-") {
+            some(p) => p
+            none    => (spec, "")
+        }
+        sb.push(lookup(name) or fallback)
+        rest = after[end + 1..after.len()]
+    }
+    return sb.to_str()
+}
+
+/// `expand_with` against the process environment.
+pub fn expand(s: str) -> str => expand_with(s, fn(n) => os.env(n))
+
+fn str_map(v: json.Value?) -> Map[str, str] {
+    let out = Map[str, str]()
+    if let some(m) = v {
+        if m.kind() == "map" {
+            for k in m.keys() {
+                if let some(s) = jsonx.get_str(m, k) {
+                    out[k] = expand(s)
+                }
+            }
+        }
+    }
+    return out
+}
+
+/// Parses one server entry. `base` is the directory relative `cwd` values resolve against.
+pub fn parse_server(name: str, v: json.Value, base: str) -> Result[ServerConfig?] {
+    if v.kind() != "map" {
+        return err("server `{name}`: expected an object")
+    }
+    if jsonx.get_bool(v, "disabled") == some(true) {
+        return ok(none)
+    }
+    let kind = (jsonx.get_str(v, "type") or "").to_lower()
+    let mut transport: Transport? = none
+    if let some(url) = jsonx.get_str(v, "url") {
+        if kind != "stdio" {
+            transport = some(Transport.Http(url: expand(url), headers: str_map(v.get("headers"))))
+        }
+    }
+    if transport.is_none() {
+        let command = jsonx.get_str(v, "command") or {
+            return err("server `{name}`: needs `command` (stdio) or `url` (http)")
+        }
+        let args = (jsonx.get_list(v, "args") or []).filter_map(fn(a) => a.as_str()).map(
+            fn(a) => expand(a),
+        )
+        let mut cwd: str? = none
+        if let some(c) = jsonx.get_str(v, "cwd") {
+            let c2 = expand(c)
+            cwd = some(if path.is_absolute(c2) { c2 } else { path.normalize(path.join(base, c2)) })
+        }
+        transport = some(
+            Transport.Stdio(
+                command: expand(command),
+                args: args,
+                env: str_map(v.get("env")),
+                cwd: cwd,
+            ),
+        )
+    }
+    let t = transport or return err("server `{name}`: no transport")
+    return ok(
+        some(
+            ServerConfig {
+                name: name,
+                transport: t,
+                call_timeout: jsonx.get_float(v, "timeout") or DEFAULT_CALL_TIMEOUT,
+                startup_timeout: jsonx.get_float(v, "startup_timeout") or DEFAULT_STARTUP_TIMEOUT,
+            },
+        ),
+    )
+}
+
+/// Parses config text: `{"mcpServers": {...}}` (also `{"servers": {...}}`). Entries that fail to
+/// parse are reported in the second element and skipped.
+pub fn parse(text: str, base: str) -> Result[(List[ServerConfig], List[str])] {
+    let v = json.parse(text)?
+    let table = v.get("mcpServers") or (v.get("servers") or jsonx.empty_obj())
+    let servers: List[ServerConfig] = []
+    let problems: List[str] = []
+    if table.kind() != "map" {
+        return err("`mcpServers` must be an object")
+    }
+    let names = table.keys()
+    names.sort()
+    for name in names {
+        let entry = table.get(name) or continue
+        match parse_server(name, entry, base) {
+            ok(some(s)) => servers.push(s)
+            ok(none)    => {}
+            err(e)      => problems.push("{e}")
+        }
+    }
+    return ok((servers, problems))
+}
+
+/// What `load` found.
+pub struct Loaded {
+    pub servers: List[ServerConfig] = []
+    pub warnings: List[str] = []
+}
+
+/// The config files read for `cwd`, lowest priority first: `<home>/mcp.json`,
+/// `<cwd>/.cursor/mcp.json`, `<cwd>/.mcp.json`, `<cwd>/mcp.json`, `<cwd>/.mora/mcp.json`.
+/// A server defined in a later file replaces one of the same name from an earlier file.
+pub fn config_files(home: str, cwd: str) -> List[str] {
+    return [
+        "{home}/mcp.json",
+        "{cwd}/.cursor/mcp.json",
+        "{cwd}/.mcp.json",
+        "{cwd}/mcp.json",
+        "{cwd}/.mora/mcp.json",
+    ]
+}
+
+/// Reads every existing config file and merges them by server name.
+pub fn load(home: str, cwd: str) -> Loaded {
+    let out = Loaded {}
+    let order: List[str] = []
+    let by_name = Map[str, ServerConfig]()
+    for file in config_files(home, cwd) {
+        if !fs.is_file(file) {
+            continue
+        }
+        let text = match fs.read(file) {
+            ok(t) => t
+            err(e) => {
+                out.warnings.push("{file}: {e.message()}")
+                continue
+            }
+        }
+        let base = path.parent(file) or cwd
+        let base2 = if file.contains("/.cursor/") || file.contains("/.mora/") { cwd } else { base }
+        match parse(text, base2) {
+            ok((servers, problems)) => {
+                for p in problems {
+                    out.warnings.push("{file}: {p}")
+                }
+                for s in servers {
+                    if !by_name.contains_key(s.name) {
+                        order.push(s.name)
+                    }
+                    by_name[s.name] = s
+                }
+            }
+            err(e) => out.warnings.push("{file}: {e.message()}")
+        }
+    }
+    for n in order {
+        if let some(s) = by_name.get(n) {
+            out.servers.push(s)
+        }
+    }
+    return out
+}
+
+test "stdio and http entries parse, in the Claude Code format" {
+    let text = r#"{"mcpServers":{
+        "b-files":{"command":"npx","args":["-y","pkg","${MORA_T_X:-dflt}"],"env":{"K":"v"},"cwd":"sub"},
+        "a-remote":{"url":"https://h/mcp","headers":{"Authorization":"Bearer t"},"timeout":5},
+        "off":{"command":"x","disabled":true},
+        "bad":{"args":[]}}}"#
+    let (servers, problems) = parse(text, "/proj").expect("parses")
+    assert_eq(servers.len(), 2)
+    assert_eq(servers[0].name, "a-remote")
+    assert_eq(servers[0].call_timeout, 5.0)
+    match servers[0].transport {
+        Http(url, headers) => {
+            assert_eq(url, "https://h/mcp")
+            assert_eq(headers["Authorization"], "Bearer t")
+        }
+        _ => assert(false, "expected http")
+    }
+    match servers[1].transport {
+        Stdio(command, args, env, cwd) => {
+            assert_eq(command, "npx")
+            assert_eq(args, ["-y", "pkg", "dflt"])
+            assert_eq(env["K"], "v")
+            assert_eq(cwd, some("/proj/sub"))
+        }
+        _ => assert(false, "expected stdio")
+    }
+    assert_eq(problems.len(), 1)
+    assert(problems[0].contains("`bad`"))
+}
+
+test "variables expand with defaults" {
+    let look = fn(n: str) => if n == "A" { some("1") } else { none }
+    assert_eq(expand_with("x$\{A\}y", look), "x1y")
+    assert_eq(expand_with("$\{B:-zz\}", look), "zz")
+    assert_eq(expand_with("$\{B\}", look), "")
+    assert_eq(expand_with("no vars", look), "no vars")
+    assert_eq(expand_with("open $\{A", look), "open $\{A")
+}
+
+test "files merge by name, later files win" {
+    let dir = fs.make_temp_dir("mora-mcp-cfg-").expect("tmp")
+    defer fs.remove_tree(dir)
+    fs.create_dir("{dir}/home").expect("mk")
+    fs.create_dir("{dir}/proj").expect("mk")
+    fs.write("{dir}/home/mcp.json", r#"{"mcpServers":{"s":{"command":"old"},"g":{"command":"g"}}}"#)
+        .expect("w")
+    fs.write("{dir}/proj/.mcp.json", r#"{"mcpServers":{"s":{"command":"new"}}}"#).expect("w")
+    fs.write("{dir}/proj/mcp.json", "\{broken").expect("w")
+    let l = load("{dir}/home", "{dir}/proj")
+    assert_eq(l.servers.len(), 2)
+    assert_eq(l.servers[0].name, "g")
+    assert_eq(l.servers[1].name, "s")
+    match l.servers[1].transport {
+        Stdio(command, _, _, _) => assert_eq(command, "new")
+        _                       => assert(false, "expected stdio")
+    }
+    assert_eq(l.warnings.len(), 1)
+    assert(l.warnings[0].contains("mcp.json"))
+}

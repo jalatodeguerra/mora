@@ -1,0 +1,235 @@
+/// The `task` tool: delegate a self-contained job to a fresh child `Agent`.
+///
+/// The child has its own history and session file, the same model backend, an abort linked to the
+/// parent's, and a subset of the tools (by default everything except `task`, so there is no
+/// recursion beyond `max_depth`, 1 unless raised). Its events are forwarded to the parent's
+/// `on_event` wrapped in `Event.Subagent`. Several `task` calls can run at the same time: the
+/// tool keeps no per-run state other than a counter used for ids.
+import json
+import agent.events
+import agent.compaction
+import agent.hooks
+import agent.loop
+import agent.provider
+import agent.tool
+import ai.types
+import subagent.agents
+import subagent.sessions
+import tools.support
+import util.jsonx
+
+/// Appended to every child's system prompt.
+pub const CHILD_NOTE = "You are a subagent. You were given one self-contained task by another agent, who cannot see your tool calls. Do the task, then reply with a complete, concise report: your final message is the only thing the other agent receives."
+
+/// Everything the tool needs. Only `backend`, `models`, `base_system` and `tools` are required.
+pub struct TaskConfig {
+    pub backend: provider.ModelBackend
+    /// Parent models; children use them unless the agent type or the call overrides.
+    pub models: List[types.ModelRef]
+    /// The tools a child may be given (must not contain `task`; it is added when depth allows).
+    pub tools: List[tool.Tool]
+    /// The default system prompt for a child with these tools.
+    pub base_system: fn(List[tool.Tool]) -> str
+    pub agents: List[agents.AgentDef] = [agents.general()]
+    /// Forwarded child events (wrapped in `Event.Subagent`) go here.
+    pub on_event: fn(events.Event) = fn(e) {}
+    pub hooks: hooks.Hooks = hooks.NoHooks {}
+    /// Where child session files go (`none`: memory only).
+    pub home: str? = none
+    /// How many levels of subagents may exist: 1 means children cannot delegate again.
+    pub max_depth: int = 1
+    pub max_steps: int = 40
+    pub max_retries: int = 2
+    pub retry_base_delay: float = 1.0
+    pub max_tokens: int? = none
+    /// Compaction settings of the parent, given to every child.
+    pub compaction: compaction.Settings = compaction.Settings {}
+}
+
+/// The tool. `depth` is the nesting level of the agent that owns this instance (0 at the top).
+pub class TaskTool {
+    cfg: TaskConfig
+    depth: int = 0
+    counter: List[int] = [0]
+}
+
+impl TaskTool {
+    /// The top-level instance.
+    pub fn new(cfg: TaskConfig) -> TaskTool => TaskTool { cfg: cfg }
+
+    fn find_agent(self, name: str) -> agents.AgentDef? {
+        return self.cfg.agents.find(fn(a) => a.name == name)
+    }
+
+    /// The tools given to a child of type `def`: the allow-list applied to `cfg.tools`, plus a
+    /// nested `task` tool when the depth limit permits.
+    ///
+    /// `forward` receives the nested tool's wrapped events, so grandchildren's events are wrapped
+    /// once per level.
+    pub fn child_tools(
+        self,
+        def: agents.AgentDef,
+        forward: fn(events.Event),
+    ) -> List[tool.Tool] {
+        let out: List[tool.Tool] = []
+        for t in self.cfg.tools {
+            if t.name() == "task" {
+                continue
+            }
+            if def.tools.is_empty() || agents.allows(def.tools, t.name()) {
+                out.push(t)
+            }
+        }
+        let wants_task = def.tools.is_empty() || agents.allows(def.tools, "task")
+        if wants_task && self.depth + 1 < self.cfg.max_depth {
+            out.push(
+                TaskTool {
+                    cfg: TaskConfig { on_event: forward, ..self.cfg },
+                    depth: self.depth + 1,
+                    counter: self.counter,
+                },
+            )
+        }
+        return out
+    }
+
+    /// Resolves a `provider/model[,fallback...]` list; a bare id uses the parent's provider.
+    pub fn resolve_models(self, spec: str) -> Result[List[types.ModelRef]] {
+        let out: List[types.ModelRef] = []
+        for part in spec.split(",") {
+            let p = part.trim()
+            if p.is_empty() {
+                continue
+            }
+            if p.contains("/") {
+                out.push(types.ModelRef.parse(p)?)
+            } else {
+                let first = self.cfg.models.first() or return err("no parent model for `{p}`")
+                out.push(types.ModelRef { provider: first.provider, model: p })
+            }
+        }
+        if out.is_empty() {
+            return err("empty model")
+        }
+        return ok(out)
+    }
+
+    fn system_for(self, def: agents.AgentDef, tools: List[tool.Tool], cwd: str) -> str {
+        if def.prompt.is_empty() {
+            return "{self.cfg.base_system(tools)}\n\n{CHILD_NOTE}\n"
+        }
+        return "{def.prompt}\n\n{CHILD_NOTE}\n\nCurrent working directory: {cwd}\n"
+    }
+
+    fn catalog(self) -> str {
+        let lines = self.cfg.agents.map(fn(a) => "- {a.name}: {a.description}")
+        return lines.join("\n")
+    }
+}
+
+fn fail(msg: str) -> Result[tool.ToolResult] => ok(tool.ToolResult.error(msg))
+
+impl tool.Tool for TaskTool {
+    fn name(self) -> str => "task"
+
+    fn description(self) -> str {
+        return "Delegate a self-contained task to a fresh subagent with its own context and tools, and get back its final report. Use it for research or multi-step work whose details you do not need in your own context; give it everything it needs in `prompt` (it cannot see this conversation). Several task calls in one turn run concurrently. Agent types:\n{self.catalog()}"
+    }
+
+    fn schema(self) -> json.Value {
+        return support.object_schema(
+            [
+                support.req("prompt", "string", "Complete instructions for the subagent"),
+                support.opt("description", "string", "Short (3-7 word) label for the task"),
+                support.opt("agent", "string", "Agent type (default: general)"),
+                support.opt(
+                    "model",
+                    "string",
+                    "Model override: provider/model, or a model id on the current provider",
+                ),
+            ],
+        )
+    }
+
+    fn run(self, args: json.Value, ctx: tool.ToolContext) -> Result[tool.ToolResult] {
+        let prompt = support.arg_str(args, "prompt") or |r| {
+            return ok(r)
+        }
+        if prompt.trim().is_empty() {
+            return fail("`prompt` is empty.")
+        }
+        let agent_name = jsonx.get_str(args, "agent") or "general"
+        let def = match self.find_agent(agent_name) {
+            some(d) => d
+            none => return fail(
+                "Unknown agent type `{agent_name}`. Available:\n{self.catalog()}",
+            )
+        }
+        let model_spec = jsonx.get_str(args, "model") or (def.model or "")
+        let models = if model_spec.trim().is_empty() {
+            self.cfg.models
+        } else {
+            match self.resolve_models(model_spec) {
+                ok(m)  => m
+                err(e) => return fail("Bad model `{model_spec}`: {e.message()}")
+            }
+        }
+        if ctx.abort.is_aborted() {
+            return fail("[aborted]")
+        }
+        self.counter[0] += 1
+        let n = self.counter[0]
+        let task_id = "t{n}"
+        let parent_forward = self.cfg.on_event
+        let forward = fn(e: events.Event) {
+            parent_forward(events.Event.Subagent(task_id: task_id, agent: def.name, event: e))
+        }
+        let tools = self.child_tools(def, forward)
+        let (st, location) = sessions.make_store(
+            self.cfg.home,
+            ctx.cwd,
+            ctx.session_id,
+            task_id,
+            def.name,
+        )
+        let child = loop.Agent.new(
+            loop.AgentConfig {
+                system: self.system_for(def, tools, ctx.cwd),
+                models: models,
+                backend: self.cfg.backend,
+                store: st,
+                tools: tools,
+                hooks: self.cfg.hooks,
+                max_steps: some(self.cfg.max_steps),
+                on_event: forward,
+                cwd: ctx.cwd,
+                session_id: if ctx.session_id.is_empty() {
+                    ""
+                } else {
+                    "{ctx.session_id}.{task_id}"
+                },
+                max_tokens: self.cfg.max_tokens,
+                max_retries: self.cfg.max_retries,
+                retry_base_delay: self.cfg.retry_base_delay,
+                compaction: self.cfg.compaction,
+            },
+        )
+        let token = ctx.abort.on_abort(fn() { child.abort() })
+        let outcome = child.run(prompt)
+        ctx.abort.remove(token)
+        let u = outcome.usage
+        let link = if location.is_empty() { "" } else { ", session {location}" }
+        let note = "[subagent {task_id} ({def.name}): {outcome.steps} step(s), tokens in={u.input} out={u.output}{link}]"
+        let text = if outcome.text.trim().is_empty() {
+            "(the subagent produced no output)"
+        } else {
+            outcome.text
+        }
+        return match outcome.stop {
+            Aborted => fail("[aborted]\n{note}")
+            Error   => fail("Subagent failed: {outcome.reason or "error"}\n{text}\n{note}")
+            Length  => fail("Subagent stopped early: {outcome.reason or "length"}\n{text}\n{note}")
+            _       => ok(tool.ToolResult.text("{text}\n\n{note}"))
+        }
+    }
+}

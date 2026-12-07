@@ -127,7 +127,7 @@ opened; this is the list to triage. Already-known issues that mora also runs int
   give me their results in order".
 - **Workaround:** `let cos = calls.map(fn(c) => go run(c))` then `join_result()` each.
 
-## 9. A literal `{` in a normal string literal needs escaping (papercut)
+## 15. A literal `{` in a normal string literal needs escaping (papercut)
 
 - **What:** `"fn main() {"` and even `parse("{}")` fail with "unterminated/empty interpolation". Test
   fixtures that contain braces (code, JSON) trip over it, as in #3.
@@ -135,7 +135,27 @@ opened; this is the list to triage. Already-known issues that mora also runs int
   suggests `{{`, but `\{` is what works here (the `{{` hint from the compiler was not tried in a
   multi-quote context). Mentioned only because it cost a round trip in two files.
 
-## 10. `Bytes`/hash of a `str` needs `.to_bytes()` and hex slicing by byte index
+## 16. `Bytes`/hash of a `str` needs `.to_bytes()` and hex slicing by byte index
 
 - Nothing missing, but `hash.sha256_hex(line.to_bytes())[0..3]` is the whole API for a short content
   hash; a `str.hash`-style helper is not needed. Listed so the next reader does not look for one.
+
+## 17. Small API papercuts met while writing the MCP client and subagents
+
+None of these blocked anything; each has a one-line workaround.
+
+- **`Result` has no `expect_err`.** To assert that something failed with a given message, write
+  `r.err().expect("..").message()`. A test-oriented `expect_err` would read better.
+- **`char` has no `is_ascii_alphanumeric`** (only the Unicode-aware `is_alphanumeric`). To restrict a
+  tool name to `[A-Za-z0-9_-]`, `mcp/tools.colibri` checks `c.is_alphanumeric() && c.to_str().len() == 1`.
+- **`path.dirname` does not exist**; it is `path.parent`. (`fs.create_dir_all` does not exist either:
+  `fs.create_dir` already creates missing parents, which is not obvious from the name.)
+- **`${` in an ordinary string literal starts an interpolation hole**, so `s.contains("${")` is a
+  syntax error. Write `"$\{"` (or `"${{"`). Found while parsing `${VAR}` in `mcp.json`.
+- **`go` in a `map` closure works** (`servers.map(fn(s) => go connect(s))` gives a list of handles that
+  `join_result()` later), which is how MCP servers are connected in parallel; worth a line in the
+  coroutine docs because the handle type has no name one can write in a signature.
+- **Waiting on a child with a timeout** (stdio MCP shutdown: close stdin, give the server 0.5 s to
+  exit, then kill) again needs a `try_wait` + `wait(0.01)` polling loop, same as gap 2.
+- **A coroutine blocked in `Stream.read_line` keeps nothing alive after `close()`/`kill`**, which
+  worked as documented; the MCP reader coroutine is cancelled through a `CoGroup` on shutdown.
