@@ -11,6 +11,8 @@ streaming SSE, plus GET /v1/models. The model name picks a behaviour:
   overflowy  first normal request answers 400 "prompt is too long", then behaves like `default`
 
   mcp      (openai wire) calls the MCP tool mcp__fx__echo, then quotes its result
+  lspedit  (openai wire) writes sample.fx (a line containing BAD), then quotes the tool result
+           (which carries the LSP diagnostics when a language server is configured for .fx)
   delegate (openai wire) calls the `task` tool; the subagent (a request without a `task` tool)
            answers "child report"; the parent then quotes the task result
 
@@ -118,7 +120,7 @@ class Handler(BaseHTTPRequestHandler):
         if model == "flaky" and count == 1:
             return self.send_json(503, {"error": {"message": "upstream busy"}})
         tool_text = last_tool_text(body["messages"], wire)
-        if model in ("mcp", "delegate"):
+        if model in ("mcp", "delegate", "lspedit"):
             return self.scripted(body, wire, model, tool_text)
         self.sse_start()
         if model == "hang":
@@ -135,7 +137,12 @@ class Handler(BaseHTTPRequestHandler):
     def scripted(self, body, wire, model, tool_text):
         names = [t["function"]["name"] for t in body.get("tools", [])]
         self.sse_start()
-        if tool_text is not None:
+        if model == "lspedit":
+            if tool_text is not None:
+                self.emit_text(wire, ["lsp said: " + tool_text])
+            else:
+                self.emit_named_call("write", json.dumps({"path": "sample.fx", "content": "ok line\nBAD line\n"}))
+        elif tool_text is not None:
             self.emit_text(wire, [("mcp said: " if model == "mcp" else "delegate finished: ") + tool_text.split("\n")[0]])
         elif model == "mcp":
             self.emit_named_call("mcp__fx__echo", '{"text": "via mcp"}')

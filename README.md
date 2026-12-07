@@ -46,6 +46,7 @@ $ colibri build . -o mora && ./mora -p "..."                      # one executab
 | `--keep-recent-tokens N` | recent tokens kept verbatim when compacting (default 20000) |
 | `--no-compact` | never compact |
 | `--no-mcp` | do not connect to MCP servers |
+| `--no-lsp` | no language servers: no `lsp` tool, no diagnostics after edits |
 | `--subagent-depth N` | levels of subagents the `task` tool allows (default 1; 0 removes the tool) |
 | `--base-url URL --wire openai\|anthropic --api-key-env VAR` | define the `--model` provider as any compatible endpoint (local servers, mocks) |
 
@@ -83,6 +84,64 @@ fresh anchors. All edits of a call refer to the file as last read, are checked f
 atomically, bottom-up. CRLF files stay CRLF, a missing or present final newline is preserved. After a
 successful edit the result shows the changed region with its new anchors. `--edit-mode replace` gives the
 classic `edit` tool (exact `old_string` -> `new_string`) and plain numbered `read` output.
+
+### Language servers (LSP)
+
+mora talks to language servers the way an editor does (`lsp/`: JSON-RPC with `Content-Length` framing over
+a piped child process). Servers start lazily on first use, one per language and project root (the nearest
+directory with a marker file such as `Cargo.toml`, `go.mod`, `package.json`, `pyproject.toml`,
+`compile_commands.json`, `colibri.toml`, searched up to the working directory; else the working directory),
+and stop when the run ends. Only servers found on `PATH` are used (`.exe`/`.cmd` too on Windows); if none
+is installed nothing changes and the `lsp` tool is not offered.
+
+| Extensions | Server |
+| --- | --- |
+| `.rs` | `rust-analyzer` |
+| `.go` | `gopls` |
+| `.ts .tsx .js .jsx .mjs .cjs` | `typescript-language-server --stdio` |
+| `.py` | `pyright-langserver --stdio`, else `pylsp` |
+| `.c .h .cc .cpp .cxx .hpp .hh` | `clangd` |
+| `.colibri` | `colibri lsp` |
+
+Two things come out of it:
+
+- **Diagnostics after edits.** When `write`, `edit` or `hashline_edit` succeed on a file that has a server,
+  mora syncs the new text (`didOpen` / full-text `didChange`), waits up to 1.5 s for the server to publish
+  diagnostics (3x that when the server was just started) and appends up to 20 errors and warnings to the
+  tool result, so the model sees what it broke straight away:
+
+  ```text
+  LSP diagnostics after edit (pyright): 1 error, 0 warnings
+    src/a.py:2:10 error: Type "Literal['s']" is not assignable to declared type "int" [Pyright reportAssignmentType]
+  ```
+
+  It is an `after_tool` hook that wraps whatever hooks are installed (they run first and keep working).
+- **The `lsp` tool**, with `op`: `diagnostics(path)`, `definition|references|hover(path, line, col)`,
+  `symbols(path)` (outline) and `rename(path, line, col, new_name)`. Lines and columns are 1-based for the
+  model (columns count characters); mora converts to the server's 0-based UTF-16 columns and back, so lines
+  with accents or emoji are right. `rename` applies the server's `WorkspaceEdit` (both `documentChanges` and
+  `changes`, plus create/rename/delete operations) to the files all-or-nothing and lists the changed files.
+
+Configuration in `$MORA_HOME/config.json`; a configured server replaces a built-in one of the same name and
+wins for its extensions:
+
+```json
+{"lsp": {
+  "enabled": true,
+  "diagnostics_timeout": 1.5,
+  "max_diagnostics": 20,
+  "startup_timeout": 10,
+  "request_timeout": 15,
+  "servers": {
+    "my-ruff": {"command": "ruff", "args": ["server"], "extensions": [".py"],
+                "root_markers": ["pyproject.toml"], "env": {}, "language_id": "python"}
+  }
+}}
+```
+
+`"enabled": false` or `--no-lsp` turns it all off. A server that fails to start is remembered and skipped
+quietly for the rest of the run. Tests use a small fake server (`tests/fixtures/lsp_server.py`); real
+pyright and `colibri lsp` were also tried by hand, rust-analyzer and the others only through their config.
 
 ### Skills
 
