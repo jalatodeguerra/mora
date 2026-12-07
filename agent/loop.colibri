@@ -1,6 +1,7 @@
 /// The agent loop: prompt -> model -> tools -> model ... until the model stops asking for tools.
 import json
 import ai.errors
+import ai.history
 import ai.request
 import ai.types
 import agent.compaction
@@ -336,8 +337,18 @@ impl Agent {
             st.overflow_retried = false
             st.usage = st.usage + msg.usage
             st.text = msg.text
-            self.record(types.Message.Assistant(msg: msg)) or |e| {
-                return self.finish(st, types.StopReason.Error, some("cannot save message: {e}"))
+            // A partial message (aborted or failed stream) keeps its text but not its tool calls,
+            // which never ran and may be cut off mid-JSON; one with nothing left is not recorded.
+            let partial = msg.stop == types.StopReason.Aborted || msg.stop == types.StopReason.Error
+            let to_record = if partial { history.without_calls(msg) } else { msg }
+            if !(partial && history.is_empty(to_record)) {
+                self.record(types.Message.Assistant(msg: to_record)) or |e| {
+                    return self.finish(
+                        st,
+                        types.StopReason.Error,
+                        some("cannot save message: {e}"),
+                    )
+                }
             }
             self.emit(events.Event.TurnEnd(msg: msg, usage: msg.usage))
             match msg.stop {
@@ -400,7 +411,7 @@ impl Agent {
 
     /// One assistant message, with retries and model fallback.
     fn call_model(self) -> Result[types.AssistantMessage] {
-        let messages = self.cfg.hooks.transform_context(self.history.clone())
+        let messages = self.cfg.hooks.transform_context(history.repair(self.history))
         let defs = self.tool_defs()
         let mut last: Error = error("no model configured")
         for model in self.cfg.models {

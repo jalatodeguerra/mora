@@ -1,0 +1,104 @@
+/// Keeps a conversation valid for the providers: every tool call of an assistant message must be
+/// answered by a tool result right after it (Anthropic rejects a request otherwise).
+///
+/// A session can contain orphan calls when a run was interrupted (a store failure while results
+/// were being recorded, an older mora that recorded the partial message of an aborted stream), so
+/// `repair` is applied to the history of every request, which covers a resumed session too.
+import ai.types
+
+/// The text of a synthetic result for a call that never produced one.
+pub const ABORTED_RESULT = "aborted by user: this tool call did not run"
+
+/// `messages` with a synthetic error result inserted, after the results that exist, for every tool
+/// call that has none. Messages that are already valid are returned unchanged.
+pub fn repair(messages: List[types.Message]) -> List[types.Message] {
+    let out: List[types.Message] = []
+    let n = messages.len()
+    let mut i = 0
+    while i < n {
+        let m = messages[i]
+        out.push(m)
+        i += 1
+        let calls = match m {
+            Assistant(a) => a.tool_calls
+            _            => continue
+        }
+        if calls.is_empty() {
+            continue
+        }
+        let answered = Set[str]()
+        while i < n {
+            if let ToolResult(id, _, _, _) = messages[i] {
+                answered.add(id)
+                out.push(messages[i])
+                i += 1
+            } else {
+                break
+            }
+        }
+        for c in calls {
+            if !answered.contains(c.id) {
+                out.push(
+                    types.Message.ToolResult(
+                        call_id: c.id,
+                        name: c.name,
+                        content: ABORTED_RESULT,
+                        is_error: true,
+                    ),
+                )
+            }
+        }
+    }
+    return out
+}
+
+/// A partial assistant message (the stream was aborted or failed) without its tool calls: they
+/// never ran and their arguments may be cut off in the middle of the JSON.
+pub fn without_calls(a: types.AssistantMessage) -> types.AssistantMessage {
+    return types.AssistantMessage { tool_calls: [], ..a }
+}
+
+/// Whether an assistant message carries nothing a provider would accept as content.
+pub fn is_empty(a: types.AssistantMessage) -> bool {
+    return a.text.is_empty() && a.thinking.is_empty() && a.tool_calls.is_empty()
+}
+
+fn asst(id: str) -> types.Message {
+    return types.Message.Assistant(
+        msg: types.AssistantMessage {
+            tool_calls: [
+                types.ToolCall { id: "{id}1", name: "read", arguments: "{{}}" },
+                types.ToolCall { id: "{id}2", name: "read", arguments: "{{}}" },
+            ],
+            stop: types.StopReason.ToolUse,
+        },
+    )
+}
+
+fn res(id: str) -> types.Message {
+    return types.Message.ToolResult(call_id: id, name: "read", content: "ok", is_error: false)
+}
+
+test "repair adds results for orphan calls right after the existing ones" {
+    let u = types.Message.user("hi")
+    let history = [u, asst("a"), res("a1"), types.Message.user("next"), asst("b")]
+    let fixed = repair(history)
+    assert_eq(fixed.len(), 8)
+    assert_eq(fixed[2], res("a1"))
+    if let ToolResult(id, _, content, is_error) = fixed[3] {
+        assert_eq(id, "a2")
+        assert_eq(content, ABORTED_RESULT)
+        assert(is_error)
+    } else {
+        assert(false)
+    }
+    assert_eq(fixed[4], types.Message.user("next"))
+    assert_eq(fixed[6].role(), "tool_result")
+    assert_eq(fixed[7].role(), "tool_result")
+}
+
+test "repair leaves a valid history alone" {
+    let history = [types.Message.user("hi"), asst("a"), res("a2"), res("a1")]
+    assert_eq(repair(history), history)
+    assert_eq(repair([]), [])
+}

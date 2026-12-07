@@ -477,3 +477,90 @@ test "calls skipped after a mid-batch abort get a ToolEnd" {
     assert_eq(out.stop, types.StopReason.Aborted)
     assert_eq(tool_events(evs), ["+h", "+e", "-h", "-e"])
 }
+
+fn every_call_is_answered(msgs: List[types.Message]) -> bool {
+    let mut i = 0
+    while i < msgs.len() {
+        if let Assistant(a) = msgs[i] {
+            let ids: List[str] = []
+            let mut j = i + 1
+            while j < msgs.len() {
+                if let ToolResult(id, _, _, _) = msgs[j] {
+                    ids.push(id)
+                    j += 1
+                } else {
+                    break
+                }
+            }
+            for c in a.tool_calls {
+                if !ids.contains(c.id) {
+                    return false
+                }
+            }
+        }
+        i += 1
+    }
+    return true
+}
+
+test "an aborted stream records its text but no tool calls, so the next request is valid" {
+    let partial = types.AssistantMessage {
+        text: "let me look",
+        tool_calls: [types.ToolCall { id: "p1", name: "echo", arguments: r#"{"te"# }],
+        stop: types.StopReason.Aborted,
+    }
+    let b = Scripted { steps: [Step.Reply(msg: partial), Step.Reply(msg: reply("ok"))] }
+    let t = EchoTool {}
+    let a = make_agent(b, store.MemoryStore.new(), [t])
+    let out = a.run("go")
+    assert_eq(out.stop, types.StopReason.Aborted)
+    assert_eq(t.seen, [])
+    let _ = a.run("again")
+    let sent = b.requests[1].messages
+    assert(every_call_is_answered(sent))
+    if let Assistant(m) = sent[1] {
+        assert_eq(m.text, "let me look")
+        assert(m.tool_calls.is_empty())
+    } else {
+        assert(false)
+    }
+}
+
+test "an aborted message with nothing in it is not recorded" {
+    let empty = types.AssistantMessage { stop: types.StopReason.Aborted }
+    let b = Scripted { steps: [Step.Reply(msg: empty), Step.Reply(msg: reply("ok"))] }
+    let a = make_agent(b, store.MemoryStore.new(), [])
+    let _ = a.run("go")
+    assert_eq(a.messages().len(), 1)
+}
+
+test "orphan tool calls in a resumed session are answered in the next request" {
+    let st = store.MemoryStore.new()
+    let hurt = types.AssistantMessage {
+        tool_calls: [echo_call("c1", "a"), echo_call("c2", "b")],
+        stop: types.StopReason.ToolUse,
+    }
+    let _ = st.append(store.Entry { id: "", message: types.Message.user("first") })
+    let _ = st.append(store.Entry { id: "", message: types.Message.Assistant(msg: hurt) })
+    let _ = st.append(
+        store.Entry {
+            id: "",
+            message: types.Message.ToolResult(
+                call_id: "c1",
+                name: "echo",
+                content: "echo: a",
+                is_error: false,
+            ),
+        },
+    )
+    let b = Scripted { steps: [Step.Reply(msg: reply("fine"))] }
+    let a = make_agent(b, st, [EchoTool {}])
+    assert_eq(a.resume().expect("resume"), 3)
+    let out = a.run("continue")
+    assert_eq(out.text, "fine")
+    let sent = b.requests[0].messages
+    assert_eq(sent.len(), 5)
+    assert(every_call_is_answered(sent))
+    assert_eq(sent[3].role(), "tool_result")
+    assert_eq(sent[4], types.Message.user("continue"))
+}
