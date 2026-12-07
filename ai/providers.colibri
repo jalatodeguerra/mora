@@ -83,7 +83,7 @@ pub fn opencode_go() -> ProviderSpec {
         anthropic_base: "https://opencode.ai/inference/go/anthropic",
         models_url: "https://opencode.ai/inference/go/v1/models",
         key_envs: ["OPENCODE_API_KEY"],
-        opencode_auth_ids: ["opencode-go", "opencode"],
+        opencode_auth_ids: ["opencode", "opencode-go"],
         headers: {"User-Agent": USER_AGENT},
         session_header: "x-opencode-session",
         claude_on_anthropic: true,
@@ -184,11 +184,12 @@ pub fn opencode_auth_paths(lookup: fn(str) -> str?, home: str) -> List[str] {
     return out
 }
 
-/// Reads a key from an OpenCode `auth.json`: `{"<id>": {"type": "api", "key": "..."}}`. The first
-/// of `ids` with a non-empty `key` of type `api` wins; OAuth and other entries are ignored.
-pub fn read_opencode_key(path: str, ids: List[str]) -> str? {
-    let raw = fs.read(path) or return none
-    let v = json.parse(raw) or return none
+/// Reads the keys from an OpenCode `auth.json`: `{"<id>": {"type": "api", "key": "..."}}`. Keys
+/// come in the order of `ids`; OAuth and other entries are ignored.
+pub fn read_opencode_keys(path: str, ids: List[str]) -> List[str] {
+    let out: List[str] = []
+    let raw = fs.read(path) or return out
+    let v = json.parse(raw) or return out
     for id in ids {
         if let some(e) = v.get(id) {
             let kind = jsonx.get_str(e, "type") or "api"
@@ -197,21 +198,28 @@ pub fn read_opencode_key(path: str, ids: List[str]) -> str? {
             }
             if let some(k) = jsonx.get_str(e, "key") {
                 if !k.trim().is_empty() {
-                    return some(k.trim())
+                    out.push(k.trim())
                 }
             }
         }
     }
-    return none
+    return out
 }
 
-/// Finds the API key for `spec`: the first non-empty env var of `key_envs`, then the auth file,
-/// then the OpenCode CLI's auth store.
-pub fn resolve_api_key(spec: ProviderSpec) -> str? {
+/// The first key `read_opencode_keys` finds.
+pub fn read_opencode_key(path: str, ids: List[str]) -> str? {
+    let ks = read_opencode_keys(path, ids)
+    return ks.first()
+}
+
+/// All candidate API keys for `spec`, best first and without duplicates: env vars, the auth
+/// file, then the OpenCode CLI's auth store (which may hold several, one of them stale).
+pub fn resolve_api_keys(spec: ProviderSpec) -> List[str] {
+    let out: List[str] = []
     for name in spec.key_envs {
         if let some(k) = os.env(name) {
-            if !k.trim().is_empty() {
-                return some(k.trim())
+            if !k.trim().is_empty() && !out.contains(k.trim()) {
+                out.push(k.trim())
             }
         }
     }
@@ -219,18 +227,27 @@ pub fn resolve_api_key(spec: ProviderSpec) -> str? {
         let home = platform.user_home()
         if !home.is_empty() {
             if let some(k) = read_auth_file("{home}/{spec.auth_file}") {
-                return some(k)
+                if !out.contains(k) {
+                    out.push(k)
+                }
             }
         }
     }
     if !spec.opencode_auth_ids.is_empty() {
         for p in opencode_auth_paths(fn(n) => os.env(n), platform.user_home()) {
-            if let some(k) = read_opencode_key(p, spec.opencode_auth_ids) {
-                return some(k)
+            for k in read_opencode_keys(p, spec.opencode_auth_ids) {
+                if !out.contains(k) {
+                    out.push(k)
+                }
             }
         }
     }
-    return none
+    return out
+}
+
+/// Finds the API key for `spec`: the best of `resolve_api_keys`.
+pub fn resolve_api_key(spec: ProviderSpec) -> str? {
+    return resolve_api_keys(spec).first()
 }
 
 /// Chooses the wire for a model. Order: the catalog's `supported_endpoints` (when it names
@@ -353,35 +370,42 @@ fn http_get(url: str, headers: Map[str, str]) -> Result[Reply] {
     return ok(Reply { status: r.status, body: r.body })
 }
 
-/// Fetches the model catalog of `spec`. A rejected key (401/403) is retried once without
-/// credentials, since catalogs are usually public; a warning goes to stderr.
+/// Fetches the model catalog of `spec`. Candidate keys are tried in order while they are
+/// rejected (401/403); when all are, the request is retried once without credentials (catalogs
+/// are usually public) and a single warning goes to stderr.
 pub fn fetch_models(spec: ProviderSpec) -> Result[List[ModelInfo]] {
-    return fetch_models_with(spec, resolve_api_key(spec), http_get, fn(m) { io.eprintln(m) })
+    return fetch_models_with(spec, resolve_api_keys(spec), http_get, fn(m) { io.eprintln(m) })
 }
 
-/// `fetch_models` with the key, transport and warning sink supplied (for tests).
+fn catalog_headers(spec: ProviderSpec, key: str?) -> Map[str, str] {
+    let h = build_headers(spec, spec.default_wire, key, "")
+    h["accept"] = "application/json"
+    h.remove("content-type")
+    return h
+}
+
+/// `fetch_models` with the keys, transport and warning sink supplied (for tests).
 pub fn fetch_models_with(
     spec: ProviderSpec,
-    key: str?,
+    keys: List[str],
     get: fn(str, Map[str, str]) -> Result[Reply],
     warn: fn(str),
 ) -> Result[List[ModelInfo]] {
     if spec.models_url.is_empty() {
         return err("provider `{spec.id}` has no model catalog URL")
     }
-    let h = build_headers(spec, spec.default_wire, key, "")
-    h["accept"] = "application/json"
-    h.remove("content-type")
-    let mut r = get(spec.models_url, h)?
-    if (r.status == 401 || r.status == 403) && key.is_some() {
+    let mut r = get(spec.models_url, catalog_headers(spec, keys.first()))?
+    let mut i = 1
+    while (r.status == 401 || r.status == 403) && i < keys.len() {
+        r = get(spec.models_url, catalog_headers(spec, some(keys[i])))?
+        i += 1
+    }
+    if (r.status == 401 || r.status == 403) && !keys.is_empty() {
         let e = errors.from_http(r.status, r.body)
         warn(
             "mora: the API key for `{spec.id}` was rejected (HTTP {r.status}: {e.message}); retrying the model list without it",
         )
-        let anon = build_headers(spec, spec.default_wire, none, "")
-        anon["accept"] = "application/json"
-        anon.remove("content-type")
-        r = get(spec.models_url, anon)?
+        r = get(spec.models_url, catalog_headers(spec, none))?
     }
     if r.status < 200 || r.status >= 300 {
         return err(errors.from_http(r.status, r.body))
@@ -393,6 +417,8 @@ pub fn fetch_models_with(
 pub class Registry {
     specs: Map[str, ProviderSpec]
     catalogs: Map[str, List[ModelInfo]]
+    /// Key that last worked per provider (preferred over the other candidates).
+    working: Map[str, str]
     /// Forces a wire for every call (set from `--wire`).
     pub wire_override: Wire? = none
 }
@@ -400,7 +426,11 @@ pub class Registry {
 impl Registry {
     /// A registry holding the built-in providers.
     pub fn new() -> Registry {
-        let r = Registry { specs: Map[str, ProviderSpec](), catalogs: Map[str, List[ModelInfo]]() }
+        let r = Registry {
+            specs: Map[str, ProviderSpec](),
+            catalogs: Map[str, List[ModelInfo]](),
+            working: Map[str, str](),
+        }
         for s in builtin() {
             r.specs[s.id] = s
         }
@@ -423,6 +453,38 @@ impl Registry {
         self.catalogs[id] = catalog
     }
 
+    /// Candidate keys for `spec`, the one that worked before (if any) first.
+    pub fn keys_for(self, spec: ProviderSpec) -> List[str] {
+        let all = resolve_api_keys(spec)
+        if let some(w) = self.working.get(spec.id) {
+            if all.contains(w) {
+                let out = [w]
+                for k in all {
+                    if k != w {
+                        out.push(k)
+                    }
+                }
+                return out
+            }
+        }
+        return all
+    }
+
+    /// Remembers `key` as the working one for `provider` for the rest of the run.
+    pub fn remember_key(self, provider: str, key: str) {
+        self.working[provider] = key
+    }
+
+    /// The catalog of `spec`, fetched at most once per run.
+    pub fn catalog(self, spec: ProviderSpec) -> Result[List[ModelInfo]] {
+        if let some(c) = self.catalogs.get(spec.id) {
+            return ok(c)
+        }
+        let c = fetch_models(spec)?
+        self.catalogs[spec.id] = c
+        return ok(c)
+    }
+
     /// The wire for `model` on `spec`, consulting (and caching) the catalog when the provider
     /// asks for it. A failing catalog fetch falls back to the naming rule.
     pub fn wire_for(self, spec: ProviderSpec, model: str) -> Wire {
@@ -430,7 +492,7 @@ impl Registry {
             return w
         }
         if spec.discover_wire && !self.catalogs.contains_key(spec.id) {
-            self.catalogs[spec.id] = fetch_models(spec) or []
+            self.catalogs[spec.id] = self.catalog(spec) or []
         }
         return pick_wire(spec, model, self.catalogs.get(spec.id) or [])
     }
