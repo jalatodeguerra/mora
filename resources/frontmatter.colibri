@@ -3,7 +3,9 @@
 ///
 /// Supported: plain, `"double"` and `'single'` quoted values, `key: >` / `key: |` (and an empty
 /// value) followed by indented continuation lines (joined with spaces), `#` comment lines.
-/// Lists: `key:` plus indented `- item` lines, or inline `["a", "b"]`, are also exposed in `lists`.
+/// Lists: `key:` plus indented `- item` lines, or inline `["a", "b"]` (quoted strings only: a
+/// value such as `[0-9]` is a plain string, `bare_list` splits `[a, b]` where names are expected),
+/// are also exposed in `lists`.
 /// Not supported: nested maps, anchors, multi-document YAML.
 import json
 
@@ -29,25 +31,34 @@ fn unquote(v: str) -> str {
     return t
 }
 
-/// Items of an inline list `["a", "b"]` (JSON strings) or `[a, b]` (split on commas).
-fn parse_inline_list(v: str) -> List[str] {
+/// Items of an inline list when `v` is a JSON-style list of quoted strings (`["a", "b"]`);
+/// `none` for anything else, so a value such as the regex `[0-9]` stays a plain string.
+fn parse_inline_list(v: str) -> List[str]? {
     if let ok(j) = json.parse(v) {
         if let some(items) = j.as_list() {
             let out: List[str] = []
             for x in items {
-                if let some(t) = x.as_str() {
-                    out.push(t)
-                }
+                let t = x.as_str() or return none
+                out.push(t)
             }
-            return out
+            return some(out)
         }
     }
-    let inner = v[1..(v.len() - 1)]
+    return none
+}
+
+/// Items of a bracketed bare list such as `[bash, edit]` (split on commas), for fields that
+/// are known to hold names; a value without brackets is split the same way.
+pub fn bare_list(v: str) -> List[str] {
+    let mut t = v.trim()
+    if t.starts_with("[") && t.ends_with("]") {
+        t = t[1..(t.len() - 1)]
+    }
     let out: List[str] = []
-    for part in inner.split(",") {
-        let t = unquote(part)
-        if !t.is_empty() {
-            out.push(t)
+    for part in t.split(",") {
+        let x = unquote(part)
+        if !x.is_empty() {
+            out.push(x)
         }
     }
     return out
@@ -107,9 +118,9 @@ pub fn parse(text: str) -> Parsed {
             if !items.is_empty() {
                 lists[key] = items
             }
-        } else if value.starts_with("[") && value.ends_with("]") {
+        } else if let some(items) = parse_inline_list(value) {
             fields[key] = value
-            lists[key] = parse_inline_list(value)
+            lists[key] = items
         } else {
             fields[key] = unquote(value)
         }
@@ -166,7 +177,24 @@ test "frontmatter: lists, block and inline" {
     )
     assert_eq(p.lists["match"], ["foo\\d+", "bar"])
     assert_eq(p.lists["tools"], ["bash", "edit"])
-    assert_eq(p.lists["plain"], ["a", "b"])
+    assert(!p.lists.contains_key("plain"))
+    assert_eq(p.fields["plain"], "[a, b]")
+    assert_eq(bare_list(p.fields["plain"]), ["a", "b"])
     assert(!p.lists.contains_key("name"))
     assert_eq(p.fields["name"], "x")
+}
+
+test "frontmatter: bracketed regexes are not lists" {
+    let p = parse(
+        "---\nm1: [0-9]\nm2: [一-鿿]\nm3: [,;]\nm4: [\"a\", \"b\"]\nm5: [\"a\", 1]\nm6: [a-z]+\\d\n---\n",
+    )
+    assert_eq(p.fields["m1"], "[0-9]")
+    assert_eq(p.fields["m2"], "[一-鿿]")
+    assert_eq(p.fields["m3"], "[,;]")
+    assert_eq(p.lists["m4"], ["a", "b"])
+    assert(!p.lists.contains_key("m1"))
+    assert(!p.lists.contains_key("m2"))
+    assert(!p.lists.contains_key("m3"))
+    assert(!p.lists.contains_key("m5"))
+    assert_eq(p.fields["m6"], "[a-z]+\\d")
 }

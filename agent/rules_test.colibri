@@ -45,6 +45,26 @@ test "rule files: frontmatter lists, scope, tools, defaults" {
     assert(rules.parse_rule("---\nmatch: a\n---\n", "a.md").is_err())
 }
 
+test "rule files: a bracketed regex is one pattern, bracketed tools still split" {
+    let r = rules.parse_rule("---\nmatch: [0-9]\n---\nbody", "a.md").expect("parses")
+    assert_eq(r.patterns.len(), 1)
+    assert(r.matches("a7"))
+    assert(!r.matches("abc"))
+    let c = rules.parse_rule("---\nmatch: [,;]\n---\nbody", "a.md").expect("parses")
+    assert_eq(c.patterns.len(), 1)
+    assert(c.matches("a;b"))
+    let k = rules.parse_rule("---\nmatch: [一-鿿]\n---\nbody", "a.md").expect("parses")
+    assert(k.matches("日本"))
+    assert(!k.matches("abc"))
+    let l = rules.parse_rule(
+        "---\nmatch: [\"foo\", \"bar\"]\ntools: [write, edit]\n---\nbody",
+        "a.md",
+    )
+        .expect("parses")
+    assert_eq(l.patterns.len(), 2)
+    assert_eq(l.tools, ["write", "edit"])
+}
+
 test "discovery: project rules win over home rules, bad files give warnings" {
     let root = fs.make_temp_dir("mora-rules-").expect("tmp")
     let proj = "{root}/proj/.mora/rules"
