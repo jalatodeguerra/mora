@@ -198,15 +198,21 @@ impl Renderer {
                     self.at_line_start = true
                 }
                 if self.style.verbose {
-                    let u = out.usage
-                    io.eprintln(
-                        "[done] {out.steps} step(s), tokens in={u.input} out={u.output} cache_read={u.cache_read} cache_write={u.cache_write}",
-                    )
+                    io.eprintln(done_line(out))
                 }
             }
             _ => {}
         }
     }
+}
+
+/// The `-v` closing line: totals for a finished run, a failure notice for a failed one.
+pub fn done_line(out: events.Outcome) -> str {
+    if out.stop == types.StopReason.Error {
+        return "[error] after {out.steps} step(s): {out.reason or "request failed"}"
+    }
+    let u = out.usage
+    return "[done] {out.steps} step(s), tokens in={u.input} out={u.output} cache_read={u.cache_read} cache_write={u.cache_write}"
 }
 
 test "render: shorten cuts on character boundaries" {
@@ -216,4 +222,22 @@ test "render: shorten cuts on character boundaries" {
     assert(t.ends_with("..."))
     assert(t.len() <= 100)
     assert_eq(shorten("日本語日本語", 10), "日本...")
+}
+
+test "render: a failed run closes with an error line, not a done line" {
+    let ok_out = events.Outcome {
+        text: "",
+        stop: types.StopReason.Stop,
+        usage: types.Usage {},
+        steps: 2,
+    }
+    assert(done_line(ok_out).starts_with("[done] 2 step(s)"))
+    let bad = events.Outcome {
+        text: "",
+        stop: types.StopReason.Error,
+        usage: types.Usage {},
+        steps: 1,
+        reason: some("HTTP 400: nope"),
+    }
+    assert_eq(done_line(bad), "[error] after 1 step(s): HTTP 400: nope")
 }
