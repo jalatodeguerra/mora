@@ -35,6 +35,9 @@ pub fn skill_dirs(mora_home: str, user_home: str, cwd: str) -> List[str] {
 pub struct Discovery {
     pub skills: List[Skill]
     pub warnings: List[str]
+    /// Files skipped because a skill of the same name was found earlier. Normal when the same
+    /// skills live in several compat folders, so these are not warnings.
+    pub duplicates: List[str] = []
 }
 
 /// Finds skills in `dirs` (in priority order). A skill without a description is skipped (with a
@@ -42,6 +45,7 @@ pub struct Discovery {
 pub fn discover_in(dirs: List[str]) -> Discovery {
     let skills: List[Skill] = []
     let warnings: List[str] = []
+    let duplicates: List[str] = []
     let seen = Set[str]()
     let seen_paths = Set[str]()
     for dir in dirs {
@@ -67,14 +71,23 @@ pub fn discover_in(dirs: List[str]) -> Discovery {
                 continue
             }
             if seen.contains(name) {
-                warnings.push("{file}: skipped, a skill named `{name}` was already found")
+                duplicates.push(file)
                 continue
             }
             seen.add(name)
             skills.push(Skill { name: name, description: desc, path: file, source: dir })
         }
     }
-    return Discovery { skills: skills, warnings: warnings }
+    return Discovery { skills: skills, warnings: warnings, duplicates: duplicates }
+}
+
+/// A one-line summary of skipped same-name skills, or "" when there were none.
+pub fn duplicates_line(d: Discovery) -> str {
+    let n = d.duplicates.len()
+    if n == 0 {
+        return ""
+    }
+    return "[skills] {n} duplicate{if n == 1 { "" } else { "s" }} skipped (same name in several folders)"
 }
 
 /// Discovers skills for a run (see `skill_dirs`).
@@ -133,9 +146,11 @@ test "skills: discovery, fallbacks, duplicates and prompt section" {
     assert_eq(d.skills[1].description, "Work with PDFs")
     assert_eq(d.skills[1].path, "{proj}/pdf/SKILL.md")
     assert_eq(d.skills[2].description, "Quoted: yes")
-    assert_eq(d.warnings.len(), 3)
+    assert_eq(d.warnings.len(), 2)
     assert(d.warnings.join("\n").contains("nodesc"))
-    assert(d.warnings.join("\n").contains("already found"))
+    assert_eq(d.duplicates, ["{compat}/pdf-dup/SKILL.md"])
+    assert_eq(duplicates_line(d), "[skills] 1 duplicate skipped (same name in several folders)")
+    assert_eq(duplicates_line(Discovery { skills: [], warnings: [] }), "")
 
     let sec = prompt_section(d.skills)
     assert(sec.contains("<name>pdf</name>"))
