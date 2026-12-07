@@ -169,3 +169,16 @@ jalatodeguerra/Colibri#216. Workaround: `tools/support.colibri` `model_path(p, w
 `\` to `/` (and `E:f` to `E:/f`) before `resolve` checks or joins; it is a pure function with an
 explicit `windows` flag so it is unit-tested on any platform. Once `is_absolute`/`normalize` accept
 backslashes natively the helper can go.
+
+## 19. Stream rules, advisor and memory: small things met
+
+- **No per-call cancellation under a run-wide abort.** To cut one model call short (a stream rule matched)
+  without ending the run, `agent/loop.colibri` makes a child `Abort` per call and links it to the run's
+  with `on_abort`; the same hand-rolled plumbing as gap 7.
+- **The frontmatter reader had no lists.** `resources/frontmatter.colibri` now also exposes `key:` + `- item`
+  lines and inline `["a", "b"]` as `Parsed.lists` (needed for `match:` regex lists). A std YAML subset parser
+  would remove the hand-written one.
+- **Mid-stream abort and a server that is still writing**: `Body.close()` is enough for the client; a Python
+  mock only learns about it on a later write (`BrokenPipeError`), so the e2e test polls the mock's log.
+- **Regex has no look-around, no back-references** (documented, linear time). Rules written by users may
+  expect them; mora reports a bad pattern as a skipped rule with a warning.

@@ -52,7 +52,9 @@ echo "hello from mora" > "$PROJ/hello.txt"
 export MORA_HOME="$WORK/home"
 export MOCK_KEY="secret-key"
 
-mora() { "$COLIBRI" run "$ROOT" -- --cwd "$PROJ" --base-url "$BASE" --api-key-env MOCK_KEY --edit-mode "${EDIT_MODE:-replace}" "$@"; }
+mora() { "$COLIBRI" run "$ROOT" -- --cwd "$PROJ" --base-url "$BASE" --api-key-env MOCK_KEY --edit-mode "${EDIT_MODE:-replace}" --no-memory "$@"; }
+# Same, with long-term memory on (the default); used by the memory scenarios.
+mora_mem() { "$COLIBRI" run "$ROOT" -- --cwd "$PROJ" --base-url "$BASE" --api-key-env MOCK_KEY --edit-mode "${EDIT_MODE:-replace}" "$@"; }
 requests() { "${PY[@]}" -c '
 import json,sys
 for l in open(sys.argv[1]):
@@ -192,6 +194,72 @@ contains "$OUT" "/greet" && contains "$OUT" "/sum" && contains "$OUT" "demo" && 
 mora -p hi --edit-mode bogus >/dev/null 2>"$WORK/err6"; RC=$?
 [ "$RC" = 1 ] && contains "$(cat "$WORK/err6")" "unknown edit mode" && ok "bad --edit-mode is rejected" || bad "bad edit mode (rc $RC)"
 rm -rf "$PROJ/.mora" "$PROJ/.claude" "$PROJ/CLAUDE.md"
+
+echo "== stream rules (TTSR)"
+mkdir -p "$PROJ/.mora/rules"
+printf -- '---\nname: no-forbidden\ndescription: test rule\nmatch: FORBIDDEN\n---\nNever write the forbidden word.\n' > "$PROJ/.mora/rules/no-forbidden.md"
+: > "$WORK/requests.jsonl"
+OUT="$(mora -p "do it" --model mock/rule 2>"$WORK/err_r1")"
+contains "$OUT" "Followed the rule." && ok "the retried call answers after the rule" || bad "rule stdout: $OUT"
+contains "$(cat "$WORK/err_r1")" "[rule] \`no-forbidden\`" && ok "rule trigger reported on stderr" || bad "rule report"
+[ "$(req_query 'len(posts)')" = 2 ] && ok "one retry: two model calls" || bad "rule request count: $(req_query 'len(posts)')"
+contains "$(req_query 'json.dumps(posts[1]["body"]["messages"])')" "<system-reminder>Rule" && contains "$(req_query 'json.dumps(posts[1]["body"]["messages"])')" "Never write the forbidden word." && ok "retry carries the rule reminder" || bad "rule reminder in request"
+contains "$(req_query 'json.dumps(posts[1]["body"]["messages"])')" "FORBIDDEN" && bad "the partial answer is dropped" || ok "the partial answer is dropped"
+for _ in $(seq 1 30); do grep -q '"method": "ABORT"' "$WORK/requests.jsonl" && break; sleep 0.1; done
+[ "$(grep -c '"method": "ABORT"' "$WORK/requests.jsonl")" = 1 ] && ok "the client closed the stream mid-way" || bad "stream was not aborted"
+SESSION="$(ls -t "$MORA_HOME"/sessions/*/*.jsonl | head -1)"
+grep -q '"custom_type":"rule"' "$SESSION" && ok "fired rule stored as a custom session entry" || bad "rule entry in session"
+sleep 1.1
+: > "$WORK/requests.jsonl"
+OUT="$(mora -p "again" --model mock/rule --continue 2>/dev/null)"
+[ "$(req_query 'len(posts)')" = 1 ] && contains "$OUT" "Followed the rule." && ok "--continue remembers the rule fired: no second trigger" || bad "rule after --continue"
+: > "$WORK/requests.jsonl"
+mora -p "do it" --model mock/rule --no-session --no-rules >"$WORK/out_r3" 2>&1
+contains "$(cat "$WORK/out_r3")" "FORBIDDEN" && [ "$(req_query 'len(posts)')" = 1 ] && ok "--no-rules lets the model finish" || bad "--no-rules"
+OUT="$(mora config 2>&1)"
+contains "$OUT" "no-forbidden" && ok "mora config lists stream rules" || bad "config rules listing"
+rm -rf "$PROJ/.mora"
+
+echo "== advisor"
+: > "$WORK/requests.jsonl"
+JSON="$(mora -p "read it" --model mock/advised --advisor mock/reviewer --advisor-every tool_batch --no-session --json 2>/dev/null)"
+echo "$JSON" | "${PY[@]}" -c '
+import json,sys
+evs=[json.loads(l) for l in sys.stdin if l.strip()]
+adv=[e for e in evs if e["type"]=="advice"]
+assert len(adv)==1 and adv[0]["text"]=="Run the tests.", adv
+end=evs[-1]
+assert end["text"]=="Heeded advice.", end
+assert end["advisor_usage"]["input"]==150, end
+assert end["usage"]["input"]>=150+100, end
+' && ok "advice injected, reported in --json with separate usage" || bad "advisor --json"
+[ "$(req_query 'len(posts)')" = 3 ] && ok "main, advisor, main" || bad "advisor request count: $(req_query 'len(posts)')"
+[ "$(req_query 'posts[1]["body"]["model"]')" = "reviewer" ] && ok "advisor request goes to the advisor model" || bad "advisor model"
+contains "$(req_query 'json.dumps(posts[2]["body"]["messages"][-1])')" "Advisor: Run the tests." && ok "guidance is the last message of the next call" || bad "advice in next call"
+[ "$(req_query 'posts[1]["body"]["max_tokens"]')" = 400 ] && ok "advisor budget is 400 tokens" || bad "advisor max_tokens: $(req_query 'posts[1]["body"].get("max_tokens")')"
+: > "$WORK/requests.jsonl"
+OUT="$(mora -p "read it" --model mock/advised --advisor mock/reviewer --no-session 2>"$WORK/err_a2")"
+[ "$OUT" = "$(printf 'Let me look. \n\nHeeded advice.')" ] && [ "$(req_query 'len(posts)')" = 4 ] && ok "every=turn also reviews the final answer (OK adds nothing)" || bad "advisor every=turn: $OUT / $(req_query 'len(posts)')"
+mora -p hi --advisor nomodel >/dev/null 2>"$WORK/err_a3"; RC=$?
+[ "$RC" = 1 ] && ok "bad --advisor is rejected" || bad "bad --advisor (rc $RC)"
+
+echo "== memory"
+rm -rf "$PROJ/.mora"; mkdir -p "$PROJ/.mora"
+: > "$WORK/requests.jsonl"
+mora_mem -p "remember something" --model mock/remember --no-session >"$WORK/out_m1" 2>&1
+contains "$(cat "$WORK/out_m1")" "Saved." && ok "memory_save called through the CLI" || bad "memory_save: $(cat "$WORK/out_m1")"
+contains "$(cat "$PROJ/.mora/memory.jsonl" 2>/dev/null)" "E2E fact" && ok "note written to <project>/.mora/memory.jsonl" || bad "memory file"
+[ "$(req_query 'sorted(t["function"]["name"] for t in posts[0]["body"]["tools"] if t["function"]["name"].startswith("memory_"))')" = "['memory_forget', 'memory_save', 'memory_search']" ] && ok "memory tools offered" || bad "memory tool list"
+: > "$WORK/requests.jsonl"
+mora_mem -p "hello" --model mock/default --no-session >/dev/null 2>&1
+SYS="$(req_query 'posts[0]["body"]["messages"][0]["content"]')"
+contains "$SYS" "# Memories" && contains "$SYS" "E2E fact" && contains "$SYS" "memory_search" && ok "system prompt has the Memories section with the saved note" || bad "memories in system prompt"
+: > "$WORK/requests.jsonl"
+mora_mem -p "hello" --model mock/default --no-session --no-memory >/dev/null 2>&1
+SYS="$(req_query 'posts[0]["body"]["messages"][0]["content"]')"
+contains "$SYS" "# Memories" && bad "--no-memory drops the section" || ok "--no-memory drops the section"
+[ "$(req_query 'sum(1 for t in posts[0]["body"]["tools"] if t["function"]["name"].startswith("memory_"))')" = 0 ] && ok "--no-memory drops the tools" || bad "--no-memory tools"
+rm -rf "$PROJ/.mora"
 
 echo "== Ctrl-C aborts a hanging stream"
 if [ "$WINDOWS" = 1 ]; then
