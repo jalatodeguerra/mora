@@ -2,7 +2,7 @@
 
 A minimal coding-agent harness in pure Colibri, inspired by
 [Pi](https://github.com/badlogic/pi-mono). It streams a model's answer, runs the tools the model
-asks for (read, write, edit, bash, grep, find, ls), feeds the results back, and repeats until the
+asks for (read, write, edit, bash, grep, find, ls, todo, web_fetch), feeds the results back, and repeats until the
 model is done.
 
 **Status: early (0.1.0).** Print mode only: one prompt in, the assistant's text on stdout. No
@@ -37,6 +37,10 @@ $ colibri build . -o mora && ./mora -p "..."                      # one executab
 | `-v, --verbose` | show thinking, token usage and the session path on stderr |
 | `--cwd DIR` | working directory for tools (default: current) |
 | `--max-steps N` | model calls per run (default 50) |
+| `--context-window N` | the model's context window in tokens (default: `config.json`, then 128000) |
+| `--reserve-tokens N` | compact when the context exceeds window minus N (default 16384) |
+| `--keep-recent-tokens N` | recent tokens kept verbatim when compacting (default 20000) |
+| `--no-compact` | never compact |
 | `--base-url URL --wire openai\|anthropic --api-key-env VAR` | define the `--model` provider as any compatible endpoint (local servers, mocks) |
 
 Tool activity goes to stderr (`[read] src/main.colibri`, `  ok: ...`), assistant text to stdout. Exit
@@ -61,9 +65,67 @@ The system prompt is a short role + tool list + guidelines, followed by `~/.mora
 }
 ```
 
+Context windows and compaction can also be set in `config.json`: `"context_window": 200000`,
+`"context_windows": {"provider/model": 200000}` (per model) and
+`"compaction": {"enabled": true, "reserve_tokens": 16384, "keep_recent_tokens": 20000}`. Flags win over
+the file.
+
 Sessions are JSONL files at `$MORA_HOME/sessions/<cwd-slug>/<timestamp>_<id>.jsonl`: a header line
 (`type`, `version`, `id`, `cwd`, `created`) and one line per message with `id` and `parent_id`
-(a linear chain for now; the ids make a tree possible later).
+(a linear chain for now; the ids make a tree possible later). Besides messages a file can hold
+`compaction` entries and `custom` entries (see below); both carry a `data` object.
+
+## Features
+
+### Compaction
+
+Long sessions are compacted Pi-style (`agent/compaction.colibri`). The agent tracks the context size
+from the last reported token usage (plus a chars/4 estimate of newer messages; chars/4 for everything
+before the first call). When `context_tokens > context_window - reserve_tokens` the older messages
+are summarized by the model into a structured summary (Goal, Constraints, Progress, Key decisions,
+Next steps, Critical context, and a Files touched list built from the read/write/edit calls) and the
+last ~`keep_recent_tokens` stay verbatim. The cut never separates a tool call from its results. If
+the provider answers with a context-overflow error, mora compacts and retries once.
+
+Compaction is non-destructive: a `compaction` entry (`summary`, `first_kept_entry_id`,
+`tokens_before`) is appended to the session, nothing is deleted, and on `--continue` the context is
+rebuilt as `[summary message] + messages from first_kept_entry_id on`. A later compaction summarizes
+the earlier summary together with the newer messages. Events: `CompactionStart(reason)` and
+`Compaction(reason, tokens_before, tokens_after, summary, error)` (`reason` is `threshold`, `overflow`
+or `manual`). From code: `agent.compact(instructions)` compacts now; `agent.context_tokens()` reports
+the size. The summary request uses the primary model and `--max-tokens` limits; a failed automatic
+compaction is reported and not retried during that run.
+
+### Parallel tools
+
+When the model returns several tool calls they run concurrently (coroutines), with Pi's semantics:
+`before_tool` hooks run first, one after the other in call order; the allowed calls then execute
+together; results are recorded (and `ToolEnd` emitted) in the original call order, and `after_tool`
+runs in call order once its batch has finished. A tool opts out with
+`fn sequential(self) -> bool => true`: it then runs alone, between the concurrent batches, in call
+order. `write`, `edit`, `bash` and `todo` are sequential; `read`, `grep`, `find`, `ls` and
+`web_fetch` are not. `abort()` closes streams, kills commands and cancels every running tool
+coroutine, also tools that ignore the abort handle. An `after_tool` `Stop` skips the calls that did
+not start yet; calls of the same concurrent batch have already run and keep their results.
+
+### todo tool
+
+`todo` keeps the model's task list: `{"op":"set","items":[{"id","content","status"}]}` replaces it,
+`{"op":"update","id":"2","status":"done"}` (and/or `content`) changes one item, `{"op":"list"}`
+shows it; statuses are `pending`, `in_progress`, `done`. It returns the rendered list
+(`[x] 1. write tests`). The list lives on the agent (`agent.todos`), every change is stored as a
+`custom` session entry (`custom_type: "todo"`) so `--continue` restores it, and a `TodoUpdate(items)`
+event is emitted for UIs (`--json` prints `todo_update`, the text renderer prints the list on stderr).
+
+### web_fetch tool
+
+`web_fetch {url, max_chars?, timeout?}` GETs an http(s) URL (other schemes are refused), follows up
+to 10 redirects, reads at most 5 MB and gives the model readable text: HTML is converted to markdown
+in pure Colibri (`tools/html.colibri`: script/style/nav/head/svg dropped, headings, links, lists,
+`pre` blocks, inline code, emphasis, images, simple tables, entities decoded, whitespace collapsed),
+plain text, JSON, XML and markdown pass through, other types are an error. Output is cut at
+`max_chars` (default 20000, max 200000) with a note saying how much was dropped. Default timeout 30 s
+(max 120); the abort handle cancels the request.
 
 ## Providers
 
@@ -92,8 +154,8 @@ ai/                     provider layer (imports only util): types, request, sse,
                         wire_anthropic, parser (interface), providers (specs/registry/keys/wire choice),
                         errors, stream (the entry point: prepare + stream)
 agent/                  the loop: tool (Tool interface), hooks, store (SessionStore, MemoryStore),
-                        events, provider (ModelBackend interface), loop (Agent)
-tools/                  read write edit bash grep find ls, support (schemas, globs), all
+                        events, provider (ModelBackend interface), loop (Agent), compaction, todo
+tools/                  read write edit bash grep find ls todo web_fetch html, support (schemas, globs), all
 session/                jsonl.colibri: SessionStore on JSONL files
 util/                   abort (cancellation), jsonx (deterministic JSON)
 tests/e2e/              run.sh + mock_server.py: the real CLI against a mock provider
@@ -136,9 +198,9 @@ $ tests/e2e/run.sh       # end-to-end against the mock provider (needs python3)
 
 ## Not done yet
 
-Interactive mode (blocked on Colibri issues #209/#210), a session tree UI (entries carry `parent_id`
-but only one linear branch is written), parallel tool execution, image input, extended-thinking
-signatures on the Anthropic wire (thinking is not requested, so none are needed), context compaction
-(`transform_context` is the hook for it; overflow is detected and reported but not repaired), token
-streaming to stdout (line-granular because Colibri cannot flush partial lines, see
+Interactive mode (blocked on Colibri issues #209/#210; so there is no `/compact` command, only
+`Agent.compact()`), a session tree UI (entries carry `parent_id` but only one linear branch is
+written), image input, extended-thinking signatures on the Anthropic wire (thinking is not requested,
+so none are needed), model-catalog lookup of context windows (windows come from flags and
+`config.json`), splitting a single huge turn when compacting, token streaming to stdout (line-granular because Colibri cannot flush partial lines, see
 NOTES-colibri-gaps.md).

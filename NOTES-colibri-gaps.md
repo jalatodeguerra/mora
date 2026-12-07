@@ -71,3 +71,58 @@ opened; this is the list to triage. Already-known issues that mora also runs int
 - The channel never receives anything under `colibri test`, so the Ctrl-C path is covered by the shell e2e
   test (`tests/e2e/run.sh`, "Ctrl-C aborts a hanging stream") rather than a `test` block. By design per
   the docs; listed here only so it is not mistaken for an untested path.
+
+## 9. Assigning to a list element inside `for ... in xs.iter().enumerate()` panics
+
+- **What:** `xs[i] = v` while iterating the same list panics with `list modified during iteration`,
+  even when the loop returns right after the assignment.
+- **Repro:**
+  ```colibri
+  fn bump(xs: List[int]) -> bool {
+      for (i, x) in xs.iter().enumerate() {
+          if x == 2 {
+              xs[i] = 20      // panic: list modified during iteration
+              return true
+          }
+      }
+      return false
+  }
+  ```
+- **Workaround:** find the index first (`xs.find_index(...)`), assign after the loop (`agent/todo.colibri`).
+  Replacing an element is not a structural change, so allowing it (or at least when the loop is left
+  immediately) would be friendlier.
+
+## 10. Two imported modules with the same last segment clash
+
+- **What:** `import agent.todo` and `import tools.todo` in one file give "the name `todo` is ambiguous".
+  The `as` rename in the message works (`import tools.todo as todotool`) but a package that mirrors
+  names across directories (`agent/todo`, `tools/todo`) hits it in every file that needs both.
+- **Workaround:** `import ... as` in the test file. Papercut; maybe document `import a.b as c` in the tour.
+
+## 11. Package directories cannot import each other in a circle, which also binds `*_test` files
+
+- **What:** `session` imports `agent` (for `store.SessionStore`), so a test in `agent/` that wants the real
+  `session.jsonl` store gives "import cycle between packages `agent` -> `session` -> `agent`".
+- **Workaround:** put such a test in the upper package (`session/jsonl_test.colibri` exercises the
+  compaction round trip through the JSONL store). Understandable, but surprising for tests.
+
+## 12. `Set[T]` has no `to_list()`; `Iter` has `to_list()` but not `collect()`
+
+- **What:** getting the sorted members of a `Set[str]` needs `set.iter().to_list()`; the obvious
+  `set.to_list()` and `iter.collect()` do not exist. Likewise `List` has no `+`/concat (`extend` exists,
+  which I found only after writing loops).
+- **Workaround:** `iter().to_list()`, `extend`. Docs papercut.
+
+## 13. String literals: a lone `{` in a normal string is an interpolation error
+
+- Same family as item 3; hit again writing HTML/CSS/Rust-like text in tests (`"fn main() {{"`).
+  `r#"..."#` avoids it but cannot hold `\n` escapes, so a test string with both braces and newlines needs
+  `{{`/`}}` or string concatenation.
+
+## 14. No way to wait for "any of these coroutines" or for the first of several to finish
+
+- **What:** to run tool calls concurrently and abort them all, mora keeps a list of `Coroutine`s, cancels
+  each from an `Abort` callback and `join_result()`s them in order. That works, but a `CoGroup` cannot return
+  the results of its members (only `join_all()` with nothing back) so a `CoGroup` was no use for "run these N and
+  give me their results in order".
+- **Workaround:** `let cos = calls.map(fn(c) => go run(c))` then `join_result()` each.
