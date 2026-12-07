@@ -4,10 +4,12 @@ import io
 import os
 import rand
 import str
+import agent.advisor
 import agent.compaction
 import agent.hooks
 import agent.loop
 import agent.provider
+import agent.rules
 import agent.tool
 import agent.store
 import ai.providers
@@ -20,6 +22,7 @@ import cli.render
 import resources.context
 import resources.skills
 import resources.templates
+import memory.store as memstore
 import mcp.client as mcp_client
 import mcp.config as mcp_config
 import mcp.tools as mcp_tools
@@ -27,6 +30,7 @@ import session.jsonl
 import subagent.agents
 import subagent.task_tool
 import tools.all
+import tools.memory as memtools
 import util.platform
 
 /// Model run in print mode when nothing else is configured: see `config.DEFAULT_MODEL`.
@@ -91,6 +95,16 @@ pub fn make_parser() -> args.Parser {
         default: 1,
         help: "Levels of subagents the `task` tool allows (0 disables the tool)",
     )
+    p.flag("no-rules", help: "Do not load stream rules (.mora/rules)")
+    p.flag(
+        "no-memory",
+        help: "No long-term memory: no memory tools, no Memories section in the prompt",
+    )
+    p.option(
+        "advisor",
+        help: "provider/model of an advisor that reviews each turn and injects guidance (config.json: advisor.model)",
+    )
+    p.option("advisor-every", help: "When the advisor looks: turn (default) or tool_batch")
     p.flag("all", help: "With `models`: also list embedding models")
     p.flag("version", help: "Print the version")
     return p
@@ -276,6 +290,30 @@ pub fn run() -> int {
         }
         d.skills
     }
+    let found_rules: List[rules.Rule] = if parsed.flag("no-rules") {
+        []
+    } else {
+        let d = rules.discover(home, cwd)
+        for w in d.warnings {
+            io.eprintln("mora: warning: rule {w}")
+        }
+        if verbose && !d.rules.is_empty() {
+            io.eprintln("[rules] {d.rules.map(fn(r) => r.name).join(", ")}")
+        }
+        d.rules
+    }
+    let advisor_cfg = match advisor_settings(parsed, cfg) {
+        ok(a)  => a
+        err(e) => return fail("{e}")
+    }
+    let mut memory_section = ""
+    if !parsed.flag("no-memory") {
+        let mp = memstore.paths(home, cwd)
+        for t in memtools.tools_for(mp) {
+            tool_list.push(t)
+        }
+        memory_section = memstore.prompt_section(memstore.load_all(mp), MEMORY_PROMPT_TOKENS)
+    }
     let templates_found = templates.discover(home, context.user_home(), cwd)
     let final_prompt = templates.expand_prompt(prompt_text, templates_found) or prompt_text
 
@@ -323,10 +361,11 @@ pub fn run() -> int {
         settings,
         renderer,
         verbose,
+        memory_section,
     )
     let agent = loop.Agent.new(
         loop.AgentConfig {
-            system: prompt.build_with(tool_list, cwd, files, found_skills),
+            system: "{prompt.build_with(tool_list, cwd, files, found_skills)}{memory_section}",
             models: models,
             backend: provider.RegistryBackend { registry: reg },
             store: st,
@@ -337,6 +376,8 @@ pub fn run() -> int {
             session_id: session_id,
             compaction: settings,
             hooks: lsp_setup.hooks,
+            rules: found_rules,
+            advisor: advisor_cfg,
         },
     )
     if parsed.flag("continue") {
@@ -374,6 +415,22 @@ pub fn run() -> int {
             0
         }
     }
+}
+
+/// Token budget of the Memories section of the system prompt.
+pub const MEMORY_PROMPT_TOKENS = 400
+
+/// The advisor from `--advisor` / `--advisor-every`, then `config.json`; none when no model is named.
+pub fn advisor_settings(parsed: args.Parsed, cfg: config.Config) -> Result[advisor.Settings?] {
+    let spec = parsed.option("advisor") or cfg.advisor_model or return ok(none)
+    let model = types.ModelRef.parse(spec).map_err(fn(e) => error("--advisor: {e.message()}"))?
+    let every_name = parsed.option("advisor-every") or (cfg.advisor_every or "turn")
+    let every = advisor.Every.parse(every_name) or {
+        return err("unknown advisor schedule `{every_name}` (use turn or tool_batch)")
+    }
+    return ok(
+        some(advisor.Settings { model: model, every: every, prompt: cfg.advisor_prompt or "" }),
+    )
 }
 
 fn int_flag(parsed: args.Parsed, name: str) -> Result[int?] {
@@ -425,6 +482,7 @@ fn add_ecosystem_tools(
     settings: compaction.Settings,
     renderer: render.Renderer,
     verbose: bool,
+    memory_section: str,
 ) -> List[mcp_client.Client] {
     let clients: List[mcp_client.Client] = []
     if !parsed.flag("no-mcp") {
@@ -463,7 +521,9 @@ fn add_ecosystem_tools(
                     backend: backend,
                     models: models,
                     tools: base,
-                    base_system: fn(ts) => prompt.build_with(ts, cwd, files, found_skills),
+                    base_system: fn(
+                        ts,
+                    ) => "{prompt.build_with(ts, cwd, files, found_skills)}{memory_section}",
                     agents: found.agents,
                     on_event: fn(e) { renderer.show(e) },
                     home: if parsed.flag("no-session") { none } else { some(home) },
@@ -515,4 +575,27 @@ test "runs without a session file still get a session id for the provider header
     assert(a != ephemeral_session_id())
     let h = providers.build_headers(providers.opencode_go(), providers.Wire.OpenAi, some("k"), a)
     assert_eq(h["x-opencode-session"], a)
+}
+
+test "advisor settings: flag beats config, schedule is checked" {
+    let cfg = config.parse(r#"{"advisor":{"model":"a/b","every":"tool_batch"}}"#).expect("parses")
+    let p = make_parser()
+    let none_given = p.parse(["mora"]).expect("parses")
+    let from_cfg = advisor_settings(none_given, cfg).expect("ok").expect("some")
+    assert_eq(from_cfg.model.model, "b")
+    assert_eq(from_cfg.every, advisor.Every.ToolBatch)
+    let flagged = p.parse(["mora", "--advisor", "x/y", "--advisor-every", "turn"]).expect("parses")
+    let s = advisor_settings(flagged, cfg).expect("ok").expect("some")
+    assert_eq(s.model.to_str(), "x/y")
+    assert_eq(s.every, advisor.Every.Turn)
+    assert(
+        advisor_settings(p.parse(["mora", "--advisor", "nomodel"]).expect("parses"), cfg).is_err(),
+    )
+    assert(
+        advisor_settings(
+            p.parse(["mora", "--advisor", "a/b", "--advisor-every", "never"]).expect("parses"),
+            cfg,
+        ).is_err(),
+    )
+    assert(advisor_settings(none_given, config.Config {}).expect("ok").is_none())
 }

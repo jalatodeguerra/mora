@@ -3,7 +3,9 @@
 ///
 /// Supported: plain, `"double"` and `'single'` quoted values, `key: >` / `key: |` (and an empty
 /// value) followed by indented continuation lines (joined with spaces), `#` comment lines.
-/// Not supported: nested maps and lists (their lines are skipped), anchors, multi-document YAML.
+/// Lists: `key:` plus indented `- item` lines, or inline `["a", "b"]`, are also exposed in `lists`.
+/// Not supported: nested maps, anchors, multi-document YAML.
+import json
 
 /// Frontmatter fields (keys lower-cased) and the rest of the file.
 pub struct Parsed {
@@ -11,6 +13,9 @@ pub struct Parsed {
     pub body: str
     /// Whether a frontmatter block was found.
     pub has_block: bool = false
+    /// List values: `key:` followed by indented `- item` lines, or an inline `["a", "b"]`.
+    /// A list key also appears in `fields` (joined with spaces) for compatibility.
+    pub lists: Map[str, List[str]] = Map[str, List[str]]()
 }
 
 fn unquote(v: str) -> str {
@@ -24,15 +29,40 @@ fn unquote(v: str) -> str {
     return t
 }
 
+/// Items of an inline list `["a", "b"]` (JSON strings) or `[a, b]` (split on commas).
+fn parse_inline_list(v: str) -> List[str] {
+    if let ok(j) = json.parse(v) {
+        if let some(items) = j.as_list() {
+            let out: List[str] = []
+            for x in items {
+                if let some(t) = x.as_str() {
+                    out.push(t)
+                }
+            }
+            return out
+        }
+    }
+    let inner = v[1..(v.len() - 1)]
+    let out: List[str] = []
+    for part in inner.split(",") {
+        let t = unquote(part)
+        if !t.is_empty() {
+            out.push(t)
+        }
+    }
+    return out
+}
+
 fn indented(line: str) -> bool => line.starts_with(" ") || line.starts_with("\t")
 
 /// Parses `text`; a file without a frontmatter block yields no fields and the whole text as body.
 pub fn parse(text: str) -> Parsed {
     let fields = Map[str, str]()
+    let lists = Map[str, List[str]]()
     let norm = text.replace("\r\n", "\n")
     let lines = norm.split("\n")
     if lines.is_empty() || lines[0].trim_end() != "---" {
-        return Parsed { fields: fields, body: norm }
+        return Parsed { fields: fields, body: norm, lists: lists }
     }
     let mut close = -1
     for i in 1..lines.len() {
@@ -42,7 +72,7 @@ pub fn parse(text: str) -> Parsed {
         }
     }
     if close < 0 {
-        return Parsed { fields: fields, body: norm }
+        return Parsed { fields: fields, body: norm, lists: lists }
     }
     let mut i = 1
     while i < close {
@@ -62,13 +92,24 @@ pub fn parse(text: str) -> Parsed {
         }
         if value.is_empty() || value == ">" || value == "|" || value == ">-" || value == "|-" {
             let parts: List[str] = []
+            let items: List[str] = []
             while i < close && (indented(lines[i]) || lines[i].trim().is_empty()) {
-                if !lines[i].trim().is_empty() {
-                    parts.push(lines[i].trim())
+                let t = lines[i].trim()
+                if !t.is_empty() {
+                    parts.push(t)
+                    if t.starts_with("- ") {
+                        items.push(unquote(t[2..t.len()]))
+                    }
                 }
                 i += 1
             }
             fields[key] = parts.join(" ")
+            if !items.is_empty() {
+                lists[key] = items
+            }
+        } else if value.starts_with("[") && value.ends_with("]") {
+            fields[key] = value
+            lists[key] = parse_inline_list(value)
         } else {
             fields[key] = unquote(value)
         }
@@ -77,7 +118,7 @@ pub fn parse(text: str) -> Parsed {
     for j in (close + 1)..lines.len() {
         body.push(lines[j])
     }
-    return Parsed { fields: fields, body: body.join("\n"), has_block: true }
+    return Parsed { fields: fields, body: body.join("\n"), has_block: true, lists: lists }
 }
 
 test "frontmatter: plain, quoted and folded values" {
@@ -117,4 +158,15 @@ test "frontmatter: multibyte values and quotes" {
     assert_eq(p.fields["description"], "é")
     assert_eq(unquote("éx"), "éx")
     assert_eq(unquote("'é'"), "é")
+}
+
+test "frontmatter: lists, block and inline" {
+    let p = parse(
+        "---\nmatch:\n  - 'foo\\d+'\n  - \"bar\"\ntools: [\"bash\", \"edit\"]\nplain: [a, b]\nname: x\n---\nbody",
+    )
+    assert_eq(p.lists["match"], ["foo\\d+", "bar"])
+    assert_eq(p.lists["tools"], ["bash", "edit"])
+    assert_eq(p.lists["plain"], ["a", "b"])
+    assert(!p.lists.contains_key("name"))
+    assert_eq(p.fields["name"], "x")
 }

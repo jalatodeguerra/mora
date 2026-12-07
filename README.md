@@ -47,6 +47,9 @@ $ colibri build . -o mora && ./mora -p "..."                      # one executab
 | `--no-compact` | never compact |
 | `--no-mcp` | do not connect to MCP servers |
 | `--no-lsp` | no language servers: no `lsp` tool, no diagnostics after edits |
+| `--no-rules` | do not load stream rules (`.mora/rules`) |
+| `--no-memory` | no memory tools and no Memories section in the system prompt |
+| `--advisor P/M`, `--advisor-every turn\|tool_batch` | second model that reviews turns and injects guidance (also `advisor` in `config.json`) |
 | `--subagent-depth N` | levels of subagents the `task` tool allows (default 1; 0 removes the tool) |
 | `--base-url URL --wire openai\|anthropic --api-key-env VAR` | define the `--model` provider as any compatible endpoint (local servers, mocks) |
 
@@ -212,6 +215,64 @@ or `manual`). From code: `agent.compact(instructions)` compacts now; `agent.cont
 the size. The summary request uses the primary model and `--max-tokens` limits; a failed automatic
 compaction is reported and not retried during that run.
 
+### Stream rules (TTSR)
+
+Rules are markdown files in `<cwd>/.mora/rules/` and `$MORA_HOME/rules/` (project first, first name
+wins; `--no-rules` turns them off). They follow oh-my-pi's "time-traveling stream rules": the rule costs
+nothing until the model actually does the thing it forbids.
+
+```markdown
+---
+name: no-unwrap
+description: Avoid unwrap in library code
+match:                       # a regex or a list (Rust syntax, no look-around); any match triggers
+  - '\.unwrap\(\)'
+  - 'panic!\('
+scope: text                  # text (default) | thinking | tool_args | all
+tools: write, edit           # optional, for tool_args: only calls of these tools (`prefix*` allowed)
+---
+Do not use unwrap or panic in library code; return a Result instead.
+```
+
+While the model streams, its text, thinking and tool-call arguments (per `scope`) are matched against
+every rule that has not fired yet. On the first match mora closes the stream at once, throws the partial
+assistant message away (it is never recorded, a half-written tool call never runs), appends
+`<system-reminder>Rule "no-unwrap": ...</system-reminder>` as a user message and calls the model again.
+Each rule fires **at most once per session**: it is stored as a `custom` session entry
+(`custom_type: "rule"`), so `--continue` does not fire it again, and the reminder message is carried over
+every compaction (it stays right after the summary). At most 3 rule retries happen per model turn
+(`max_rule_retries`); after that the turn streams unchecked. Events: `RuleTriggered(name)` (`--json`:
+`rule_triggered`; text mode prints `[rule] ...` on stderr). Matching looks at the newest ~256 bytes plus
+each delta while streaming and at the whole message once it is complete, so a short reply that arrives in
+one piece is still caught; anchors (`^`, `$`) are therefore not meaningful. Text already printed to the
+terminal before the match stays there (it cannot be taken back); the retried answer follows after a blank
+line. Rules apply to the main agent, not to subagents. `.claude/rules` is not read: in Claude Code it
+holds always-on instructions, not triggers.
+
+### Advisor
+
+`--advisor provider/model` (or `"advisor": {"model", "every", "prompt"}` in `config.json`) adds a second
+model that reviews the agent's work. After a turn (`every: "turn"`, default) or after each batch of tool
+calls (`"tool_batch"`) it is shown the task, the assistant's last message and its tool calls with clipped
+results, and answers `OK` or brief guidance. Guidance becomes a user message
+`<system-reminder>Advisor: ...</system-reminder>` before the next model call (event `Advice(text)`); with
+`turn`, guidance on a *final* answer makes the agent take another turn (at most 2 per run). The advisor
+uses its own system prompt (replaceable with `prompt`), no tools and at most 400 output tokens, runs on the
+same backend (so its provider must be known to mora), and never blocks the run: a failure becomes an
+`AdvisorError(error)` event and the run goes on. Its tokens are part of `Outcome.usage` and also reported
+as `Outcome.advisor` (`--json` `agent_end.advisor_usage`, `-v` done line).
+
+### Memory
+
+Three tools keep notes across sessions: `memory_save {content, tags?, scope?, pinned?}`,
+`memory_search {query, limit?}` (ranked by word overlap: exact word 3, tag 2, part of a word 1, whole phrase
++4, pinned +1; newest first among equals; default 5 results, max 20) and `memory_forget {id}`. Notes are
+JSONL lines (`id`, `ts`, `scope`, `content`, `tags`, `pinned`) in `<project>/.mora/memory.jsonl` (scope
+`project`, the default) and `$MORA_HOME/memory.jsonl` (scope `global`). At session start the system prompt
+gets a short `# Memories` section: a hint that `memory_search` exists and the pinned, then newest, notes
+that fit in about 400 tokens (built once, so the prompt stays cache-stable). `--no-memory` removes the
+tools and the section. Subagents get the tools and the section too.
+
 ### Parallel tools
 
 When the model returns several tool calls they run concurrently (coroutines), with Pi's semantics:
@@ -342,7 +403,9 @@ mcp/                    MCP client: jsonrpc (framing, SSE, result flattening), c
                         tools (McpTool, connect_all)
 subagent/               the task tool: agents (types, discovery), sessions (linked child sessions), task_tool
 agent/                  the loop: tool (Tool interface), hooks, store (SessionStore, MemoryStore),
-                        events, provider (ModelBackend interface), loop (Agent), compaction, todo
+                        events, provider (ModelBackend interface), loop (Agent), compaction, todo,
+                        rules (stream rules), advisor
+memory/                 store.colibri: the memory JSONL files, search, prompt section
 tools/                  read write edit hashline bash grep find ls todo web_fetch html, support (schemas, globs), all
 resources/              frontmatter, skills, context (AGENTS.md/CLAUDE.md), templates (slash commands)
 session/                jsonl.colibri: SessionStore on JSONL files

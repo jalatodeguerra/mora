@@ -1,0 +1,146 @@
+import agent.advisor
+import agent.events
+import agent.store
+import agent.testkit
+import ai.types
+
+fn main_and_advisor(
+    main: List[testkit.Step],
+    adv: List[testkit.Step],
+) -> (testkit.ByModel, testkit.Scripted, testkit.Scripted) {
+    let m = testkit.Scripted { steps: main }
+    let a = testkit.Scripted { steps: adv }
+    let routes = Map[str, testkit.Scripted]()
+    routes["m"] = m
+    routes["adv"] = a
+    return (testkit.ByModel { routes: routes }, m, a)
+}
+
+fn settings(every: advisor.Every = advisor.Every.Turn) -> advisor.Settings {
+    return advisor.Settings { model: testkit.model("p/adv"), every: every }
+}
+
+test "guidance after a tool batch is injected before the next model call" {
+    let call = testkit.call("c1", "echo", "{{}}")
+    let (backend, m, adv) = main_and_advisor(
+        [
+            testkit.Step.Reply(msg: testkit.call_msg([call])),
+            testkit.Step.Reply(msg: testkit.reply("all done")),
+        ],
+        [testkit.Step.Reply(msg: testkit.reply("Run the tests before you finish."))],
+    )
+    let evs: List[events.Event] = []
+    let a = testkit.make_agent(
+        backend,
+        store.MemoryStore.new(),
+        [testkit.EchoTool {}],
+        evs: evs,
+        adv: some(settings(advisor.Every.ToolBatch)),
+    )
+    let out = a.run("fix the bug")
+    assert_eq(out.text, "all done")
+    // the advisor saw the task and the call, with its own prompt and a small budget
+    assert_eq(adv.requests.len(), 1)
+    assert_eq(adv.requests[0].system, advisor.DEFAULT_PROMPT)
+    assert_eq(adv.requests[0].max_tokens, some(400))
+    assert_eq(adv.requests[0].tools.len(), 0)
+    if let User(t) = adv.requests[0].messages[0] {
+        assert(t.contains("fix the bug"))
+        assert(t.contains("<tool-call name=\"echo\">"))
+    } else {
+        assert(false)
+    }
+    // the second main request carries the advice as the last message
+    let last = m.requests[1].messages[m.requests[1].messages.len() - 1]
+    assert_eq(last, types.Message.user(advisor.reminder("Run the tests before you finish.")))
+    let names = testkit.event_names(evs)
+    assert(names.contains("advice"))
+    // usage: total includes the advisor, reported separately as well
+    assert_eq(out.advisor.input, 10)
+    assert_eq(out.usage.input, 30)
+}
+
+test "OK adds nothing to the conversation but still costs usage" {
+    let (backend, m, adv) = main_and_advisor(
+        [testkit.Step.Reply(msg: testkit.reply("fine"))],
+        [testkit.Step.Reply(msg: testkit.reply("OK"))],
+    )
+    let evs: List[events.Event] = []
+    let a = testkit.make_agent(
+        backend,
+        store.MemoryStore.new(),
+        [],
+        evs: evs,
+        adv: some(settings()),
+    )
+    let out = a.run("task")
+    assert_eq(out.text, "fine")
+    assert_eq(adv.requests.len(), 1)
+    assert_eq(m.requests.len(), 1)
+    assert_eq(a.messages().len(), 2)
+    assert(!testkit.event_names(evs).contains("advice"))
+    assert_eq(out.advisor.total(), 15)
+    assert_eq(out.usage.total(), 30)
+}
+
+test "every=turn can object to a final answer once more, every=tool_batch cannot" {
+    let (backend, m, _adv) = main_and_advisor(
+        [
+            testkit.Step.Reply(msg: testkit.reply("first answer")),
+            testkit.Step.Reply(msg: testkit.reply("better answer")),
+        ],
+        [
+            testkit.Step.Reply(msg: testkit.reply("You did not run the tests.")),
+            testkit.Step.Reply(msg: testkit.reply("OK")),
+        ],
+    )
+    let a = testkit.make_agent(backend, store.MemoryStore.new(), [], adv: some(settings()))
+    let out = a.run("task")
+    assert_eq(out.text, "better answer")
+    assert_eq(m.requests.len(), 2)
+    // tool_batch mode leaves a plain final answer alone
+    let (b2, m2, adv2) = main_and_advisor(
+        [testkit.Step.Reply(msg: testkit.reply("only answer"))],
+        [testkit.Step.Reply(msg: testkit.reply("Anything"))],
+    )
+    let a2 = testkit.make_agent(
+        b2,
+        store.MemoryStore.new(),
+        [],
+        adv: some(settings(advisor.Every.ToolBatch)),
+    )
+    assert_eq(a2.run("task").text, "only answer")
+    assert_eq(adv2.requests.len(), 0)
+    assert_eq(m2.requests.len(), 1)
+}
+
+test "a failing advisor is reported and the run goes on" {
+    let (backend, _m, _adv) = main_and_advisor(
+        [testkit.Step.Reply(msg: testkit.reply("answer"))],
+        [testkit.Step.Fail(error: testkit.errors_fatal())],
+    )
+    let evs: List[events.Event] = []
+    let a = testkit.make_agent(
+        backend,
+        store.MemoryStore.new(),
+        [],
+        evs: evs,
+        adv: some(settings()),
+    )
+    let out = a.run("task")
+    assert_eq(out.text, "answer")
+    assert_eq(out.stop, types.StopReason.Stop)
+    assert(testkit.event_names(evs).contains("advisor_error"))
+    assert_eq(out.advisor.total(), 0)
+}
+
+test "a custom advisor prompt replaces the default" {
+    let (backend, _m, adv) = main_and_advisor(
+        [testkit.Step.Reply(msg: testkit.reply("answer"))],
+        [testkit.Step.Reply(msg: testkit.reply("OK."))],
+    )
+    let s = advisor.Settings { model: testkit.model("p/adv"), prompt: "Be strict." }
+    let a = testkit.make_agent(backend, store.MemoryStore.new(), [], adv: some(s))
+    let _ = a.run("task")
+    assert_eq(adv.requests[0].system, "Be strict.")
+}

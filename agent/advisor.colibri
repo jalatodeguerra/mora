@@ -1,0 +1,176 @@
+/// The advisor: an optional second model that looks over the agent's shoulder. After a turn (or a
+/// batch of tool calls) it gets the task, the assistant's last message and a short account of the
+/// tool calls and their results, and answers either `OK` or brief guidance. Guidance is injected
+/// into the conversation as a system-reminder user message before the next model call.
+///
+/// The advisor has its own small token budget and never blocks the run: a failed call is reported
+/// and ignored.
+import agent.provider
+import ai.request
+import ai.types
+import util.abort
+import util.text
+
+/// Tokens the advisor may produce per review.
+pub const MAX_TOKENS = 400
+
+/// When the advisor looks.
+pub enum Every {
+    /// After every model turn, the last one (the final answer) included.
+    Turn
+    /// After every batch of tool calls (so never after a plain final answer).
+    ToolBatch
+}
+
+impl Every {
+    /// `turn` or `tool_batch` (also `tool-batch`).
+    pub fn parse(s: str) -> Every? {
+        return match s.trim().to_lower() {
+            "turn"                      => some(Every.Turn)
+            "tool_batch" | "tool-batch" => some(Every.ToolBatch)
+            _                           => none
+        }
+    }
+
+    /// Stable name.
+    pub fn to_str(self) -> str {
+        return match self {
+            Turn      => "turn"
+            ToolBatch => "tool_batch"
+        }
+    }
+}
+
+/// How the advisor is set up.
+pub struct Settings {
+    pub model: types.ModelRef
+    pub every: Every = Every.Turn
+    /// Replaces the default system prompt when not empty.
+    pub prompt: str = ""
+    pub max_tokens: int = MAX_TOKENS
+}
+
+/// The advisor's system prompt unless the settings give one.
+pub const DEFAULT_PROMPT = "You are an advisor watching a coding agent work on a task. You see the task, the agent's last message and its tool calls with their results. If the agent is on track, answer exactly: OK. Otherwise give brief, concrete guidance (at most three sentences): a mistake to fix, something it overlooked, a better approach, or a check it should run before it says it is done. Do not repeat what the agent already did, do not write code, and do not praise."
+
+/// What a review produced. `guidance` is none when the advisor said OK.
+pub struct Review {
+    pub guidance: str?
+    pub usage: types.Usage
+}
+
+/// The reminder injected into the conversation.
+pub fn reminder(guidance: str) -> str {
+    return "<system-reminder>Advisor: {guidance.trim()}</system-reminder>"
+}
+
+/// Whether the advisor's answer means "nothing to add": empty, or `OK` with at most punctuation
+/// after it.
+pub fn is_ok(answer: str) -> bool {
+    let t = answer.trim().to_lower()
+    if t.is_empty() {
+        return true
+    }
+    if !t.starts_with("ok") {
+        return false
+    }
+    let rest = t[2..t.len()]
+    for c in rest.chars() {
+        if c != '.' && c != '!' && c != ' ' && c != '\n' && c != '\r' {
+            return false
+        }
+    }
+    return true
+}
+
+fn clip(s: str, max: int) -> str {
+    if s.len() <= max {
+        return s
+    }
+    return "{text.truncate_bytes(s, max)}... [{s.len() - max} more bytes]"
+}
+
+/// The user message of a review: task, the agent's message, and its tool calls with results.
+/// `results` are the tool-result messages that answer `msg`'s calls.
+pub fn build_input(task: str, msg: types.AssistantMessage, results: List[types.Message]) -> str {
+    let sb = StrBuilder()
+    sb.push("<task>\n{clip(task, 4000)}\n</task>\n\n")
+    sb.push(
+        "<agent-message>\n{if msg.text.trim().is_empty() { "(no text)" } else { clip(msg.text, 3000) }}\n</agent-message>\n",
+    )
+    for c in msg.tool_calls {
+        sb.push("\n<tool-call name=\"{c.name}\">\n{clip(c.arguments, 600)}\n</tool-call>\n")
+        for r in results {
+            if let ToolResult(id, _, content, is_error) = r {
+                if id == c.id {
+                    let tag = if is_error { "error" } else { "result" }
+                    sb.push("<tool-{tag}>\n{clip(content, 800)}\n</tool-{tag}>\n")
+                }
+            }
+        }
+    }
+    sb.push("\nAnswer OK or give brief guidance.")
+    return sb.to_str()
+}
+
+/// Asks the advisor model once. `err` for any failure (transport, API, empty-handed abort).
+pub fn review(
+    backend: provider.ModelBackend,
+    s: Settings,
+    abort: abort.Abort,
+    session_id: str,
+    task: str,
+    msg: types.AssistantMessage,
+    results: List[types.Message],
+) -> Result[Review] {
+    let req = request.Request {
+        model: s.model,
+        system: if s.prompt.trim().is_empty() { DEFAULT_PROMPT } else { s.prompt },
+        messages: [types.Message.user(build_input(task, msg, results))],
+        tools: [],
+        max_tokens: some(s.max_tokens),
+        session_id: session_id,
+    }
+    let m = backend.stream(req, abort, fn(ev) {})?
+    if abort.is_aborted() || m.stop == types.StopReason.Aborted {
+        return err("aborted")
+    }
+    if m.stop == types.StopReason.Error {
+        return err(m.error or "advisor model error")
+    }
+    if is_ok(m.text) {
+        return ok(Review { guidance: none, usage: m.usage })
+    }
+    return ok(Review { guidance: some(m.text.trim()), usage: m.usage })
+}
+
+test "is_ok accepts OK with punctuation only" {
+    assert(is_ok("OK"))
+    assert(is_ok(" ok. "))
+    assert(is_ok(""))
+    assert(is_ok("OK!\n"))
+    assert(!is_ok("OK, but you forgot the tests"))
+    assert(!is_ok("Check the tests"))
+    assert(!is_ok("okay then"))
+}
+
+test "review input shows the task, the message and each call with its result" {
+    let msg = types.AssistantMessage {
+        text: "Reading it",
+        tool_calls: [types.ToolCall { id: "c1", name: "read", arguments: "{{\"path\":\"a\"}}" }],
+    }
+    let res = [
+        types.Message.ToolResult(
+            call_id: "c1",
+            name: "read",
+            content: "file body",
+            is_error: false,
+        ),
+    ]
+    let t = build_input("fix the bug", msg, res)
+    assert(t.contains("<task>\nfix the bug\n</task>"))
+    assert(t.contains("Reading it"))
+    assert(t.contains("<tool-call name=\"read\">"))
+    assert(t.contains("<tool-result>\nfile body\n</tool-result>"))
+    assert_eq(reminder(" be careful "), "<system-reminder>Advisor: be careful</system-reminder>")
+}

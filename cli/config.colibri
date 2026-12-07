@@ -7,6 +7,7 @@
 ///   "context_window": 128000,
 ///   "context_windows": {"opencode-go/deepseek-v4.1-flash": 200000},
 ///   "compaction": {"enabled": true, "reserve_tokens": 16384, "keep_recent_tokens": 20000},
+///   "advisor": {"model": "opencode-go/glm-5.4", "every": "turn", "prompt": "..."},
 ///   "providers": [
 ///     {"id": "local", "wire": "openai", "base_url": "http://localhost:11434/v1",
 ///      "api_key_env": "", "headers": {"X-Foo": "bar"}}
@@ -40,6 +41,11 @@ pub struct Config {
     /// The `lsp` section, read by `lsp.wire.install`:
     /// `{"enabled": true, "servers": {name: {command, args, extensions}}}`.
     pub lsp: json.Value? = none
+    /// `advisor.model` (`provider/model`), `advisor.every` (`turn` or `tool_batch`) and
+    /// `advisor.prompt` (replaces the default system prompt of the advisor).
+    pub advisor_model: str? = none
+    pub advisor_every: str? = none
+    pub advisor_prompt: str? = none
 }
 
 /// The context window to assume for `model` (`provider/model`): the per-model entry, then the
@@ -79,6 +85,7 @@ pub fn parse(text: str) -> Result[Config] {
         }
     }
     let comp = v.get("compaction") or jsonx.empty_obj()
+    let adv = v.get("advisor") or jsonx.empty_obj()
     return ok(
         Config {
             default_model: jsonx.get_str(v, "default_model"),
@@ -91,6 +98,9 @@ pub fn parse(text: str) -> Result[Config] {
             reserve_tokens: jsonx.get_int(comp, "reserve_tokens"),
             keep_recent_tokens: jsonx.get_int(comp, "keep_recent_tokens"),
             lsp: v.get("lsp"),
+            advisor_model: jsonx.get_str(adv, "model"),
+            advisor_every: jsonx.get_str(adv, "every"),
+            advisor_prompt: jsonx.get_str(adv, "prompt"),
         },
     )
 }
@@ -133,4 +143,14 @@ test "config reads context windows and compaction settings" {
     assert_eq(context_window_for(d, "x/y"), 128000)
     assert(d.compaction_enabled)
     assert_eq(d.reserve_tokens, none)
+}
+
+test "config reads the advisor section" {
+    let c = parse(
+        r#"{"advisor":{"model":"p/m","every":"tool_batch","prompt":"Be strict."}}"#,
+    ).expect("parses")
+    assert_eq(c.advisor_model, some("p/m"))
+    assert_eq(c.advisor_every, some("tool_batch"))
+    assert_eq(c.advisor_prompt, some("Be strict."))
+    assert_eq(parse("{{}}").expect("parses").advisor_model, none)
 }

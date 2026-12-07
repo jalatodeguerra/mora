@@ -16,6 +16,12 @@ streaming SSE, plus GET /v1/models. The model name picks a behaviour:
   delegate (openai wire) calls the `task` tool; the subagent (a request without a `task` tool)
            answers "child report"; the parent then quotes the task result
 
+  rule     streams "FORBIDDEN" in the text, slowly; once a request carries a stream-rule reminder
+           it answers "Followed the rule." (logs an ABORT line when the client closed the stream)
+  advised  calls `read`; once a request carries an "Advisor:" reminder it answers "Heeded advice."
+  reviewer an advisor model: guidance "Run the tests." unless it sees the final "Heeded advice." answer (then "OK")
+  remember calls `memory_save`, then answers "Saved."
+
 Any model answers a compaction request (system prompt "You compress the transcript ...") with the
 text "E2E SUMMARY".
 
@@ -120,6 +126,41 @@ class Handler(BaseHTTPRequestHandler):
         if model == "flaky" and count == 1:
             return self.send_json(503, {"error": {"message": "upstream busy"}})
         tool_text = last_tool_text(body["messages"], wire)
+        dump = json.dumps(body["messages"])
+        if model == "reviewer":
+            self.sse_start()
+            self.emit_text(wire, ["OK" if "Heeded advice." in dump else "Run the tests."], usage=True)
+            return self.sse_end()
+        if model == "advised":
+            self.sse_start()
+            if "Advisor:" in dump:
+                self.emit_text(wire, ["Heeded advice."], usage=True)
+            else:
+                self.emit_tool_call(wire)
+            return self.sse_end()
+        if model == "remember":
+            self.sse_start()
+            if tool_text is None:
+                self.emit_named_call("memory_save", '{"content": "E2E fact", "tags": "e2e", "pinned": true}')
+            else:
+                self.emit_text(wire, ["Saved."], usage=True)
+            return self.sse_end()
+        if model == "rule":
+            self.sse_start()
+            if "<system-reminder>Rule" in dump:
+                self.emit_text(wire, ["Followed the rule."], usage=True)
+                return self.sse_end()
+            try:
+                for piece in ["I will use ", "FORBIDDEN", " and ", "keep ", "going ", "for ", "a ", "while ", "longer"]:
+                    self.sse({"choices": [{"delta": {"content": piece}}]})
+                    time.sleep(0.2)
+                self.sse({"choices": [{"delta": {}, "finish_reason": "stop"}]})
+                self.sse("[DONE]")
+                self.sse_end()
+                log({"method": "COMPLETE"})
+            except (BrokenPipeError, ConnectionResetError):
+                log({"method": "ABORT"})
+            return
         if model in ("mcp", "delegate", "lspedit"):
             return self.scripted(body, wire, model, tool_text)
         self.sse_start()

@@ -192,3 +192,16 @@ Papercuts, each with a workaround; nothing blocked.
 - `url.encode_path` leaves characters such as `:`, `@` and `+` alone, which is right for URL paths but not what
   some language servers expect in a `file://` URI, so `lsp/uri.colibri` has its own percent-encoder (keeps only
   `A-Za-z0-9-._~/`).
+
+## 20. Stream rules, advisor and memory: small things met
+
+- **No per-call cancellation under a run-wide abort.** To cut one model call short (a stream rule matched)
+  without ending the run, `agent/loop.colibri` makes a child `Abort` per call and links it to the run's
+  with `on_abort`; the same hand-rolled plumbing as gap 7.
+- **The frontmatter reader had no lists.** `resources/frontmatter.colibri` now also exposes `key:` + `- item`
+  lines and inline `["a", "b"]` as `Parsed.lists` (needed for `match:` regex lists). A std YAML subset parser
+  would remove the hand-written one.
+- **Mid-stream abort and a server that is still writing**: `Body.close()` is enough for the client; a Python
+  mock only learns about it on a later write (`BrokenPipeError`), so the e2e test polls the mock's log.
+- **Regex has no look-around, no back-references** (documented, linear time). Rules written by users may
+  expect them; mora reports a bad pattern as a skipped rule with a warning.
