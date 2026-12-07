@@ -1,0 +1,179 @@
+/// `file://` URIs and the text positions LSP uses: percent-encoding, Windows drive letters and
+/// UTF-16 columns. Pure functions; the platform is a parameter so every form is unit-tested on any
+/// system.
+import str
+import url
+
+fn hex2(b: int) -> str {
+    let digits = "0123456789ABCDEF"
+    return "%{digits[b / 16..b / 16 + 1]}{digits[b % 16..b % 16 + 1]}"
+}
+
+/// Percent-encodes a path: letters, digits and `-._~/` stay, every other byte of the UTF-8 text
+/// becomes `%XX`.
+pub fn encode_path(p: str) -> str {
+    let sb = StrBuilder()
+    for b in p.bytes() {
+        let n = int(b)
+        let plain = (n >= 48 && n <= 57)
+            || (n >= 65 && n <= 90)
+            || (n >= 97 && n <= 122)
+            || n == 45
+            || n == 46
+            || n == 95
+            || n == 126
+            || n == 47
+        if plain {
+            sb.push(str.chr(n).expect("ascii").to_str())
+        } else {
+            sb.push(hex2(n))
+        }
+    }
+    return sb.to_str()
+}
+
+fn is_drive(p: str) -> bool {
+    return p.len() >= 2
+        && p[1..2] == ":"
+        && p[0..1].is_ascii()
+        && p[0..1].to_upper() != p[0..1].to_lower()
+}
+
+/// The `file://` URI of an absolute path. With `windows`, backslashes are slashes, `C:/x` becomes
+/// `file:///C:/x` and `//host/share/x` becomes `file://host/share/x`.
+pub fn path_to_uri_for(p: str, windows: bool) -> str {
+    if !windows {
+        return "file://{encode_path(p)}"
+    }
+    let s = p.replace("\\", "/")
+    if s.starts_with("//") {
+        return "file:{encode_path(s)}"
+    }
+    if is_drive(s) {
+        let rest = s[2..s.len()]
+        let rest2 = if rest.starts_with("/") { rest } else { "/{rest}" }
+        return "file:///{s[0..2]}{encode_path(rest2)}"
+    }
+    let rooted = if s.starts_with("/") { s } else { "/{s}" }
+    return "file://{encode_path(rooted)}"
+}
+
+/// The path a `file://` URI names, with forward slashes; `none` for any other scheme. With
+/// `windows`, `file:///C:/x` and `file:///c%3A/x` give `C:/x` / `c:/x` and a host gives
+/// `//host/share/x`.
+pub fn uri_to_path_for(uri: str, windows: bool) -> str? {
+    if !uri.to_lower().starts_with("file://") {
+        return none
+    }
+    let rest = uri[7..uri.len()]
+    let mut host = ""
+    let mut p = rest
+    if !rest.starts_with("/") {
+        let slash = rest.find("/") or rest.len()
+        host = rest[0..slash]
+        p = rest[slash..rest.len()]
+    }
+    let decoded = url.decode(p) or return none
+    if !windows {
+        return some(decoded)
+    }
+    if host.is_empty() || host == "localhost" {
+        if decoded.len() >= 3 && decoded[0..1] == "/" && is_drive(decoded[1..decoded.len()]) {
+            return some(decoded[1..decoded.len()])
+        }
+        return some(decoded)
+    }
+    return some("//{host}{decoded}")
+}
+
+/// UTF-16 code units a character takes.
+fn units(c: char) -> int => if str.ord(c) >= 65536 { 2 } else { 1 }
+
+/// The UTF-16 column of the character column `col` (0-based, counted in characters) of `line`.
+/// A column past the end of the line is the end of the line.
+pub fn utf16_of_char_col(line: str, col: int) -> int {
+    let mut n = 0
+    let mut i = 0
+    for c in line.chars() {
+        if i >= col {
+            break
+        }
+        n += units(c)
+        i += 1
+    }
+    return n
+}
+
+/// The character column (0-based) of the UTF-16 column `u16` of `line`; a column inside a
+/// surrogate pair counts as the character holding it, one past the end is the end.
+pub fn char_col_of_utf16(line: str, u16: int) -> int {
+    let mut n = 0
+    let mut i = 0
+    for c in line.chars() {
+        if n >= u16 {
+            break
+        }
+        n += units(c)
+        i += 1
+    }
+    return i
+}
+
+/// The byte offset in `line` of the UTF-16 column `u16` (clamped to the end of the line).
+pub fn byte_of_utf16(line: str, u16: int) -> int {
+    let mut n = 0
+    let mut b = 0
+    for c in line.chars() {
+        if n >= u16 {
+            break
+        }
+        n += units(c)
+        b += c.to_str().len()
+    }
+    return b
+}
+
+test "posix and windows paths become file URIs" {
+    assert_eq(path_to_uri_for("/home/me/a b.rs", false), "file:///home/me/a%20b.rs")
+    assert_eq(path_to_uri_for("/tmp/ünï/x#1.py", false), "file:///tmp/%C3%BCn%C3%AF/x%231.py")
+    assert_eq(path_to_uri_for("C:/Users/me/src/a.rs", true), "file:///C:/Users/me/src/a.rs")
+    assert_eq(path_to_uri_for("C:\\Users\\me\\a b.rs", true), "file:///C:/Users/me/a%20b.rs")
+    assert_eq(path_to_uri_for("//host/share/a.rs", true), "file://host/share/a.rs")
+    assert_eq(path_to_uri_for("/rooted/x", true), "file:///rooted/x")
+}
+
+test "file URIs become paths" {
+    assert_eq(uri_to_path_for("file:///home/me/a%20b.rs", false), some("/home/me/a b.rs"))
+    assert_eq(uri_to_path_for("file:///C:/Users/me/a.rs", true), some("C:/Users/me/a.rs"))
+    assert_eq(uri_to_path_for("file:///c%3A/Users/a%20b.rs", true), some("c:/Users/a b.rs"))
+    assert_eq(uri_to_path_for("file://host/share/a.rs", true), some("//host/share/a.rs"))
+    assert_eq(uri_to_path_for("FILE:///tmp/x", false), some("/tmp/x"))
+    assert_eq(uri_to_path_for("untitled:Untitled-1", false), none)
+    assert_eq(uri_to_path_for("file:///bad%zz", false), none)
+}
+
+test "path -> uri -> path round trips" {
+    for p in ["/a/b c/ü.rs", "/x/日本語/y.go"] {
+        assert_eq(uri_to_path_for(path_to_uri_for(p, false), false), some(p))
+    }
+    for p in ["C:/a/b c/ü.rs", "D:/x/日本語.go"] {
+        assert_eq(uri_to_path_for(path_to_uri_for(p, true), true), some(p))
+    }
+}
+
+test "UTF-16 columns count astral characters twice" {
+    // 'é' is one unit, the emoji (U+1F600) two
+    let line = "aé😀b"
+    assert_eq(utf16_of_char_col(line, 0), 0)
+    assert_eq(utf16_of_char_col(line, 2), 2)
+    assert_eq(utf16_of_char_col(line, 3), 4)
+    assert_eq(utf16_of_char_col(line, 4), 5)
+    assert_eq(utf16_of_char_col(line, 99), 5)
+    assert_eq(char_col_of_utf16(line, 4), 3)
+    assert_eq(char_col_of_utf16(line, 3), 3)
+    assert_eq(char_col_of_utf16(line, 5), 4)
+    assert_eq(char_col_of_utf16(line, 99), 4)
+    assert_eq(byte_of_utf16(line, 2), 3)
+    assert_eq(byte_of_utf16(line, 4), 7)
+    assert_eq(byte_of_utf16(line, 5), 8)
+}
