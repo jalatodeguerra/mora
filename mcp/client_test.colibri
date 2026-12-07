@@ -344,7 +344,7 @@ time.sleep(60)
     let cfg = config.ServerConfig {
         name: "hangup",
         transport: config.Transport.Stdio(
-            command: "python3",
+            command: real_python(),
             args: ["-I", "-c", script, "{dir}/pid"],
             env: Map[str, str](),
             cwd: none,
@@ -363,6 +363,23 @@ time.sleep(60)
     c.close()
     wait(0.2)
     assert(!alive(pid))
+}
+
+/// The interpreter itself, not a launcher. On Windows `python3` is often the Microsoft Store
+/// alias, which starts the real `python.exe` as a separate process, so killing what mora started
+/// says nothing about the interpreter the test watches.
+fn real_python() -> str {
+    if !platform.is_windows() {
+        return "python3"
+    }
+    let r = process.run("python3", ["-I", "-c", "import sys; print(sys.executable)"])
+    if r.is_ok() {
+        let out = r.expect("run").stdout.trim()
+        if out != "" {
+            return out
+        }
+    }
+    return "python3"
 }
 
 /// Whether the process `pid` still exists: `kill -0`, or `tasklist` on Windows. One function
