@@ -1,0 +1,139 @@
+/// The model's task list: items with an id, text and status, kept on the agent and persisted as a
+/// custom session entry so `--continue` restores it.
+import json
+import util.jsonx
+
+/// `custom_type` of the session entry that stores the list.
+pub const CUSTOM_TYPE = "todo"
+
+/// Where an item stands.
+pub enum Status {
+    Pending
+    InProgress
+    Done
+}
+
+impl Status {
+    /// `pending`, `in_progress` or `done`.
+    pub fn to_str(self) -> str {
+        return match self {
+            Pending    => "pending"
+            InProgress => "in_progress"
+            Done       => "done"
+        }
+    }
+
+    /// Inverse of `to_str`; also accepts `completed`, `in-progress` and `todo`.
+    pub fn parse(s: str) -> Status? {
+        return match s.trim().to_lower() {
+            "pending" | "todo"                      => some(Status.Pending)
+            "in_progress" | "in-progress" | "doing" => some(Status.InProgress)
+            "done" | "completed" | "complete"       => some(Status.Done)
+            _                                       => none
+        }
+    }
+}
+
+/// One task.
+pub struct Item {
+    pub id: str
+    pub content: str
+    pub status: Status = Status.Pending
+}
+
+impl Item {
+    /// JSON form.
+    pub fn to_value(self) -> json.Value {
+        let o = jsonx.obj()
+        o.str("id", self.id)
+        o.str("content", self.content)
+        o.str("status", self.status.to_str())
+        return o.build()
+    }
+}
+
+/// The list. A class so the tool, the agent and the UI share one instance.
+pub class TodoList {
+    pub items: List[Item] = []
+}
+
+impl TodoList {
+    /// An empty list.
+    pub fn new() -> TodoList => TodoList {}
+
+    /// Replaces every item.
+    pub fn replace(self, items: List[Item]) {
+        self.items = items
+    }
+
+    /// Changes the status and/or text of item `id`; `err` when there is no such item.
+    pub fn update(self, id: str, status: Status?, content: str?) -> Result[()] {
+        let idx = self.items.find_index(fn(it) => it.id == id) or {
+            return err("no todo item with id `{id}`")
+        }
+        let it = self.items[idx]
+        self.items[idx] = Item {
+            id: id,
+            content: content or it.content,
+            status: status or it.status,
+        }
+        return ok(())
+    }
+
+    /// The list as markdown-style checkboxes, one line per item.
+    pub fn render(self) -> str {
+        if self.items.is_empty() {
+            return "(todo list is empty)"
+        }
+        let lines = self.items.map(
+            fn(it) {
+                let mark = match it.status {
+                    Pending    => "[ ]"
+                    InProgress => "[~]"
+                    Done       => "[x]"
+                }
+                return "{mark} {it.id}. {it.content}"
+            },
+        )
+        return lines.join("\n")
+    }
+
+    /// JSON array of the items.
+    pub fn to_value(self) -> json.Value {
+        return json.Value.list(self.items.map(fn(it) => it.to_value()))
+    }
+
+    /// Replaces the items with those of a JSON array written by `to_value` (bad items are skipped).
+    pub fn load(self, v: json.Value) {
+        let out: List[Item] = []
+        for x in v.as_list() or [] {
+            let id = jsonx.get_str(x, "id") or continue
+            let st = Status.parse(jsonx.get_str(x, "status") or "pending") or Status.Pending
+            out.push(Item { id: id, content: jsonx.get_str(x, "content") or "", status: st })
+        }
+        self.items = out
+    }
+
+    /// Items that are not done yet.
+    pub fn open_count(self) -> int => self.items.filter(fn(it) => it.status != Status.Done).len()
+}
+
+test "update, render and JSON round trip" {
+    let l = TodoList.new()
+    l.replace(
+        [
+            Item { id: "1", content: "write code" },
+            Item { id: "2", content: "test it", status: Status.InProgress },
+        ],
+    )
+    l.update("1", some(Status.Done), none).expect("updates")
+    assert_eq(l.render(), "[x] 1. write code\n[~] 2. test it")
+    assert(l.update("9", none, none).is_err())
+    assert_eq(l.open_count(), 1)
+    let l2 = TodoList.new()
+    l2.load(l.to_value())
+    assert_eq(l2.items, l.items)
+    assert_eq(TodoList.new().render(), "(todo list is empty)")
+    assert_eq(Status.parse("completed"), some(Status.Done))
+    assert_eq(Status.parse("nope"), none)
+}

@@ -70,6 +70,22 @@ pub fn event_to_json(ev: events.Event) -> json.Value {
             o.int("attempt", attempt)
             o.str("reason", reason)
         }
+        CompactionStart(reason) => {
+            o.str("type", "compaction_start")
+            o.str("reason", reason)
+        }
+        Compaction(reason, before, after, summary, error) => {
+            o.str("type", "compaction")
+            o.str("reason", reason)
+            o.int("tokens_before", before)
+            o.int("tokens_after", after)
+            o.str("summary", summary)
+            o.str_opt("error", error)
+        }
+        TodoUpdate(items) => {
+            o.str("type", "todo_update")
+            o.list("items", items.map(fn(it) => it.to_value()))
+        }
         AgentEnd(out) => {
             o.str("type", "agent_end")
             o.str("text", out.text)
@@ -118,6 +134,27 @@ impl Renderer {
             }
             Retry(model, attempt, delay, reason) => {
                 io.eprintln("[retry] {model} attempt {attempt} in {delay}s: {reason}")
+            }
+            CompactionStart(reason) => {
+                io.eprintln("[compaction] summarizing earlier context ({reason})")
+            }
+            Compaction(_, before, after, _, error) => {
+                if let some(e) = error {
+                    io.eprintln("[compaction] failed: {e}")
+                } else {
+                    io.eprintln("[compaction] ~{before} -> ~{after} tokens")
+                }
+            }
+            TodoUpdate(items) => {
+                io.eprintln("[todo]")
+                for it in items {
+                    let mark = match it.status {
+                        Pending    => "[ ]"
+                        InProgress => "[~]"
+                        Done       => "[x]"
+                    }
+                    io.eprintln("  {mark} {it.id}. {it.content}")
+                }
             }
             AgentEnd(out) => {
                 if !self.at_line_start {

@@ -1,7 +1,8 @@
 /// JSONL session files: `<mora home>/sessions/<cwd-slug>/<timestamp>_<id>.jsonl`.
 ///
 /// Line 1 is a header `{"type":"session","version":1,"id":..,"cwd":..,"created":..}`; every
-/// further line is `{"type":"message","id":..,"parent_id":..,"ts":..,"message":{..}}`.
+/// further line is `{"type":"message","id":..,"parent_id":..,"ts":..,"message":{..}}`, or, for
+/// `compaction` and `custom` entries, `{"type":"compaction"|"custom",..,"data":{..}}`.
 import datetime
 import fs
 import json
@@ -98,11 +99,15 @@ impl store.SessionStore for JsonlStore {
     fn append(self, entry: store.Entry) -> Result[str] {
         let id = if entry.id.is_empty() { random_id() } else { entry.id }
         let o = jsonx.obj()
-        o.str("type", "message")
+        o.str("type", entry.kind)
         o.str("id", id)
         o.str_opt("parent_id", entry.parent_id)
         o.str("ts", datetime.now().to_iso())
-        o.val("message", entry.message.to_value())
+        if entry.kind == store.KIND_MESSAGE {
+            o.val("message", entry.message.to_value())
+        } else {
+            o.val("data", entry.data)
+        }
         fs.append(self.path, "{jsonx.stable_encode(o.build())}\n")?
         return ok(id)
     }
@@ -125,17 +130,22 @@ impl store.SessionStore for JsonlStore {
                     return err("{self.path}:{i + 1}: {e}")
                 }
             }
-            if (jsonx.get_str(v, "type") or "") != "message" {
-                continue
+            let kind = jsonx.get_str(v, "type") or ""
+            let id = jsonx.get_str(v, "id") or ""
+            let parent = jsonx.get_str(v, "parent_id")
+            if kind == store.KIND_MESSAGE {
+                let m = types.Message.from_value(v.get("message") or jsonx.empty_obj())?
+                out.push(store.Entry { id: id, parent_id: parent, message: m })
+            } else if kind == store.KIND_COMPACTION || kind == store.KIND_CUSTOM {
+                out.push(
+                    store.Entry {
+                        id: id,
+                        parent_id: parent,
+                        kind: kind,
+                        data: v.get("data") or jsonx.empty_obj(),
+                    },
+                )
             }
-            let m = types.Message.from_value(v.get("message") or jsonx.empty_obj())?
-            out.push(
-                store.Entry {
-                    id: jsonx.get_str(v, "id") or "",
-                    parent_id: jsonx.get_str(v, "parent_id"),
-                    message: m,
-                },
-            )
         }
         return ok(out)
     }

@@ -3,12 +3,15 @@ import json
 import ai.errors
 import ai.request
 import ai.types
+import agent.compaction
 import agent.events
 import agent.hooks
 import agent.provider
 import agent.store
+import agent.todo
 import agent.tool
 import util.abort
+import util.jsonx
 
 /// Everything an `Agent` needs. Only `system`, `models`, `backend` and `store` are required.
 pub struct AgentConfig {
@@ -29,6 +32,8 @@ pub struct AgentConfig {
     pub max_retries: int = 2
     /// Delay before the first retry in seconds; doubles each time.
     pub retry_base_delay: float = 1.0
+    /// Context window and when/how much to compact (see `agent.compaction`).
+    pub compaction: compaction.Settings = compaction.Settings {}
 }
 
 /// Mutable bookkeeping of one `run`.
@@ -36,6 +41,19 @@ class RunState {
     usage: types.Usage = types.Usage {}
     steps: int = 0
     text: str = ""
+    /// Automatic compaction failed once this run: do not try again until the next run.
+    compact_failed: bool = false
+    /// Already compacted and retried after a context-overflow error (reset by a good model call).
+    overflow_retried: bool = false
+}
+
+/// One tool call of a model message on its way to a recorded result.
+class Slot {
+    call: types.ToolCall
+    result: tool.ToolResult? = none
+    /// Skipped without running: recorded but no ToolEnd event.
+    quiet: bool = false
+    recorded: bool = false
 }
 
 /// A conversation with tools. Create with `Agent.new`, optionally `resume`, then `run` prompts.
@@ -43,8 +61,14 @@ pub class Agent {
     cfg: AgentConfig
     history: List[types.Message] = []
     last_id: str? = none
+    /// Session entry id of each message of `history` (the compaction entry's id for the summary).
+    history_ids: List[str] = []
     steering: List[str] = []
     current: abort.Abort = abort.Abort.new()
+    /// Assistant usage before this index describes a context that was since compacted.
+    usage_from: int = 0
+    /// The model's task list (the `todo` tool edits it).
+    pub todos: todo.TodoList = todo.TodoList.new()
 }
 
 impl Agent {
@@ -54,9 +78,36 @@ impl Agent {
     /// Loads the history from the store (for `--continue`). Returns the number of messages.
     pub fn resume(self) -> Result[int] {
         let entries = self.cfg.store.load()?
-        self.history = entries.map(fn(e) => e.message)
+        let r = compaction.rebuild(entries)
+        self.history = r.messages
+        self.history_ids = r.ids
         self.last_id = entries.last().map(fn(e) => e.id)
+        self.usage_from = if r.compacted { r.messages.len() } else { 0 }
+        if let some(t) = r.todos {
+            self.todos.load(t)
+        }
         return ok(self.history.len())
+    }
+
+    /// Size of the context in tokens: the last reported usage plus an estimate of newer messages
+    /// (or an estimate of everything before the first model call).
+    pub fn context_tokens(self) -> int {
+        let mut fixed = compaction.estimate_text(self.cfg.system)
+        for d in self.tool_defs() {
+            fixed += compaction.estimate_text(d.name) + compaction.estimate_text(d.description)
+            fixed += compaction.estimate_text(d.input_schema.to_json() or "")
+        }
+        return compaction.context_tokens(self.history, self.usage_from, fixed)
+    }
+
+    /// Summarizes the older part of the conversation now (the `/compact` command). `instructions`
+    /// adds a focus to the summary prompt. `err` when there is nothing to compact or the model
+    /// fails. The summary is stored as a `compaction` session entry; earlier entries stay in the file.
+    pub fn compact(self, instructions: str = "") -> Result[compaction.Info] {
+        if self.current.is_aborted() {
+            self.current = abort.Abort.new()
+        }
+        return self.do_compact("manual", instructions, true)
     }
 
     /// The conversation so far.
@@ -90,10 +141,136 @@ impl Agent {
     }
 
     fn record(self, m: types.Message) -> Result[()] {
-        self.history.push(m)
         let id = self.cfg.store.append(store.Entry { id: "", parent_id: self.last_id, message: m })?
+        self.history.push(m)
+        self.history_ids.push(id)
         self.last_id = some(id)
         return ok(())
+    }
+
+    /// Persists the todo list as a custom entry and tells listeners.
+    fn todos_changed(self) {
+        let v = jsonx.obj()
+        v.str("custom_type", todo.CUSTOM_TYPE)
+        v.val("value", self.todos.to_value())
+        let saved = self.cfg.store.append(
+            store.Entry {
+                id: "",
+                parent_id: self.last_id,
+                kind: store.KIND_CUSTOM,
+                data: v.build(),
+            },
+        )
+        if let ok(id) = saved {
+            self.last_id = some(id)
+        }
+        self.emit(events.Event.TodoUpdate(items: self.todos.items.clone()))
+    }
+
+    /// Compacts when the context is close to the window; a failure is reported and not retried
+    /// during this run.
+    fn auto_compact(self, st: RunState) {
+        let s = self.cfg.compaction
+        if !s.enabled || st.compact_failed {
+            return
+        }
+        if !compaction.should_compact(self.context_tokens(), s) {
+            return
+        }
+        match self.do_compact("threshold", "", false) {
+            ok(_)  => {}
+            err(_) => st.compact_failed = true
+        }
+    }
+
+    fn do_compact(self, reason: str, instructions: str, force: bool) -> Result[compaction.Info] {
+        let s = self.cfg.compaction
+        let mut cut = compaction.find_cut(self.history, s.keep_recent_tokens)
+        if cut.is_none() && force {
+            cut = compaction.find_cut(self.history, 0)
+        }
+        let idx = cut or return err("nothing to compact")
+        let before = self.context_tokens()
+        self.emit(events.Event.CompactionStart(reason: reason))
+        let summarizer = compaction.Summarizer {
+            backend: self.cfg.backend,
+            models: self.cfg.models,
+            abort: self.current,
+            max_tokens: self.cfg.max_tokens,
+            session_id: self.cfg.session_id,
+            retry_delay: self.cfg.retry_base_delay,
+        }
+        let summary = match compaction.summarize(summarizer, self.history[0..idx], instructions) {
+            ok(t) => t
+            err(e) => {
+                self.emit(
+                    events.Event.Compaction(
+                        reason: reason,
+                        tokens_before: before,
+                        tokens_after: before,
+                        summary: "",
+                        error: some("{e}"),
+                    ),
+                )
+                return err(e)
+            }
+        }
+        let first_kept = self.history_ids[idx]
+        let appended = self.cfg.store.append(
+            store.Entry {
+                id: "",
+                parent_id: self.last_id,
+                kind: store.KIND_COMPACTION,
+                data: compaction.entry_data(summary, first_kept, before),
+            },
+        )
+        let cid = match appended {
+            ok(id) => id
+            err(e) => {
+                self.emit(
+                    events.Event.Compaction(
+                        reason: reason,
+                        tokens_before: before,
+                        tokens_after: before,
+                        summary: "",
+                        error: some("cannot save compaction: {e}"),
+                    ),
+                )
+                return err(e)
+            }
+        }
+        self.last_id = some(cid)
+        let kept = self.history[idx..self.history.len()]
+        let kept_ids = self.history_ids[idx..self.history_ids.len()]
+        let rebuilt = [compaction.summary_message(summary)]
+        for m in kept {
+            rebuilt.push(m)
+        }
+        self.history = rebuilt
+        let rebuilt_ids = [cid]
+        for k in kept_ids {
+            rebuilt_ids.push(k)
+        }
+        self.history_ids = rebuilt_ids
+        self.usage_from = self.history.len()
+        let after = self.context_tokens()
+        self.emit(
+            events.Event.Compaction(
+                reason: reason,
+                tokens_before: before,
+                tokens_after: after,
+                summary: summary,
+                error: none,
+            ),
+        )
+        return ok(
+            compaction.Info {
+                summary: summary,
+                tokens_before: before,
+                tokens_after: after,
+                first_kept_entry_id: first_kept,
+            },
+        )
     }
 
     fn finish(self, st: RunState, stop: types.StopReason, reason: str?) -> events.Outcome {
@@ -129,12 +306,34 @@ impl Agent {
                     )
                 }
             }
+            self.auto_compact(st)
             st.steps += 1
             self.emit(events.Event.TurnStart(turn: st.steps))
             let msg = match self.call_model() {
-                ok(m)  => m
-                err(e) => return self.finish(st, types.StopReason.Error, some("{e}"))
+                ok(m) => m
+                err(e) => {
+                    let overflow = match e.as[errors.ApiError]() {
+                        some(api) => api.context_overflow
+                        none      => false
+                    }
+                    if overflow && self.cfg.compaction.enabled && !st.overflow_retried {
+                        st.overflow_retried = true
+                        match self.do_compact("overflow", "", true) {
+                            ok(_) => {
+                                st.steps -= 1
+                                continue
+                            }
+                            err(ce) => return self.finish(
+                                st,
+                                types.StopReason.Error,
+                                some("{e} (compaction failed: {ce})"),
+                            )
+                        }
+                    }
+                    return self.finish(st, types.StopReason.Error, some("{e}"))
+                }
             }
+            st.overflow_retried = false
             st.usage = st.usage + msg.usage
             st.text = msg.text
             self.record(types.Message.Assistant(msg: msg)) or |e| {
@@ -259,49 +458,143 @@ impl Agent {
         return err(last)
     }
 
-    /// Executes the tool calls of `msg` in order. Returns `some(reason)` when a hook stopped the
-    /// run. Every call gets a recorded result, so the history stays valid for the next request.
+    /// Executes the tool calls of `msg`. Pi semantics: `before_tool` hooks run first, one after
+    /// the other in call order; then the allowed calls execute, consecutive non-`sequential` ones
+    /// concurrently and a `sequential` tool alone; results are recorded in the original call order.
+    /// `after_tool` runs in call order once its unit (a batch or a lone call) has finished. Returns
+    /// `some(reason)` when a hook stopped the run. Every call gets a recorded result, so the
+    /// history stays valid for the next request.
     fn run_tools(self, msg: types.AssistantMessage) -> Result[str?] {
+        let slots = msg.tool_calls.map(fn(c) => Slot { call: c })
         let mut stop: str? = none
-        for call in msg.tool_calls {
-            if stop.is_some() || self.current.is_aborted() {
-                let why = if stop.is_some() { "skipped: run stopped" } else { "skipped: aborted" }
-                self.record(
-                    types.Message.ToolResult(
-                        call_id: call.id,
-                        name: call.name,
-                        content: why,
-                        is_error: true,
-                    ),
-                )?
+        // Phase 1: announce and vet every call, in order.
+        for slot in slots {
+            if self.current.is_aborted() {
+                slot.result = some(tool.ToolResult.error("skipped: aborted"))
+                slot.quiet = true
                 continue
             }
-            self.emit(events.Event.ToolStart(call: call))
-            let result = match self.cfg.hooks.before_tool(call) {
-                Deny(reason) => tool.ToolResult.error("Tool call denied: {reason}")
-                Allow => {
-                    let r = self.execute(call)
-                    match self.cfg.hooks.after_tool(call, r) {
+            self.emit(events.Event.ToolStart(call: slot.call))
+            match self.cfg.hooks.before_tool(slot.call) {
+                Deny(reason) => {
+                    slot.result = some(tool.ToolResult.error("Tool call denied: {reason}"))
+                }
+                Allow => {}
+            }
+        }
+        let mut next = 0
+        next = self.flush(slots, next)?
+        // Phase 2: execute what is left.
+        let n = slots.len()
+        let mut i = 0
+        while i < n {
+            if slots[i].result.is_some() {
+                i += 1
+                continue
+            }
+            if stop.is_some() || self.current.is_aborted() {
+                let why = if stop.is_some() { "skipped: run stopped" } else { "skipped: aborted" }
+                while i < n {
+                    if slots[i].result.is_none() {
+                        slots[i].result = some(tool.ToolResult.error(why))
+                        slots[i].quiet = true
+                    }
+                    i += 1
+                }
+                break
+            }
+            // The unit to run: this call if sequential, else every following open call up to the
+            // next sequential one.
+            let unit: List[Slot] = []
+            if self.is_sequential(slots[i].call) {
+                unit.push(slots[i])
+                i += 1
+            } else {
+                while i < n {
+                    if slots[i].result.is_none() {
+                        if self.is_sequential(slots[i].call) {
+                            break
+                        }
+                        unit.push(slots[i])
+                    }
+                    i += 1
+                }
+            }
+            let results = self.execute_unit(unit)
+            for (k, slot) in unit.iter().enumerate() {
+                let r = results[k]
+                if stop.is_some() {
+                    slot.result = some(r)
+                    continue
+                }
+                slot.result = some(
+                    match self.cfg.hooks.after_tool(slot.call, r) {
                         Keep        => r
                         Replace(nr) => nr
                         Stop(reason) => {
                             stop = some(reason)
                             r
                         }
-                    }
-                }
+                    },
+                )
             }
-            self.emit(events.Event.ToolEnd(call: call, result: result))
+            next = self.flush(slots, next)?
+        }
+        next = self.flush(slots, next)?
+        return ok(stop)
+    }
+
+    /// Records the finished results at the front of `slots` (from `next` on), in order, and
+    /// returns the new `next`.
+    fn flush(self, slots: List[Slot], next: int) -> Result[int] {
+        let mut k = next
+        while k < slots.len() {
+            let slot = slots[k]
+            let r = slot.result or break
+            if !slot.quiet {
+                self.emit(events.Event.ToolEnd(call: slot.call, result: r))
+            }
             self.record(
                 types.Message.ToolResult(
-                    call_id: call.id,
-                    name: call.name,
-                    content: result.content,
-                    is_error: result.is_error,
+                    call_id: slot.call.id,
+                    name: slot.call.name,
+                    content: r.content,
+                    is_error: r.is_error,
                 ),
             )?
+            k += 1
         }
-        return ok(stop)
+        return ok(k)
+    }
+
+    fn is_sequential(self, call: types.ToolCall) -> bool {
+        let found = self.cfg.tools.find(fn(t) => t.name() == call.name)
+        return match found {
+            some(t) => t.sequential()
+            none    => false
+        }
+    }
+
+    /// Runs the calls of one unit: a lone call directly, several concurrently as coroutines.
+    /// Results come back in the order of `unit`. Abort cancels every coroutine still running.
+    fn execute_unit(self, unit: List[Slot]) -> List[tool.ToolResult] {
+        if unit.len() == 1 {
+            return [self.execute(unit[0].call)]
+        }
+        let cos = unit.map(fn(slot) => go self.execute(slot.call))
+        let token = self.current.on_abort(
+            fn() {
+                for c in cos {
+                    c.cancel()
+                }
+            },
+        )
+        let out: List[tool.ToolResult] = []
+        for c in cos {
+            out.push(c.join_result() or |e| => tool.ToolResult.error("[aborted] {e.message()}"))
+        }
+        self.current.remove(token)
+        return out
     }
 
     fn execute(self, call: types.ToolCall) -> tool.ToolResult {
@@ -318,6 +611,8 @@ impl Agent {
             cwd: self.cfg.cwd,
             abort: self.current,
             session_id: self.cfg.session_id,
+            todos: self.todos,
+            on_todos: fn() { self.todos_changed() },
         }
         return t.run(args, ctx) or |e| => tool.ToolResult.error("Tool `{call.name}` failed: {e}")
     }

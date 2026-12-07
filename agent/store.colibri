@@ -1,12 +1,25 @@
 /// Session persistence interface and an in-memory implementation.
+import json
 import ai.types
+import util.jsonx
 
-/// One stored message. `parent_id` links entries into a tree; the MVP only writes a line.
+/// Entry kinds besides messages.
+pub const KIND_MESSAGE = "message"
+pub const KIND_COMPACTION = "compaction"
+pub const KIND_CUSTOM = "custom"
+
+/// One stored entry. `parent_id` links entries into a tree; the MVP only writes a line.
+///
+/// `kind` is `message` (carries `message`), `compaction` (`data` has `summary`,
+/// `first_kept_entry_id`, `tokens_before`) or `custom` (`data` has `custom_type` and `value`; used
+/// for state such as the todo list). Non-message entries never reach the model directly.
 pub struct Entry {
     /// Empty before `append`; the store assigns it.
     pub id: str
     pub parent_id: str? = none
-    pub message: types.Message
+    pub message: types.Message = types.Message.User(text: "")
+    pub kind: str = KIND_MESSAGE
+    pub data: json.Value = jsonx.empty_obj()
 }
 
 /// Where a conversation is persisted.

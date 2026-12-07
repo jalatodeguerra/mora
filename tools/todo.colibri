@@ -1,0 +1,135 @@
+/// `todo`: the model's task list for multi-step work.
+import json
+import agent.todo
+import agent.tool
+import tools.support
+import util.jsonx
+
+/// Replaces or updates the task list kept on the agent (persisted in the session).
+pub class TodoTool {}
+
+fn prop(kind: str, description: str) -> json.Value {
+    let o = jsonx.obj()
+    o.str("type", kind)
+    o.str("description", description)
+    return o.build()
+}
+
+fn item_schema() -> json.Value {
+    let props = jsonx.obj()
+    props.val("id", prop("string", "Short id, unique in the list (default: the position, 1-based)"))
+    props.val("content", prop("string", "What has to be done"))
+    props.val("status", prop("string", "pending (default), in_progress or done"))
+    let o = jsonx.obj()
+    o.str("type", "object")
+    o.val("properties", props.build())
+    o.list("required", [json.Value.str("content")])
+    return o.build()
+}
+
+/// The JSON schema of the tool's arguments.
+pub fn schema() -> json.Value {
+    let props = jsonx.obj()
+    props.val(
+        "op",
+        prop("string", "set (replace the whole list), update (change one item) or list"),
+    )
+    let items = jsonx.obj()
+    items.str("type", "array")
+    items.str("description", "For op=set: the complete new list, in order")
+    items.val("items", item_schema())
+    props.val("items", items.build())
+    props.val("id", prop("string", "For op=update: id of the item to change"))
+    props.val("status", prop("string", "For op=update: new status (pending, in_progress, done)"))
+    props.val("content", prop("string", "For op=update: new text of the item"))
+    let o = jsonx.obj()
+    o.str("type", "object")
+    o.val("properties", props.build())
+    o.list("required", [json.Value.str("op")])
+    return o.build()
+}
+
+fn parse_status(s: str) -> Result[todo.Status, tool.ToolResult] {
+    return match todo.Status.parse(s) {
+        some(st) => ok(st)
+        none => err(
+            tool.ToolResult.error("Unknown status `{s}`: use pending, in_progress or done."),
+        )
+    }
+}
+
+/// Parses the `items` argument of `op=set`.
+pub fn parse_items(v: json.Value) -> Result[List[todo.Item], tool.ToolResult] {
+    let raw = v.as_list() or {
+        return err(tool.ToolResult.error("`items` must be an array of {{id, content, status}}."))
+    }
+    let out: List[todo.Item] = []
+    let seen = Set[str]()
+    for (i, x) in raw.iter().enumerate() {
+        let content = jsonx.get_str(x, "content") or {
+            return err(tool.ToolResult.error("Item {i + 1} has no `content`."))
+        }
+        let id = jsonx.get_str(x, "id") or "{i + 1}"
+        if seen.contains(id) {
+            return err(tool.ToolResult.error("Duplicate item id `{id}`."))
+        }
+        seen.add(id)
+        let status = parse_status(jsonx.get_str(x, "status") or "pending")?
+        out.push(todo.Item { id: id, content: content, status: status })
+    }
+    return ok(out)
+}
+
+impl tool.Tool for TodoTool {
+    fn name(self) -> str => "todo"
+
+    // It edits state shared with the agent, so calls run one at a time, in order.
+    fn sequential(self) -> bool => true
+
+    fn description(self) -> str {
+        return "Keep a task list for multi-step work: plan the steps with op=set (the full list), mark progress with op=update (id plus status pending, in_progress or done), op=list shows it. Keep at most one item in_progress; update items as you finish them."
+    }
+
+    fn schema(self) -> json.Value => schema()
+
+    fn run(self, args: json.Value, ctx: tool.ToolContext) -> Result[tool.ToolResult] {
+        let op = support.arg_str(args, "op") or |r| {
+            return ok(r)
+        }
+        if op == "list" {
+            return ok(tool.ToolResult.text(ctx.todos.render()))
+        }
+        if op == "set" {
+            let raw = args.get("items") or {
+                return ok(tool.ToolResult.error("op=set needs `items`."))
+            }
+            let items = parse_items(raw) or |r| {
+                return ok(r)
+            }
+            ctx.todos.replace(items)
+        } else if op == "update" {
+            let id = support.arg_str(args, "id") or |r| {
+                return ok(r)
+            }
+            let mut status: todo.Status? = none
+            if let some(s) = jsonx.get_str(args, "status") {
+                status = some(
+                    parse_status(s) or |r| {
+                        return ok(r)
+                    },
+                )
+            }
+            let content = jsonx.get_str(args, "content")
+            if status.is_none() && content.is_none() {
+                return ok(tool.ToolResult.error("op=update needs `status` and/or `content`."))
+            }
+            ctx.todos.update(id, status, content) or |e| {
+                return ok(tool.ToolResult.error("{e.message()}"))
+            }
+        } else {
+            return ok(tool.ToolResult.error("Unknown op `{op}`: use set, update or list."))
+        }
+        ctx.on_todos()
+        return ok(tool.ToolResult.text(ctx.todos.render()))
+    }
+}

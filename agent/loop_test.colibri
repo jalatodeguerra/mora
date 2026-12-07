@@ -74,12 +74,15 @@ fn echo_call(id: str, text: str) -> types.ToolCall {
 
 class EchoTool {
     seen: List[str] = []
+    serial: bool = false
 }
 
 impl tool.Tool for EchoTool {
     fn name(self) -> str => "echo"
 
     fn description(self) -> str => "Echoes its text"
+
+    fn sequential(self) -> bool => self.serial
 
     fn schema(self) -> json.Value => jsonx.empty_obj()
 
@@ -154,16 +157,19 @@ test "tool call then final text" {
     // event order
     let names = evs.map(
         fn(e) => match e {
-            AgentStart        => "start"
-            TurnStart(n)      => "turn{n}"
-            TextDelta(_)      => "text"
-            ThinkingDelta(_)  => "think"
-            ToolCallStart(_)  => "callstart"
-            ToolStart(_)      => "tool+"
-            ToolEnd(_, _)     => "tool-"
-            TurnEnd(_, _)     => "turnend"
-            Retry(_, _, _, _) => "retry"
-            AgentEnd(_)       => "end"
+            AgentStart                => "start"
+            TurnStart(n)              => "turn{n}"
+            TextDelta(_)              => "text"
+            ThinkingDelta(_)          => "think"
+            ToolCallStart(_)          => "callstart"
+            ToolStart(_)              => "tool+"
+            ToolEnd(_, _)             => "tool-"
+            TurnEnd(_, _)             => "turnend"
+            Retry(_, _, _, _)         => "retry"
+            CompactionStart(_)        => "cstart"
+            Compaction(_, _, _, _, _) => "compaction"
+            TodoUpdate(_)             => "todo"
+            AgentEnd(_)               => "end"
         },
     )
     assert_eq(
@@ -229,6 +235,7 @@ test "after_tool stop ends the run and records skipped results" {
     let calls = [echo_call("one", "a"), echo_call("two", "b")]
     let b = Scripted { steps: [Step.Reply(msg: call_msg(calls)), Step.Reply(msg: reply("never"))] }
     let t = EchoTool {}
+    t.serial = true
     let a = make_agent(b, store.MemoryStore.new(), [t], h: Gate { stop_after: "one" })
     let out = a.run("go")
     assert_eq(out.reason, some("enough"))
@@ -365,6 +372,8 @@ impl tool.Tool for Aborter {
     fn name(self) -> str => "halt"
 
     fn description(self) -> str => "aborts the run"
+
+    fn sequential(self) -> bool => true
 
     fn schema(self) -> json.Value => jsonx.empty_obj()
 
