@@ -6,6 +6,7 @@ import json
 import os
 import ai.errors
 import util.jsonx
+import util.platform
 
 /// Version reported in the `User-Agent` header and by `mora --version`.
 pub const VERSION = "0.1.0"
@@ -52,6 +53,9 @@ pub struct ProviderSpec {
     pub key_envs: List[str] = []
     /// Auth file (relative to `$HOME`) with an `apiKey`/`token` field, used when no env var is set.
     pub auth_file: str = ""
+    /// Provider ids to look for in the OpenCode CLI's auth store (`opencode/auth.json`), in
+    /// order, after the env vars and `auth_file`.
+    pub opencode_auth_ids: List[str] = []
     /// Headers sent with every request.
     pub headers: Map[str, str] = Map[str, str]()
     /// Header that carries the conversation id (`x-opencode-session`), or empty.
@@ -78,6 +82,7 @@ pub fn opencode_go() -> ProviderSpec {
         anthropic_base: "https://opencode.ai/inference/go/anthropic",
         models_url: "https://opencode.ai/inference/go/v1/models",
         key_envs: ["OPENCODE_API_KEY"],
+        opencode_auth_ids: ["opencode-go", "opencode"],
         headers: {"User-Agent": USER_AGENT},
         session_header: "x-opencode-session",
         claude_on_anthropic: true,
@@ -163,7 +168,44 @@ pub fn read_auth_file(path: str) -> str? {
     return none
 }
 
-/// Finds the API key for `spec`: the first non-empty env var of `key_envs`, then the auth file.
+/// Candidate locations of the OpenCode CLI's auth store: `$XDG_DATA_HOME/opencode/auth.json`,
+/// then `<home>/.local/share/opencode/auth.json` (also what it is on Windows, under the profile).
+pub fn opencode_auth_paths(lookup: fn(str) -> str?, home: str) -> List[str] {
+    let out: List[str] = []
+    if let some(x) = lookup("XDG_DATA_HOME") {
+        if !x.trim().is_empty() {
+            out.push("{x.trim()}/opencode/auth.json")
+        }
+    }
+    if !home.is_empty() {
+        out.push("{home}/.local/share/opencode/auth.json")
+    }
+    return out
+}
+
+/// Reads a key from an OpenCode `auth.json`: `{"<id>": {"type": "api", "key": "..."}}`. The first
+/// of `ids` with a non-empty `key` of type `api` wins; OAuth and other entries are ignored.
+pub fn read_opencode_key(path: str, ids: List[str]) -> str? {
+    let raw = fs.read(path) or return none
+    let v = json.parse(raw) or return none
+    for id in ids {
+        if let some(e) = v.get(id) {
+            let kind = jsonx.get_str(e, "type") or "api"
+            if kind != "api" {
+                continue
+            }
+            if let some(k) = jsonx.get_str(e, "key") {
+                if !k.trim().is_empty() {
+                    return some(k.trim())
+                }
+            }
+        }
+    }
+    return none
+}
+
+/// Finds the API key for `spec`: the first non-empty env var of `key_envs`, then the auth file,
+/// then the OpenCode CLI's auth store.
 pub fn resolve_api_key(spec: ProviderSpec) -> str? {
     for name in spec.key_envs {
         if let some(k) = os.env(name) {
@@ -173,8 +215,18 @@ pub fn resolve_api_key(spec: ProviderSpec) -> str? {
         }
     }
     if !spec.auth_file.is_empty() {
-        if let some(home) = os.env("HOME") {
-            return read_auth_file("{home}/{spec.auth_file}")
+        let home = platform.user_home()
+        if !home.is_empty() {
+            if let some(k) = read_auth_file("{home}/{spec.auth_file}") {
+                return some(k)
+            }
+        }
+    }
+    if !spec.opencode_auth_ids.is_empty() {
+        for p in opencode_auth_paths(fn(n) => os.env(n), platform.user_home()) {
+            if let some(k) = read_opencode_key(p, spec.opencode_auth_ids) {
+                return some(k)
+            }
         }
     }
     return none

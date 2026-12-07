@@ -1,4 +1,5 @@
 import fs
+import os
 import ai.providers
 
 test "model ids parse into catalog entries with endpoints" {
@@ -73,4 +74,61 @@ test "auth file keys" {
     assert_eq(providers.read_auth_file("{dir}/b.json"), some("k2"))
     assert_eq(providers.read_auth_file("{dir}/c.json"), none)
     assert_eq(providers.read_auth_file("{dir}/missing.json"), none)
+}
+
+test "opencode auth store: ids in order, api entries only" {
+    let dir = fs.make_temp_dir("mora-ocauth-").expect("tmp")
+    defer fs.remove_tree(dir)
+    let ids = ["opencode-go", "opencode"]
+    fs.write(
+        "{dir}/both.json",
+        r#"{"opencode":{"type":"api","key":"zen"},"opencode-go":{"type":"api","key":" go "}}"#,
+    )
+        .expect("w")
+    fs.write(
+        "{dir}/zen.json",
+        r#"{"anthropic":{"type":"api","key":"a"},"opencode":{"type":"api","key":"zen"}}"#,
+    )
+        .expect("w")
+    fs.write(
+        "{dir}/oauth.json",
+        r#"{"opencode-go":{"type":"oauth","access":"x"},"opencode":{"type":"api","key":"zen"}}"#,
+    )
+        .expect("w")
+    fs.write("{dir}/none.json", r#"{"opencode":{"type":"oauth","refresh":"r"}}"#).expect("w")
+    assert_eq(providers.read_opencode_key("{dir}/both.json", ids), some("go"))
+    assert_eq(providers.read_opencode_key("{dir}/zen.json", ids), some("zen"))
+    assert_eq(providers.read_opencode_key("{dir}/oauth.json", ids), some("zen"))
+    assert_eq(providers.read_opencode_key("{dir}/none.json", ids), none)
+    assert_eq(providers.read_opencode_key("{dir}/missing.json", ids), none)
+    let paths = providers.opencode_auth_paths(
+        fn(n) => if n == "XDG_DATA_HOME" { some("/x") } else { none },
+        "/h",
+    )
+    assert_eq(paths, ["/x/opencode/auth.json", "/h/.local/share/opencode/auth.json"])
+}
+
+test "resolve_api_key: env first, then the opencode auth store under HOME" {
+    let dir = fs.make_temp_dir("mora-ochome-").expect("tmp")
+    defer fs.remove_tree(dir)
+    fs.create_dir("{dir}/.local/share/opencode").expect("mk")
+    fs.write(
+        "{dir}/.local/share/opencode/auth.json",
+        r#"{"opencode":{"type":"api","key":"from-file"}}"#,
+    )
+        .expect("w")
+    let old_home = os.env("HOME")
+    let old_key = os.env("OPENCODE_API_KEY")
+    let old_xdg = os.env("XDG_DATA_HOME")
+    os.set_env("HOME", dir)
+    os.unset_env("OPENCODE_API_KEY")
+    os.unset_env("XDG_DATA_HOME")
+    let spec = providers.opencode_go()
+    assert_eq(providers.resolve_api_key(spec), some("from-file"))
+    os.set_env("OPENCODE_API_KEY", "from-env")
+    assert_eq(providers.resolve_api_key(spec), some("from-env"))
+    os.unset_env("OPENCODE_API_KEY")
+    if let some(h) = old_home { os.set_env("HOME", h) }
+    if let some(k) = old_key { os.set_env("OPENCODE_API_KEY", k) }
+    if let some(x) = old_xdg { os.set_env("XDG_DATA_HOME", x) }
 }
