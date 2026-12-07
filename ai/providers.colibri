@@ -2,6 +2,7 @@
 /// `/models` catalog.
 import fs
 import http
+import io
 import json
 import os
 import ai.errors
@@ -335,21 +336,52 @@ pub fn parse_models(text: str) -> Result[List[ModelInfo]] {
     return ok(out)
 }
 
-/// Fetches the model catalog of `spec`.
-pub fn fetch_models(spec: ProviderSpec) -> Result[List[ModelInfo]] {
-    if spec.models_url.is_empty() {
-        return err("provider `{spec.id}` has no model catalog URL")
-    }
-    let key = resolve_api_key(spec)
-    let h = build_headers(spec, spec.default_wire, key, "")
-    h["accept"] = "application/json"
-    h.remove("content-type")
+/// One HTTP reply, as far as the catalog fetch cares.
+pub struct Reply {
+    pub status: int
+    pub body: str
+}
+
+fn http_get(url: str, headers: Map[str, str]) -> Result[Reply] {
     let c = http.client()
     c.set_timeout(30.0)
     let mut opts = http.options()
-    opts.headers = h
-    let r = c.request("GET", spec.models_url, opts) or |e| {
+    opts.headers = headers
+    let r = c.request("GET", url, opts) or |e| {
         return err(errors.from_transport("{e}"))
+    }
+    return ok(Reply { status: r.status, body: r.body })
+}
+
+/// Fetches the model catalog of `spec`. A rejected key (401/403) is retried once without
+/// credentials, since catalogs are usually public; a warning goes to stderr.
+pub fn fetch_models(spec: ProviderSpec) -> Result[List[ModelInfo]] {
+    return fetch_models_with(spec, resolve_api_key(spec), http_get, fn(m) { io.eprintln(m) })
+}
+
+/// `fetch_models` with the key, transport and warning sink supplied (for tests).
+pub fn fetch_models_with(
+    spec: ProviderSpec,
+    key: str?,
+    get: fn(str, Map[str, str]) -> Result[Reply],
+    warn: fn(str),
+) -> Result[List[ModelInfo]] {
+    if spec.models_url.is_empty() {
+        return err("provider `{spec.id}` has no model catalog URL")
+    }
+    let h = build_headers(spec, spec.default_wire, key, "")
+    h["accept"] = "application/json"
+    h.remove("content-type")
+    let mut r = get(spec.models_url, h)?
+    if (r.status == 401 || r.status == 403) && key.is_some() {
+        let e = errors.from_http(r.status, r.body)
+        warn(
+            "mora: the API key for `{spec.id}` was rejected (HTTP {r.status}: {e.message}); retrying the model list without it",
+        )
+        let anon = build_headers(spec, spec.default_wire, none, "")
+        anon["accept"] = "application/json"
+        anon.remove("content-type")
+        r = get(spec.models_url, anon)?
     }
     if r.status < 200 || r.status >= 300 {
         return err(errors.from_http(r.status, r.body))

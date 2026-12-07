@@ -132,3 +132,38 @@ test "resolve_api_key: env first, then the opencode auth store under HOME" {
     if let some(k) = old_key { os.set_env("OPENCODE_API_KEY", k) }
     if let some(x) = old_xdg { os.set_env("XDG_DATA_HOME", x) }
 }
+
+test "model listing retries without the key when it is rejected" {
+    let spec = providers.opencode_go()
+    let calls: List[str] = []
+    let warnings: List[str] = []
+    let r = providers.fetch_models_with(
+        spec,
+        some("expired"),
+        fn(url, h) {
+            calls.push(h.get("authorization") or "-")
+            if h.contains_key("authorization") {
+                return ok(
+                    providers.Reply { status: 401, body: r#"{"error":{"message":"key expired"}}"# },
+                )
+            }
+            return ok(providers.Reply { status: 200, body: r#"{"data":[{"id":"glm-5.4"}]}"# })
+        },
+        fn(m) { warnings.push(m) },
+    )
+        .expect("listed")
+    assert_eq(r.len(), 1)
+    assert_eq(calls, ["Bearer expired", "-"])
+    assert_eq(warnings.len(), 1)
+    assert(warnings[0].contains("rejected"))
+    assert(warnings[0].contains("key expired"))
+    // Without a key a 401 is final.
+    let none_key = providers.fetch_models_with(
+        spec,
+        none,
+        fn(url, h) => ok(providers.Reply { status: 401, body: "no" }),
+        fn(m) { warnings.push(m) },
+    )
+    assert(none_key.is_err())
+    assert_eq(warnings.len(), 1)
+}
