@@ -1,0 +1,355 @@
+import fs
+import json
+import time
+import agent.events
+import agent.loop
+import agent.provider
+import agent.store
+import agent.tool
+import ai.request
+import ai.types
+import subagent.agents
+import subagent.task_tool
+import util.abort
+import util.jsonx
+
+/// A backend whose answers come from a function of the request. Records every request.
+class Brain {
+    answer: fn(request.Request, abort.Abort) -> types.AssistantMessage
+    requests: List[request.Request] = []
+}
+
+impl provider.ModelBackend for Brain {
+    fn stream(
+        self,
+        req: request.Request,
+        ab: abort.Abort,
+        on_event: fn(types.StreamEvent),
+    ) -> Result[types.AssistantMessage] {
+        self.requests.push(req)
+        let f = self.answer
+        let m = f(req, ab)
+        if !m.text.is_empty() {
+            on_event(types.StreamEvent.TextDelta(text: m.text))
+        }
+        return ok(m)
+    }
+}
+
+fn say(text: str) -> types.AssistantMessage {
+    return types.AssistantMessage {
+        text: text,
+        stop: types.StopReason.Stop,
+        usage: types.Usage { input: 10, output: 5 },
+    }
+}
+
+fn call_task(id: str, args: str) -> types.AssistantMessage {
+    return types.AssistantMessage {
+        tool_calls: [types.ToolCall { id: id, name: "task", arguments: args }],
+        stop: types.StopReason.ToolUse,
+        usage: types.Usage { input: 10, output: 5 },
+    }
+}
+
+class Dummy {
+    label: str
+}
+
+impl tool.Tool for Dummy {
+    fn name(self) -> str => self.label
+
+    fn description(self) -> str => "dummy {self.label}"
+
+    fn schema(self) -> json.Value => jsonx.empty_obj()
+
+    fn run(self, args: json.Value, ctx: tool.ToolContext) -> Result[tool.ToolResult] {
+        return ok(tool.ToolResult.text("ran {self.label}"))
+    }
+}
+
+fn model(spec: str) -> types.ModelRef => types.ModelRef.parse(spec).expect("model")
+
+fn has_tool(req: request.Request, name: str) -> bool => req.tools.any(fn(t) => t.name == name)
+
+fn last_user(req: request.Request) -> str {
+    let mut out = ""
+    for m in req.messages {
+        if let User(text) = m {
+            out = text
+        }
+    }
+    return out
+}
+
+fn tool_names(req: request.Request) -> List[str] => req.tools.map(fn(t) => t.name)
+
+fn config(
+    b: Brain,
+    evs: List[events.Event],
+    defs: List[agents.AgentDef] = [agents.general()],
+    max_depth: int = 1,
+    home: str? = none,
+) -> task_tool.TaskConfig {
+    return task_tool.TaskConfig {
+        backend: b,
+        models: [model("p/parent-model")],
+        tools: [Dummy { label: "read" }, Dummy { label: "grep" }, Dummy { label: "mcp__fx__echo" }],
+        base_system: fn(ts) => "BASE with {ts.len()} tools",
+        agents: defs,
+        on_event: fn(e) { evs.push(e) },
+        home: home,
+        max_depth: max_depth,
+        retry_base_delay: 0.0,
+    }
+}
+
+fn parent_agent(tt: task_tool.TaskTool, b: Brain, evs: List[events.Event]) -> loop.Agent {
+    return loop.Agent.new(
+        loop.AgentConfig {
+            system: "parent",
+            models: [model("p/parent-model")],
+            backend: b,
+            store: store.MemoryStore.new(),
+            tools: [Dummy { label: "read" }, tt],
+            on_event: fn(e) { evs.push(e) },
+            retry_base_delay: 0.0,
+        },
+    )
+}
+
+fn args(prompt: str, extra: List[(str, str)] = []) -> json.Value {
+    let o = jsonx.obj()
+    o.str("prompt", prompt)
+    for (k, v) in extra {
+        o.str(k, v)
+    }
+    return o.build()
+}
+
+fn ctx(ab: abort.Abort = abort.Abort.new()) -> tool.ToolContext {
+    return tool.ToolContext { cwd: "/w", abort: ab, session_id: "ps" }
+}
+
+fn simple_brain() -> Brain {
+    return Brain {
+        answer: fn(req, ab) {
+            if has_tool(req, "task") {
+                if req.messages.len() == 1 {
+                    return call_task("c1", r#"{"prompt":"find the answer","description":"look"}"#)
+                }
+                return say("parent done")
+            }
+            return say("child says: {last_user(req)}")
+        },
+    }
+}
+
+test "the model delegates, the child runs with fresh context and no task tool" {
+    let b = simple_brain()
+    let evs: List[events.Event] = []
+    let tt = task_tool.TaskTool.new(config(b, evs))
+    let out = parent_agent(tt, b, evs).run("please delegate")
+    assert_eq(out.text, "parent done")
+    assert_eq(b.requests.len(), 3)
+    // request 1: parent; 2: child; 3: parent again
+    let child = b.requests[1]
+    assert_eq(child.messages.len(), 1)
+    assert_eq(last_user(child), "find the answer")
+    assert_eq(tool_names(child), ["read", "grep", "mcp__fx__echo"])
+    assert(child.system.starts_with("BASE with 3 tools"))
+    assert(child.system.contains("You are a subagent"))
+    assert_eq(child.model.to_str(), "p/parent-model")
+    // the parent got the child's text and a usage note
+    let mut result = ""
+    for m in b.requests[2].messages {
+        if let ToolResult(_, _, c, _) = m {
+            result = c
+        }
+    }
+    assert(result.starts_with("child says: find the answer"))
+    assert(result.contains("[subagent t1 (general): 1 step(s), tokens in=10 out=5]"))
+    // child events were forwarded wrapped
+    let wrapped = evs.filter(
+        fn(e) => match e {
+            Subagent(id, agent, _) => id == "t1" && agent == "general"
+            _                      => false
+        },
+    )
+    assert(wrapped.len() >= 4)
+    let mut saw_text = false
+    for e in wrapped {
+        if let Subagent(_, _, inner) = e {
+            if let TextDelta(t) = inner {
+                saw_text = t.starts_with("child says")
+            }
+        }
+    }
+    assert(saw_text)
+}
+
+test "agent types restrict tools, set the prompt and the model" {
+    let b = simple_brain()
+    let evs: List[events.Event] = []
+    let reviewer = agents.AgentDef {
+        name: "reviewer",
+        description: "reviews",
+        tools: ["read", "MCP__fx__*"],
+        model: some("other/fast"),
+        prompt: "You review code.",
+    }
+    let tt = task_tool.TaskTool.new(config(b, evs, defs: [agents.general(), reviewer]))
+    assert(tt.description().contains("- reviewer: reviews"))
+    let r = tt.run(args("check it", [("agent", "reviewer")]), ctx()).expect("run")
+    assert(!r.is_error)
+    let req = b.requests[0]
+    assert_eq(tool_names(req), ["read", "mcp__fx__echo"])
+    assert(req.system.starts_with("You review code."))
+    assert(req.system.contains("Current working directory: /w"))
+    assert_eq(req.model.to_str(), "other/fast")
+    // an explicit model beats the type's; a bare id keeps the parent's provider
+    let r2 = tt.run(args("again", [("agent", "reviewer"), ("model", "tiny")]), ctx()).expect("run")
+    assert(!r2.is_error)
+    assert_eq(b.requests[1].model.to_str(), "p/tiny")
+    let r3 = tt.run(args("again", [("model", "a/b,c/d")]), ctx()).expect("run")
+    assert_eq(b.requests[2].model.to_str(), "a/b")
+    assert(r3.content.contains("[subagent t3 (general)"))
+}
+
+test "bad input becomes an error result" {
+    let b = simple_brain()
+    let tt = task_tool.TaskTool.new(config(b, []))
+    let a = tt.run(args("x", [("agent", "nope")]), ctx()).expect("run")
+    assert(a.is_error && a.content.contains("Unknown agent type `nope`"))
+    let e = tt.run(args("   "), ctx()).expect("run")
+    assert(e.is_error)
+    let m = tt.run(args("x", [("model", "/")]), ctx()).expect("run")
+    assert(m.is_error && m.content.contains("Bad model"))
+    let missing = tt.run(jsonx.empty_obj(), ctx()).expect("run")
+    assert(missing.is_error)
+    assert_eq(b.requests.len(), 0)
+}
+
+test "max_depth lets children delegate again, once" {
+    let b = Brain {
+        answer: fn(req, ab) {
+            let t = last_user(req)
+            if t == "level0" && req.messages.len() == 1 {
+                return call_task("a", r#"{"prompt":"level1"}"#)
+            }
+            return say("answer from {t} sees task={has_tool(req, "task")}")
+        },
+    }
+    let evs: List[events.Event] = []
+    let tt = task_tool.TaskTool.new(config(b, evs, max_depth: 2))
+    let r = tt.run(args("level0"), ctx()).expect("run")
+    assert(!r.is_error)
+    // the child ("level0") may delegate again; its own child ("level1") may not
+    let seen = b.requests.map(fn(q) => "{last_user(q)}:{has_tool(q, "task")}")
+    assert_eq(seen[0], "level0:true")
+    assert_eq(seen[1], "level1:false")
+    // grandchild events are wrapped twice
+    let nested = evs.filter(
+        fn(e) => match e {
+            Subagent(_, _, inner) => match inner {
+                Subagent(_, _, _) => true
+                _                 => false
+            }
+            _ => false
+        },
+    )
+    assert(nested.len() > 0)
+    // with the default depth of 1 the child has no task tool
+    let b2 = simple_brain()
+    let tt2 = task_tool.TaskTool.new(config(b2, []))
+    tt2.run(args("x"), ctx()).expect("run")
+    assert(!has_tool(b2.requests[0], "task"))
+}
+
+test "concurrent task calls overlap and keep their results apart" {
+    let b = Brain {
+        answer: fn(req, ab) {
+            wait(0.3)
+            return say("done {last_user(req)}")
+        },
+    }
+    let tt = task_tool.TaskTool.new(config(b, []))
+    let started = time.now()
+    let h1 = go tt.run(args("one"), ctx())
+    let h2 = go tt.run(args("two"), ctx())
+    let h3 = go tt.run(args("three"), ctx())
+    let r1 = h1.join().expect("one")
+    let r2 = h2.join().expect("two")
+    let r3 = h3.join().expect("three")
+    assert(time.now() - started < 0.7, "took {time.now() - started}s")
+    assert(r1.content.starts_with("done one"))
+    assert(r2.content.starts_with("done two"))
+    assert(r3.content.starts_with("done three"))
+    let ids = [r1, r2, r3].map(
+        fn(r) => if r.content.contains("subagent t1") {
+            "t1"
+        } else if r.content.contains("subagent t2") {
+            "t2"
+        } else {
+            "t3"
+        },
+    )
+    assert_eq(ids, ["t1", "t2", "t3"])
+}
+
+test "aborting the parent aborts the child" {
+    let b = Brain {
+        answer: fn(req, ab) {
+            let mut waited = 0.0
+            while !ab.is_aborted() && waited < 5.0 {
+                wait(0.02)
+                waited += 0.02
+            }
+            return types.AssistantMessage { stop: types.StopReason.Aborted }
+        },
+    }
+    let tt = task_tool.TaskTool.new(config(b, []))
+    let parent_abort = abort.Abort.new()
+    let started = time.now()
+    let h = go tt.run(args("hang"), ctx(parent_abort))
+    wait(0.1)
+    parent_abort.abort()
+    let r = h.join().expect("run")
+    assert(r.is_error)
+    assert(r.content.starts_with("[aborted]"))
+    assert(time.now() - started < 1.0)
+    // an already-aborted parent never starts a child
+    let r2 = tt.run(args("late"), ctx(parent_abort)).expect("run")
+    assert(r2.is_error)
+    assert_eq(b.requests.len(), 1)
+}
+
+test "child failures are reported as errors" {
+    let b = Brain {
+        answer: fn(req, ab) => types.AssistantMessage {
+            text: "partial",
+            stop: types.StopReason.Error,
+            error: some("boom"),
+        },
+    }
+    let tt = task_tool.TaskTool.new(config(b, []))
+    let r = tt.run(args("x"), ctx()).expect("run")
+    assert(r.is_error)
+    assert(r.content.contains("Subagent failed: boom"))
+    assert(r.content.contains("partial"))
+}
+
+test "child sessions are written as separate linked files" {
+    let dir = fs.make_temp_dir("mora-task-home-").expect("tmp")
+    defer fs.remove_tree(dir)
+    let b = simple_brain()
+    let tt = task_tool.TaskTool.new(config(b, [], home: some(dir)))
+    let r = tt.run(args("persist me"), ctx()).expect("run")
+    assert(r.content.contains(", session {dir}/sessions/"))
+    assert(r.content.contains("/subagents/"))
+    let file = r.content.split(", session ").last().expect("link").trim_end().trim_end_matches("]")
+    let text = fs.read(file).expect("session file exists")
+    assert(text.contains("\"parent_session\":\"ps\""))
+    assert(text.contains("persist me"))
+    assert(text.contains("child says"))
+}

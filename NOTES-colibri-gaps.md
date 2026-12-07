@@ -71,3 +71,23 @@ opened; this is the list to triage. Already-known issues that mora also runs int
 - The channel never receives anything under `colibri test`, so the Ctrl-C path is covered by the shell e2e
   test (`tests/e2e/run.sh`, "Ctrl-C aborts a hanging stream") rather than a `test` block. By design per
   the docs; listed here only so it is not mistaken for an untested path.
+
+## 9. Small API papercuts met while writing the MCP client and subagents
+
+None of these blocked anything; each has a one-line workaround.
+
+- **`Result` has no `expect_err`.** To assert that something failed with a given message, write
+  `r.err().expect("..").message()`. A test-oriented `expect_err` would read better.
+- **`char` has no `is_ascii_alphanumeric`** (only the Unicode-aware `is_alphanumeric`). To restrict a
+  tool name to `[A-Za-z0-9_-]`, `mcp/tools.colibri` checks `c.is_alphanumeric() && c.to_str().len() == 1`.
+- **`path.dirname` does not exist**; it is `path.parent`. (`fs.create_dir_all` does not exist either:
+  `fs.create_dir` already creates missing parents, which is not obvious from the name.)
+- **`${` in an ordinary string literal starts an interpolation hole**, so `s.contains("${")` is a
+  syntax error. Write `"$\{"` (or `"${{"`). Found while parsing `${VAR}` in `mcp.json`.
+- **`go` in a `map` closure works** (`servers.map(fn(s) => go connect(s))` gives a list of handles that
+  `join_result()` later), which is how MCP servers are connected in parallel; worth a line in the
+  coroutine docs because the handle type has no name one can write in a signature.
+- **Waiting on a child with a timeout** (stdio MCP shutdown: close stdin, give the server 0.5 s to
+  exit, then kill) again needs a `try_wait` + `wait(0.01)` polling loop, same as gap 2.
+- **A coroutine blocked in `Stream.read_line` keeps nothing alive after `close()`/`kill`**, which
+  worked as documented; the MCP reader coroutine is cancelled through a `CoGroup` on shutdown.

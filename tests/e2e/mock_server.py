@@ -8,6 +8,9 @@ streaming SSE, plus GET /v1/models. The model name picks a behaviour:
   flaky    first request per server run answers 503, then behaves like `default`
   badkey   always 401
   hang     streams one word, then stalls for 60 s (to test abort)
+  mcp      (openai wire) calls the MCP tool mcp__fx__echo, then quotes its result
+  delegate (openai wire) calls the `task` tool; the subagent (a request without a `task` tool)
+           answers "child report"; the parent then quotes the task result
 
 Every request is appended as one JSON line to the log file (argv[2]) so the test can assert on
 headers and bodies. The chosen port is written to the file argv[1].
@@ -104,6 +107,8 @@ class Handler(BaseHTTPRequestHandler):
         if model == "flaky" and count == 1:
             return self.send_json(503, {"error": {"message": "upstream busy"}})
         tool_text = last_tool_text(body["messages"], wire)
+        if model in ("mcp", "delegate"):
+            return self.scripted(body, wire, model, tool_text)
         self.sse_start()
         if model == "hang":
             if wire == "openai":
@@ -115,6 +120,25 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self.emit_text(wire, final_text(tool_text), usage=True)
         self.sse_end()
+
+    def scripted(self, body, wire, model, tool_text):
+        names = [t["function"]["name"] for t in body.get("tools", [])]
+        self.sse_start()
+        if tool_text is not None:
+            self.emit_text(wire, [("mcp said: " if model == "mcp" else "delegate finished: ") + tool_text.split("\n")[0]])
+        elif model == "mcp":
+            self.emit_named_call("mcp__fx__echo", '{"text": "via mcp"}')
+        elif "task" in names:
+            self.emit_named_call("task", '{"prompt": "say hi", "description": "greet"}')
+        else:
+            self.emit_text(wire, ["child report"])
+        self.sse_end()
+
+    def emit_named_call(self, name, args):
+        self.sse({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "call_x", "type": "function", "function": {"name": name, "arguments": args}}]}}]})
+        self.sse({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]})
+        self.sse({"choices": [], "usage": {"prompt_tokens": 10, "completion_tokens": 3}})
+        self.sse("[DONE]")
 
     # --- OpenAI -----------------------------------------------------------------------
     def emit_tool_call(self, wire):

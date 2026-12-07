@@ -58,7 +58,7 @@ contains "$(cat "$WORK/err1")" "[read] hello.txt" && ok "tool activity on stderr
 [ "$(req_query 'len(posts)')" = 2 ] && ok "two model calls" || bad "two model calls"
 [ "$(req_query 'posts[0]["headers"]["authorization"]')" = "Bearer secret-key" ] && ok "bearer auth" || bad "bearer auth"
 [ "$(req_query 'posts[0]["body"]["stream_options"]')" = "{'include_usage': True}" ] && ok "stream_options.include_usage" || bad "stream_options"
-[ "$(req_query '[t["function"]["name"] for t in posts[0]["body"]["tools"]]')" = "['bash', 'edit', 'find', 'grep', 'ls', 'read', 'write']" ] && ok "tools sent sorted by name" || bad "tools sorted"
+[ "$(req_query '[t["function"]["name"] for t in posts[0]["body"]["tools"]]')" = "['bash', 'edit', 'find', 'grep', 'ls', 'read', 'task', 'write']" ] && ok "tools sent sorted by name" || bad "tools sorted"
 [ "$(req_query 'posts[1]["body"]["messages"][-1]["role"]')" = "tool" ] && ok "tool result sent back" || bad "tool result sent back"
 [ "$(req_query 'posts[1]["body"]["messages"][-2].get("reasoning_content")')" = "I should read the file." ] && ok "reasoning replayed" || bad "reasoning replayed"
 contains "$(req_query 'posts[0]["body"]["messages"][0]["content"]')" "You are mora" && ok "system prompt present" || bad "system prompt"
@@ -128,6 +128,47 @@ if kill -0 "$MPID" 2>/dev/null; then kill -9 "$MPID" 2>/dev/null; bad "process e
   [ "$RC" = 130 ] && ok "exit code 130 after SIGINT" || bad "exit code after SIGINT: $RC"
 fi
 contains "$(cat "$WORK/out5")" "partial" && ok "partial output kept" || bad "partial output kept"
+
+echo "== MCP servers from .mcp.json (stdio) and --no-mcp"
+MCPPROJ="$WORK/mcpproj"
+mkdir -p "$MCPPROJ"
+cat > "$MCPPROJ/.mcp.json" <<JSON
+{"mcpServers": {
+  "fx": {"command": "python3", "args": ["-I", "$ROOT/tests/fixtures/mcp_server.py", "stdio"]},
+  "ghost": {"command": "definitely-not-a-program-xyz"}
+}}
+JSON
+: > "$WORK/requests.jsonl"
+OUT="$("$COLIBRI" run "$ROOT" -- --cwd "$MCPPROJ" --base-url "$BASE" --api-key-env MOCK_KEY -p "use mcp" --model mock/mcp --no-session 2>"$WORK/err6")"
+[ "$OUT" = "mcp said: echo: via mcp" ] && ok "MCP tool called through the CLI" || bad "mcp stdout: $OUT"
+contains "$(cat "$WORK/err6")" "[mcp__fx__echo]" && ok "MCP tool activity shown" || bad "mcp tool activity"
+contains "$(cat "$WORK/err6")" "ghost" && ok "failing server skipped with a warning" || bad "ghost warning"
+[ "$(req_query 'sorted(t["function"]["name"] for t in posts[0]["body"]["tools"] if t["function"]["name"].startswith("mcp__"))')" = "['mcp__fx__add', 'mcp__fx__echo', 'mcp__fx__fail', 'mcp__fx__image', 'mcp__fx__slow']" ] && ok "all 5 MCP tools offered with the mcp__server__tool names" || bad "mcp tool list"
+: > "$WORK/requests.jsonl"
+"$COLIBRI" run "$ROOT" -- --cwd "$MCPPROJ" --base-url "$BASE" --api-key-env MOCK_KEY -p "hello" --model mock/default --no-session --no-mcp >/dev/null 2>"$WORK/err7"
+[ "$(req_query 'sum(1 for t in posts[0]["body"]["tools"] if t["function"]["name"].startswith("mcp__"))')" = 0 ] && ! contains "$(cat "$WORK/err7")" "ghost" && ok "--no-mcp skips MCP servers" || bad "--no-mcp"
+
+echo "== subagent task tool"
+: > "$WORK/requests.jsonl"
+OUT="$(mora -p "delegate please" --model mock/delegate 2>"$WORK/err8")"
+[ "$OUT" = "delegate finished: child report" ] && ok "task tool result reached the parent" || bad "task stdout: $OUT"
+contains "$(cat "$WORK/err8")" "[task]" && ok "task call shown" || bad "task call shown"
+[ "$(req_query 'len(posts)')" = 3 ] && ok "parent, child, parent: three model calls" || bad "task request count: $(req_query 'len(posts)')"
+[ "$(req_query '"task" in [t["function"]["name"] for t in posts[1]["body"]["tools"]]')" = "False" ] && ok "child has no task tool" || bad "child tools"
+SUBFILE="$(ls "$MORA_HOME"/sessions/*/subagents/*.jsonl 2>/dev/null | head -1)"
+[ -n "$SUBFILE" ] && contains "$(cat "$SUBFILE")" "child report" && ok "child session saved as its own file" || bad "child session file"
+JSON="$(mora -p "delegate please" --model mock/delegate --no-session --json 2>/dev/null)"
+echo "$JSON" | python3 -I -c '
+import json,sys
+evs=[json.loads(l) for l in sys.stdin if l.strip()]
+subs=[e for e in evs if e["type"]=="subagent"]
+assert subs and all(e["task_id"]=="t1" and e["agent"]=="general" for e in subs), subs
+inner=[e["event"]["type"] for e in subs]
+assert "agent_start" in inner and "agent_end" in inner and "text_delta" in inner, inner
+' && ok "--json carries wrapped subagent events" || bad "--json subagent events"
+: > "$WORK/requests.jsonl"
+mora -p "hello" --model mock/default --no-session --subagent-depth 0 >/dev/null 2>&1
+[ "$(req_query '"task" in [t["function"]["name"] for t in posts[0]["body"]["tools"]]')" = "False" ] && ok "--subagent-depth 0 removes the task tool" || bad "--subagent-depth 0"
 
 echo
 echo "e2e: $PASS passed, $FAIL failed"

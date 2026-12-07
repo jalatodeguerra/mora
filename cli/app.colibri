@@ -4,13 +4,19 @@ import io
 import os
 import agent.loop
 import agent.provider
+import agent.tool
 import agent.store
 import ai.providers
 import ai.types
 import cli.config
 import cli.prompt
 import cli.render
+import mcp.client as mcp_client
+import mcp.config as mcp_config
+import mcp.tools as mcp_tools
 import session.jsonl
+import subagent.agents
+import subagent.task_tool
 import tools.all
 
 /// Model run in print mode when nothing else is configured: see `config.DEFAULT_MODEL`.
@@ -46,6 +52,12 @@ pub fn make_parser() -> args.Parser {
     p.flag("no-session", help: "Do not write a session file")
     p.flag("json", help: "Print events as JSON lines")
     p.flag("verbose", short: "v", help: "Show thinking, usage and session details on stderr")
+    p.flag("no-mcp", help: "Do not connect to MCP servers (mcp.json / .mcp.json)")
+    p.int_option(
+        "subagent-depth",
+        default: 1,
+        help: "Levels of subagents the `task` tool allows (0 disables the tool)",
+    )
     p.flag("version", help: "Print the version")
     return p
 }
@@ -175,6 +187,17 @@ pub fn run() -> int {
     }
 
     let renderer = render.Renderer.new(render.Style { json: parsed.flag("json"), verbose: verbose })
+    let mcp_clients = add_ecosystem_tools(
+        tool_list,
+        parsed,
+        home,
+        cwd,
+        models,
+        provider.RegistryBackend { registry: reg },
+        files,
+        renderer,
+        verbose,
+    )
     let agent = loop.Agent.new(
         loop.AgentConfig {
             system: prompt.build(tool_list, cwd, files),
@@ -190,8 +213,11 @@ pub fn run() -> int {
     )
     if parsed.flag("continue") {
         let n = match agent.resume() {
-            ok(n)  => n
-            err(e) => return fail("cannot load session: {e}")
+            ok(n) => n
+            err(e) => {
+                mcp_tools.close_all(mcp_clients)
+                return fail("cannot load session: {e}")
+            }
         }
         if verbose {
             io.eprintln("[session] resumed {n} message(s)")
@@ -203,6 +229,7 @@ pub fn run() -> int {
     let watcher = go watch_interrupts(interrupts, agent)
     let outcome = agent.run(prompt_text)
     watcher.cancel()
+    mcp_tools.close_all(mcp_clients)
 
     return match outcome.stop {
         Aborted => 130
@@ -217,6 +244,69 @@ pub fn run() -> int {
             0
         }
     }
+}
+
+/// Appends MCP tools (unless `--no-mcp`) and the `task` tool (unless `--subagent-depth 0`) to
+/// `tool_list`. Returns the MCP clients to close at exit.
+fn add_ecosystem_tools(
+    tool_list: List[tool.Tool],
+    parsed: args.Parsed,
+    home: str,
+    cwd: str,
+    models: List[types.ModelRef],
+    backend: provider.ModelBackend,
+    files: List[prompt.ContextFile],
+    renderer: render.Renderer,
+    verbose: bool,
+) -> List[mcp_client.Client] {
+    let clients: List[mcp_client.Client] = []
+    if !parsed.flag("no-mcp") {
+        let loaded = mcp_config.load(home, cwd)
+        for w in loaded.warnings {
+            io.eprintln("mora: warning: {w}")
+        }
+        if !loaded.servers.is_empty() {
+            let conn = mcp_tools.connect_all(loaded.servers)
+            for w in conn.warnings {
+                io.eprintln("mora: warning: {w}")
+            }
+            for t in conn.tools {
+                tool_list.push(t)
+            }
+            for c in conn.clients {
+                clients.push(c)
+            }
+            if verbose {
+                io.eprintln(
+                    "[mcp] {conn.clients.len()} server(s), {conn.tools.len()} tool(s)",
+                )
+            }
+        }
+    }
+    let depth = parsed.int_option("subagent-depth") or 1
+    if depth > 0 {
+        let found = agents.discover(home, os.env("HOME") or ".", cwd)
+        for w in found.warnings {
+            io.eprintln("mora: warning: {w}")
+        }
+        let base = tool_list.clone()
+        tool_list.push(
+            task_tool.TaskTool.new(
+                task_tool.TaskConfig {
+                    backend: backend,
+                    models: models,
+                    tools: base,
+                    base_system: fn(ts) => prompt.build(ts, cwd, files),
+                    agents: found.agents,
+                    on_event: fn(e) { renderer.show(e) },
+                    home: if parsed.flag("no-session") { none } else { some(home) },
+                    max_depth: depth,
+                    max_steps: parsed.int_option("max-steps") or MAX_STEPS_DEFAULT,
+                },
+            ),
+        )
+    }
+    return clients
 }
 
 fn watch_interrupts(ch: Channel[str], agent: loop.Agent) {
