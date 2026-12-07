@@ -67,7 +67,7 @@ echo "== openai wire: tool call round trip"
 OUT="$(mora -p "Read hello.txt and tell me what it says" --model mock/default --no-session 2>"$WORK/err1")"
 RC=$?
 [ "$RC" = 0 ] && ok "exit code 0" || bad "exit code 0 (got $RC)"
-[ "$OUT" = "Let me look. The file says: hello from mora. Done." ] && ok "streamed text on stdout" || { bad "stdout: $OUT"; }
+[ "$OUT" = "$(printf 'Let me look. \n\nThe file says: hello from mora. Done.')" ] && ok "streamed text on stdout" || { bad "stdout: $OUT"; }
 contains "$(cat "$WORK/err1")" "[read] hello.txt" && ok "tool activity on stderr" || bad "tool activity on stderr"
 [ "$(req_query 'len(posts)')" = 2 ] && ok "two model calls" || bad "two model calls"
 [ "$(req_query 'posts[0]["headers"]["authorization"]')" = "Bearer secret-key" ] && ok "bearer auth" || bad "bearer auth"
@@ -80,7 +80,7 @@ contains "$(req_query 'posts[0]["body"]["messages"][0]["content"]')" "You are mo
 echo "== anthropic wire: tool call round trip"
 : > "$WORK/requests.jsonl"
 OUT="$(mora -p "Read hello.txt" --model mock/default --wire anthropic --no-session 2>/dev/null)"
-[ "$OUT" = "Let me look. The file says: hello from mora. Done." ] && ok "streamed text on stdout" || bad "anthropic stdout: $OUT"
+[ "$OUT" = "$(printf 'Let me look. \n\nThe file says: hello from mora. Done.')" ] && ok "streamed text on stdout" || bad "anthropic stdout: $OUT"
 [ "$(req_query 'posts[0]["path"]')" = "/v1/messages" ] && ok "posted to /v1/messages" || bad "path /v1/messages"
 [ "$(req_query 'posts[0]["headers"]["anthropic-version"]')" = "2023-06-01" ] && ok "anthropic-version header" || bad "anthropic-version"
 [ "$(req_query 'posts[0]["headers"]["x-api-key"]')" = "secret-key" ] && ok "x-api-key auth for generic anthropic provider" || bad "x-api-key"
@@ -116,7 +116,7 @@ OUT="$(mora -p "and again" --model mock/default --continue 2>/dev/null)"
 echo "== compaction"
 : > "$WORK/requests.jsonl"
 OUT="$(mora -p "and once more" --model mock/default --continue --context-window 200 --reserve-tokens 50 --keep-recent-tokens 10 2>"$WORK/err_c1")"
-[ "$OUT" = "Let me look. The file says: hello from mora. Done." ] && ok "run after compaction answers normally" || bad "compaction stdout: $OUT"
+[ "$OUT" = "$(printf 'Let me look. \n\nThe file says: hello from mora. Done.')" ] && ok "run after compaction answers normally" || bad "compaction stdout: $OUT"
 contains "$(cat "$WORK/err_c1")" "[compaction]" && ok "compaction reported on stderr" || bad "compaction reported"
 [ "$(req_query 'len(posts)')" = 3 ] && ok "summary call + two model calls" || bad "request count after compaction: $(req_query 'len(posts)')"
 contains "$(req_query 'posts[0]["body"]["messages"][0]["content"]')" "You compress the transcript" && ok "summarizer has its own system prompt" || bad "summarizer system prompt"
@@ -136,7 +136,7 @@ contains "$(cat "$WORK/err_c2")" "(overflow)" && ok "overflow compaction reporte
 
 echo "== retry on 503"
 OUT="$(mora -p "Read hello.txt" --model mock/flaky --no-session 2>"$WORK/err2")"
-[ "$OUT" = "Let me look. The file says: hello from mora. Done." ] && ok "recovered after retry" || bad "retry stdout: $OUT"
+[ "$OUT" = "$(printf 'Let me look. \n\nThe file says: hello from mora. Done.')" ] && ok "recovered after retry" || bad "retry stdout: $OUT"
 contains "$(cat "$WORK/err2")" "[retry]" && ok "retry reported" || bad "retry reported"
 
 echo "== fatal error"
