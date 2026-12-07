@@ -144,6 +144,13 @@ mora -p "hi" --model mock/badkey --no-session >"$WORK/out3" 2>"$WORK/err3"; RC=$
 [ "$RC" = 1 ] && ok "exit code 1" || bad "exit code 1 (got $RC)"
 contains "$(cat "$WORK/err3")" "invalid api key" && ok "provider message shown" || bad "provider message shown"
 
+echo "== failed first request: -v shows an error line, no session file is left"
+FAILPROJ="$WORK/failproj"; mkdir -p "$FAILPROJ"
+"$COLIBRI" run "$ROOT" -- --cwd "$FAILPROJ" --base-url "$BASE" --api-key-env MOCK_KEY -v -p hi --model mock/badkey >"$WORK/out3b" 2>"$WORK/err3b"
+contains "$(cat "$WORK/err3b")" "[error] after 1 step(s)" && ok "-v prints an error summary" || bad "-v error summary"
+contains "$(cat "$WORK/err3b")" "[done]" && bad "no [done] line after a failure" || ok "no [done] line after a failure"
+[ -z "$(ls "$MORA_HOME"/sessions/*failproj*/*.jsonl 2>/dev/null)" ] && ok "no session file after a failed first request" || bad "session file left behind"
+
 echo "== missing key"
 env -u MOCK_KEY "$COLIBRI" run "$ROOT" -- --cwd "$PROJ" --base-url "$BASE" --api-key-env MOCK_KEY -p hi --model mock/default --no-session >/dev/null 2>"$WORK/err4"; RC=$?
 [ "$RC" = 1 ] && contains "$(cat "$WORK/err4")" "no API key" && ok "clear error without a key" || bad "missing key handling"

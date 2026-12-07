@@ -18,8 +18,25 @@ pub fn home_with(lookup: fn(str) -> str?) -> str {
     return ""
 }
 
-/// `home_with` against the process environment.
-pub fn user_home() -> str => home_with(fn(n) => os.env(n))
+/// Forward-slash form of a path when `windows`: Colibri's `path` module and the rest of mora join
+/// with `/`, so a `C:\\Users\\me` home would otherwise give `C:\\Users\\me/.mora/...`. Trailing
+/// separators are dropped (a bare `/` stays).
+pub fn normalize_for(p: str, windows: bool) -> str {
+    if !windows {
+        return p
+    }
+    let mut s = p.replace("\\", "/")
+    while s.len() > 1 && s.ends_with("/") && !s.ends_with(":/") {
+        s = s[0..s.len() - 1]
+    }
+    return s
+}
+
+/// `normalize_for` on the current platform.
+pub fn normalize(p: str) -> str => normalize_for(p, is_windows())
+
+/// `home_with` against the process environment, with forward slashes on Windows.
+pub fn user_home() -> str => normalize(home_with(fn(n) => os.env(n)))
 
 /// A shell that can run a command line.
 pub struct Shell {

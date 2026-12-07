@@ -100,3 +100,32 @@ test "compaction and custom entries survive a round trip and rebuild the context
     assert_eq(r.messages[2], types.Message.user("after"))
     assert(r.todos.is_some())
 }
+
+test "a Windows home with backslashes gives a consistently slashed session path" {
+    assert_eq(jsonl.mora_home_for(none, "C:\\Users\\santiago", true), "C:/Users/santiago/.mora")
+    assert_eq(jsonl.mora_home_for(none, "C:\\Users\\santiago\\", true), "C:/Users/santiago/.mora")
+    assert_eq(jsonl.mora_home_for(some("D:\\data\\mora"), "C:\\x", true), "D:/data/mora")
+    assert_eq(jsonl.mora_home_for(none, "/home/me", false), "/home/me/.mora")
+    assert_eq(jsonl.mora_home_for(none, "", false), "./.mora")
+}
+
+test "a lazily created session leaves no file until the first assistant message" {
+    let home = fs.make_temp_dir("mora-home-").expect("tmp")
+    defer fs.remove_tree(home)
+    let s = jsonl.JsonlStore.create_lazy(home, "/work/lazy").expect("create")
+    let id1 = s.append(store.Entry { id: "", parent_id: none, message: types.Message.user("hi") })
+        .expect("append")
+    assert(!fs.exists(s.path))
+    assert(jsonl.JsonlStore.latest(home, "/work/lazy").expect("latest").is_none())
+    assert_eq(s.load().expect("load").len(), 1)
+    let reply = types.Message.Assistant(
+        msg: types.AssistantMessage { text: "yo", stop: types.StopReason.Stop },
+    )
+    let _ = s.append(store.Entry { id: "", parent_id: some(id1), message: reply }).expect("append")
+    assert(fs.exists(s.path))
+    let lines = fs.read(s.path).expect("read").lines()
+    assert_eq(lines.len(), 3)
+    assert(lines[0].contains("\"type\":\"session\""))
+    let found = jsonl.JsonlStore.latest(home, "/work/lazy").expect("latest").expect("some")
+    assert_eq(found.load().expect("load").len(), 2)
+}

@@ -2,6 +2,7 @@
 import args
 import io
 import os
+import rand
 import str
 import agent.compaction
 import agent.loop
@@ -268,7 +269,9 @@ pub fn run() -> int {
     let templates_found = templates.discover(home, context.user_home(), cwd)
     let final_prompt = templates.expand_prompt(prompt_text, templates_found) or prompt_text
 
-    let mut session_id = ""
+    // Providers such as OpenCode Go reject requests without a session id, so a run without a
+    // session file still gets one random id, used for the whole run (subagents derive from it).
+    let mut session_id = ephemeral_session_id()
     let st: store.SessionStore = if parsed.flag("no-session") {
         store.MemoryStore.new()
     } else {
@@ -457,13 +460,22 @@ fn watch_interrupts(ch: Channel[str], agent: loop.Agent) {
     }
 }
 
+/// A random id for runs that keep no session file: 128 bits, hex.
+pub fn ephemeral_session_id() -> str {
+    let sb = StrBuilder()
+    for _ in 0..4 {
+        sb.push("{rand.int(0, 4294967295):08x}")
+    }
+    return sb.to_str()
+}
+
 fn open_session(home: str, cwd: str, resume: bool) -> Result[jsonl.JsonlStore] {
     if resume {
         if let some(s) = jsonl.JsonlStore.latest(home, cwd)? {
             return ok(s)
         }
     }
-    return jsonl.JsonlStore.create(home, cwd)
+    return jsonl.JsonlStore.create_lazy(home, cwd)
 }
 
 test "model lists split on commas" {
@@ -472,4 +484,12 @@ test "model lists split on commas" {
     assert_eq(ms[1].model, "y/z")
     assert(parse_models(" ").is_err())
     assert(parse_models("nomodel").is_err())
+}
+
+test "runs without a session file still get a session id for the provider header" {
+    let a = ephemeral_session_id()
+    assert_eq(a.len(), 32)
+    assert(a != ephemeral_session_id())
+    let h = providers.build_headers(providers.opencode_go(), providers.Wire.OpenAi, some("k"), a)
+    assert_eq(h["x-opencode-session"], a)
 }
