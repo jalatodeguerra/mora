@@ -259,6 +259,16 @@ impl Client {
         self.pending[id] = ch
         if let err(e) = self.send_line(line) {
             self.pending.remove(id)
+            // A write that fails usually means the server already exited: give the reader a
+            // moment to notice, so the error carries what the server printed on stderr.
+            let mut waited = 0.0
+            while !self.dead && waited < 1.0 {
+                wait(0.01)
+                waited += 0.01
+            }
+            if self.dead {
+                return err("MCP server `{self.name}` exited{self.exit_detail()}")
+            }
             return err(e)
         }
         let mut token = 0
