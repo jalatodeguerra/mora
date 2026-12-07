@@ -118,29 +118,104 @@ pub fn event_to_json(ev: events.Event) -> json.Value {
 pub class Renderer {
     style: Style
     at_line_start: bool = true
+    /// The current turn is the first of its run to produce text after an earlier turn did.
+    text_seen: bool = false
+    turn_text_started: bool = false
+    /// Incomplete lines of subagent output, by tag, waiting for their newline.
+    sub_partial: Map[str, str] = Map[str, str]()
 }
 
 impl Renderer {
     /// A renderer with the given style.
     pub fn new(style: Style) -> Renderer => Renderer { style: style }
 
-    /// Subagent activity goes to stderr, indented and tagged with the task id.
+    /// What to write to stdout for the text delta `t`. The first text of a new turn that follows
+    /// an earlier turn's text is separated from it by a blank line, so turns never run together.
+    pub fn text_chunk(self, t: str) -> str {
+        if t.is_empty() {
+            return ""
+        }
+        let mut pre = ""
+        if !self.turn_text_started {
+            self.turn_text_started = true
+            if self.text_seen {
+                pre = if self.at_line_start { "\n" } else { "\n\n" }
+            }
+            self.text_seen = true
+        }
+        self.at_line_start = t.ends_with("\n")
+        return "{pre}{t}"
+    }
+
+    /// Writes a line to stderr; when stdout is in the middle of a line, breaks it first so
+    /// progress lines never start inline after model text.
+    fn eline(self, s: str) {
+        if !self.at_line_start {
+            io.eprint("\n")
+        }
+        io.eprintln(s)
+    }
+
+    /// Complete lines (each prefixed with `tag`) that `t` finishes for the stream `key`; the rest
+    /// is kept until its newline arrives. `flush` also releases an incomplete last line.
+    pub fn sub_lines(self, key: str, tag: str, t: str, flush: bool) -> List[str] {
+        let mut buf = "{self.sub_partial.get(key) or ""}{t}"
+        let out: List[str] = []
+        while true {
+            let i = buf.find("\n") or break
+            out.push("{tag} {buf[0..i]}")
+            buf = buf[i + 1..buf.len()]
+        }
+        if flush && !buf.is_empty() {
+            out.push("{tag} {buf}")
+            buf = ""
+        }
+        self.sub_partial.insert(key, buf)
+        return out
+    }
+
+    /// Subagent activity goes to stderr, indented and tagged with the task id. Its text and
+    /// thinking are only shown with `-v`, as whole prefixed lines.
     fn show_subagent(self, task_id: str, agent: str, ev: events.Event) {
         let tag = "  [{task_id} {agent}]"
         match ev {
-            ToolStart(c) => io.eprintln("{tag} [{c.name}] {summarize_call(c)}")
+            ToolStart(c) => {
+                self.flush_sub(task_id, tag)
+                self.eline("{tag} [{c.name}] {summarize_call(c)}")
+            }
             ToolEnd(c, r) => {
                 let first = r.content.lines().first() or ""
                 let shown = shorten(first, 100)
-                io.eprintln("{tag}   {if r.is_error { "error" } else { "ok" }}: {shown}")
+                self.eline("{tag}   {if r.is_error { "error" } else { "ok" }}: {shown}")
+            }
+            TextDelta(t) => {
+                if self.style.verbose {
+                    for l in self.sub_lines("{task_id}|text", tag, t, false) {
+                        self.eline(l)
+                    }
+                }
             }
             ThinkingDelta(t) => {
                 if self.style.verbose {
-                    io.eprint(t)
+                    for l in self.sub_lines("{task_id}|think", tag, t, false) {
+                        self.eline(l)
+                    }
                 }
             }
+            TurnEnd(_, _)                => self.flush_sub(task_id, tag)
             Subagent(id2, agent2, inner) => self.show_subagent("{task_id}/{id2}", agent2, inner)
             _                            => {}
+        }
+    }
+
+    fn flush_sub(self, task_id: str, tag: str) {
+        if !self.style.verbose {
+            return
+        }
+        for k in ["text", "think"] {
+            for l in self.sub_lines("{task_id}|{k}", tag, "", true) {
+                self.eline(l)
+            }
         }
     }
 
@@ -151,22 +226,20 @@ impl Renderer {
             return
         }
         match ev {
-            TextDelta(t) => {
-                io.write(t)
-                self.at_line_start = t.ends_with("\n")
-            }
+            TurnStart(_) => self.turn_text_started = false
+            TextDelta(t) => io.write(self.text_chunk(t))
             ThinkingDelta(t) => {
                 if self.style.verbose {
                     io.eprint(t)
                 }
             }
             ToolStart(c) => {
-                io.eprintln("[{c.name}] {summarize_call(c)}")
+                self.eline("[{c.name}] {summarize_call(c)}")
             }
             ToolEnd(c, r) => {
                 let first = r.content.lines().first() or ""
                 let shown = shorten(first, 120)
-                io.eprintln("  {if r.is_error { "error" } else { "ok" }}: {shown}")
+                self.eline("  {if r.is_error { "error" } else { "ok" }}: {shown}")
             }
             Retry(model, attempt, delay, reason) => {
                 io.eprintln("[retry] {model} attempt {attempt} in {delay}s: {reason}")
@@ -213,7 +286,11 @@ pub fn done_line(out: events.Outcome) -> str {
         return "[error] after {out.steps} step(s): {out.reason or "request failed"}"
     }
     let u = out.usage
-    return "[done] {out.steps} step(s), tokens in={u.input} out={u.output} cache_read={u.cache_read} cache_write={u.cache_write}"
+    let mut line = "[done] {out.steps} step(s), tokens in={u.input} out={u.output} cache_read={u.cache_read} cache_write={u.cache_write}"
+    if out.children.total() > 0 {
+        line = "{line} (incl. subagents in={out.children.input} out={out.children.output})"
+    }
+    return line
 }
 
 test "render: shorten cuts on character boundaries" {
@@ -257,4 +334,45 @@ test "render: tool summaries cover task, web_fetch and todo; call-start events c
     let j = event_to_json(events.Event.ToolCallStart(id: "call_9", name: "read"))
     assert_eq(jsonx.get_str(j, "id"), some("call_9"))
     assert_eq(jsonx.get_str(j, "name"), some("read"))
+}
+
+test "render: text of consecutive turns is separated, the first turn is not" {
+    let r = Renderer.new(Style {})
+    r.show(events.Event.TurnStart(turn: 1))
+    assert_eq(r.text_chunk("I'll create the file"), "I'll create the file")
+    assert_eq(r.text_chunk(" and read it back."), " and read it back.")
+    r.turn_text_started = false
+    assert_eq(r.text_chunk("Created `hello.txt`"), "\n\nCreated `hello.txt`")
+    // a previous turn that ended with a newline needs only a blank line
+    r.turn_text_started = false
+    assert_eq(r.text_chunk("a\n"), "\n\na\n")
+    r.turn_text_started = false
+    assert_eq(r.text_chunk("b"), "\nb")
+    // a turn without text adds nothing
+    r.turn_text_started = false
+    assert_eq(r.text_chunk(""), "")
+}
+
+test "render: subagent output is whole prefixed lines, partial lines wait for their newline" {
+    let r = Renderer.new(Style { verbose: true })
+    let tag = "  [t1 general]"
+    assert_eq(r.sub_lines("k", tag, "Let me get si", false), [])
+    assert_eq(r.sub_lines("k", tag, "zes.\nSecond", false), ["  [t1 general] Let me get sizes."])
+    assert_eq(
+        r.sub_lines("k", tag, " line\nthird", true),
+        ["  [t1 general] Second line", "  [t1 general] third"],
+    )
+    assert_eq(r.sub_lines("k", tag, "", true), [])
+}
+
+test "render: the done line shows subagent tokens separately" {
+    let out = events.Outcome {
+        text: "",
+        stop: types.StopReason.Stop,
+        usage: types.Usage { input: 30, output: 15 },
+        children: types.Usage { input: 10, output: 5 },
+        steps: 2,
+    }
+    assert(done_line(out).contains("in=30 out=15"))
+    assert(done_line(out).ends_with("(incl. subagents in=10 out=5)"))
 }
