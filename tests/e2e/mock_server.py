@@ -8,6 +8,10 @@ streaming SSE, plus GET /v1/models. The model name picks a behaviour:
   flaky    first request per server run answers 503, then behaves like `default`
   badkey   always 401
   hang     streams one word, then stalls for 60 s (to test abort)
+  overflowy  first normal request answers 400 "prompt is too long", then behaves like `default`
+
+Any model answers a compaction request (system prompt "You compress the transcript ...") with the
+text "E2E SUMMARY".
 
 Every request is appended as one JSON line to the log file (argv[2]) so the test can assert on
 headers and bodies. The chosen port is written to the file argv[1].
@@ -96,11 +100,17 @@ class Handler(BaseHTTPRequestHandler):
         wire = "anthropic" if self.path.endswith("/messages") else "openai"
         log({"method": "POST", "path": self.path, "headers": dict(self.headers), "body": body})
         model = body.get("model", "")
+        if "You compress the transcript" in json.dumps(body):
+            self.sse_start()
+            self.emit_text(wire, ["E2E SUMMARY"], usage=True)
+            return self.sse_end()
         with lock:
             seen[model] = seen.get(model, 0) + 1
             count = seen[model]
         if model == "badkey":
             return self.send_json(401, {"error": {"message": "invalid api key"}})
+        if model == "overflowy" and count == 1:
+            return self.send_json(400, {"error": {"message": "prompt is too long: 999999 tokens"}})
         if model == "flaky" and count == 1:
             return self.send_json(503, {"error": {"message": "upstream busy"}})
         tool_text = last_tool_text(body["messages"], wire)

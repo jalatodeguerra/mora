@@ -99,6 +99,27 @@ OUT="$(mora -p "and again" --model mock/default --continue 2>/dev/null)"
 [ "$(req_query 'len(posts[0]["body"]["messages"])')" = 6 ] && ok "--continue replays 4 stored messages + system + new prompt" || bad "--continue message count: $(req_query 'len(posts[0]["body"]["messages"])')"
 [ "$(ls "$MORA_HOME"/sessions/*/*.jsonl | wc -l)" = 1 ] && ok "--continue reuses the session file" || bad "--continue reuses file"
 
+echo "== compaction"
+: > "$WORK/requests.jsonl"
+OUT="$(mora -p "and once more" --model mock/default --continue --context-window 200 --reserve-tokens 50 --keep-recent-tokens 10 2>"$WORK/err_c1")"
+[ "$OUT" = "Let me look. The file says: hello from mora. Done." ] && ok "run after compaction answers normally" || bad "compaction stdout: $OUT"
+contains "$(cat "$WORK/err_c1")" "[compaction]" && ok "compaction reported on stderr" || bad "compaction reported"
+[ "$(req_query 'len(posts)')" = 3 ] && ok "summary call + two model calls" || bad "request count after compaction: $(req_query 'len(posts)')"
+contains "$(req_query 'posts[0]["body"]["messages"][0]["content"]')" "You compress the transcript" && ok "summarizer has its own system prompt" || bad "summarizer system prompt"
+contains "$(req_query 'json.dumps(posts[1]["body"]["messages"][1])')" "E2E SUMMARY" && ok "next request starts with the summary" || bad "summary in next request"
+SESSION="$(ls "$MORA_HOME"/sessions/*/*.jsonl | head -1)"
+[ "$(grep -c '"type":"compaction"' "$SESSION")" = 1 ] && ok "compaction entry stored in the session" || bad "compaction entry stored"
+grep '"type":"compaction"' "$SESSION" | python3 -I -c 'import json,sys; e=json.loads(sys.stdin.read()); d=e["data"]; assert d["summary"].startswith("E2E SUMMARY") and d["first_kept_entry_id"] and e["parent_id"]' \
+  && ok "compaction entry has summary and first_kept_entry_id" || bad "compaction entry fields"
+sleep 1.1
+: > "$WORK/requests.jsonl"
+mora -p "after resume" --model mock/default --continue >/dev/null 2>&1
+contains "$(req_query 'json.dumps(posts[0]["body"]["messages"][1])')" "E2E SUMMARY" && ok "resume rebuilds summary + kept messages" || bad "resume after compaction"
+: > "$WORK/requests.jsonl"
+mora -p "overflow please" --model mock/overflowy --continue >/dev/null 2>"$WORK/err_c2"; RC=$?
+[ "$RC" = 0 ] && ok "context overflow compacted and retried" || bad "overflow retry exit code $RC"
+contains "$(cat "$WORK/err_c2")" "(overflow)" && ok "overflow compaction reported" || bad "overflow compaction reported"
+
 echo "== retry on 503"
 OUT="$(mora -p "Read hello.txt" --model mock/flaky --no-session 2>"$WORK/err2")"
 [ "$OUT" = "Let me look. The file says: hello from mora. Done." ] && ok "recovered after retry" || bad "retry stdout: $OUT"

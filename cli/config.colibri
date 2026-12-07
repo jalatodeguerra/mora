@@ -3,6 +3,9 @@
 /// ```json
 /// {
 ///   "default_model": "opencode-go/deepseek-v4.1-flash",
+///   "context_window": 128000,
+///   "context_windows": {"opencode-go/deepseek-v4.1-flash": 200000},
+///   "compaction": {"enabled": true, "reserve_tokens": 16384, "keep_recent_tokens": 20000},
 ///   "providers": [
 ///     {"id": "local", "wire": "openai", "base_url": "http://localhost:11434/v1",
 ///      "api_key_env": "", "headers": {"X-Foo": "bar"}}
@@ -11,6 +14,7 @@
 /// ```
 import fs
 import json
+import agent.compaction
 import ai.providers
 import util.jsonx
 
@@ -21,6 +25,20 @@ pub const DEFAULT_MODEL = "opencode-go/deepseek-v4.1-flash"
 pub struct Config {
     pub default_model: str? = none
     pub providers: List[providers.ProviderSpec] = []
+    /// Context window for models without an entry in `context_windows`.
+    pub context_window: int? = none
+    /// Context window per `provider/model`.
+    pub context_windows: Map[str, int] = Map[str, int]()
+    pub compaction_enabled: bool = true
+    pub reserve_tokens: int? = none
+    pub keep_recent_tokens: int? = none
+}
+
+/// The context window to assume for `model` (`provider/model`): the per-model entry, then the
+/// global one, then the built-in default.
+pub fn context_window_for(cfg: Config, model: str) -> int {
+    return cfg.context_windows.get(model)
+        or (cfg.context_window or compaction.DEFAULT_CONTEXT_WINDOW)
 }
 
 /// Parses config JSON text.
@@ -44,7 +62,26 @@ pub fn parse(text: str) -> Result[Config] {
         }
         specs.push(spec)
     }
-    return ok(Config { default_model: jsonx.get_str(v, "default_model"), providers: specs })
+    let windows = Map[str, int]()
+    if let some(w) = v.get("context_windows") {
+        for k in w.keys() {
+            if let some(n) = jsonx.get_int(w, k) {
+                windows[k] = n
+            }
+        }
+    }
+    let comp = v.get("compaction") or jsonx.empty_obj()
+    return ok(
+        Config {
+            default_model: jsonx.get_str(v, "default_model"),
+            providers: specs,
+            context_window: jsonx.get_int(v, "context_window"),
+            context_windows: windows,
+            compaction_enabled: jsonx.get_bool(comp, "enabled") or true,
+            reserve_tokens: jsonx.get_int(comp, "reserve_tokens"),
+            keep_recent_tokens: jsonx.get_int(comp, "keep_recent_tokens"),
+        },
+    )
 }
 
 /// Loads `<home>/config.json`; a missing file is an empty config.
@@ -69,4 +106,19 @@ test "config parses providers and default model" {
     assert_eq(c.providers[1].key_envs, ["K"])
     assert(parse(r#"{"providers":[{"id":"x"}]}"#).is_err())
     assert(parse(r#"{"providers":[{"id":"x","base_url":"u","wire":"smtp"}]}"#).is_err())
+}
+
+test "config reads context windows and compaction settings" {
+    let c = parse(
+        r#"{"context_window":64000,"context_windows":{"a/b":200000},"compaction":{"enabled":false,"reserve_tokens":1000,"keep_recent_tokens":5000}}"#,
+    ).expect("parses")
+    assert_eq(context_window_for(c, "a/b"), 200000)
+    assert_eq(context_window_for(c, "a/other"), 64000)
+    assert(!c.compaction_enabled)
+    assert_eq(c.reserve_tokens, some(1000))
+    assert_eq(c.keep_recent_tokens, some(5000))
+    let d = parse("{{}}").expect("parses")
+    assert_eq(context_window_for(d, "x/y"), 128000)
+    assert(d.compaction_enabled)
+    assert_eq(d.reserve_tokens, none)
 }

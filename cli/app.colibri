@@ -2,6 +2,8 @@
 import args
 import io
 import os
+import str
+import agent.compaction
 import agent.loop
 import agent.provider
 import agent.store
@@ -42,6 +44,19 @@ pub fn make_parser() -> args.Parser {
     )
     p.option("cwd", help: "Working directory (default: current directory)")
     p.int_option("max-steps", default: MAX_STEPS_DEFAULT, help: "Stop after this many model calls")
+    p.option(
+        "context-window",
+        help: "Model context window in tokens (default: config.json, then {compaction.DEFAULT_CONTEXT_WINDOW})",
+    )
+    p.option(
+        "reserve-tokens",
+        help: "Compact when the context passes window minus this (default 16384)",
+    )
+    p.option(
+        "keep-recent-tokens",
+        help: "Recent tokens kept verbatim by compaction (default 20000)",
+    )
+    p.flag("no-compact", help: "Never compact the conversation")
     p.flag("continue", short: "c", help: "Resume the latest session of this directory")
     p.flag("no-session", help: "Do not write a session file")
     p.flag("json", help: "Print events as JSON lines")
@@ -174,6 +189,10 @@ pub fn run() -> int {
         js
     }
 
+    let settings = match compaction_settings(parsed, cfg, models[0]) {
+        ok(x)  => x
+        err(e) => return fail("{e}")
+    }
     let renderer = render.Renderer.new(render.Style { json: parsed.flag("json"), verbose: verbose })
     let agent = loop.Agent.new(
         loop.AgentConfig {
@@ -186,6 +205,7 @@ pub fn run() -> int {
             on_event: fn(e) { renderer.show(e) },
             cwd: cwd,
             session_id: session_id,
+            compaction: settings,
         },
     )
     if parsed.flag("continue") {
@@ -217,6 +237,41 @@ pub fn run() -> int {
             0
         }
     }
+}
+
+fn int_flag(parsed: args.Parsed, name: str) -> Result[int?] {
+    let raw = parsed.option(name) or return ok(none)
+    let n = str.parse_int(raw.trim()) or {
+        return err("--{name} needs a whole number, got `{raw}`")
+    }
+    if n < 0 {
+        return err("--{name} must not be negative")
+    }
+    return ok(some(n))
+}
+
+/// Compaction settings from the flags, then config.json, then the defaults.
+pub fn compaction_settings(
+    parsed: args.Parsed,
+    cfg: config.Config,
+    primary: types.ModelRef,
+) -> Result[compaction.Settings] {
+    let base = compaction.Settings {}
+    let window = int_flag(parsed, "context-window")?
+        or config.context_window_for(cfg, primary.to_str())
+    if window < 1 {
+        return err("--context-window must be positive")
+    }
+    return ok(
+        compaction.Settings {
+            enabled: cfg.compaction_enabled && !parsed.flag("no-compact"),
+            context_window: window,
+            reserve_tokens: int_flag(parsed, "reserve-tokens")?
+                or (cfg.reserve_tokens or base.reserve_tokens),
+            keep_recent_tokens: int_flag(parsed, "keep-recent-tokens")?
+                or (cfg.keep_recent_tokens or base.keep_recent_tokens),
+        },
+    )
 }
 
 fn watch_interrupts(ch: Channel[str], agent: loop.Agent) {
