@@ -25,7 +25,7 @@ pub fn shorten(s: str, max: int) -> str {
 /// A one-line summary of a tool call's arguments for progress output.
 pub fn summarize_call(call: types.ToolCall) -> str {
     let v = json.parse(call.arguments) or return ""
-    for key in ["command", "path", "pattern"] {
+    for key in ["command", "path", "pattern", "url", "description", "prompt", "op"] {
         if let some(s) = jsonx.get_str(v, key) {
             let one = s.replace("\n", " ")
             return shorten(one, 100)
@@ -51,8 +51,9 @@ pub fn event_to_json(ev: events.Event) -> json.Value {
             o.str("type", "thinking_delta")
             o.str("text", t)
         }
-        ToolCallStart(name) => {
+        ToolCallStart(id, name) => {
             o.str("type", "tool_call_start")
+            o.str("id", id)
             o.str("name", name)
         }
         ToolStart(c) => {
@@ -240,4 +241,20 @@ test "render: a failed run closes with an error line, not a done line" {
         reason: some("HTTP 400: nope"),
     }
     assert_eq(done_line(bad), "[error] after 1 step(s): HTTP 400: nope")
+}
+
+test "render: tool summaries cover task, web_fetch and todo; call-start events carry the id" {
+    let c = fn(name: str, args: str) => types.ToolCall { id: "c1", name: name, arguments: args }
+    assert_eq(
+        summarize_call(
+            c("task", r#"{"prompt":"long text","description":"List files in directory"}"#),
+        ),
+        "List files in directory",
+    )
+    assert_eq(summarize_call(c("task", r#"{"prompt":"do the thing\nnow"}"#)), "do the thing now")
+    assert_eq(summarize_call(c("web_fetch", r#"{"url":"https://x.test/a"}"#)), "https://x.test/a")
+    assert_eq(summarize_call(c("todo", r#"{"op":"list"}"#)), "list")
+    let j = event_to_json(events.Event.ToolCallStart(id: "call_9", name: "read"))
+    assert_eq(jsonx.get_str(j, "id"), some("call_9"))
+    assert_eq(jsonx.get_str(j, "name"), some("read"))
 }
