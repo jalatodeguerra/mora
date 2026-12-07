@@ -169,3 +169,21 @@ jalatodeguerra/Colibri#216. Workaround: `tools/support.colibri` `model_path(p, w
 `\` to `/` (and `E:f` to `E:/f`) before `resolve` checks or joins; it is a pure function with an
 explicit `windows` flag so it is unit-tested on any platform. Once `is_absolute`/`normalize` accept
 backslashes natively the helper can go.
+
+## 19. Reading stdin concurrently (ACP server)
+
+- **`io.read_line` in a thread task sees an empty stdin.** `task.run(fn() => io.read_line())` gives
+  `none` at once even when the process has input waiting (workers get an empty input, not the
+  process's stdin), so the documented workaround for #210 (read stdin in a task, feed a `Channel`) does
+  not work. Repro: `echo a | colibri run .` with that one-liner.
+- **Workaround that does work on Unix:** `fs.open("/dev/stdin")` and `File.read_line()`, which suspends
+  only the calling coroutine (verified: other coroutines tick while it waits). `mora acp` uses it.
+- **Windows has no `/dev/stdin`**, so there the fallback is the blocking `io.read_line`: the ACP server
+  then handles requests one at a time and reads the client's answers inline while it waits for them
+  (`session/cancel` is only seen at those points). A real fix is `io.read_line` that suspends only its
+  coroutine (#210) or a stdin `File` (`fs.stdin()`).
+- **A `Channel` cannot carry a `json.Value`** ("cannot be sent to another thread"), even between
+  coroutines of one thread. The reply channel of the server's requests to the client therefore carries
+  the JSON as text and parses it again.
+- **`wait_for` is a builtin** (a `Signal` wait); defining a function of that name is an error, which is
+  a surprise next to the otherwise free namespace. Renamed in the tests.
