@@ -8,6 +8,7 @@ import tools.find
 import tools.grep
 import tools.ls
 import tools.read
+import tools.support
 import tools.write
 import util.abort
 import util.jsonx
@@ -209,4 +210,22 @@ test "default tool set has the built-in tools with object schemas" {
         assert_eq(jsonx.get_str(t.schema(), "type"), some("object"))
         assert(!t.description().is_empty())
     }
+}
+
+test "model_path: backslash paths become forward-slash paths on Windows only" {
+    assert_eq(support.model_path("E:\\a\\b", true), "E:/a/b")
+    assert_eq(support.model_path("E:/a", true), "E:/a")
+    assert_eq(support.model_path("\\\\host\\share\\x", true), "//host/share/x")
+    assert_eq(support.model_path("sub\\file.txt", true), "sub/file.txt")
+    assert_eq(support.model_path("~\\notes.md", true), "~/notes.md")
+    assert_eq(support.model_path("e:notes.txt", true), "e:/notes.txt")
+    assert_eq(support.model_path("E:", true), "E:/")
+    assert_eq(support.model_path("a/b/c.txt", true), "a/b/c.txt")
+    // elsewhere a backslash is part of a file name
+    assert_eq(support.model_path("E:\\a\\b", false), "E:\\a\\b")
+    assert_eq(support.model_path("/usr/x", false), "/usr/x")
+    assert_eq(support.resolve_for("/w", "a/b.txt", false), "/w/a/b.txt")
+    assert_eq(support.resolve_for("/w", "/etc/x", false), "/etc/x")
+    // on Windows a relative backslash path joins onto cwd with forward slashes
+    assert_eq(support.resolve_for("/w", "sub\\file.txt", true), "/w/sub/file.txt")
 }

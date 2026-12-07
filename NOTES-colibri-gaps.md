@@ -159,3 +159,13 @@ None of these blocked anything; each has a one-line workaround.
   exit, then kill) again needs a `try_wait` + `wait(0.01)` polling loop, same as gap 2.
 - **A coroutine blocked in `Stream.read_line` keeps nothing alive after `close()`/`kill`**, which
   worked as documented; the MCP reader coroutine is cancelled through a `CoGroup` on shutdown.
+
+## 18. `path.is_absolute` on Windows ignores backslash paths (bug, upstream #216)
+
+On Windows, Colibri's `path` module only recognizes `C:/...` and `//host/share` as absolute, so
+`path.is_absolute("E:\\dir\\x")` is false and `path.join(cwd, ...)` glues the drive path onto the
+working directory. Models send backslash paths on Windows all the time. Filed upstream as
+jalatodeguerra/Colibri#216. Workaround: `tools/support.colibri` `model_path(p, windows)` converts
+`\` to `/` (and `E:f` to `E:/f`) before `resolve` checks or joins; it is a pure function with an
+explicit `windows` flag so it is unit-tested on any platform. Once `is_absolute`/`normalize` accept
+backslashes natively the helper can go.
