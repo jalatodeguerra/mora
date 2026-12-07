@@ -51,7 +51,7 @@ class RunState {
 class Slot {
     call: types.ToolCall
     result: tool.ToolResult? = none
-    /// Skipped without running: recorded but no ToolEnd event.
+    /// Skipped before its ToolStart (aborted while announcing): recorded, but no ToolEnd event.
     quiet: bool = false
     recorded: bool = false
 }
@@ -461,7 +461,8 @@ impl Agent {
     /// Executes the tool calls of `msg`. Pi semantics: `before_tool` hooks run first, one after
     /// the other in call order; then the allowed calls execute, consecutive non-`sequential` ones
     /// concurrently and a `sequential` tool alone; results are recorded in the original call order.
-    /// `after_tool` runs in call order once its unit (a batch or a lone call) has finished. Returns
+    /// `after_tool` runs in call order once its unit (a batch or a lone call) has finished, for every
+    /// call that ran. Every call that got a `ToolStart` gets a `ToolEnd`. Returns
     /// `some(reason)` when a hook stopped the run. Every call gets a recorded result, so the
     /// history stays valid for the next request.
     fn run_tools(self, msg: types.AssistantMessage) -> Result[str?] {
@@ -495,9 +496,9 @@ impl Agent {
             if stop.is_some() || self.current.is_aborted() {
                 let why = if stop.is_some() { "skipped: run stopped" } else { "skipped: aborted" }
                 while i < n {
+                    // These calls were announced with ToolStart, so they get a ToolEnd as well.
                     if slots[i].result.is_none() {
                         slots[i].result = some(tool.ToolResult.error(why))
-                        slots[i].quiet = true
                     }
                     i += 1
                 }
@@ -523,16 +524,16 @@ impl Agent {
             let results = self.execute_unit(unit)
             for (k, slot) in unit.iter().enumerate() {
                 let r = results[k]
-                if stop.is_some() {
-                    slot.result = some(r)
-                    continue
-                }
+                // Every call that ran goes through after_tool, even after an earlier Stop in this
+                // unit, so a redacting hook cannot be bypassed by a batch-mate. The first Stop wins.
                 slot.result = some(
                     match self.cfg.hooks.after_tool(slot.call, r) {
                         Keep        => r
                         Replace(nr) => nr
                         Stop(reason) => {
-                            stop = some(reason)
+                            if stop.is_none() {
+                                stop = some(reason)
+                            }
                             r
                         }
                     },

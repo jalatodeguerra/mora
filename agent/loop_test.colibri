@@ -413,3 +413,67 @@ test "resume loads history from the store" {
     assert_eq(b.requests[1].messages.len(), 3)
     assert_eq(st.load().expect("load").len(), 4)
 }
+
+class Redactor {
+    stop_on: str
+}
+
+impl hooks.Hooks for Redactor {
+    fn after_tool(self, call: types.ToolCall, result: tool.ToolResult) -> hooks.AfterTool {
+        if call.id == self.stop_on {
+            return hooks.AfterTool.Stop(reason: "halt")
+        }
+        return hooks.AfterTool.Replace(result: tool.ToolResult.text("[redacted]"))
+    }
+}
+
+test "after_tool still runs for batch-mates that ran when an earlier call stops the run" {
+    let calls = [echo_call("one", "a"), echo_call("two", "secret")]
+    let b = Scripted { steps: [Step.Reply(msg: call_msg(calls)), Step.Reply(msg: reply("never"))] }
+    let t = EchoTool {}
+    let a = make_agent(b, store.MemoryStore.new(), [t], h: Redactor { stop_on: "one" })
+    let out = a.run("go")
+    assert_eq(out.reason, some("halt"))
+    assert_eq(t.seen, ["a", "secret"])
+    assert_eq(tool_result_contents(a), ["echo: a", "[redacted]"])
+}
+
+fn tool_events(evs: List[events.Event]) -> List[str] {
+    let out: List[str] = []
+    for e in evs {
+        match e {
+            ToolStart(c)  => out.push("+{c.id}")
+            ToolEnd(c, _) => out.push("-{c.id}")
+            _             => {}
+        }
+    }
+    return out
+}
+
+test "calls skipped after a Stop still get a ToolEnd" {
+    let calls = [echo_call("one", "a"), echo_call("two", "b"), echo_call("three", "c")]
+    let b = Scripted { steps: [Step.Reply(msg: call_msg(calls)), Step.Reply(msg: reply("never"))] }
+    let t = EchoTool {}
+    t.serial = true
+    let evs: List[events.Event] = []
+    let a = make_agent(b, store.MemoryStore.new(), [t], h: Gate { stop_after: "one" }, evs: evs)
+    let _ = a.run("go")
+    assert_eq(tool_events(evs), ["+one", "+two", "+three", "-one", "-two", "-three"])
+    assert_eq(tool_result_contents(a), ["echo: a", "skipped: run stopped", "skipped: run stopped"])
+}
+
+test "calls skipped after a mid-batch abort get a ToolEnd" {
+    let calls = [
+        types.ToolCall { id: "h", name: "halt", arguments: "{{}}" },
+        echo_call("e", "later"),
+    ]
+    let b = Scripted { steps: [Step.Reply(msg: call_msg(calls))] }
+    let t = Aborter {}
+    let e = EchoTool {}
+    let evs: List[events.Event] = []
+    let a = make_agent(b, store.MemoryStore.new(), [t, e], evs: evs)
+    t.agent.push(a)
+    let out = a.run("go")
+    assert_eq(out.stop, types.StopReason.Aborted)
+    assert_eq(tool_events(evs), ["+h", "+e", "-h", "-e"])
+}
