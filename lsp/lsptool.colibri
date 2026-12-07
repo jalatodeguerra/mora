@@ -241,13 +241,15 @@ impl tool.Tool for LspTool {
             return fail("`rename` needs `new_name`.")
         }
         params.str("newName", new_name)
+        // the server may hold older copies of other files than the one being renamed
+        mgr.resync_open(c)
         let res = c.request("textDocument/rename", params.build(), timeout) or |e| {
             return fail("lsp rename: {e.message()}")
         }
         if res.is_null() {
             return fail("The server cannot rename the symbol at {label}:{line}:{col}.")
         }
-        let changes = edits.apply_workspace_edit(res) or |m| {
+        let changes = edits.apply_workspace_edit(res, fn(p) => c.synced_version(p)) or |m| {
             return fail("Rename not applied: {m}")
         }
         mgr.refresh(changes)

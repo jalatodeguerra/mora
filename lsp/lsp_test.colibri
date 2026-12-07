@@ -220,6 +220,35 @@ test "rename applies both WorkspaceEdit forms and keeps the server in sync" {
     assert(bad.is_error)
 }
 
+test "rename re-syncs the other open documents from disk first" {
+    let dir = sandbox()
+    defer fs.remove_tree(dir)
+    let mgr = new_manager(dir)
+    defer mgr.close_all()
+    let t = lsptool.LspTool { manager: mgr }
+    fs.write("{dir}/a.fx", "def old\n").expect("write")
+    fs.write("{dir}/b.fx", "old\n").expect("write")
+    // the server opens b.fx with its old text
+    let d = call(t, dir, [("op", s("diagnostics")), ("path", s("b.fx"))])
+    assert(!d.is_error, d.content)
+    // b.fx changes behind the server's back: a line is inserted before the use
+    fs.write("{dir}/b.fx", "x\nold\n").expect("write")
+    let r = call(
+        t,
+        dir,
+        [
+            ("op", s("rename")),
+            ("path", s("a.fx")),
+            ("line", n(1)),
+            ("col", n(6)),
+            ("new_name", s("fresh")),
+        ],
+    )
+    assert(!r.is_error, r.content)
+    assert_eq(fs.read("{dir}/a.fx").expect("read"), "def fresh\n")
+    assert_eq(fs.read("{dir}/b.fx").expect("read"), "x\nfresh\n")
+}
+
 class Tagging {}
 
 impl hooks.Hooks for Tagging {

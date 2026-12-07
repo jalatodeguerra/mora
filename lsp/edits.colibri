@@ -108,7 +108,14 @@ pub struct FileChange {
 
 /// Works out what a `WorkspaceEdit` (both `documentChanges` and `changes` forms, including
 /// create/rename/delete operations) does to the files, without writing anything.
-pub fn plan(edit: json.Value, windows: bool) -> Result[List[FileChange], str] {
+/// `synced` gives the version of a document mora last told the server about (`none` for a file
+/// the server has not got open): a versioned edit for another version was computed from text
+/// that is not the text on disk and is rejected.
+pub fn plan(
+    edit: json.Value,
+    windows: bool,
+    synced: fn(str) -> int?,
+) -> Result[List[FileChange], str] {
     let before = Map[str, str?]()
     let after = Map[str, str?]()
     let order: List[str] = []
@@ -127,8 +134,17 @@ pub fn plan(edit: json.Value, windows: bool) -> Result[List[FileChange], str] {
             order.push(p)
         }
     }
-    let edit_file = fn(u: str, items: List[json.Value]) -> Result[(), str] {
+    let edit_file = fn(u: str, items: List[json.Value], version: int?) -> Result[(), str] {
         let p = uri.uri_to_path_for(u, windows) or return err("unsupported URI `{u}`")
+        if let some(v) = version {
+            if let some(cur) = synced(p) {
+                if v != cur {
+                    return err(
+                        "stale edit for `{p}`: the server worked on version {v}, mora synced version {cur}",
+                    )
+                }
+            }
+        }
         let text = load(p) or return err("cannot read `{p}`")
         let parsed = parse_edits(items)?
         let next = apply_edits(text, parsed).map_err(fn(m) => "`{p}`: {m}")?
@@ -170,13 +186,13 @@ pub fn plan(edit: json.Value, windows: bool) -> Result[List[FileChange], str] {
                         "document change without textDocument",
                     )
                     let u = jsonx.get_str(td, "uri") or return err("textDocument without a uri")
-                    edit_file(u, jsonx.get_list(ch, "edits") or [])?
+                    edit_file(u, jsonx.get_list(ch, "edits") or [], jsonx.get_int(td, "version"))?
                 }
             }
         }
     } else if let some(changes) = edit.get("changes") {
         for u in changes.keys() {
-            edit_file(u, jsonx.get_list(changes, u) or [])?
+            edit_file(u, jsonx.get_list(changes, u) or [], none)?
         }
     }
     let out: List[FileChange] = []
@@ -239,8 +255,11 @@ pub fn commit(changes: List[FileChange]) -> Result[(), str] {
 }
 
 /// `plan` then `commit`: the changed files, or an error with nothing changed.
-pub fn apply_workspace_edit(edit: json.Value) -> Result[List[FileChange], str] {
-    let changes = plan(edit, platform.is_windows())?
+pub fn apply_workspace_edit(
+    edit: json.Value,
+    synced: fn(str) -> int?,
+) -> Result[List[FileChange], str] {
+    let changes = plan(edit, platform.is_windows(), synced)?
     commit(changes)?
     return ok(changes)
 }
@@ -310,7 +329,7 @@ test "workspace edit: the changes form" {
     changes.list("{uri_of("{dir}/b.txt")}", [te(0, 0, 0, 2, "yy")])
     let we = jsonx.obj()
     we.val("changes", changes.build())
-    let done = apply_workspace_edit(we.build()).expect("applied")
+    let done = apply_workspace_edit(we.build(), fn(p) => none).expect("applied")
     assert_eq(done.len(), 2)
     assert_eq(fs.read("{dir}/a.txt").expect("read"), "one\nTWO\n")
     assert_eq(fs.read("{dir}/b.txt").expect("read"), "yy\n")
@@ -331,7 +350,7 @@ test "workspace edit: documentChanges with a rename and a failed file changes no
     rn.str("newUri", uri_of("{dir}/sub/c.txt"))
     let we = jsonx.obj()
     we.list("documentChanges", [ch1.build(), rn.build()])
-    let done = apply_workspace_edit(we.build()).expect("applied")
+    let done = apply_workspace_edit(we.build(), fn(p) => none).expect("applied")
     assert_eq(done.len(), 2)
     assert(!fs.exists("{dir}/a.txt"))
     assert_eq(fs.read("{dir}/sub/c.txt").expect("read"), "bye\n")
@@ -344,6 +363,28 @@ test "workspace edit: documentChanges with a rename and a failed file changes no
     c.list("{uri_of("{dir}/q.txt")}", [te(0, 0, 0, 2, "x"), te(0, 1, 0, 3, "y")])
     let bad = jsonx.obj()
     bad.val("changes", c.build())
-    assert(apply_workspace_edit(bad.build()).is_err())
+    assert(apply_workspace_edit(bad.build(), fn(p) => none).is_err())
     assert_eq(fs.read("{dir}/p.txt").expect("read"), "p\n")
+}
+
+test "workspace edit: a versioned edit for another version than the synced one is rejected" {
+    let dir = make_dir()
+    defer fs.remove_tree(dir)
+    fs.write("{dir}/a.txt", "hello\n").expect("write")
+    let td = jsonx.obj()
+    td.str("uri", uri_of("{dir}/a.txt"))
+    td.int("version", 3)
+    let ch = jsonx.obj()
+    ch.val("textDocument", td.build())
+    ch.list("edits", [te(0, 0, 0, 5, "bye")])
+    let we = jsonx.obj()
+    we.list("documentChanges", [ch.build()])
+    let stale = apply_workspace_edit(we.build(), fn(p) => some(4))
+    assert(stale.is_err())
+    assert((stale.err() or "").contains("stale edit"))
+    assert_eq(fs.read("{dir}/a.txt").expect("read"), "hello\n")
+    // same version, or a file the server has not got open: applied
+    assert(apply_workspace_edit(we.build(), fn(p) => none).is_ok())
+    fs.write("{dir}/a.txt", "hello\n").expect("write")
+    assert(apply_workspace_edit(we.build(), fn(p) => some(3)).is_ok())
 }

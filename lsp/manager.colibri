@@ -162,6 +162,22 @@ impl Manager {
         return ok(some((c, r)))
     }
 
+    /// Brings every document the server has open up to date with the disk (`didChange` where the
+    /// text differs, `didClose` for files that are gone), so a request that returns edits is
+    /// answered from the text mora is about to change.
+    pub fn resync_open(self, c: conn.Connection) {
+        for p in c.open_paths() {
+            match fs.read(p) {
+                ok(t) => {
+                    let _ = c.sync_document(p, t)
+                }
+                err(_) => {
+                    let _ = c.close_document(p)
+                }
+            }
+        }
+    }
+
     /// Tells the servers about files that were changed on disk behind their back (a rename):
     /// documents they have open get the new text, deleted ones are closed.
     pub fn refresh(self, changes: List[edits.FileChange]) {
