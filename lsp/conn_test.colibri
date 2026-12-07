@@ -152,6 +152,59 @@ test "several publications in a row settle on the last" {
     assert_eq(r.items.len(), 1)
 }
 
+test "diagnostics are found however the server spells the document URI" {
+    let dir = sandbox()
+    defer fs.remove_tree(dir)
+    let c = start(dir, ["alturi=1"])
+    defer c.close()
+    let file = "{dir}/with-dash_name.txt"
+    let r = c.check_document(file, "BAD\n", 5.0, 0.05).expect("check")
+    assert(r.fresh)
+    assert_eq(r.items.len(), 1)
+    assert_eq(c.publish_count(file), 1)
+    assert_eq(c.diagnostics_of(file).len(), 1)
+}
+
+test "a publication for an older version is not taken for the current text" {
+    let dir = sandbox()
+    defer fs.remove_tree(dir)
+    let c = start(dir, ["stalefirst=0.4"])
+    defer c.close()
+    let file = "{dir}/v.txt"
+    let first = c.check_document(file, "fine\n", 5.0, 0.05).expect("check")
+    assert_eq(first.items.len(), 0)
+    // the server first answers for the OLD text (version 1, no problems); the new text has one
+    let r = c.check_document(file, "BAD\n", 5.0, 0.05).expect("check")
+    assert(r.fresh)
+    assert_eq(r.items.len(), 1)
+    assert_eq(c.stale_dropped, 1)
+}
+
+test "a late stale publication does not replace the current list" {
+    let dir = sandbox()
+    defer fs.remove_tree(dir)
+    let c = start(dir, ["stalelate=0.3"])
+    defer c.close()
+    let file = "{dir}/late.txt"
+    let _ = c.check_document(file, "BAD\n", 5.0, 0.05).expect("check")
+    let r = c.check_document(file, "fine\n", 5.0, 0.05).expect("check")
+    assert_eq(r.items.len(), 0)
+    wait(0.8)
+    assert_eq(c.diagnostics_of(file).len(), 0)
+    assert_eq(c.stale_dropped, 1)
+}
+
+test "a server without versions: only publications after the sync count as fresh" {
+    let dir = sandbox()
+    defer fs.remove_tree(dir)
+    let c = start(dir, ["nover=1", "delay=0.6"])
+    defer c.close()
+    let r = c.check_document("{dir}/n.txt", "BAD\n", 0.2, 0.05).expect("check")
+    assert(!r.fresh)
+    wait(1.0)
+    assert_eq(c.diagnostics_of("{dir}/n.txt").len(), 1)
+}
+
 test "a server that cannot start, and a server that dies, are reported" {
     let dir = sandbox()
     defer fs.remove_tree(dir)

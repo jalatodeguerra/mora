@@ -4,6 +4,12 @@ Speaks Content-Length framed JSON-RPC on stdin/stdout. Options (all optional):
   log=PATH     append one line per message received after `initialize` (method, or "response <id>")
   delay=SECS   wait this long before publishing diagnostics (default 0)
   nodiag=1     never publish diagnostics
+  stalefirst=SECS  on didChange, first publish the OLD text's diagnostics with the old version,
+               then after SECS the real ones
+  stalelate=SECS   on didChange, publish the real diagnostics, then after SECS a late stale
+                   publication (old version, old text)
+  alturi=1     publish diagnostics under another spelling of the URI (`-`, `.` and `_` as %XX)
+  nover=1      omit `version` from publications
   twice=1      publish diagnostics twice per change (an empty list first, then the real one)
 
 Behaviour, on plain text "documents":
@@ -89,7 +95,20 @@ def diagnostics(text):
     return out
 
 
-def publish(uri):
+def spell(uri):
+    if not OPTS.get("alturi"):
+        return uri
+    return "".join("%%%02X" % ord(c) if c in "-._" else c for c in uri)
+
+
+def send_diags(uri, text, version):
+    params = {"uri": spell(uri), "diagnostics": diagnostics(text)}
+    if version is not None and not OPTS.get("nover"):
+        params["version"] = version
+    send({"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": params})
+
+
+def publish(uri, old=None):
     if OPTS.get("nodiag"):
         return
     if DELAY:
@@ -97,9 +116,14 @@ def publish(uri):
     text, version = DOCS[uri]
     if OPTS.get("twice"):
         send({"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics",
-              "params": {"uri": uri, "diagnostics": []}})
-    send({"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics",
-          "params": {"uri": uri, "version": version, "diagnostics": diagnostics(text)}})
+              "params": {"uri": spell(uri), "diagnostics": []}})
+    if old and OPTS.get("stalefirst"):
+        send_diags(uri, old[0], old[1])
+        time.sleep(float(OPTS["stalefirst"]))
+    send_diags(uri, text, version)
+    if old and OPTS.get("stalelate"):
+        time.sleep(float(OPTS["stalelate"]))
+        send_diags(uri, old[0], old[1])
 
 
 def word_at(uri, pos):
@@ -163,8 +187,9 @@ def handle(msg):
         publish(d["uri"])
     elif method == "textDocument/didChange":
         d = p["textDocument"]
+        old = DOCS.get(d["uri"])
         DOCS[d["uri"]] = (p["contentChanges"][-1]["text"], d["version"])
-        publish(d["uri"])
+        publish(d["uri"], old)
     elif method == "textDocument/didClose":
         uri = p["textDocument"]["uri"]
         DOCS.pop(uri, None)

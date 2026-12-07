@@ -132,6 +132,7 @@ wins for its extensions:
 {"lsp": {
   "enabled": true,
   "diagnostics_timeout": 1.5,
+  "diagnostics_settle": 0.25,
   "max_diagnostics": 20,
   "startup_timeout": 10,
   "request_timeout": 15,

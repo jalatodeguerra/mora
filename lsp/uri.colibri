@@ -3,6 +3,7 @@
 /// system.
 import str
 import url
+import util.platform
 
 fn hex2(b: int) -> str {
     let digits = "0123456789ABCDEF"
@@ -88,6 +89,25 @@ pub fn uri_to_path_for(uri: str, windows: bool) -> str? {
     return some("//{host}{decoded}")
 }
 
+/// The key two spellings of one path share: forward slashes (on Windows) and a lower-case drive
+/// letter, since `C:` and `c:` name the same drive.
+pub fn key_for(p: str, windows: bool) -> str {
+    let n = platform.normalize_for(p, windows)
+    if windows && is_drive(n) {
+        return "{n[0..1].to_lower()}{n[1..n.len()]}"
+    }
+    return n
+}
+
+/// The key of the document a server's `uri` names (its raw text when it is not a `file:` URI),
+/// whichever way the server escaped it.
+pub fn key_of_uri(u: str, windows: bool) -> str {
+    return match uri_to_path_for(u, windows) {
+        some(p) => key_for(p, windows)
+        none    => u
+    }
+}
+
 /// UTF-16 code units a character takes.
 fn units(c: char) -> int => if str.ord(c) >= 65536 { 2 } else { 1 }
 
@@ -161,6 +181,16 @@ test "drive detection survives multi-byte first characters" {
     assert(is_drive("C:/x"))
     assert_eq(path_to_uri_for("é:/x", true), "file:///%C3%A9%3A/x")
     assert_eq(uri_to_path_for("file:///%C3%A9:/x", true), some("/é:/x"))
+}
+
+test "document keys do not depend on how a URI was escaped" {
+    assert_eq(key_of_uri("file:///c%3A/Users/a%20b.rs", true), "c:/Users/a b.rs")
+    assert_eq(key_of_uri("file:///C:/Users/a%20b.rs", true), "c:/Users/a b.rs")
+    assert_eq(key_for("C:\\Users\\a b.rs", true), "c:/Users/a b.rs")
+    assert_eq(key_of_uri("file:///tmp/a%2Db.rs", false), "/tmp/a-b.rs")
+    assert_eq(key_of_uri("file:///tmp/a-b.rs", false), "/tmp/a-b.rs")
+    assert_eq(key_of_uri("untitled:x", false), "untitled:x")
+    assert_eq(key_for("/Tmp/X", false), "/Tmp/X")
 }
 
 test "path -> uri -> path round trips" {

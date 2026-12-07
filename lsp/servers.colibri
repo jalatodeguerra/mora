@@ -30,6 +30,9 @@ pub struct Settings {
     pub servers: List[ServerSpec] = []
     /// Seconds to wait for diagnostics after an edit.
     pub diagnostics_timeout: float = 1.5
+    /// Seconds without a further publication before a list counts as final (a server often sends
+    /// a quick syntax pass, then the full analysis).
+    pub diagnostics_settle: float = 0.25
     /// Most diagnostics appended to an edit result.
     pub max_diagnostics: int = 20
     /// Seconds to wait for a server to answer `initialize`.
@@ -108,7 +111,7 @@ fn clean_ext(e: str) -> str {
 
 /// Reads the `lsp` value of `config.json` (`{enabled, servers: {name: {command, args,
 /// extensions, root_markers, env, language_id, init_options}}, diagnostics_timeout,
-/// max_diagnostics, startup_timeout, request_timeout}`).
+/// diagnostics_settle, max_diagnostics, startup_timeout, request_timeout}`).
 pub fn parse_settings(v: json.Value) -> Result[Settings, str] {
     let mut s = Settings {}
     if v.kind() != "map" {
@@ -116,6 +119,7 @@ pub fn parse_settings(v: json.Value) -> Result[Settings, str] {
     }
     s.enabled = jsonx.get_bool(v, "enabled") or true
     s.diagnostics_timeout = jsonx.get_float(v, "diagnostics_timeout") or s.diagnostics_timeout
+    s.diagnostics_settle = jsonx.get_float(v, "diagnostics_settle") or s.diagnostics_settle
     s.max_diagnostics = jsonx.get_int(v, "max_diagnostics") or s.max_diagnostics
     s.startup_timeout = jsonx.get_float(v, "startup_timeout") or s.startup_timeout
     s.request_timeout = jsonx.get_float(v, "request_timeout") or s.request_timeout
