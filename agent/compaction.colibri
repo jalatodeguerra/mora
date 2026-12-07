@@ -6,6 +6,7 @@
 /// to compact and records the result.
 import json
 import agent.provider
+import agent.rules
 import agent.store
 import ai.errors
 import ai.request
@@ -417,6 +418,8 @@ pub struct Rebuilt {
     pub compacted: bool
     /// The latest stored todo list (JSON array), if any.
     pub todos: json.Value? = none
+    /// Names of the stream rules that fired in this session.
+    pub rules: List[str] = []
     /// Index of the first message recorded after the last compaction: assistant usage before it
     /// describes a context that no longer exists.
     pub usage_from: int = 0
@@ -484,6 +487,7 @@ pub fn trim_cap_for(messages: List[types.Message], fixed: int, budget: int) -> i
 pub fn rebuild(entries: List[store.Entry]) -> Rebuilt {
     let mut last_c = -1
     let mut todos: json.Value? = none
+    let fired: List[str] = []
     // Entry index and cap of every trim: it applies to the tool results recorded before it.
     let trims: List[(int, int)] = []
     for (i, e) in entries.iter().enumerate() {
@@ -493,6 +497,10 @@ pub fn rebuild(entries: List[store.Entry]) -> Rebuilt {
             let kind = jsonx.get_str(e.data, "custom_type") or ""
             if kind == "todo" {
                 todos = e.data.get("value")
+            } else if kind == rules.CUSTOM_TYPE {
+                if let some(n) = jsonx.get_str(e.data, "value") {
+                    fired.push(n)
+                }
             } else if kind == TRIM_CUSTOM {
                 if let some(cap) = jsonx.get_int(e.data, "value") {
                     trims.push((i, cap))
@@ -534,6 +542,12 @@ pub fn rebuild(entries: List[store.Entry]) -> Rebuilt {
         if i == last_c {
             usage_from = messages.len()
         }
+        // Injected stream rules outlive a compaction: they stay right after the summary.
+        let carried = i < start && e.kind == store.KIND_MESSAGE && rules.is_reminder(e.message)
+        if carried {
+            messages.push(e.message)
+            ids.push(e.id)
+        }
         if i >= start && e.kind == store.KIND_MESSAGE {
             let mut m = e.message
             for (at, cap) in trims {
@@ -550,6 +564,7 @@ pub fn rebuild(entries: List[store.Entry]) -> Rebuilt {
         ids: ids,
         compacted: last_c >= 0,
         todos: todos,
+        rules: fired,
         usage_from: usage_from,
         read_files: read_files,
         modified_files: modified_files,

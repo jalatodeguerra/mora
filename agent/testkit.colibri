@@ -3,11 +3,13 @@ import json
 import ai.errors
 import ai.request
 import ai.types
+import agent.advisor
 import agent.compaction
 import agent.events
 import agent.hooks
 import agent.loop
 import agent.provider
+import agent.rules
 import agent.store
 import agent.tool
 import util.abort
@@ -17,12 +19,18 @@ import util.jsonx
 pub enum Step {
     Reply(msg: types.AssistantMessage)
     Fail(error: errors.ApiError)
+    /// Delivers the events one at a time, as a stream does, and stops at once (returning what
+    /// arrived so far, `Aborted`) when the run's abort handle fires in between. When nothing
+    /// aborts it ends with `Done(msg)` like `Reply`.
+    Stream(events: List[types.StreamEvent], msg: types.AssistantMessage)
 }
 
 /// Plays back a script and records every request it receives.
 pub class Scripted {
     pub steps: List[Step]
     pub requests: List[request.Request] = []
+    /// How many streams were cut short by the abort handle.
+    pub aborted: int = 0
 }
 
 impl provider.ModelBackend for Scripted {
@@ -44,7 +52,55 @@ impl provider.ModelBackend for Scripted {
                 ok(m)
             }
             Fail(e) => err(e)
+            Stream(evs, m) => {
+                let text = StrBuilder()
+                for ev in evs {
+                    if abort.is_aborted() {
+                        break
+                    }
+                    if let TextDelta(t) = ev {
+                        text.push(t)
+                    }
+                    on_event(ev)
+                }
+                if abort.is_aborted() {
+                    self.aborted += 1
+                    return ok(
+                        types.AssistantMessage {
+                            text: text.to_str(),
+                            stop: types.StopReason.Aborted,
+                        },
+                    )
+                }
+                on_event(types.StreamEvent.Done(msg: m))
+                ok(m)
+            }
         }
+    }
+}
+
+/// Text deltas of `parts`, for `Step.Stream`.
+pub fn text_stream(parts: List[str]) -> List[types.StreamEvent] {
+    return parts.map(fn(p) => types.StreamEvent.TextDelta(text: p))
+}
+
+/// Sends each request to the `Scripted` backend registered for its model id (`provider/<id>`), so
+/// a main model and an advisor model can have separate scripts.
+pub class ByModel {
+    pub routes: Map[str, Scripted]
+}
+
+impl provider.ModelBackend for ByModel {
+    fn stream(
+        self,
+        req: request.Request,
+        abort: abort.Abort,
+        on_event: fn(types.StreamEvent),
+    ) -> Result[types.AssistantMessage] {
+        let b = self.routes.get(req.model.model) or {
+            return err("no script for model {req.model.model}")
+        }
+        return b.stream(req, abort, on_event)
     }
 }
 
@@ -101,6 +157,8 @@ pub fn make_agent(
     evs: List[events.Event] = [],
     h: hooks.Hooks = hooks.NoHooks {},
     settings: compaction.Settings = compaction.Settings {},
+    rule_list: List[rules.Rule] = [],
+    adv: advisor.Settings? = none,
 ) -> loop.Agent {
     return loop.Agent.new(
         loop.AgentConfig {
@@ -113,6 +171,8 @@ pub fn make_agent(
             on_event: fn(e) { evs.push(e) },
             retry_base_delay: 0.0,
             compaction: settings,
+            rules: rule_list,
+            advisor: adv,
         },
     )
 }
@@ -137,6 +197,9 @@ pub fn event_names(evs: List[events.Event]) -> List[str] {
                 "compaction:{r}"
             }
             TodoUpdate(_)     => "todo"
+            RuleTriggered(n)  => "rule:{n}"
+            Advice(_)         => "advice"
+            AdvisorError(_)   => "advisor_error"
             AgentEnd(_)       => "end"
             Subagent(_, _, _) => "sub"
         },
