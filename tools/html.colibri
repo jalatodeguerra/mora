@@ -3,6 +3,8 @@
 /// entities and collapses whitespace. It is lenient: broken markup never fails, it just reads worse.
 import regex
 import str
+import time
+import util.text
 
 const SKIPPED = ["nav", "noscript", "svg", "head", "template", "iframe", "object"]
 const VOID = ["br", "hr", "img", "input", "meta", "link", "area", "base", "col", "source", "wbr"]
@@ -56,12 +58,19 @@ pub fn decode_entities(s: str) -> str {
     let mut i = 0
     let n = s.len()
     while i < n {
-        let amp = s.find_from("&", i) or {
+        let amp = text.find_near(s, "&", i) or {
             sb.push(s[i..n])
             break
         }
         sb.push(s[i..amp])
-        let semi = s.find_from(";", amp) or -1
+        // Look for the `;` only in a short window so text full of `&` stays linear.
+        let win_end = text.floor_boundary(s, amp + 12)
+        let mut semi = -1
+        if let some(w) = s.get(amp..win_end) {
+            if let some(k) = w.find(";") {
+                semi = amp + k
+            }
+        }
         if semi < 0 || semi - amp > 10 || semi - amp < 2 {
             sb.push("&")
             i = amp + 1
@@ -264,12 +273,12 @@ fn attr_re(name: str) -> regex.Regex {
 
 fn tag_end(html: str, lt: int) -> int {
     let n = html.len()
-    let mut gt = html.find_from(">", lt) or n
+    let mut gt = text.find_near(html, ">", lt) or n
     let mut tries = 0
     while gt < n && tries < 8 {
         let seg = html[lt..gt]
         if seg.split("\"").len() % 2 == 0 {
-            gt = html.find_from(">", gt + 1) or n
+            gt = text.find_near(html, ">", gt + 1) or n
             tries += 1
         } else {
             break
@@ -296,12 +305,18 @@ pub fn to_markdown(html: str) -> str {
     let href_re = attr_re("href")
     let src_re = attr_re("src")
     let alt_re = attr_re("alt")
-    let script_end = regex.compile(r"(?i)</script\s*>").expect("script end")
-    let style_end = regex.compile(r"(?i)</style\s*>").expect("style end")
+    // End tags of raw-text elements are found with one scan each, on first use, then walked in
+    // order, so a page with thousands of scripts is not rescanned (or copied) per script.
+    let mut script_ends: List[regex.Match] = []
+    let mut style_ends: List[regex.Match] = []
+    let mut script_pos = 0
+    let mut style_pos = 0
+    let mut script_scanned = false
+    let mut style_scanned = false
     let n = html.len()
     let mut i = 0
     while i < n {
-        let lt = html.find_from("<", i) or {
+        let lt = text.find_near(html, "<", i) or {
             if cv.skip.is_empty() {
                 cv.text(html[i..n])
             }
@@ -310,8 +325,8 @@ pub fn to_markdown(html: str) -> str {
         if lt > i && cv.skip.is_empty() {
             cv.text(html[i..lt])
         }
-        if html.find_from("<!--", lt) == some(lt) {
-            let e = html.find_from("-->", lt + 4) or n
+        if html.get(lt..lt + 4) == some("<!--") {
+            let e = text.find_near(html, "-->", lt + 4) or n
             i = if e >= n { n } else { e + 3 }
             continue
         }
@@ -323,7 +338,7 @@ pub fn to_markdown(html: str) -> str {
             none    => false
         }
         if nx == "!" || nx == "?" {
-            let e = html.find_from(">", lt) or n
+            let e = text.find_near(html, ">", lt) or n
             i = if e >= n { n } else { e + 1 }
             continue
         }
@@ -363,14 +378,38 @@ pub fn to_markdown(html: str) -> str {
             continue
         }
         if !is_end && (name == "script" || name == "style") {
-            let re = if name == "script" { script_end } else { style_end }
             if !self_closing {
-                let tail = html[i..n]
-                if let some(m) = re.find(tail) {
-                    i = i + m.end
+                let mut end_at = n
+                if name == "script" {
+                    if !script_scanned {
+                        script_ends = regex
+                            .compile(r"(?i)</script\s*>")
+                            .expect("script end")
+                            .find_all(html)
+                        script_scanned = true
+                    }
+                    while script_pos < script_ends.len() && script_ends[script_pos].start < i {
+                        script_pos += 1
+                    }
+                    if script_pos < script_ends.len() {
+                        end_at = script_ends[script_pos].end
+                    }
                 } else {
-                    i = n
+                    if !style_scanned {
+                        style_ends = regex
+                            .compile(r"(?i)</style\s*>")
+                            .expect("style end")
+                            .find_all(html)
+                        style_scanned = true
+                    }
+                    while style_pos < style_ends.len() && style_ends[style_pos].start < i {
+                        style_pos += 1
+                    }
+                    if style_pos < style_ends.len() {
+                        end_at = style_ends[style_pos].end
+                    }
                 }
+                i = end_at
             }
             continue
         }
@@ -574,4 +613,22 @@ test "broken markup does not fail" {
     assert_eq(to_markdown("<div"), "")
     assert_eq(to_markdown(""), "")
     assert_eq(to_markdown("plain text"), "plain text")
+}
+
+test "html: perf, megabytes of tags, entities, scripts and comments stay linear" {
+    let sb = StrBuilder()
+    for k in 0..25000 {
+        sb.push(
+            "<p>text &amp; more &x &y a & b é {k}</p><script>var a = 1 < 2;</script><style>p \{\}</style><!-- c -->\n",
+        )
+    }
+    sb.push("<div>tail</div>")
+    let page = sb.to_str()
+    let start = time.now()
+    let out = to_markdown(page)
+    let secs = time.now() - start
+    assert(page.len() > 2000000)
+    assert(out.contains("tail"))
+    assert(!out.contains("var a"))
+    assert(secs < 5.0)
 }
