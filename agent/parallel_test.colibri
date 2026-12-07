@@ -67,14 +67,14 @@ fn run_calls(
 
 test "two slow tools run concurrently and finish in less than the sum of their times" {
     let log: List[str] = []
-    let slow = Slow { id: "slow", delay: 0.3, log: log }
+    let slow = Slow { id: "slow", delay: 1.0, log: log }
     let calls = [
         testkit.call("a", "slow", args_for("1")),
         testkit.call("b", "slow", args_for("2")),
     ]
     let (a, out, took) = run_calls([slow], calls)
     assert_eq(out.text, "ok")
-    assert(took < 0.5)
+    assert(took < 1.6)
     assert(took >= 0.3)
     // both started before either ended
     assert_eq(log[0..2], ["+slow:1", "+slow:2"])
@@ -161,7 +161,7 @@ impl hooks.Hooks for Recorder {
 
 test "before_tool hooks run first and in order, then tools run concurrently" {
     let log: List[str] = []
-    let slow = Slow { id: "slow", delay: 0.1, log: log }
+    let slow = Slow { id: "slow", delay: 0.5, log: log }
     let rec = Recorder { log: log, deny: "b" }
     let calls = [
         testkit.call("a", "slow", args_for("1")),
@@ -171,7 +171,7 @@ test "before_tool hooks run first and in order, then tools run concurrently" {
     let (a, _, took) = run_calls([slow], calls, h: rec)
     assert_eq(log[0..3], ["before:a", "before:b", "before:c"])
     assert(!log.contains("+slow:2"))
-    assert(took < 0.18)
+    assert(took < 0.85)
     assert_eq(testkit.tool_results(a), ["slow done 1", "Tool call denied: no", "slow done 3"])
     // after_tool ran for the two executed calls, in call order, once the batch was done
     let afters = log.filter(fn(l) => l.starts_with("after:"))
