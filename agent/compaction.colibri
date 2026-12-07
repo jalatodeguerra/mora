@@ -38,6 +38,8 @@ pub struct Info {
     pub tokens_after: int
     /// Id of the first session entry that stayed verbatim.
     pub first_kept_entry_id: str
+    /// Tokens the summarization call used.
+    pub usage: types.Usage = types.Usage {}
 }
 
 /// Rough token count of text: one token per four bytes, rounded up.
@@ -187,12 +189,23 @@ pub fn serialize(messages: List[types.Message]) -> str {
     return sb.to_str()
 }
 
-/// Paths the model read and paths it changed, from the `path` argument of read/write/edit calls
-/// in `messages` (each list sorted and without duplicates; a path that was modified is not also
-/// listed as read).
-pub fn file_ops(messages: List[types.Message]) -> (List[str], List[str]) {
+/// Paths the model read and paths it changed, from the `path` argument of read/write/edit/
+/// hashline_edit calls in `messages`, merged with the lists of earlier compactions (`prev_read`,
+/// `prev_modified`). Each list is sorted and without duplicates; a path that was modified is not
+/// also listed as read.
+pub fn file_ops(
+    messages: List[types.Message],
+    prev_read: List[str] = [],
+    prev_modified: List[str] = [],
+) -> (List[str], List[str]) {
     let read = Set[str]()
     let modified = Set[str]()
+    for p in prev_read {
+        read.add(p)
+    }
+    for p in prev_modified {
+        modified.add(p)
+    }
     for m in messages {
         if let Assistant(a) = m {
             for c in a.tool_calls {
@@ -200,7 +213,7 @@ pub fn file_ops(messages: List[types.Message]) -> (List[str], List[str]) {
                 let p = jsonx.get_str(args, "path") or continue
                 if c.name == "read" {
                     read.add(p)
-                } else if c.name == "write" || c.name == "edit" {
+                } else if c.name == "write" || c.name == "edit" || c.name == "hashline_edit" {
                     modified.add(p)
                 }
             }
@@ -233,6 +246,31 @@ pub fn files_section(read: List[str], modified: List[str]) -> str {
         }
     }
     return sb.to_str().trim_end()
+}
+
+/// Marks where `files_section` starts inside a summary.
+const FILES_HEADER = "\n\n## Files touched\n"
+
+/// Splits a stored summary into the model-written part and the file lists of its "Files touched"
+/// section (for summaries written before the lists were stored in the compaction entry).
+pub fn split_files(summary: str) -> (str, List[str], List[str]) {
+    let at = summary.find(FILES_HEADER) or {
+        return (summary, [], [])
+    }
+    let read: List[str] = []
+    let modified: List[str] = []
+    let mut into = modified
+    for line in summary[(at + FILES_HEADER.len())..summary.len()].lines() {
+        let t = line.trim()
+        if t == "Modified:" {
+            into = modified
+        } else if t == "Read:" {
+            into = read
+        } else if t.starts_with("- ") {
+            into.push(t[2..t.len()])
+        }
+    }
+    return (summary[0..at], read, modified)
 }
 
 /// System prompt of the summarization call.
@@ -274,16 +312,41 @@ pub struct Summarizer {
     pub session_id: str = ""
     /// Delay before retrying a retryable failure of one model (0 for tests).
     pub retry_delay: float = 1.0
+    /// Files read and modified before the previous compaction (they are carried forward).
+    pub prev_read: List[str] = []
+    pub prev_modified: List[str] = []
+}
+
+/// A finished summarization.
+pub struct Summary {
+    /// The summary text including the "Files touched" section.
+    pub text: str
+    /// All files read / modified so far, including earlier compactions.
+    pub read: List[str]
+    pub modified: List[str]
+    /// Tokens the summarization call used.
+    pub usage: types.Usage
 }
 
 /// Asks the model for a summary of `messages` (a leading summary message counts as the previous
 /// summary) and appends the files section.
-pub fn summarize(s: Summarizer, messages: List[types.Message], instructions: str) -> Result[str] {
+pub fn summarize(
+    s: Summarizer,
+    messages: List[types.Message],
+    instructions: str,
+) -> Result[Summary] {
     let mut previous: str? = none
+    let mut prev_read = s.prev_read
+    let mut prev_modified = s.prev_modified
     let mut body = messages
     if !messages.is_empty() && is_summary(messages[0]) {
         if let User(t) = messages[0] {
-            previous = some(t[SUMMARY_HEADER.len()..t.len()].trim())
+            let (text, r, m) = split_files(t[SUMMARY_HEADER.len()..t.len()].trim())
+            previous = some(text.trim())
+            if prev_read.is_empty() && prev_modified.is_empty() {
+                prev_read = r
+                prev_modified = m
+            }
         }
         body = messages[1..messages.len()]
     }
@@ -313,8 +376,15 @@ pub fn summarize(s: Summarizer, messages: List[types.Message], instructions: str
                         last = error("the model returned an empty summary")
                         break
                     }
-                    let (read, modified) = file_ops(messages)
-                    return ok("{m.text.trim()}{files_section(read, modified)}")
+                    let (read, modified) = file_ops(body, prev_read, prev_modified)
+                    return ok(
+                        Summary {
+                            text: "{m.text.trim()}{files_section(read, modified)}",
+                            read: read,
+                            modified: modified,
+                            usage: m.usage,
+                        },
+                    )
                 }
                 err(e) => {
                     if s.abort.is_aborted() {
@@ -347,6 +417,66 @@ pub struct Rebuilt {
     pub compacted: bool
     /// The latest stored todo list (JSON array), if any.
     pub todos: json.Value? = none
+    /// Index of the first message recorded after the last compaction: assistant usage before it
+    /// describes a context that no longer exists.
+    pub usage_from: int = 0
+    /// Files read / modified before the last compaction (from its entry, or its summary text).
+    pub read_files: List[str] = []
+    pub modified_files: List[str] = []
+}
+
+/// `custom_type` of the entry that records a `trim_results` cap.
+pub const TRIM_CUSTOM = "trim_results"
+
+/// Longest tool result kept whole by the first trim step, in bytes.
+pub const TRIM_STEPS = [32000, 16000, 8000, 4000, 2000, 1000]
+
+/// `content` cut to about `cap` bytes: the first and last half with a note in between.
+pub fn trim_text(content: str, cap: int) -> str {
+    let note_room = 160
+    if content.len() <= cap + note_room {
+        return content
+    }
+    let half = cap / 2
+    let head = text.truncate_bytes(content, half)
+    let tail = text.tail_bytes(content, half)
+    let dropped = content.len() - head.len() - tail.len()
+    return "{head}\n[... {dropped} bytes of this tool result were removed to fit the context window ...]\n{tail}"
+}
+
+/// `messages` with every tool result longer than `cap` bytes trimmed (see `trim_text`).
+pub fn trim_results(messages: List[types.Message], cap: int) -> List[types.Message] {
+    return messages.map(
+        fn(m) => match m {
+            ToolResult(id, name, content, is_error) => types.Message.ToolResult(
+                call_id: id,
+                name: name,
+                content: trim_text(content, cap),
+                is_error: is_error,
+            )
+            _ => m
+        },
+    )
+}
+
+/// The largest cap of `TRIM_STEPS` with which `messages` fit in `budget` tokens (the smallest
+/// step when none does). `none` when nothing would be trimmed, whatever the cap.
+pub fn trim_cap_for(messages: List[types.Message], fixed: int, budget: int) -> int? {
+    if fixed + estimate_messages(messages) <= budget {
+        return none
+    }
+    let mut chosen: int? = none
+    for cap in TRIM_STEPS {
+        let trimmed = trim_results(messages, cap)
+        if trimmed == messages {
+            continue
+        }
+        chosen = some(cap)
+        if fixed + estimate_messages(trimmed) <= budget {
+            break
+        }
+    }
+    return chosen
 }
 
 /// Applies the last compaction entry: `[summary] + messages from first_kept_entry_id on`. Earlier
@@ -354,18 +484,27 @@ pub struct Rebuilt {
 pub fn rebuild(entries: List[store.Entry]) -> Rebuilt {
     let mut last_c = -1
     let mut todos: json.Value? = none
+    // Entry index and cap of every trim: it applies to the tool results recorded before it.
+    let trims: List[(int, int)] = []
     for (i, e) in entries.iter().enumerate() {
         if e.kind == store.KIND_COMPACTION {
             last_c = i
         } else if e.kind == store.KIND_CUSTOM {
-            if (jsonx.get_str(e.data, "custom_type") or "") == "todo" {
+            let kind = jsonx.get_str(e.data, "custom_type") or ""
+            if kind == "todo" {
                 todos = e.data.get("value")
+            } else if kind == TRIM_CUSTOM {
+                if let some(cap) = jsonx.get_int(e.data, "value") {
+                    trims.push((i, cap))
+                }
             }
         }
     }
     let messages: List[types.Message] = []
     let ids: List[str] = []
     let mut start = 0
+    let mut read_files: List[str] = []
+    let mut modified_files: List[str] = []
     if last_c >= 0 {
         let c = entries[last_c]
         let kept = jsonx.get_str(c.data, "first_kept_entry_id") or ""
@@ -376,24 +515,79 @@ pub fn rebuild(entries: List[store.Entry]) -> Rebuilt {
                 break
             }
         }
-        messages.push(summary_message(jsonx.get_str(c.data, "summary") or ""))
+        let summary = jsonx.get_str(c.data, "summary") or ""
+        messages.push(summary_message(summary))
         ids.push(c.id)
+        let stored_read = strings(c.data, "read_files")
+        let stored_modified = strings(c.data, "modified_files")
+        if stored_read.is_empty() && stored_modified.is_empty() {
+            let (_, r, m) = split_files(summary)
+            read_files = r
+            modified_files = m
+        } else {
+            read_files = stored_read
+            modified_files = stored_modified
+        }
     }
+    let mut usage_from = 0
     for (i, e) in entries.iter().enumerate() {
+        if i == last_c {
+            usage_from = messages.len()
+        }
         if i >= start && e.kind == store.KIND_MESSAGE {
-            messages.push(e.message)
+            let mut m = e.message
+            for (at, cap) in trims {
+                if at > i {
+                    m = trim_results([m], cap)[0]
+                }
+            }
+            messages.push(m)
             ids.push(e.id)
         }
     }
-    return Rebuilt { messages: messages, ids: ids, compacted: last_c >= 0, todos: todos }
+    return Rebuilt {
+        messages: messages,
+        ids: ids,
+        compacted: last_c >= 0,
+        todos: todos,
+        usage_from: usage_from,
+        read_files: read_files,
+        modified_files: modified_files,
+    }
+}
+
+fn strings(v: json.Value, key: str) -> List[str] {
+    let out: List[str] = []
+    for item in jsonx.get_list(v, key) or [] {
+        if let some(s) = item.as_str() {
+            out.push(s)
+        }
+    }
+    return out
+}
+
+/// The `data` of a `trim_results` custom entry.
+pub fn trim_entry_data(cap: int) -> json.Value {
+    let o = jsonx.obj()
+    o.str("custom_type", TRIM_CUSTOM)
+    o.int("value", cap)
+    return o.build()
 }
 
 /// The `data` of a compaction entry.
-pub fn entry_data(summary: str, first_kept: str, tokens_before: int) -> json.Value {
+pub fn entry_data(
+    summary: str,
+    first_kept: str,
+    tokens_before: int,
+    read_files: List[str] = [],
+    modified_files: List[str] = [],
+) -> json.Value {
     let o = jsonx.obj()
     o.str("summary", summary)
     o.str("first_kept_entry_id", first_kept)
     o.int("tokens_before", tokens_before)
+    o.list("read_files", read_files.map(fn(p) => json.Value.str(p)))
+    o.list("modified_files", modified_files.map(fn(p) => json.Value.str(p)))
     return o.build()
 }
 

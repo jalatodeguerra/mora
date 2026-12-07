@@ -21,16 +21,16 @@ pub fn truncate_bytes(s: str, max: int) -> str {
     return s[0..floor_boundary(s, max)]
 }
 
-/// The first byte of `s` as a string only when it is a whole one-byte character, else "".
-pub fn first_char(s: str) -> str {
-    if s.is_empty() {
-        return ""
+/// The last `max` bytes of `s`, starting on a character boundary; no marker is added.
+pub fn tail_bytes(s: str, max: int) -> str {
+    if s.len() <= max {
+        return s
     }
-    let end = floor_boundary(s, 1)
-    if end == 0 {
-        return ""
+    let mut from = s.len() - max
+    while from < s.len() && !s.is_char_boundary(from) {
+        from += 1
     }
-    return s[0..end]
+    return s[from..s.len()]
 }
 
 /// Like `s.find_from(needle, from)` but it looks at growing windows, so a hit close to `from` costs
@@ -68,6 +68,12 @@ test "truncate_bytes keeps whole characters" {
     assert_eq(truncate_bytes("日本語", 4), "日")
     assert_eq(truncate_bytes("😀x", 3), "")
     assert_eq(truncate_bytes("abc", 0), "")
+}
+
+test "tail_bytes keeps whole characters" {
+    assert_eq(tail_bytes("hello", 3), "llo")
+    assert_eq(tail_bytes("éé", 3), "é")
+    assert_eq(tail_bytes("ab", 5), "ab")
 }
 
 test "floor_boundary clamps" {

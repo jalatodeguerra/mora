@@ -68,6 +68,9 @@ pub class Agent {
     current: abort.Abort = abort.Abort.new()
     /// Assistant usage before this index describes a context that was since compacted.
     usage_from: int = 0
+    /// Files read / modified up to the last compaction, carried into the next summary.
+    files_read: List[str] = []
+    files_modified: List[str] = []
     /// The model's task list (the `todo` tool edits it).
     pub todos: todo.TodoList = todo.TodoList.new()
 }
@@ -83,7 +86,9 @@ impl Agent {
         self.history = r.messages
         self.history_ids = r.ids
         self.last_id = entries.last().map(fn(e) => e.id)
-        self.usage_from = if r.compacted { r.messages.len() } else { 0 }
+        self.usage_from = r.usage_from
+        self.files_read = r.read_files
+        self.files_modified = r.modified_files
         if let some(t) = r.todos {
             self.todos.load(t)
         }
@@ -93,12 +98,46 @@ impl Agent {
     /// Size of the context in tokens: the last reported usage plus an estimate of newer messages
     /// (or an estimate of everything before the first model call).
     pub fn context_tokens(self) -> int {
+        return compaction.context_tokens(self.history, self.usage_from, self.fixed_tokens())
+    }
+
+    /// Estimated tokens of the system prompt and the tool definitions.
+    fn fixed_tokens(self) -> int {
         let mut fixed = compaction.estimate_text(self.cfg.system)
         for d in self.tool_defs() {
             fixed += compaction.estimate_text(d.name) + compaction.estimate_text(d.description)
             fixed += compaction.estimate_text(d.input_schema.to_json() or "")
         }
-        return compaction.context_tokens(self.history, self.usage_from, fixed)
+        return fixed
+    }
+
+    /// Trims the large tool results of the history (head and tail kept, a note in between) when
+    /// the estimated context exceeds `budget` tokens, and records the cap in the session so a
+    /// resumed session sees the same messages. `true` when something was trimmed. This is how a
+    /// latest turn that alone exceeds the window recovers: compaction cannot cut inside a tool call
+    /// and its results.
+    fn shrink_context(self, budget: int) -> bool {
+        let cap = compaction.trim_cap_for(self.history, self.fixed_tokens(), budget) or return false
+        self.history = compaction.trim_results(self.history, cap)
+        self.usage_from = self.history.len()
+        let saved = self.cfg.store.append(
+            store.Entry {
+                id: "",
+                parent_id: self.last_id,
+                kind: store.KIND_CUSTOM,
+                data: compaction.trim_entry_data(cap),
+            },
+        )
+        if let ok(id) = saved {
+            self.last_id = some(id)
+        }
+        return true
+    }
+
+    /// The most the kept part of a compacted context may take: half of what the window leaves.
+    fn trim_budget(self) -> int {
+        let s = self.cfg.compaction
+        return (s.context_window - s.reserve_tokens) / 2
     }
 
     /// Summarizes the older part of the conversation now (the `/compact` command). `instructions`
@@ -179,8 +218,11 @@ impl Agent {
             return
         }
         match self.do_compact("threshold", "", false) {
-            ok(_)  => {}
-            err(_) => st.compact_failed = true
+            ok(info) => st.usage = st.usage + info.usage
+            err(_) => {
+                st.compact_failed = true
+                let _ = self.shrink_context(self.trim_budget())
+            }
         }
     }
 
@@ -194,6 +236,8 @@ impl Agent {
         let before = self.context_tokens()
         self.emit(events.Event.CompactionStart(reason: reason))
         let summarizer = compaction.Summarizer {
+            prev_read: self.files_read,
+            prev_modified: self.files_modified,
             backend: self.cfg.backend,
             models: self.cfg.models,
             abort: self.current,
@@ -201,7 +245,7 @@ impl Agent {
             session_id: self.cfg.session_id,
             retry_delay: self.cfg.retry_base_delay,
         }
-        let summary = match compaction.summarize(summarizer, self.history[0..idx], instructions) {
+        let done = match compaction.summarize(summarizer, self.history[0..idx], instructions) {
             ok(t) => t
             err(e) => {
                 self.emit(
@@ -216,13 +260,20 @@ impl Agent {
                 return err(e)
             }
         }
+        let summary = done.text
         let first_kept = self.history_ids[idx]
         let appended = self.cfg.store.append(
             store.Entry {
                 id: "",
                 parent_id: self.last_id,
                 kind: store.KIND_COMPACTION,
-                data: compaction.entry_data(summary, first_kept, before),
+                data: compaction.entry_data(
+                    summary,
+                    first_kept,
+                    before,
+                    done.read,
+                    done.modified,
+                ),
             },
         )
         let cid = match appended {
@@ -254,6 +305,10 @@ impl Agent {
         }
         self.history_ids = rebuilt_ids
         self.usage_from = self.history.len()
+        self.files_read = done.read
+        self.files_modified = done.modified
+        // The kept part can be large on its own (one huge tool result in the latest turn).
+        let _ = self.shrink_context(self.trim_budget())
         let after = self.context_tokens()
         self.emit(
             events.Event.Compaction(
@@ -270,6 +325,7 @@ impl Agent {
                 tokens_before: before,
                 tokens_after: after,
                 first_kept_entry_id: first_kept,
+                usage: done.usage,
             },
         )
     }
@@ -308,6 +364,9 @@ impl Agent {
                 }
             }
             self.auto_compact(st)
+            if self.current.is_aborted() {
+                return self.finish(st, types.StopReason.Aborted, none)
+            }
             st.steps += 1
             self.emit(events.Event.TurnStart(turn: st.steps))
             let msg = match self.call_model() {
@@ -320,15 +379,30 @@ impl Agent {
                     if overflow && self.cfg.compaction.enabled && !st.overflow_retried {
                         st.overflow_retried = true
                         match self.do_compact("overflow", "", true) {
-                            ok(_) => {
+                            ok(info) => {
+                                st.usage = st.usage + info.usage
                                 st.steps -= 1
                                 continue
                             }
-                            err(ce) => return self.finish(
-                                st,
-                                types.StopReason.Error,
-                                some("{e} (compaction failed: {ce})"),
-                            )
+                            err(ce) => {
+                                // Nothing to summarize (one oversized turn): halve the big tool
+                                // results instead and try again.
+                                let half = self.context_tokens() / 2
+                                let budget = if half < self.trim_budget() {
+                                    half
+                                } else {
+                                    self.trim_budget()
+                                }
+                                if self.shrink_context(budget) {
+                                    st.steps -= 1
+                                    continue
+                                }
+                                return self.finish(
+                                    st,
+                                    types.StopReason.Error,
+                                    some("{e} (compaction failed: {ce})"),
+                                )
+                            }
                         }
                     }
                     return self.finish(st, types.StopReason.Error, some("{e}"))
