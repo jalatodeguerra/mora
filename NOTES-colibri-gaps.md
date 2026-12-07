@@ -126,3 +126,16 @@ opened; this is the list to triage. Already-known issues that mora also runs int
   the results of its members (only `join_all()` with nothing back) so a `CoGroup` was no use for "run these N and
   give me their results in order".
 - **Workaround:** `let cos = calls.map(fn(c) => go run(c))` then `join_result()` each.
+
+## 9. A literal `{` in a normal string literal needs escaping (papercut)
+
+- **What:** `"fn main() {"` and even `parse("{}")` fail with "unterminated/empty interpolation". Test
+  fixtures that contain braces (code, JSON) trip over it, as in #3.
+- **Workaround:** `"\{"` for a single brace, `r#"..."#` for JSON. Not a bug; the error message already
+  suggests `{{`, but `\{` is what works here (the `{{` hint from the compiler was not tried in a
+  multi-quote context). Mentioned only because it cost a round trip in two files.
+
+## 10. `Bytes`/hash of a `str` needs `.to_bytes()` and hex slicing by byte index
+
+- Nothing missing, but `hash.sha256_hex(line.to_bytes())[0..3]` is the whole API for a short content
+  hash; a `str.hash`-style helper is not needed. Listed so the next reader does not look for one.

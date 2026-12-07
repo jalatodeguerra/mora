@@ -1,0 +1,112 @@
+/// A minimal frontmatter reader: `key: value` lines between two `---` lines at the top of a
+/// markdown file. Enough for Agent Skills (`name`, `description`) and prompt templates.
+///
+/// Supported: plain, `"double"` and `'single'` quoted values, `key: >` / `key: |` (and an empty
+/// value) followed by indented continuation lines (joined with spaces), `#` comment lines.
+/// Not supported: nested maps and lists (their lines are skipped), anchors, multi-document YAML.
+
+/// Frontmatter fields (keys lower-cased) and the rest of the file.
+pub struct Parsed {
+    pub fields: Map[str, str]
+    pub body: str
+    /// Whether a frontmatter block was found.
+    pub has_block: bool = false
+}
+
+fn unquote(v: str) -> str {
+    let t = v.trim()
+    if t.len() >= 2 {
+        let first = t[0..1]
+        if (first == "\"" || first == "'") && t.ends_with(first) {
+            return t[1..(t.len() - 1)]
+        }
+    }
+    return t
+}
+
+fn indented(line: str) -> bool => line.starts_with(" ") || line.starts_with("\t")
+
+/// Parses `text`; a file without a frontmatter block yields no fields and the whole text as body.
+pub fn parse(text: str) -> Parsed {
+    let fields = Map[str, str]()
+    let norm = text.replace("\r\n", "\n")
+    let lines = norm.split("\n")
+    if lines.is_empty() || lines[0].trim_end() != "---" {
+        return Parsed { fields: fields, body: norm }
+    }
+    let mut close = -1
+    for i in 1..lines.len() {
+        if lines[i].trim_end() == "---" {
+            close = i
+            break
+        }
+    }
+    if close < 0 {
+        return Parsed { fields: fields, body: norm }
+    }
+    let mut i = 1
+    while i < close {
+        let line = lines[i]
+        i += 1
+        if line.trim().is_empty() || line.trim().starts_with("#") || indented(line) {
+            continue
+        }
+        let at = match line.find(":") {
+            some(a) => a
+            none    => continue
+        }
+        let key = line[0..at].trim().to_lower()
+        let value = line[(at + 1)..line.len()].trim()
+        if key.is_empty() {
+            continue
+        }
+        if value.is_empty() || value == ">" || value == "|" || value == ">-" || value == "|-" {
+            let parts: List[str] = []
+            while i < close && (indented(lines[i]) || lines[i].trim().is_empty()) {
+                if !lines[i].trim().is_empty() {
+                    parts.push(lines[i].trim())
+                }
+                i += 1
+            }
+            fields[key] = parts.join(" ")
+        } else {
+            fields[key] = unquote(value)
+        }
+    }
+    let body: List[str] = []
+    for j in (close + 1)..lines.len() {
+        body.push(lines[j])
+    }
+    return Parsed { fields: fields, body: body.join("\n"), has_block: true }
+}
+
+test "frontmatter: plain, quoted and folded values" {
+    let p = parse(
+        "---\nname: pdf-tools\ndescription: \"Extract text: and more\"\nother: 'x'\nlong: >\n  first\n  second\n# c\nlist:\n  - a\n  - b\n---\n# Body\ntext\n",
+    )
+    assert(p.has_block)
+    assert_eq(p.fields["name"], "pdf-tools")
+    assert_eq(p.fields["description"], "Extract text: and more")
+    assert_eq(p.fields["other"], "x")
+    assert_eq(p.fields["long"], "first second")
+    assert_eq(p.fields["list"], "- a - b")
+    assert_eq(p.body, "# Body\ntext\n")
+}
+
+test "frontmatter: CRLF, missing block, unterminated block" {
+    let p = parse("---\r\nname: a\r\n---\r\nbody\r\n")
+    assert_eq(p.fields["name"], "a")
+    assert_eq(p.body, "body\n")
+    let q = parse("no front\nname: a\n")
+    assert(!q.has_block)
+    assert(q.fields.is_empty())
+    assert_eq(q.body, "no front\nname: a\n")
+    let r = parse("---\nname: a\nbody never closed")
+    assert(!r.has_block)
+    assert_eq(r.body, "---\nname: a\nbody never closed")
+}
+
+test "frontmatter: keys are lower-cased and values keep inner colons" {
+    let p = parse("---\nName: a:b\n---\n")
+    assert_eq(p.fields["name"], "a:b")
+}

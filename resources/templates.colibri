@@ -1,0 +1,244 @@
+/// Prompt templates ("slash commands"): markdown files whose text is sent as the prompt.
+///
+/// `-p "/review src/main.colibri"` finds the template named `review` and expands `$ARGUMENTS`
+/// (all arguments), `$@` (same) and `$1`..`$9` (the nth argument; quotes group words) before the
+/// prompt is sent. A template without any placeholder gets the arguments appended.
+import fs
+import str
+import resources.frontmatter
+
+/// A discovered template.
+pub struct Template {
+    pub name: str
+    pub description: str
+    pub body: str
+    pub path: str
+}
+
+/// Template directories, highest priority first: the project's, then the user's.
+pub fn template_dirs(mora_home: str, user_home: str, cwd: str) -> List[str] {
+    let out = ["{cwd}/.mora/prompts"]
+    for d in [".claude/commands", ".opencode/command", ".opencode/commands"] {
+        out.push("{cwd}/{d}")
+    }
+    out.push("{mora_home}/prompts")
+    for d in [".claude/commands", ".opencode/command", ".opencode/commands"] {
+        out.push("{user_home}/{d}")
+    }
+    return out
+}
+
+fn first_text_line(body: str) -> str {
+    for l in body.lines() {
+        let t = l.trim()
+        if !t.is_empty() {
+            let clean = if t.starts_with("#") { t.trim_start_matches("#").trim() } else { t }
+            return if clean.len() > 120 { clean[0..120] } else { clean }
+        }
+    }
+    return ""
+}
+
+/// Finds `*.md` templates in `dirs`; the first template of a name wins. The name is the file name
+/// without `.md`, the description the frontmatter `description` or the first line of text.
+pub fn discover_in(dirs: List[str]) -> List[Template] {
+    let out: List[Template] = []
+    let seen = Set[str]()
+    for dir in dirs {
+        let names = fs.list(dir) or continue
+        for entry in names {
+            if !entry.ends_with(".md") {
+                continue
+            }
+            let file = "{dir}/{entry}"
+            if !fs.is_file(file) {
+                continue
+            }
+            let name = entry[0..(entry.len() - 3)]
+            if name.is_empty() || seen.contains(name) {
+                continue
+            }
+            let text = fs.read(file) or continue
+            let fm = frontmatter.parse(text)
+            seen.add(name)
+            out.push(
+                Template {
+                    name: name,
+                    description: fm.fields.get("description") or first_text_line(fm.body),
+                    body: fm.body.trim_end(),
+                    path: file,
+                },
+            )
+        }
+    }
+    return out
+}
+
+/// Discovers templates for a run.
+pub fn discover(mora_home: str, user_home: str, cwd: str) -> List[Template] {
+    return discover_in(template_dirs(mora_home, user_home, cwd))
+}
+
+/// Splits an argument string into words; `"double"` and `'single'` quotes group words.
+pub fn split_args(s: str) -> List[str] {
+    let out: List[str] = []
+    let cur = StrBuilder()
+    let mut has = false
+    let mut quote = ""
+    for c in s.chars() {
+        let ch = c.to_str()
+        if quote != "" {
+            if ch == quote {
+                quote = ""
+            } else {
+                cur.push(ch)
+            }
+        } else if ch == "\"" || ch == "'" {
+            quote = ch
+            has = true
+        } else if ch == " " || ch == "\t" || ch == "\n" {
+            if has || !cur.is_empty() {
+                out.push(cur.to_str())
+                cur.clear()
+                has = false
+            }
+        } else {
+            cur.push(ch)
+        }
+    }
+    if has || !cur.is_empty() {
+        out.push(cur.to_str())
+    }
+    return out
+}
+
+/// Expands `body` with `args` (the raw argument text).
+pub fn expand(body: str, args: str) -> str {
+    let words = split_args(args)
+    let chars = body.chars().to_list()
+    let sb = StrBuilder()
+    let mut used = false
+    let mut i = 0
+    while i < chars.len() {
+        let c = chars[i]
+        if c == '$' && i + 1 < chars.len() {
+            let rest = body[(utf8_offset(chars, i + 1))..body.len()]
+            if rest.starts_with("ARGUMENTS") {
+                sb.push(args)
+                used = true
+                i += 10
+                continue
+            }
+            let n = chars[i + 1]
+            if n == '@' {
+                sb.push(args)
+                used = true
+                i += 2
+                continue
+            }
+            if n >= '1' && n <= '9' {
+                let k = str.parse_int(n.to_str()).ok() or 0
+                sb.push(if k <= words.len() { words[k - 1] } else { "" })
+                used = true
+                i += 2
+                continue
+            }
+        }
+        sb.push(c.to_str())
+        i += 1
+    }
+    let text = sb.to_str()
+    if !used && !args.trim().is_empty() {
+        return "{text}\n\n{args.trim()}"
+    }
+    return text
+}
+
+fn utf8_offset(chars: List[char], n: int) -> int {
+    let mut off = 0
+    for i in 0..n {
+        off += chars[i].to_str().len()
+    }
+    return off
+}
+
+/// If `prompt` is `/name args...` and a template `name` exists, the expanded template; otherwise
+/// `none` (the prompt is sent as written).
+pub fn expand_prompt(prompt: str, templates: List[Template]) -> str? {
+    let t = prompt.trim()
+    if !t.starts_with("/") {
+        return none
+    }
+    let mut end = t.len()
+    for i in 0..t.len() {
+        let ch = t[i..(i + 1)]
+        if ch == " " || ch == "\t" || ch == "\n" {
+            end = i
+            break
+        }
+    }
+    let name = t[1..end]
+    let args = t[end..t.len()].trim()
+    for tpl in templates {
+        if tpl.name == name {
+            return some(expand(tpl.body, args))
+        }
+    }
+    return none
+}
+
+test "templates: placeholders" {
+    assert_eq(expand("Review $ARGUMENTS now", "a.txt b.txt"), "Review a.txt b.txt now")
+    assert_eq(expand("first=$1 second=$2 third=$3.", "x \"y z\""), "first=x second=y z third=.")
+    assert_eq(expand("all: $@", "p q"), "all: p q")
+    assert_eq(expand("no placeholders", "extra args"), "no placeholders\n\nextra args")
+    assert_eq(expand("no placeholders", ""), "no placeholders")
+    assert_eq(expand("price $5 and $x and $", ""), "price  and $x and $")
+    assert_eq(expand("é $1 é", "ü"), "é ü é")
+}
+
+test "templates: split_args handles quotes and empties" {
+    assert_eq(split_args("a  b\tc"), ["a", "b", "c"])
+    assert_eq(split_args("'a b' \"c d\" e"), ["a b", "c d", "e"])
+    assert_eq(split_args("\"\" x"), ["", "x"])
+    assert(split_args("   ").is_empty())
+}
+
+test "templates: discovery, priority, descriptions and /name expansion" {
+    let root = fs.make_temp_dir("mora-tpl-").expect("tmp")
+    defer fs.remove_tree(root)
+    for d in [
+        "p",
+        "p/.mora",
+        "p/.mora/prompts",
+        "p/.claude",
+        "p/.claude/commands",
+        "m",
+        "m/prompts",
+        "u",
+    ] {
+        fs.create_dir("{root}/{d}").expect("d")
+    }
+    fs.write(
+        "{root}/p/.mora/prompts/review.md",
+        "---\ndescription: Review code\n---\nReview $ARGUMENTS carefully.\n",
+    )
+        .expect("w")
+    fs.write("{root}/p/.claude/commands/review.md", "shadowed").expect("w")
+    fs.write("{root}/p/.claude/commands/fix.md", "# Fix a bug\n\nFix $1 in $2").expect("w")
+    fs.write("{root}/m/prompts/hello.md", "Say hello").expect("w")
+    fs.write("{root}/m/prompts/notes.txt", "ignored").expect("w")
+    let ts = discover("{root}/m", "{root}/u", "{root}/p")
+    assert_eq(ts.map(fn(t) => t.name), ["review", "fix", "hello"])
+    assert_eq(ts[0].description, "Review code")
+    assert_eq(ts[1].description, "Fix a bug")
+    assert_eq(expand_prompt("/review a.txt", ts), some("Review a.txt carefully."))
+    assert_eq(
+        expand_prompt("/fix bug-1 \"src/a b.rs\"", ts),
+        some("# Fix a bug\n\nFix bug-1 in src/a b.rs"),
+    )
+    assert_eq(expand_prompt("/hello", ts), some("Say hello"))
+    assert_eq(expand_prompt("/nosuch x", ts), none)
+    assert_eq(expand_prompt("plain text", ts), none)
+    assert_eq(expand_prompt("/review\nmulti", ts), some("Review multi carefully."))
+}
