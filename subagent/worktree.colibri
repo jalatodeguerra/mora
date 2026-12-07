@@ -5,6 +5,7 @@
 import fs
 import path
 import process
+import util.text
 
 /// Serializes the git commands that change repository metadata (`worktree add`, branch
 /// creation): concurrent `git worktree add` calls race on git's lock files. One gate is shared by
@@ -135,7 +136,7 @@ pub fn ensure_excluded(root: str) -> Result[()] {
     return ok(())
 }
 
-fn short(s: str) -> str => if s.len() > 8 { s[0..8] } else { s }
+fn short(s: str) -> str => text.truncate_bytes(s, 8)
 
 /// A directory name under `.mora/worktrees` that does not exist yet.
 fn free_dir(base: str, task_id: str, session: str) -> str {
@@ -231,22 +232,43 @@ fn one_line(s: str) -> str {
     return if l.is_empty() { "task" } else { l }
 }
 
-/// Wraps up a worktree after its child ended: commits uncommitted changes onto the branch with
-/// `mora task <id>: <description>`, reports the diff against the base, and removes worktree and
-/// branch when the child changed nothing.
-pub fn finish(wt: Worktree, description: str) -> Finished {
-    let notes: List[str] = []
-    let mut committed = false
-    let st = git(wt.path, ["status", "--porcelain"]) or |e| {
-        return Finished {
-            kept: true,
-            committed: false,
-            commit: "",
-            stat: "",
-            notes: ["git status failed: {e.message()}"],
+/// `git status --porcelain --ignored` of `dir`: the entries to commit and the ignored paths, or
+/// why git could not say (a failed status must never be read as "clean").
+fn status_of(dir: str) -> Result[(List[str], List[str]), str] {
+    let g = git(dir, ["status", "--porcelain", "--ignored"]).map_err(fn(e) => e.message())?
+    if !g.success() {
+        return err("git status exited with {g.status}: {g.err}")
+    }
+    let dirty: List[str] = []
+    let ignored: List[str] = []
+    for l in g.out.lines() {
+        if l.starts_with("!! ") {
+            ignored.push(l[3..l.len()].trim())
+        } else if !l.trim().is_empty() {
+            dirty.push(l)
         }
     }
-    if st.success() && !st.out.is_empty() {
+    return ok((dirty, ignored))
+}
+
+fn kept_with_note(note: str, committed: bool, commit: str) -> Finished {
+    return Finished { kept: true, committed: committed, commit: commit, stat: "", notes: [note] }
+}
+
+/// Wraps up a worktree after its child ended: commits uncommitted changes onto the branch with
+/// `mora task <id>: <description>`, reports the diff against the base, and removes worktree and
+/// branch when the child changed nothing. The worktree is kept whenever git cannot say that it
+/// is clean, and when it holds ignored files (they cannot be committed, and may be the child's
+/// work). `gate` serializes this with other creations and removals.
+pub fn finish(wt: Worktree, description: str, gate: Gate) -> Finished {
+    gate.acquire()
+    defer gate.release()
+    let notes: List[str] = []
+    let mut committed = false
+    let first = status_of(wt.path) or |e| {
+        return kept_with_note("{e}; the worktree was left as it is", false, "")
+    }
+    if !first.0.is_empty() {
         let add = git(wt.path, ["add", "-A"])
         let msg = "mora task {wt.task_id}: {one_line(description)}"
         let env = identity_env(wt.path)
@@ -275,12 +297,32 @@ pub fn finish(wt: Worktree, description: str) -> Finished {
         err(_) => ""
     }
     let changed = !head.is_empty() && head != wt.base
-    let dirty = match git(wt.path, ["status", "--porcelain"]) {
-        ok(g)  => !g.out.is_empty()
-        err(_) => false
+    let second = match status_of(wt.path) {
+        ok(st) => st
+        err(e) => {
+            notes.push("{e}; the worktree was left as it is")
+            return Finished {
+                kept: true,
+                committed: committed,
+                commit: head,
+                stat: "",
+                notes: notes,
+            }
+        }
     }
-    if !changed && !dirty {
-        let rm = git(wt.repo, ["worktree", "remove", "--force", wt.path])
+    if !second.1.is_empty() {
+        let shown = second.1[0..(if second.1.len() > 5 { 5 } else { second.1.len() })]
+        let more = if second.1.len() > 5 { ", ..." } else { "" }
+        notes.push(
+            "ignored files are not committed and were kept in the worktree: {shown.join(", ")}{more}",
+        )
+    }
+    if head.is_empty() {
+        notes.push("cannot read the worktree's HEAD; it was left as it is")
+    }
+    if !changed && second.0.is_empty() && second.1.is_empty() && !head.is_empty() {
+        // Clean: no --force, so git itself refuses if it disagrees.
+        let rm = git(wt.repo, ["worktree", "remove", wt.path])
         let mut removed = false
         if let ok(g) = rm {
             removed = g.success()

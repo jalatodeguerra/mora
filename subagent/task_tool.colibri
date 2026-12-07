@@ -134,7 +134,7 @@ impl TaskTool {
 /// Appended to a worktree child's system prompt.
 fn worktree_note(wt: worktree.Worktree?) -> str {
     return match wt {
-        some(w) => "\nYou work in an isolated git worktree ({w.path}) on branch {w.branch}. Your changes there do not touch the main checkout; they are committed on the branch when you finish.\n"
+        some(w) => "\nYou work in an isolated git worktree ({w.path}) on branch {w.branch}. Your changes there do not touch the main checkout; they are committed on the branch when you finish. The worktree starts from the last commit (HEAD): uncommitted edits of the parent are not in it. Use paths relative to your working directory, not absolute paths into the main checkout.\n"
         none    => ""
     }
 }
@@ -143,6 +143,8 @@ fn fail(msg: str) -> Result[tool.ToolResult] => ok(tool.ToolResult.error(msg))
 
 impl tool.Tool for TaskTool {
     fn name(self) -> str => "task"
+
+    fn cleans_up_on_abort(self) -> bool => true
 
     fn description(self) -> str {
         return "Delegate a self-contained task to a fresh subagent with its own context and tools, and get back its final report. Use it for research or multi-step work whose details you do not need in your own context; give it everything it needs in `prompt` (it cannot see this conversation). Several task calls in one turn run concurrently. Agent types:\n{self.catalog()}"
@@ -162,7 +164,7 @@ impl tool.Tool for TaskTool {
                 support.opt(
                     "isolation",
                     "string",
-                    "\"none\" (default: share the working directory) or \"worktree\": run in a new git worktree on its own branch (needs a git repository). Use worktree when the subagent edits files, especially several in parallel; the result names the branch, path and diff. Nothing is merged for you.",
+                    "\"none\" (default: share the working directory) or \"worktree\": run in a new git worktree on its own branch (needs a git repository). Use worktree when the subagent edits files, especially several in parallel; the result names the branch, path and diff. Nothing is merged for you. The child starts from HEAD, so your uncommitted edits are not visible to it (commit first if it needs them), and it must use paths relative to its working directory.",
                 ),
             ],
         )
@@ -248,13 +250,18 @@ impl tool.Tool for TaskTool {
             },
         )
         let token = ctx.abort.on_abort(fn() { child.abort() })
+        // The token is removed however this call ends. Wrapping the worktree up cannot be a
+        // `defer`: git runs in a coroutine, and a `defer` that suspends is cut short while its
+        // coroutine is being cancelled. Instead the agent loop gives a task a grace period
+        // after an abort (see `cleans_up_on_abort`; the child sees the abort at once and ends), so the
+        // code below runs.
+        defer ctx.abort.remove(token)
         let outcome = child.run(prompt)
-        ctx.abort.remove(token)
         ctx.add_usage(outcome.usage)
         let u = outcome.usage
-        let tree = match wt {
-            some(w) => "\n\n{worktree.report(w, worktree.finish(w, description))}"
-            none    => ""
+        let mut tree = ""
+        if let some(w) = wt {
+            tree = "\n\n{worktree.report(w, worktree.finish(w, description, self.gate))}"
         }
         let link = if location.is_empty() { "" } else { ", session {location}" }
         let note = "[subagent {task_id} ({def.name}): {outcome.steps} step(s), tokens in={u.input} out={u.output}{link}]"

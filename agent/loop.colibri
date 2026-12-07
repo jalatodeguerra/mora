@@ -67,6 +67,18 @@ class RunState {
 /// Most extra turns the advisor can cause by objecting to a final answer, per run.
 const MAX_FINAL_ADVICE = 2
 
+/// Seconds a concurrently running tool call that cleans up after an abort (`cleans_up_on_abort`)
+/// gets before its coroutine is cancelled.
+const ABORT_GRACE = 5.0
+
+/// Cancels `c` after `secs` unless it has ended by then.
+fn cancel_after(c: Coroutine[tool.ToolResult], secs: float) {
+    wait(secs)
+    if !c.done() {
+        c.cancel()
+    }
+}
+
 /// One tool call of a model message on its way to a recorded result.
 class Slot {
     call: types.ToolCall
@@ -823,6 +835,14 @@ impl Agent {
         return ok(k)
     }
 
+    fn cleans_up(self, call: types.ToolCall) -> bool {
+        let found = self.cfg.tools.find(fn(t) => t.name() == call.name)
+        return match found {
+            some(t) => t.cleans_up_on_abort()
+            none    => false
+        }
+    }
+
     fn is_sequential(self, call: types.ToolCall) -> bool {
         let found = self.cfg.tools.find(fn(t) => t.name() == call.name)
         return match found {
@@ -832,16 +852,24 @@ impl Agent {
     }
 
     /// Runs the calls of one unit: a lone call directly, several concurrently as coroutines.
-    /// Results come back in the order of `unit`. Abort cancels every coroutine still running.
+    /// Results come back in the order of `unit`. After an abort, every coroutine still running is
+    /// cancelled, those of tools that `cleans_up_on_abort` (a `task` commits its worktree) after
+    /// `ABORT_GRACE` seconds.
     fn execute_unit(self, unit: List[Slot]) -> List[tool.ToolResult] {
         if unit.len() == 1 {
             return [self.execute(unit[0].call)]
         }
         let cos = unit.map(fn(slot) => go self.execute(slot.call))
+        let grace = CoGroup()
         let token = self.current.on_abort(
             fn() {
-                for c in cos {
-                    c.cancel()
+                for (i, c) in cos.iter().enumerate() {
+                    let secs = if self.cleans_up(unit[i].call) { ABORT_GRACE } else { 0.0 }
+                    if secs <= 0.0 {
+                        c.cancel()
+                    } else {
+                        grace.go(cancel_after(c, secs))
+                    }
                 }
             },
         )
@@ -850,6 +878,7 @@ impl Agent {
             out.push(c.join_result() or |e| => tool.ToolResult.error("[aborted] {e.message()}"))
         }
         self.current.remove(token)
+        grace.cancel()
         return out
     }
 

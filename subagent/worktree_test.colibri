@@ -71,7 +71,10 @@ fn writer_brain() -> Brain {
 
 fn lazy_brain() -> Brain => Brain { answer: fn(req) => say("looked, changed nothing") }
 
-fn tool_for(b: Brain, defs: List[agents.AgentDef] = [agents.general()]) -> task_tool.TaskTool {
+fn tool_for(
+    b: provider.ModelBackend,
+    defs: List[agents.AgentDef] = [agents.general()],
+) -> task_tool.TaskTool {
     return task_tool.TaskTool.new(
         task_tool.TaskConfig {
             backend: b,
@@ -255,4 +258,108 @@ test "a repository without commits cannot be isolated" {
     let r = tt.run(args([("isolation", "worktree")]), ctx(dir)).expect("run")
     assert(r.is_error)
     assert(r.content.contains("commit"), r.content)
+}
+
+/// A child that writes `note.txt`, then waits for the abort like a real backend does.
+class Hanging {
+    seen: List[int] = [0]
+}
+
+impl provider.ModelBackend for Hanging {
+    fn stream(
+        self,
+        req: request.Request,
+        ab: abort.Abort,
+        on_event: fn(types.StreamEvent),
+    ) -> Result[types.AssistantMessage] {
+        if req.messages.len() == 1 {
+            return ok(
+                types.AssistantMessage {
+                    tool_calls: [types.ToolCall { id: "w1", name: "scribble", arguments: "{{}}" }],
+                    stop: types.StopReason.ToolUse,
+                    usage: types.Usage { input: 1, output: 1 },
+                },
+            )
+        }
+        let mut waited = 0.0
+        while !ab.is_aborted() && waited < 60.0 {
+            wait(0.02)
+            waited += 0.02
+        }
+        return ok(types.AssistantMessage { stop: types.StopReason.Aborted })
+    }
+}
+
+test "aborting parallel worktree tasks wraps each worktree up: the work is committed on the branch" {
+    if !have_git() {
+        return
+    }
+    let repo = make_repo()
+    defer fs.remove_tree(repo)
+    let tt = tool_for(Hanging {})
+    let ab = abort.Abort.new()
+    let cx = tool.ToolContext { cwd: repo, abort: ab, session_id: "abcdef0123456789" }
+    let a = go tt.run(args([("isolation", "worktree"), ("description", "one")]), cx)
+    let b = go tt.run(args([("isolation", "worktree"), ("description", "two")]), cx)
+    let mut waited = 0.0
+    while (
+        !fs.is_file("{repo}/.mora/worktrees/t1/note.txt")
+            || !fs.is_file("{repo}/.mora/worktrees/t2/note.txt")
+    )
+        && waited < 20.0 {
+        wait(0.05)
+        waited += 0.05
+    }
+    ab.abort()
+    let ra = a.join().expect("a")
+    let rb = b.join().expect("b")
+    assert(ra.is_error)
+    assert(ra.content.contains("branch: mora/abcdef01-t1"), ra.content)
+    assert(rb.content.contains("branch: mora/abcdef01-t2"), rb.content)
+    assert_eq(git_out(repo, ["log", "-1", "--format=%s", "mora/abcdef01-t1"]), "mora task t1: one")
+    assert_eq(git_out(repo, ["log", "-1", "--format=%s", "mora/abcdef01-t2"]), "mora task t2: two")
+}
+
+fn new_worktree(repo: str) -> worktree.Worktree {
+    return worktree.create(repo, "abcdef0123456789", "t9", worktree.Gate.new()).expect("create")
+}
+
+test "finish keeps a worktree it cannot read the status of, and never forces its removal" {
+    if !have_git() {
+        return
+    }
+    let repo = make_repo()
+    defer fs.remove_tree(repo)
+    let wt = new_worktree(repo)
+    fs.write("{wt.path}/precious.txt", "work\n").expect("write")
+    // break the worktree's link to the repository: `git status` now fails
+    fs.write("{wt.path}/.git", "gitdir: {repo}/.git/worktrees/does-not-exist\n").expect("write")
+    let f = worktree.finish(wt, "broken", worktree.Gate.new())
+    assert(f.kept)
+    assert(f.notes.any(fn(n) => n.contains("git status")), f.notes.join(";"))
+    assert(fs.is_file("{wt.path}/precious.txt"))
+    assert(git_out(repo, ["branch", "--list", "mora/*"]).contains("t9"))
+}
+
+test "finish keeps a worktree that holds ignored files and names them" {
+    if !have_git() {
+        return
+    }
+    let repo = make_repo()
+    defer fs.remove_tree(repo)
+    fs.write("{repo}/.gitignore", "*.log\n").expect("write")
+    let _ = worktree.git(repo, ["add", "-A"])
+    let _ = worktree.git(repo, ["commit", "-q", "-m", "ignore logs"])
+    let wt = new_worktree(repo)
+    fs.write("{wt.path}/build.log", "output\n").expect("write")
+    let f = worktree.finish(wt, "logs", worktree.Gate.new())
+    assert(f.kept)
+    assert(!f.committed)
+    assert(f.notes.any(fn(n) => n.contains("build.log")), f.notes.join(";"))
+    assert(fs.is_file("{wt.path}/build.log"))
+    // without the ignored file the unchanged worktree is removed as before
+    let wt2 = new_worktree(repo)
+    let f2 = worktree.finish(wt2, "nothing", worktree.Gate.new())
+    assert(!f2.kept)
+    assert(!fs.exists(wt2.path))
 }
