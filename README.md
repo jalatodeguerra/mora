@@ -353,10 +353,64 @@ model: opencode-go/deepseek-v4.1-flash
 You are a careful code reviewer. Report concrete bugs with file and line.
 ```
 
+### Worktree isolation
+
+`task {..., isolation: "worktree"}` (or `isolation: worktree` in an agent type's frontmatter; the call
+overrides the type) runs the child in its own git worktree, so a subagent that edits files cannot
+step on the parent or on other concurrent children. The worktree is
+`<repo>/.mora/worktrees/<task-id>` on a new branch `mora/<session>-<task-id>` started from `HEAD`; the
+directory is added to `.git/info/exclude` (no tracked file changes). The child's tools run with that
+directory as the working directory (the parent's offset inside the repo is kept). When the child ends
+mora commits anything it left uncommitted onto the branch (`mora task <id>: <description>`) and the
+tool result reports the branch, path, base commit, whether it had to commit, and `git diff --stat`.
+Nothing is merged for you. A child that changed nothing leaves nothing behind: worktree and branch are
+removed. Concurrent tasks get separate worktrees (creation is serialized, git's lock files race
+otherwise). Outside a git repository (or in one without commits) the call is an error result that
+says isolation needs git.
+
 `tools` limits the child's tools (exact names, case-insensitive, `prefix*`; Claude Code's `Read`, `Glob`,
 `Bash` ... are mapped), `model` is `provider/model[,fallbacks]` or a bare id on the parent's provider
 (`inherit` = parent's), and the body replaces the default system prompt. A `model` argument of the
 `task` call overrides all of that.
+
+## ACP server (`mora acp`)
+
+`mora acp` speaks the [Agent Client Protocol](https://agentclientprotocol.com) as the *agent* over
+stdio (newline-delimited JSON-RPC 2.0), so an editor or another host can drive mora. Model and
+other flags go before `acp` (`mora --model p/m --no-session acp`); logs go to stderr, never to the stream.
+
+| ACP | mora |
+| --- | --- |
+| `initialize` | protocol version 1; `loadSession`, `promptCapabilities.embeddedContext`, `mcpCapabilities.http`; no auth methods (`authenticate` is a no-op) |
+| `session/new {cwd, mcpServers}` | a session in `cwd` with the built-in tools, mora's own `mcp.json` servers plus the client's (stdio and http), the `task` tool; session files as usual |
+| `session/load` | reopens the stored session, replays it as `session/update`s (user, thought and message chunks, tool calls with their results), then continues with its context |
+| `session/prompt` | runs the agent; text, `resource_link` and embedded `resource` blocks become the prompt; streams `agent_message_chunk`, `agent_thought_chunk`, `tool_call` (kind `read`/`edit`/`execute`/`search`/`fetch`/`think`/`other`, title, `pending`), `tool_call_update` (`in_progress`, `completed`/`failed` with content; `write` and `edit` carry a `diff`) and `plan` (from the `todo` tool); stop reasons `end_turn`, `max_turn_requests` (`--max-steps`), `max_tokens`, `cancelled`; a failing model call is a JSON-RPC error |
+| `session/cancel` | aborts the stream and running tools, releases pending permission requests, the turn ends `cancelled` |
+| `session/set_mode` | `ask` (default) and `auto` (no permission requests) |
+| `session/request_permission` | sent before `write`, `edit`, `hashline_edit` and `bash` (options allow once / always, reject once / always; *always* is remembered per group, edit or execute, for the session); a reject or a cancelled outcome denies the call and the model is told. Also applies to subagents' calls |
+| `fs/read_text_file`, `fs/write_text_file` | used for `read` and `write` when the client advertises them (editor buffers win over disk); on a client error mora falls back to the local file |
+
+Subagent tool calls show up as `tool_call`s with ids `<task>:<call id>` and titles prefixed `[agent]`;
+their text is not streamed. Not implemented: terminals (`bash` runs locally), `session/list`, images and
+audio in prompts, slash commands, config options.
+
+A session gets the same setup as the CLI: memory tools and the Memories prompt section (`--no-memory`),
+the `lsp` tool and diagnostics appended to edit results (`--no-lsp`, `lsp` in `config.json`), stream rules
+(`--no-rules`), the advisor (`--advisor`, `advisor` in `config.json`). Hooks are chained: the permission
+prompt runs first, then the LSP hook, and a denial or stop from either wins. Rule and advisor events
+(`RuleTriggered`, `Advice`) are sent as `agent_thought_chunk`s (`[rule name]`, `[advisor] ...`); advisor
+failures and subagents' rule/advisor events are not sent. Subagents get the memory and `lsp` tools too.
+Not carried over: prompt templates (`/name`).
+
+On Unix stdin is read as a file (`/dev/stdin`), which suspends only the reading coroutine, so cancel and
+answers arrive while a turn runs. Windows has no `/dev/stdin` and `io.read_line` blocks every
+coroutine (Colibri #210), so there requests run one at a time: permission and fs answers are still read
+while waiting for them, but `session/cancel` is only noticed at those points (see NOTES-colibri-gaps.md 21).
+
+Tests: `acp/proto_test.colibri` (mapping), `acp/server_test.colibri` (the server in-process with a scripted model, a
+`Channel` as the transport, including the blocking-transport mode) and `tests/fixtures/acp_client.py`, a real
+ACP client that spawns `mora acp` against the e2e mock provider (initialize, turns, permissions, cancel, load,
+client fs, MCP); `acp/client_test.colibri` and `tests/e2e/run.sh` both run it.
 
 ## Providers
 
@@ -401,7 +455,8 @@ ai/                     provider layer (imports only util): types, request, sse,
                         errors, stream (the entry point: prepare + stream)
 mcp/                    MCP client: jsonrpc (framing, SSE, result flattening), config, client (stdio + HTTP),
                         tools (McpTool, connect_all)
-subagent/               the task tool: agents (types, discovery), sessions (linked child sessions), task_tool
+subagent/               the task tool: agents (types, discovery), sessions (linked child sessions), worktree (git isolation), task_tool
+acp/                    ACP server: proto (wire format and mapping), server (sessions, permissions, client fs); cli/acp_cmd wires it
 agent/                  the loop: tool (Tool interface), hooks, store (SessionStore, MemoryStore),
                         events, provider (ModelBackend interface), loop (Agent), compaction, todo,
                         rules (stream rules), advisor
@@ -411,7 +466,7 @@ resources/              frontmatter, skills, context (AGENTS.md/CLAUDE.md), temp
 session/                jsonl.colibri: SessionStore on JSONL files
 util/                   abort (cancellation), jsonx (deterministic JSON)
 tests/e2e/              run.sh + mock_server.py: the real CLI against a mock provider
-tests/fixtures/         mcp_server.py: a tiny MCP server (stdio and HTTP) used by the tests
+tests/fixtures/         mcp_server.py (a tiny MCP server) and acp_client.py (an ACP test client) used by the tests
 *_test.colibri          unit tests next to the code
 NOTES-colibri-gaps.md   Colibri problems found while building this
 ```

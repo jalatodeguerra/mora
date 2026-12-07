@@ -1,0 +1,830 @@
+/// The ACP agent: serves the Agent Client Protocol over a line transport (stdio in `mora acp`).
+///
+/// Every request is handled in its own coroutine, so a running prompt does not stop the server
+/// from reading `session/cancel` or the client's answers to the requests the agent sends
+/// (`session/request_permission`, `fs/read_text_file`, `fs/write_text_file`). On a transport that
+/// cannot be read without blocking everything (`concurrent: false`) requests run one at a time
+/// and the agent reads the client's answers itself while it waits for them; `session/cancel`
+/// then only takes effect between those waits.
+import fs
+import io
+import json
+import path
+import rand
+import agent.events
+import agent.hooks
+import agent.loop
+import agent.provider
+import agent.store
+import agent.tool
+import acp.proto
+import ai.types
+import mcp.config as mcp_config
+import session.jsonl
+import tools.hashline
+import tools.read
+import tools.support
+import util.jsonx
+import agent.compaction
+import agent.advisor
+import agent.rules
+
+/// What `Env.build` needs to assemble one session's tools.
+pub struct BuildArgs {
+    pub cwd: str
+    pub session_id: str
+    /// MCP servers the client asked for (on top of the ones mora's own config files define).
+    pub mcp: List[mcp_config.ServerConfig]
+    /// Receives the events of subagents (wrap them in `Event.Subagent`, as the `task` tool does).
+    pub forward: fn(events.Event)
+    /// Hooks for the `task` tool's children, so permission rules apply to them too.
+    pub hooks: hooks.Hooks
+    /// Apply to the built-in tools before the `task` tool captures them (client file access).
+    pub wrap: fn(tool.Tool) -> tool.Tool
+}
+
+/// A session's tools and system prompt.
+pub struct Built {
+    pub tools: List[tool.Tool]
+    pub system: str
+    /// Called when the session ends (closes MCP servers).
+    pub close: fn() = fn() {}
+    pub warnings: List[str] = []
+    /// Extra hooks (LSP diagnostics after edits); chained after the permission hooks.
+    pub hooks: hooks.Hooks = hooks.NoHooks {}
+    /// Stream rules and the advisor, as in the CLI.
+    pub rules: List[rules.Rule] = []
+    pub advisor: advisor.Settings? = none
+}
+
+/// Everything the server needs from its host.
+pub struct Env {
+    pub models: List[types.ModelRef]
+    pub backend: provider.ModelBackend
+    /// Where session files live (`none`: sessions are kept in memory only; `session/load` fails).
+    pub home: str?
+    pub compaction: compaction.Settings = compaction.Settings {}
+    pub max_steps: int = 50
+    pub version: str = "0.1.0"
+    pub build: fn(BuildArgs) -> Built
+}
+
+/// An answer to a request the agent sent. The JSON is kept as text because a `Channel` carries
+/// plain data only.
+struct Reply {
+    result: str?
+    error: str?
+}
+
+impl Reply {
+    fn success(self) -> bool => self.error.is_none() && self.result.is_some()
+
+    /// The result as a value (`none` for an error reply).
+    fn value(self) -> json.Value? {
+        let text = self.result or return none
+        return json.parse(text).ok()
+    }
+}
+
+fn cancelled_reply() -> Reply {
+    let o = jsonx.obj()
+    o.str("outcome", "cancelled")
+    let r = jsonx.obj()
+    r.val("outcome", o.build())
+    return Reply { result: some(jsonx.stable_encode(r.build())), error: none }
+}
+
+fn failed_reply(msg: str) -> Reply {
+    let e = jsonx.obj()
+    e.int("code", proto.INTERNAL_ERROR)
+    e.str("message", msg)
+    return Reply { result: none, error: some(jsonx.stable_encode(e.build())) }
+}
+
+class Session {
+    id: str
+    cwd: str
+    st: store.SessionStore
+    built: Built
+    agent: loop.Agent
+    /// Permission group (`edit`, `execute`) to `allow` or `reject`, after an "always" answer.
+    always: Map[str, str] = Map[str, str]()
+    mode: str = "ask"
+    running: bool = false
+    cancelled: bool = false
+    /// Keys of requests this session waits on, so a cancel can release them.
+    waiting: List[str] = []
+    /// The diff announced with a call, by ACP tool call id.
+    diffs: Map[str, json.Value] = Map[str, json.Value]()
+    /// ACP id of a subagent's tool call by the model's call id (the hook sees only the latter).
+    alias: Map[str, str] = Map[str, str]()
+}
+
+/// Asks the client before a file is changed or a command runs.
+class AcpHooks {
+    server: Server
+    sid: str
+}
+
+impl hooks.Hooks for AcpHooks {
+    fn before_tool(self, call: types.ToolCall) -> hooks.ToolDecision {
+        return self.server.before_tool(self.sid, call)
+    }
+}
+
+/// `read` through the client's `fs/read_text_file` (which sees unsaved editor buffers); falls
+/// back to the local file when the client cannot answer.
+class ClientReadTool {
+    server: Server
+    sid: str
+    inner: tool.Tool
+    hashline: bool
+}
+
+impl tool.Tool for ClientReadTool {
+    fn name(self) -> str => self.inner.name()
+
+    fn description(self) -> str => self.inner.description()
+
+    fn schema(self) -> json.Value => self.inner.schema()
+
+    fn run(self, args: json.Value, ctx: tool.ToolContext) -> Result[tool.ToolResult] {
+        let p = support.arg_str(args, "path") or |r| {
+            return ok(r)
+        }
+        let full = support.resolve(ctx.cwd, p)
+        let params = jsonx.obj()
+        params.str("sessionId", self.sid)
+        params.str("path", full)
+        let reply = self.server.call_client("fs/read_text_file", params.build(), none)
+        let text = match reply.value() {
+            some(r) => jsonx.get_str(r, "content")
+            none    => none
+        }
+        let content = match text {
+            some(t) => t
+            none    => return self.inner.run(args, ctx)
+        }
+        if content.is_empty() {
+            return ok(tool.ToolResult.text("(empty file)"))
+        }
+        let offset = support.arg_int(args, "offset") or 1
+        let limit = support.arg_int(args, "limit") or read.DEFAULT_LIMIT
+        if self.hashline {
+            return ok(
+                tool.ToolResult.text(hashline.format_lines(content, offset, limit, read.MAX_LINE)),
+            )
+        }
+        return ok(tool.ToolResult.text(read.format_lines(content, offset, limit)))
+    }
+}
+
+/// `write` through the client's `fs/write_text_file`; falls back to the local file.
+class ClientWriteTool {
+    server: Server
+    sid: str
+    inner: tool.Tool
+}
+
+impl tool.Tool for ClientWriteTool {
+    fn name(self) -> str => self.inner.name()
+
+    fn sequential(self) -> bool => true
+
+    fn description(self) -> str => self.inner.description()
+
+    fn schema(self) -> json.Value => self.inner.schema()
+
+    fn run(self, args: json.Value, ctx: tool.ToolContext) -> Result[tool.ToolResult] {
+        let p = support.arg_str(args, "path") or |r| {
+            return ok(r)
+        }
+        let content = support.arg_str(args, "content") or |r| {
+            return ok(r)
+        }
+        let params = jsonx.obj()
+        params.str("sessionId", self.sid)
+        params.str("path", support.resolve(ctx.cwd, p))
+        params.str("content", content)
+        let reply = self.server.call_client("fs/write_text_file", params.build(), none)
+        if reply.success() {
+            return ok(tool.ToolResult.text("Wrote {content.len()} bytes to {p}"))
+        }
+        return self.inner.run(args, ctx)
+    }
+}
+
+/// The server. `source` yields the next incoming line (`none` at the end of the input), `out`
+/// writes one outgoing line. `concurrent` says whether `source` suspends only its coroutine.
+pub class Server {
+    env: Env
+    out: fn(str)
+    source: fn() -> str?
+    concurrent: bool
+    sessions: Map[str, Session] = Map[str, Session]()
+    pending: Map[str, Channel[Reply]] = Map[str, Channel[Reply]]()
+    tasks: List[Coroutine[()]] = []
+    next_id: int = 0
+    client_read: bool = false
+    client_write: bool = false
+}
+
+/// The modes `session/set_mode` accepts.
+fn modes_value(current: str) -> json.Value {
+    let items: List[json.Value] = []
+    for (id, name, desc) in [
+        ("ask", "Ask", "Ask before changing files or running commands"),
+        ("auto", "Auto", "Allow every tool call without asking"),
+    ] {
+        let o = jsonx.obj()
+        o.str("id", id)
+        o.str("name", name)
+        o.str("description", desc)
+        items.push(o.build())
+    }
+    let m = jsonx.obj()
+    m.str("currentModeId", current)
+    m.list("availableModes", items)
+    return m.build()
+}
+
+fn random_hex() -> str {
+    let sb = StrBuilder()
+    for _ in 0..2 {
+        sb.push("{rand.int(0, 4294967295):08x}")
+    }
+    return sb.to_str()
+}
+
+impl Server {
+    pub fn new(env: Env, out: fn(str), source: fn() -> str?, concurrent: bool) -> Server {
+        return Server { env: env, out: out, source: source, concurrent: concurrent }
+    }
+
+    fn send(self, line: str) {
+        let f = self.out
+        f(line)
+    }
+
+    fn notify(self, sid: str, update: json.Value) {
+        self.send(proto.session_update(sid, update))
+    }
+
+    fn reply_ok(self, id: json.Value, v: json.Value) {
+        self.send(proto.result(id, v))
+    }
+
+    fn reply_err(self, id: json.Value, code: int, msg: str) {
+        self.send(proto.error_response(some(id), code, msg))
+    }
+
+    /// Serves until the input ends, then cancels what still runs and closes the sessions.
+    pub fn run(self) {
+        while true {
+            let f = self.source
+            let line = f() or break
+            if line.trim().is_empty() {
+                continue
+            }
+            self.handle_line(line)
+        }
+        self.shutdown()
+    }
+
+    fn shutdown(self) {
+        for sid in self.sessions.keys() {
+            if let some(s) = self.sessions.get(sid) {
+                s.cancelled = true
+                s.agent.abort()
+            }
+        }
+        for key in self.pending.keys() {
+            if let some(ch) = self.pending.get(key) {
+                ch.send(failed_reply("the client closed the connection"))
+            }
+        }
+        for t in self.tasks {
+            let _ = t.join_result()
+        }
+        for sid in self.sessions.keys() {
+            if let some(s) = self.sessions.get(sid) {
+                let close = s.built.close
+                close()
+            }
+        }
+    }
+
+    /// Handles one incoming line (public for tests that drive the server by hand).
+    pub fn handle_line(self, line: str) {
+        match proto.parse_incoming(line) {
+            Request(id, method, params) => {
+                if self.concurrent {
+                    self.tasks.push(go self.handle_request(id, method, params))
+                } else {
+                    self.handle_request(id, method, params)
+                }
+            }
+            Notification(method, params) => self.handle_notification(method, params)
+            Response(id, res, e)         => self.handle_response(id, res, e)
+            Invalid(reason) => self.send(
+                proto.error_response(none, proto.PARSE_ERROR, reason),
+            )
+        }
+    }
+
+    fn handle_response(self, id: json.Value, res: json.Value?, e: json.Value?) {
+        let key = proto.id_key(id)
+        let ch = self.pending.get(key) or return
+        ch.send(
+            Reply {
+                result: res.map(fn(v) => jsonx.stable_encode(v)),
+                error: e.map(fn(v) => jsonx.stable_encode(v)),
+            },
+        )
+    }
+
+    fn handle_notification(self, method: str, params: json.Value) {
+        if method == "session/cancel" {
+            let sid = jsonx.get_str(params, "sessionId") or return
+            let s = self.sessions.get(sid) or return
+            self.cancel(s)
+        }
+    }
+
+    fn cancel(self, s: Session) {
+        if !s.running {
+            return
+        }
+        s.cancelled = true
+        s.agent.abort()
+        // The client answers its pending permission requests with `cancelled` itself; release
+        // them here as well in case it does not.
+        for key in s.waiting.clone() {
+            if let some(ch) = self.pending.get(key) {
+                ch.send(cancelled_reply())
+            }
+        }
+    }
+
+    fn handle_request(self, id: json.Value, method: str, params: json.Value) {
+        match method {
+            "initialize"       => self.on_initialize(id, params)
+            "authenticate"     => self.reply_ok(id, jsonx.empty_obj())
+            "session/new"      => self.on_new(id, params)
+            "session/load"     => self.on_load(id, params)
+            "session/prompt"   => self.on_prompt(id, params)
+            "session/set_mode" => self.on_set_mode(id, params)
+            _ => self.reply_err(
+                id,
+                proto.METHOD_NOT_FOUND,
+                "method not found: {method}",
+            )
+        }
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Requests of the client
+
+    fn on_initialize(self, id: json.Value, params: json.Value) {
+        let caps = params.get("clientCapabilities") or jsonx.empty_obj()
+        let fs_caps = caps.get("fs") or jsonx.empty_obj()
+        self.client_read = jsonx.get_bool(fs_caps, "readTextFile") or false
+        self.client_write = jsonx.get_bool(fs_caps, "writeTextFile") or false
+        let prompt = jsonx.obj()
+        prompt.bool("image", false)
+        prompt.bool("audio", false)
+        prompt.bool("embeddedContext", true)
+        let mcp = jsonx.obj()
+        mcp.bool("http", true)
+        mcp.bool("sse", false)
+        let agent_caps = jsonx.obj()
+        agent_caps.bool("loadSession", true)
+        agent_caps.val("promptCapabilities", prompt.build())
+        agent_caps.val("mcpCapabilities", mcp.build())
+        let info = jsonx.obj()
+        info.str("name", "mora")
+        info.str("title", "mora")
+        info.str("version", self.env.version)
+        let r = jsonx.obj()
+        r.int("protocolVersion", proto.PROTOCOL_VERSION)
+        r.val("agentCapabilities", agent_caps.build())
+        r.val("agentInfo", info.build())
+        r.list("authMethods", [])
+        self.reply_ok(id, r.build())
+    }
+
+    fn mcp_from(self, params: json.Value) -> List[mcp_config.ServerConfig] {
+        let (servers, warnings) = proto.parse_mcp_servers(
+            jsonx.get_list(params, "mcpServers") or [],
+        )
+        for w in warnings {
+            self.log("warning: {w}")
+        }
+        return servers
+    }
+
+    /// Diagnostics go to stderr, never to the protocol stream.
+    fn log(self, msg: str) {
+        io.eprintln("mora acp: {msg}")
+    }
+
+    /// A new session store and its id (the session file's id, or a random one in memory).
+    fn make_store(self, cwd: str) -> Result[(store.SessionStore, str)] {
+        if let some(h) = self.env.home {
+            let js = jsonl.JsonlStore.create_lazy(h, cwd)?
+            return ok((js, js.id))
+        }
+        return ok((store.MemoryStore.new(), random_hex()))
+    }
+
+    /// Builds a session around `st` and registers it.
+    fn open_session(
+        self,
+        st: store.SessionStore,
+        sid: str,
+        cwd: str,
+        mcp: List[mcp_config.ServerConfig],
+    ) -> Session {
+        let hk = AcpHooks { server: self, sid: sid }
+        let built = self.env.build(
+            BuildArgs {
+                cwd: cwd,
+                session_id: sid,
+                mcp: mcp,
+                forward: fn(e) { self.on_event(sid, e) },
+                hooks: hk,
+                wrap: fn(t) => self.wrap_tool(sid, t),
+            },
+        )
+        for w in built.warnings {
+            self.log("warning: {w}")
+        }
+        let chain = hooks.Chain { items: [hk, built.hooks] }
+        let agent = loop.Agent.new(
+            loop.AgentConfig {
+                system: built.system,
+                models: self.env.models,
+                backend: self.env.backend,
+                store: st,
+                tools: built.tools,
+                hooks: chain,
+                rules: built.rules,
+                advisor: built.advisor,
+                max_steps: some(self.env.max_steps),
+                on_event: fn(e) { self.on_event(sid, e) },
+                cwd: cwd,
+                session_id: sid,
+                compaction: self.env.compaction,
+            },
+        )
+        let s = Session { id: sid, cwd: cwd, st: st, built: built, agent: agent }
+        self.sessions[sid] = s
+        return s
+    }
+
+    fn wrap_tool(self, sid: str, t: tool.Tool) -> tool.Tool {
+        if t.name() == "read" && self.client_read {
+            return ClientReadTool {
+                server: self,
+                sid: sid,
+                inner: t,
+                hashline: t.description().contains("LINE:HASH"),
+            }
+        }
+        if t.name() == "write" && self.client_write {
+            return ClientWriteTool { server: self, sid: sid, inner: t }
+        }
+        return t
+    }
+
+    fn on_new(self, id: json.Value, params: json.Value) {
+        let cwd = jsonx.get_str(params, "cwd") or ""
+        if cwd.is_empty() || !path.is_absolute(cwd) {
+            return self.reply_err(id, proto.INVALID_PARAMS, "`cwd` must be an absolute path")
+        }
+        if !fs.is_dir(cwd) {
+            return self.reply_err(id, proto.INVALID_PARAMS, "`cwd` is not a directory: {cwd}")
+        }
+        let (st, sid) = match self.make_store(cwd) {
+            ok(p) => p
+            err(e) => return self.reply_err(
+                id,
+                proto.INTERNAL_ERROR,
+                "cannot create the session: {e.message()}",
+            )
+        }
+        let _ = self.open_session(st, sid, cwd, self.mcp_from(params))
+        let r = jsonx.obj()
+        r.str("sessionId", sid)
+        r.val("modes", modes_value("ask"))
+        self.reply_ok(id, r.build())
+    }
+
+    /// The session file of `sid` for `cwd`, if there is one.
+    fn find_session_file(self, cwd: str, sid: str) -> str? {
+        let home = self.env.home or return none
+        let dir = "{home}/sessions/{jsonl.cwd_slug(cwd)}"
+        if !fs.is_dir(dir) {
+            return none
+        }
+        let names = fs.list(dir) or return none
+        for n in names {
+            if n.ends_with("_{sid}.jsonl") {
+                return some("{dir}/{n}")
+            }
+        }
+        return none
+    }
+
+    fn on_load(self, id: json.Value, params: json.Value) {
+        let sid = jsonx.get_str(params, "sessionId") or ""
+        let cwd = jsonx.get_str(params, "cwd") or ""
+        if sid.is_empty() || cwd.is_empty() {
+            return self.reply_err(id, proto.INVALID_PARAMS, "`sessionId` and `cwd` are required")
+        }
+        let existing = self.sessions.get(sid)
+        let s = match existing {
+            some(x) => x
+            none => {
+                let file = match self.find_session_file(cwd, sid) {
+                    some(f) => f
+                    none => return self.reply_err(
+                        id,
+                        proto.RESOURCE_NOT_FOUND,
+                        "session not found: {sid}",
+                    )
+                }
+                let st = match jsonl.JsonlStore.open_file(file) {
+                    ok(x) => x
+                    err(e) => return self.reply_err(
+                        id,
+                        proto.INTERNAL_ERROR,
+                        "cannot open the session: {e.message()}",
+                    )
+                }
+                let made = self.open_session(st, sid, cwd, self.mcp_from(params))
+                match made.agent.resume() {
+                    ok(_) => {}
+                    err(e) => {
+                        let _ = self.sessions.remove(sid)
+                        let close = made.built.close
+                        close()
+                        return self.reply_err(
+                            id,
+                            proto.INTERNAL_ERROR,
+                            "cannot load the session: {e.message()}",
+                        )
+                    }
+                }
+                made
+            }
+        }
+        for u in proto.replay_updates(s.agent.messages(), s.cwd) {
+            self.notify(sid, u)
+        }
+        let r = jsonx.obj()
+        r.val("modes", modes_value(s.mode))
+        self.reply_ok(id, r.build())
+    }
+
+    fn on_set_mode(self, id: json.Value, params: json.Value) {
+        let sid = jsonx.get_str(params, "sessionId") or ""
+        let s = self.sessions.get(sid) or {
+            return self.reply_err(id, proto.RESOURCE_NOT_FOUND, "session not found: {sid}")
+        }
+        let mode = jsonx.get_str(params, "modeId") or ""
+        if mode != "ask" && mode != "auto" {
+            return self.reply_err(id, proto.INVALID_PARAMS, "unknown mode `{mode}`")
+        }
+        s.mode = mode
+        let u = jsonx.obj()
+        u.str("sessionUpdate", "current_mode_update")
+        u.str("currentModeId", mode)
+        self.notify(sid, u.build())
+        self.reply_ok(id, jsonx.empty_obj())
+    }
+
+    fn on_prompt(self, id: json.Value, params: json.Value) {
+        let sid = jsonx.get_str(params, "sessionId") or ""
+        let s = self.sessions.get(sid) or {
+            return self.reply_err(id, proto.RESOURCE_NOT_FOUND, "session not found: {sid}")
+        }
+        if s.running {
+            return self.reply_err(
+                id,
+                proto.INVALID_REQUEST,
+                "a prompt turn is already running in this session",
+            )
+        }
+        let text = proto.prompt_text(jsonx.get_list(params, "prompt") or [])
+        if text.trim().is_empty() {
+            return self.reply_err(id, proto.INVALID_PARAMS, "the prompt is empty")
+        }
+        s.running = true
+        s.cancelled = false
+        let outcome = s.agent.run(text)
+        s.running = false
+        let stop = if s.cancelled && outcome.stop != types.StopReason.Stop {
+            some("cancelled")
+        } else {
+            proto.stop_reason(outcome)
+        }
+        match stop {
+            some(reason) => {
+                let r = jsonx.obj()
+                r.str("stopReason", reason)
+                self.reply_ok(id, r.build())
+            }
+            none => self.reply_err(
+                id,
+                proto.INTERNAL_ERROR,
+                outcome.reason or "the model call failed",
+            )
+        }
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Requests to the client
+
+    /// Sends a request to the client and waits for its answer. `s` (if given) is told to release
+    /// the wait on `session/cancel`.
+    pub fn call_client(self, method: str, params: json.Value, s: Session?) -> Reply {
+        self.next_id += 1
+        let rid = self.next_id
+        let key = "n:{rid}"
+        let ch = Channel[Reply]()
+        self.pending[key] = ch
+        if let some(x) = s {
+            x.waiting.push(key)
+        }
+        self.send(proto.request(rid, method, params))
+        let mut reply = failed_reply("no answer")
+        if self.concurrent {
+            reply = ch.recv() or failed_reply("the client closed the connection")
+        } else {
+            // Nothing else can run while the line source blocks: read the client's lines here.
+            while true {
+                if let some(r) = ch.try_recv() {
+                    reply = r
+                    break
+                }
+                let f = self.source
+                let line = f() or {
+                    reply = failed_reply("the client closed the connection")
+                    break
+                }
+                if !line.trim().is_empty() {
+                    self.handle_line(line)
+                }
+            }
+        }
+        let _ = self.pending.remove(key)
+        if let some(x) = s {
+            x.waiting = x.waiting.filter(fn(k) => k != key)
+        }
+        return reply
+    }
+
+    /// The permission policy: ask the client for `write`, `edit`, `hashline_edit` and `bash`; an
+    /// "always" answer is remembered for the group (edit / execute) for the rest of the session.
+    pub fn before_tool(self, sid: str, call: types.ToolCall) -> hooks.ToolDecision {
+        let s = self.sessions.get(sid) or return hooks.ToolDecision.Allow
+        let tid = s.alias.get(call.id) or call.id
+        if s.cancelled {
+            return hooks.ToolDecision.Deny(reason: "the turn was cancelled")
+        }
+        if let some(group) = proto.permission_group(call.name) {
+            if s.mode != "auto" {
+                let remembered = s.always.get(group)
+                if remembered == some("reject") {
+                    return hooks.ToolDecision.Deny(
+                        reason: "the user rejected {group} actions for this session",
+                    )
+                }
+                if remembered.is_none() {
+                    let choice = self.ask_permission(s, tid, call)
+                    if choice == "allow_always" {
+                        s.always[group] = "allow"
+                    } else if choice == "reject_always" {
+                        s.always[group] = "reject"
+                    }
+                    if choice == "cancelled" {
+                        return hooks.ToolDecision.Deny(reason: "the turn was cancelled")
+                    }
+                    if choice.starts_with("reject") {
+                        return hooks.ToolDecision.Deny(
+                            reason: "the user rejected this {call.name} call",
+                        )
+                    }
+                }
+            }
+        }
+        self.notify(sid, proto.tool_status_update(tid, "in_progress"))
+        return hooks.ToolDecision.Allow
+    }
+
+    fn ask_permission(self, s: Session, tid: str, call: types.ToolCall) -> str {
+        let tc = jsonx.obj()
+        tc.str("toolCallId", tid)
+        tc.str("title", proto.tool_title(call))
+        tc.str("kind", proto.tool_kind(call.name))
+        tc.str("status", "pending")
+        tc.val("rawInput", proto.raw_input(call))
+        tc.list("locations", proto.tool_locations(call, s.cwd))
+        if let some(d) = s.diffs.get(tid) {
+            tc.list("content", [d])
+        }
+        let options = proto.permission_options()
+        let p = jsonx.obj()
+        p.str("sessionId", s.id)
+        p.val("toolCall", tc.build())
+        p.list("options", options)
+        let reply = self.call_client("session/request_permission", p.build(), some(s))
+        let res = match reply.value() {
+            some(r) => r
+            none    => return "cancelled"
+        }
+        return proto.permission_choice(res, options)
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Agent events
+
+    pub fn on_event(self, sid: str, e: events.Event) {
+        let s = self.sessions.get(sid) or return
+        self.map_event(s, "", "", e)
+    }
+
+    /// `prefix` / `label` name the subagent a nested event belongs to (empty at the top level).
+    fn map_event(self, s: Session, prefix: str, label: str, e: events.Event) {
+        match e {
+            TextDelta(t) => {
+                if prefix.is_empty() {
+                    self.notify(s.id, proto.text_chunk("agent_message_chunk", t))
+                }
+            }
+            ThinkingDelta(t) => {
+                if prefix.is_empty() {
+                    self.notify(s.id, proto.text_chunk("agent_thought_chunk", t))
+                }
+            }
+            ToolStart(call) => self.announce(s, prefix, label, call)
+            ToolEnd(call, result) => {
+                let tid = "{prefix}{call.id}"
+                let diff = s.diffs.get(tid)
+                self.notify(
+                    s.id,
+                    proto.tool_result_update(tid, result.content, result.is_error, diff),
+                )
+                let _ = s.diffs.remove(tid)
+                let _ = s.alias.remove(call.id)
+            }
+            TodoUpdate(items) => {
+                if prefix.is_empty() {
+                    self.notify(s.id, proto.plan_update(items))
+                }
+            }
+            Subagent(task_id, agent, inner) => {
+                self.map_event(s, "{prefix}{task_id}:", "{label}[{agent}] ", inner)
+            }
+            // Rule and advisor notices are the agent talking about itself: shown to the client as
+            // thoughts (never as message text, which would pollute the answer). Subagent
+            // notices and advisor failures are dropped.
+            RuleTriggered(name) => {
+                if prefix.is_empty() {
+                    self.notify(s.id, proto.text_chunk("agent_thought_chunk", "[rule {name}]\n"))
+                }
+            }
+            Advice(text) => {
+                if prefix.is_empty() {
+                    self.notify(s.id, proto.text_chunk("agent_thought_chunk", "[advisor] {text}\n"))
+                }
+            }
+            AdvisorError(_) => {}
+            _               => {}
+        }
+    }
+
+    fn announce(self, s: Session, prefix: str, label: str, call: types.ToolCall) {
+        let tid = "{prefix}{call.id}"
+        if !prefix.is_empty() {
+            s.alias[call.id] = tid
+        }
+        let mut old: str? = none
+        if call.name == "write" {
+            let p = jsonx.get_str(json.parse(call.arguments) or jsonx.empty_obj(), "path") or ""
+            if !p.is_empty() {
+                let full = support.resolve(s.cwd, p)
+                if fs.is_file(full) {
+                    old = fs.read(full).ok()
+                }
+            }
+        }
+        let diff = proto.tool_diff(call, s.cwd, old)
+        if let some(d) = diff {
+            s.diffs[tid] = d
+        }
+        let title = "{label}{proto.tool_title(call)}"
+        self.notify(s.id, proto.tool_call_update(tid, title, call, s.cwd, diff))
+    }
+}

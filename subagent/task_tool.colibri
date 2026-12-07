@@ -15,6 +15,7 @@ import agent.tool
 import ai.types
 import subagent.agents
 import subagent.sessions
+import subagent.worktree
 import tools.support
 import util.jsonx
 
@@ -51,11 +52,13 @@ pub class TaskTool {
     cfg: TaskConfig
     depth: int = 0
     counter: List[int] = [0]
+    /// Serializes worktree creation across concurrent and nested tasks.
+    gate: worktree.Gate = worktree.Gate.new()
 }
 
 impl TaskTool {
     /// The top-level instance.
-    pub fn new(cfg: TaskConfig) -> TaskTool => TaskTool { cfg: cfg }
+    pub fn new(cfg: TaskConfig) -> TaskTool => TaskTool { cfg: cfg, gate: worktree.Gate.new() }
 
     fn find_agent(self, name: str) -> agents.AgentDef? {
         return self.cfg.agents.find(fn(a) => a.name == name)
@@ -87,6 +90,7 @@ impl TaskTool {
                     cfg: TaskConfig { on_event: forward, ..self.cfg },
                     depth: self.depth + 1,
                     counter: self.counter,
+                    gate: self.gate,
                 },
             )
         }
@@ -127,6 +131,14 @@ impl TaskTool {
     }
 }
 
+/// Appended to a worktree child's system prompt.
+fn worktree_note(wt: worktree.Worktree?) -> str {
+    return match wt {
+        some(w) => "\nYou work in an isolated git worktree ({w.path}) on branch {w.branch}. Your changes there do not touch the main checkout; they are committed on the branch when you finish.\n"
+        none    => ""
+    }
+}
+
 fn fail(msg: str) -> Result[tool.ToolResult] => ok(tool.ToolResult.error(msg))
 
 impl tool.Tool for TaskTool {
@@ -146,6 +158,11 @@ impl tool.Tool for TaskTool {
                     "model",
                     "string",
                     "Model override: provider/model, or a model id on the current provider",
+                ),
+                support.opt(
+                    "isolation",
+                    "string",
+                    "\"none\" (default: share the working directory) or \"worktree\": run in a new git worktree on its own branch (needs a git repository). Use worktree when the subagent edits files, especially several in parallel; the result names the branch, path and diff. Nothing is merged for you.",
                 ),
             ],
         )
@@ -174,12 +191,28 @@ impl tool.Tool for TaskTool {
                 err(e) => return fail("Bad model `{model_spec}`: {e.message()}")
             }
         }
+        let isolation = (jsonx.get_str(args, "isolation") or def.isolation).to_lower()
+        if isolation != "none" && isolation != "worktree" {
+            return fail("Unknown isolation `{isolation}`. Use \"none\" or \"worktree\".")
+        }
         if ctx.abort.is_aborted() {
             return fail("[aborted]")
         }
         self.counter[0] += 1
         let n = self.counter[0]
         let task_id = "t{n}"
+        let description = jsonx.get_str(args, "description") or (def.name)
+        let mut wt: worktree.Worktree? = none
+        let mut child_cwd = ctx.cwd
+        if isolation == "worktree" {
+            match worktree.create(ctx.cwd, ctx.session_id, task_id, self.gate) {
+                ok(w) => {
+                    wt = some(w)
+                    child_cwd = w.cwd
+                }
+                err(e) => return fail("Cannot isolate the subagent: {e.message()}")
+            }
+        }
         let parent_forward = self.cfg.on_event
         let forward = fn(e: events.Event) {
             parent_forward(events.Event.Subagent(task_id: task_id, agent: def.name, event: e))
@@ -194,7 +227,7 @@ impl tool.Tool for TaskTool {
         )
         let child = loop.Agent.new(
             loop.AgentConfig {
-                system: self.system_for(def, tools, ctx.cwd),
+                system: self.system_for(def, tools, child_cwd) + worktree_note(wt),
                 models: models,
                 backend: self.cfg.backend,
                 store: st,
@@ -202,7 +235,7 @@ impl tool.Tool for TaskTool {
                 hooks: self.cfg.hooks,
                 max_steps: some(self.cfg.max_steps),
                 on_event: forward,
-                cwd: ctx.cwd,
+                cwd: child_cwd,
                 session_id: if ctx.session_id.is_empty() {
                     ""
                 } else {
@@ -219,6 +252,10 @@ impl tool.Tool for TaskTool {
         ctx.abort.remove(token)
         ctx.add_usage(outcome.usage)
         let u = outcome.usage
+        let tree = match wt {
+            some(w) => "\n\n{worktree.report(w, worktree.finish(w, description))}"
+            none    => ""
+        }
         let link = if location.is_empty() { "" } else { ", session {location}" }
         let note = "[subagent {task_id} ({def.name}): {outcome.steps} step(s), tokens in={u.input} out={u.output}{link}]"
         let text = if outcome.text.trim().is_empty() {
@@ -227,10 +264,12 @@ impl tool.Tool for TaskTool {
             outcome.text
         }
         return match outcome.stop {
-            Aborted => fail("[aborted]\n{note}")
-            Error   => fail("Subagent failed: {outcome.reason or "error"}\n{text}\n{note}")
-            Length  => fail("Subagent stopped early: {outcome.reason or "length"}\n{text}\n{note}")
-            _       => ok(tool.ToolResult.text("{text}\n\n{note}"))
+            Aborted => fail("[aborted]\n{note}{tree}")
+            Error   => fail("Subagent failed: {outcome.reason or "error"}\n{text}\n{note}{tree}")
+            Length => fail(
+                "Subagent stopped early: {outcome.reason or "length"}\n{text}\n{note}{tree}",
+            )
+            _ => ok(tool.ToolResult.text("{text}\n\n{note}{tree}"))
         }
     }
 }

@@ -40,3 +40,127 @@ pub interface Hooks {
 pub class NoHooks {}
 
 impl Hooks for NoHooks {}
+
+/// Several hooks run as one: LSP diagnostics, ACP permission prompts and user hooks can all be
+/// installed at once. Every hook is consulted, in order:
+/// - `before_tool`: the first `Deny` wins; the later hooks are still called (so each sees every call).
+/// - `after_tool`: a `Replace` result is what the next hook receives; a `Stop` from any hook wins
+///   (the first reason is kept; later hooks still run).
+/// - `transform_context`: each hook sees the output of the previous one.
+pub class Chain {
+    pub items: List[Hooks]
+}
+
+impl Hooks for Chain {
+    fn before_tool(self, call: types.ToolCall) -> ToolDecision {
+        let mut verdict = ToolDecision.Allow
+        for h in self.items {
+            let d = h.before_tool(call)
+            match verdict {
+                Allow => verdict = d
+                _     => {}
+            }
+        }
+        return verdict
+    }
+
+    fn after_tool(self, call: types.ToolCall, result: tool.ToolResult) -> AfterTool {
+        let mut current = result
+        let mut changed = false
+        let mut stop: str? = none
+        for h in self.items {
+            match h.after_tool(call, current) {
+                Keep => {}
+                Replace(r) => {
+                    current = r
+                    changed = true
+                }
+                Stop(reason) => {
+                    if stop.is_none() {
+                        stop = some(reason)
+                    }
+                }
+            }
+        }
+        if let some(r) = stop {
+            return AfterTool.Stop(r)
+        }
+        if changed {
+            return AfterTool.Replace(current)
+        }
+        return AfterTool.Keep
+    }
+
+    fn transform_context(self, messages: List[types.Message]) -> List[types.Message] {
+        let mut out = messages
+        for h in self.items {
+            out = h.transform_context(out)
+        }
+        return out
+    }
+}
+
+class DenyAll {
+    reason: str
+}
+
+impl Hooks for DenyAll {
+    fn before_tool(self, call: types.ToolCall) -> ToolDecision => ToolDecision.Deny(
+        reason: self.reason,
+    )
+}
+
+class Suffix {
+    text: str
+    stop: bool
+}
+
+impl Hooks for Suffix {
+    fn after_tool(self, call: types.ToolCall, result: tool.ToolResult) -> AfterTool {
+        if self.stop {
+            return AfterTool.Stop(self.text)
+        }
+        return AfterTool.Replace(tool.ToolResult.text("{result.content}{self.text}"))
+    }
+}
+
+test "chain: first deny wins, replaces flow through, stop wins" {
+    let call = types.ToolCall { id: "1", name: "write", arguments: "{{}}" }
+    let chain = Chain {
+        items: [NoHooks {}, DenyAll { reason: "a" }, DenyAll { reason: "b" }],
+    }
+    match chain.before_tool(call) {
+        Deny(r) => assert_eq(r, "a")
+        Allow   => assert(false)
+    }
+    assert(
+        match (Chain { items: [NoHooks {}] }).before_tool(call) {
+            Allow   => true
+            Deny(_) => false
+        },
+    )
+    let both = Chain {
+        items: [Suffix { text: "+1", stop: false }, Suffix { text: "+2", stop: false }],
+    }
+    match both.after_tool(call, tool.ToolResult.text("r")) {
+        Replace(r) => assert_eq(r.content, "r+1+2")
+        _          => assert(false)
+    }
+    let stopping = Chain {
+        items: [
+            Suffix { text: "+1", stop: false },
+            Suffix { text: "halt", stop: true },
+            Suffix { text: "+3", stop: false },
+        ],
+    }
+    match stopping.after_tool(call, tool.ToolResult.text("r")) {
+        Stop(r) => assert_eq(r, "halt")
+        _       => assert(false)
+    }
+    assert(
+        match (Chain { items: [] }).after_tool(call, tool.ToolResult.text("r")) {
+            Keep => true
+            _    => false
+        },
+    )
+}

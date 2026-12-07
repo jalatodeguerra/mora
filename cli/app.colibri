@@ -15,6 +15,7 @@ import agent.store
 import ai.providers
 import ai.types
 import lsp.setup
+import cli.acp_cmd
 import cli.config
 import cli.listing
 import cli.prompt
@@ -40,7 +41,7 @@ pub const MAX_STEPS_DEFAULT = 50
 pub fn make_parser() -> args.Parser {
     let p = args.parser(
         "mora",
-        about: "A minimal coding agent. Usage: mora [-p PROMPT | PROMPT...] | mora models [PROVIDER]",
+        about: "A minimal coding agent. Usage: mora [-p PROMPT | PROMPT...] | mora models [PROVIDER] | mora acp",
     )
     p.option("prompt", short: "p", help: "Prompt to run in print mode")
     p.option(
@@ -259,6 +260,37 @@ pub fn run() -> int {
         return list_models(reg, name, parsed.flag("all"), parsed.flag("verbose"))
     }
 
+    if positional.first() == some("acp") {
+        let advisor_cfg = match advisor_settings(parsed, cfg) {
+            ok(a)  => a
+            err(e) => return fail("{e}")
+        }
+        let settings = match compaction_settings(parsed, cfg, models[0]) {
+            ok(x)  => x
+            err(e) => return fail("{e}")
+        }
+        return acp_cmd.run(
+            acp_cmd.Options {
+                home: home,
+                models: models,
+                registry: reg,
+                edit_mode: edit_mode,
+                settings: settings,
+                max_steps: parsed.int_option("max-steps") or MAX_STEPS_DEFAULT,
+                no_session: parsed.flag("no-session"),
+                no_mcp: parsed.flag("no-mcp"),
+                no_skills: parsed.flag("no-skills"),
+                subagent_depth: parsed.int_option("subagent-depth") or 1,
+                verbose: parsed.flag("verbose"),
+                no_lsp: parsed.flag("no-lsp"),
+                no_memory: parsed.flag("no-memory"),
+                no_rules: parsed.flag("no-rules"),
+                lsp: cfg.lsp,
+                advisor: advisor_cfg,
+            },
+        )
+    }
+
     let prompt_text = match parsed.option("prompt") {
         some(p) => p
         none    => positional.join(" ")
@@ -362,6 +394,7 @@ pub fn run() -> int {
         renderer,
         verbose,
         memory_section,
+        lsp_setup.hooks,
     )
     let agent = loop.Agent.new(
         loop.AgentConfig {
@@ -418,7 +451,7 @@ pub fn run() -> int {
 }
 
 /// Token budget of the Memories section of the system prompt.
-pub const MEMORY_PROMPT_TOKENS = 400
+pub const MEMORY_PROMPT_TOKENS = acp_cmd.MEMORY_PROMPT_TOKENS
 
 /// The advisor from `--advisor` / `--advisor-every`, then `config.json`; none when no model is named.
 pub fn advisor_settings(parsed: args.Parsed, cfg: config.Config) -> Result[advisor.Settings?] {
@@ -483,6 +516,7 @@ fn add_ecosystem_tools(
     renderer: render.Renderer,
     verbose: bool,
     memory_section: str,
+    child_hooks: hooks.Hooks,
 ) -> List[mcp_client.Client] {
     let clients: List[mcp_client.Client] = []
     if !parsed.flag("no-mcp") {
@@ -526,6 +560,7 @@ fn add_ecosystem_tools(
                     ) => "{prompt.build_with(ts, cwd, files, found_skills)}{memory_section}",
                     agents: found.agents,
                     on_event: fn(e) { renderer.show(e) },
+                    hooks: child_hooks,
                     home: if parsed.flag("no-session") { none } else { some(home) },
                     max_depth: depth,
                     max_steps: parsed.int_option("max-steps") or MAX_STEPS_DEFAULT,

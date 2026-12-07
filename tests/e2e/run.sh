@@ -336,6 +336,37 @@ rm -f "$LSPPROJ/sample.fx"
 OUT="$(MORA_HOME="$WORK/lsphome" "$COLIBRI" run "$ROOT" -- --cwd "$LSPPROJ" --base-url "$BASE" --api-key-env MOCK_KEY -p "write it" --model mock/lspedit --no-session --no-lsp 2>/dev/null)"
 ! contains "$OUT" "LSP diagnostics" && [ "$(req_query '"lsp" in [t["function"]["name"] for t in posts[0]["body"]["tools"]]')" = "False" ] && ok "--no-lsp: no tool, no diagnostics" || bad "--no-lsp: $OUT"
 
+echo "== subagent worktree isolation"
+if command -v git >/dev/null 2>&1; then
+  GITPROJ="$WORK/gitproj"
+  mkdir -p "$GITPROJ"
+  git -C "$GITPROJ" init -q
+  git -C "$GITPROJ" config user.email e2e@example.com
+  git -C "$GITPROJ" config user.name e2e
+  echo base > "$GITPROJ/base.txt"
+  git -C "$GITPROJ" add -A
+  git -C "$GITPROJ" commit -q -m init
+  OUT="$("$COLIBRI" run "$ROOT" -- --cwd "$GITPROJ" --base-url "$BASE" --api-key-env MOCK_KEY --edit-mode replace -p "delegate in a worktree" --model mock/wtwrite --no-session 2>"$WORK/err9")"
+  [ "$OUT" = "delegate finished: child report" ] && ok "worktree task result reached the parent" || bad "worktree stdout: $OUT"
+  BR="$(git -C "$GITPROJ" for-each-ref --format='%(refname:short)' refs/heads/mora/)"
+  [ -n "$BR" ] && ok "task branch $BR exists" || bad "task branch missing"
+  WTDIR="$(ls -d "$GITPROJ"/.mora/worktrees/*/ 2>/dev/null | head -1)"
+  [ -n "$WTDIR" ] && [ -f "${WTDIR}child_file.txt" ] && ok "the child wrote into its worktree" || bad "child worktree file"
+  [ ! -e "$GITPROJ/child_file.txt" ] && ok "the main checkout is untouched" || bad "main checkout touched"
+  [ -z "$(git -C "$GITPROJ" status --porcelain)" ] && ok "worktrees are git-ignored" || bad "git status not clean: $(git -C "$GITPROJ" status --porcelain)"
+  [ "$(git -C "$GITPROJ" log -1 --format=%s "$BR")" = "mora task t1: make file" ] && ok "changes committed on the branch" || bad "branch commit message"
+  OUT="$("$COLIBRI" run "$ROOT" -- --cwd "$PROJ" --base-url "$BASE" --api-key-env MOCK_KEY --edit-mode replace -p "delegate in a worktree" --model mock/wtwrite --no-session 2>/dev/null)"
+  contains "$OUT" "needs a git repository" && ok "worktree isolation outside git is an error result" || bad "non-git isolation: $OUT"
+else
+  echo "  skip worktree isolation: git is not on PATH"
+fi
+
+echo "== ACP server (mora acp)"
+ACPOUT="$("${PY[@]}" "$ROOT/tests/fixtures/acp_client.py" "$COLIBRI" "$ROOT" --base-url "$BASE" 2>&1)"
+echo "$ACPOUT" | grep -E '^(==|  ok|  FAIL)'
+PASS=$((PASS + $(grep -c '^  ok ' <<<"$ACPOUT")))
+FAIL=$((FAIL + $(grep -c '^  FAIL ' <<<"$ACPOUT")))
+
 echo
 echo "e2e: $PASS passed, $FAIL failed"
 [ "$FAIL" = 0 ]

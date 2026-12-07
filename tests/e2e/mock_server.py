@@ -13,6 +13,9 @@ streaming SSE, plus GET /v1/models. The model name picks a behaviour:
   mcp      (openai wire) calls the MCP tool mcp__fx__echo, then quotes its result
   lspedit  (openai wire) writes sample.fx (a line containing BAD), then quotes the tool result
            (which carries the LSP diagnostics when a language server is configured for .fx)
+  acpwrite (openai wire) calls `write` (acp_out.txt), then quotes the tool result
+  wtwrite  (openai wire) like delegate, but the task runs with isolation "worktree" and the
+           subagent writes child_file.txt
   delegate (openai wire) calls the `task` tool; the subagent (a request without a `task` tool)
            answers "child report"; the parent then quotes the task result
 
@@ -161,7 +164,7 @@ class Handler(BaseHTTPRequestHandler):
             except (BrokenPipeError, ConnectionResetError):
                 log({"method": "ABORT"})
             return
-        if model in ("mcp", "delegate", "lspedit"):
+        if model in ("mcp", "delegate", "lspedit", "acpwrite", "wtwrite"):
             return self.scripted(body, wire, model, tool_text)
         self.sse_start()
         if model == "hang":
@@ -184,7 +187,19 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 self.emit_named_call("write", json.dumps({"path": "sample.fx", "content": "ok line\nBAD line\n"}))
         elif tool_text is not None:
-            self.emit_text(wire, [("mcp said: " if model == "mcp" else "delegate finished: ") + tool_text.split("\n")[0]])
+            prefix = {"mcp": "mcp said: ", "acpwrite": "write finished: "}.get(model, "delegate finished: ")
+            if model == "wtwrite" and "task" not in names:
+                self.emit_text(wire, ["child report"])
+            else:
+                self.emit_text(wire, [prefix + tool_text.split("\n")[0]])
+        elif model == "wtwrite":
+            # parent: task with a worktree; child: writes a file in its own checkout
+            if "task" in names:
+                self.emit_named_call("task", '{"prompt": "make a file", "description": "make file", "isolation": "worktree"}')
+            else:
+                self.emit_named_call("write", '{"path": "child_file.txt", "content": "from the child\\n"}')
+        elif model == "acpwrite":
+            self.emit_named_call("write", '{"path": "acp_out.txt", "content": "from acp\\n"}')
         elif model == "mcp":
             self.emit_named_call("mcp__fx__echo", '{"text": "via mcp"}')
         elif "task" in names:
