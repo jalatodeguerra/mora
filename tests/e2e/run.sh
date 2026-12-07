@@ -160,6 +160,12 @@ mora -p "/greet bob" --model mock/default --no-session >/dev/null 2>&1
 : > "$WORK/requests.jsonl"
 mora -p "/nosuch thing" --model mock/default --no-session >/dev/null 2>&1
 [ "$(req_query 'posts[0]["body"]["messages"][-1]["content"]')" = "/nosuch thing" ] && ok "unknown /command is sent as written" || bad "unknown slash command"
+: > "$WORK/requests.jsonl"
+mora -p "/tmp/josé.log what" --model mock/default --no-session >/dev/null 2>&1; RC=$?
+[ "$RC" = 0 ] && [ "$(req_query 'posts[0]["body"]["messages"][-1]["content"]')" = "/tmp/josé.log what" ] && ok "a path with a multibyte character in the prompt does not crash" || bad "multibyte prompt (rc $RC)"
+: > "$WORK/requests.jsonl"
+mora -p "/greet josé" --model mock/default --no-session >/dev/null 2>&1
+[ "$(req_query 'posts[0]["body"]["messages"][-1]["content"]')" = "Say hi to josé about josé" ] && ok "multibyte template arguments expand" || bad "multibyte template args"
 OUT="$(mora config 2>&1)"
 contains "$OUT" "/greet" && contains "$OUT" "/sum" && contains "$OUT" "demo" && contains "$OUT" "$PROJ/CLAUDE.md" && ok "mora config lists resources" || bad "mora config: $OUT"
 mora -p hi --edit-mode bogus >/dev/null 2>"$WORK/err6"; RC=$?
@@ -192,7 +198,7 @@ OUT="$("$COLIBRI" run "$ROOT" -- --cwd "$MCPPROJ" --base-url "$BASE" --api-key-e
 [ "$OUT" = "mcp said: echo: via mcp" ] && ok "MCP tool called through the CLI" || bad "mcp stdout: $OUT"
 contains "$(cat "$WORK/err6")" "[mcp__fx__echo]" && ok "MCP tool activity shown" || bad "mcp tool activity"
 contains "$(cat "$WORK/err6")" "ghost" && ok "failing server skipped with a warning" || bad "ghost warning"
-[ "$(req_query 'sorted(t["function"]["name"] for t in posts[0]["body"]["tools"] if t["function"]["name"].startswith("mcp__"))')" = "['mcp__fx__add', 'mcp__fx__echo', 'mcp__fx__fail', 'mcp__fx__image', 'mcp__fx__slow']" ] && ok "all 5 MCP tools offered with the mcp__server__tool names" || bad "mcp tool list"
+[ "$(req_query 'sorted(t["function"]["name"] for t in posts[0]["body"]["tools"] if t["function"]["name"].startswith("mcp__"))')" = "['mcp__fx__add', 'mcp__fx__echo', 'mcp__fx__fail', 'mcp__fx__image', 'mcp__fx__needs_ping', 'mcp__fx__null_error', 'mcp__fx__slow']" ] && ok "all 7 MCP tools offered with the mcp__server__tool names" || bad "mcp tool list"
 : > "$WORK/requests.jsonl"
 "$COLIBRI" run "$ROOT" -- --cwd "$MCPPROJ" --base-url "$BASE" --api-key-env MOCK_KEY -p "hello" --model mock/default --no-session --no-mcp >/dev/null 2>"$WORK/err7"
 [ "$(req_query 'sum(1 for t in posts[0]["body"]["tools"] if t["function"]["name"].startswith("mcp__"))')" = 0 ] && ! contains "$(cat "$WORK/err7")" "ghost" && ok "--no-mcp skips MCP servers" || bad "--no-mcp"
