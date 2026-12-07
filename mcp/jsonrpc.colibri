@@ -11,8 +11,13 @@ pub struct RpcError {
 
 /// One decoded incoming message.
 pub struct Message {
-    /// `none` for notifications.
+    /// The integer id (ours); `none` for notifications and for string or null ids.
     pub id: int? = none
+    /// The id as the sender wrote it (integer or string), to be echoed in the reply to a server
+    /// request. `none` for notifications and for `"id": null`.
+    pub raw_id: json.Value? = none
+    /// The message carried `"id": null` (a server answering a request it could not parse).
+    pub null_id: bool = false
     /// Set for requests and notifications from the server.
     pub method: str? = none
     pub result: json.Value? = none
@@ -23,8 +28,13 @@ impl Message {
     /// A response to one of our requests (has an id and no method).
     pub fn is_response(self) -> bool => self.id.is_some() && self.method.is_none()
 
-    /// A request from the server (has an id and a method).
-    pub fn is_server_request(self) -> bool => self.id.is_some() && self.method.is_some()
+    /// A request from the server (has an integer or string id and a method).
+    pub fn is_server_request(self) -> bool => self.raw_id.is_some() && self.method.is_some()
+
+    /// An error response that does not say which request it answers (`"id": null`).
+    pub fn is_null_id_error(self) -> bool => self.null_id
+        && self.method.is_none()
+        && self.error.is_some()
 }
 
 /// Encodes a request as one JSON line (no trailing newline).
@@ -46,25 +56,49 @@ pub fn notification_line(method: str, params: json.Value) -> str {
     return o.to_json()
 }
 
-/// Encodes a successful response to a server request.
-pub fn result_line(id: int, result: json.Value) -> str {
+/// Encodes a successful response to a server request whose id was `id` (integer or string).
+pub fn result_line_for(id: json.Value, result: json.Value) -> str {
     let o = jsonx.obj()
     o.str("jsonrpc", "2.0")
-    o.int("id", id)
+    o.val("id", id)
     o.val("result", result)
     return o.to_json()
 }
 
-/// Encodes an error response to a server request.
-pub fn error_line(id: int, code: int, message: str) -> str {
+/// Encodes an error response to a request whose id was `id` (integer or string).
+pub fn error_line_for(id: json.Value, code: int, message: str) -> str {
     let e = jsonx.obj()
     e.int("code", code)
     e.str("message", message)
     let o = jsonx.obj()
     o.str("jsonrpc", "2.0")
-    o.int("id", id)
+    o.val("id", id)
     o.val("error", e.build())
     return o.to_json()
+}
+
+/// Encodes a successful response to a server request with an integer id.
+pub fn result_line(id: int, result: json.Value) -> str => result_line_for(
+    json.Value.int(id),
+    result,
+)
+
+/// Encodes an error response with an integer id.
+pub fn error_line(id: int, code: int, message: str) -> str {
+    return error_line_for(json.Value.int(id), code, message)
+}
+
+/// The line that answers a server request: `ping` gets an empty result, anything else is
+/// refused (mora offers no client capabilities). `none` when `m` is not a server request.
+pub fn answer_server_request(m: Message) -> str? {
+    if !m.is_server_request() {
+        return none
+    }
+    let id = m.raw_id or return none
+    if m.method == some("ping") {
+        return some(result_line_for(id, jsonx.empty_obj()))
+    }
+    return some(error_line_for(id, -32601, "mora does not support this request"))
 }
 
 /// Decodes one JSON-RPC message.
@@ -75,6 +109,13 @@ pub fn parse_message(text: str) -> Result[Message] {
     }
     let mut m = Message {}
     m.id = jsonx.get_int(v, "id")
+    if let some(raw) = v.get("id") {
+        if raw.kind() == "null" {
+            m.null_id = true
+        } else if m.id.is_some() || raw.as_str().is_some() {
+            m.raw_id = some(raw)
+        }
+    }
     m.method = jsonx.get_str(v, "method")
     if let some(e) = v.get("error") {
         if e.kind() == "map" {
@@ -214,7 +255,7 @@ pub fn find_response(body: str, content_type: str, id: int) -> Result[Message] {
             ok(m)  => m
             err(_) => continue
         }
-        if m.is_response() && m.id == some(id) {
+        if (m.is_response() && m.id == some(id)) || m.is_null_id_error() {
             return ok(m)
         }
     }
@@ -306,4 +347,39 @@ test "responses are found in sse and json bodies" {
         3,
     ).expect("found")
     assert_eq(e.error.expect("error").code, -1)
+}
+
+test "string ids are echoed in the answer to a server request" {
+    let m = parse_message(r#"{"jsonrpc":"2.0","id":"abc-1","method":"ping"}"#).expect("parses")
+    assert(m.is_server_request())
+    assert(!m.is_response())
+    assert_eq(m.id, none)
+    assert_eq(
+        answer_server_request(m),
+        some(r#"{"id":"abc-1","jsonrpc":"2.0","result":{}}"#),
+    )
+    let other = parse_message(
+        r#"{"jsonrpc":"2.0","id":7,"method":"sampling/createMessage"}"#,
+    ).expect("parses")
+    let line = answer_server_request(other).expect("answer")
+    assert(line.contains(r#""id":7"#))
+    assert(line.contains("-32601"))
+    let note = parse_message(r#"{"jsonrpc":"2.0","method":"notifications/message"}"#).expect(
+        "parses",
+    )
+    assert_eq(answer_server_request(note), none)
+}
+
+test "an error with a null id is recognized" {
+    let m = parse_message(
+        r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}}"#,
+    ).expect("parses")
+    assert(m.is_null_id_error())
+    assert(!m.is_response())
+    assert(!m.is_server_request())
+    assert_eq(m.error.expect("error").code, -32700)
+    let plain = parse_message(
+        r#"{"jsonrpc":"2.0","id":2,"error":{"code":1,"message":"x"}}"#,
+    ).expect("parses")
+    assert(!plain.is_null_id_error())
 }

@@ -31,7 +31,13 @@ pub class Client {
     pub protocol: str = PROTOCOL_VERSION
     /// Last lines the server wrote to stderr (diagnostics for error messages).
     pub stderr_tail: str = ""
+    /// `close()` was called: nothing is running any more.
     closed: bool = false
+    /// The server's stdout ended (it exited or hung up): calls fail, but `close()` still has to
+    /// kill the process group and cancel the coroutines.
+    dead: bool = false
+    /// The stderr reader reached its end (so `stderr_tail` is complete).
+    stderr_done: bool = false
     next_id: int = 1
     pending: Map[int, Channel[str]] = Map[int, Channel[str]]()
     child: process.Child? = none
@@ -166,6 +172,9 @@ impl Client {
         if self.closed {
             return err("MCP server `{self.name}` is closed")
         }
+        if self.dead {
+            return err("MCP server `{self.name}` exited{self.exit_detail()}")
+        }
         let id = self.next_id
         self.next_id += 1
         let line = jsonrpc.request_line(id, method, params)
@@ -179,14 +188,17 @@ impl Client {
     pub fn notify(self, method: str, params: json.Value) -> Result[()] {
         let line = jsonrpc.notification_line(method, params)
         if self.web.is_some() {
-            let _ = self.http_post(line, self.cfg.startup_timeout, none)?
+            let r = self.http_post(line, self.cfg.startup_timeout, none)?
+            // Release the connection: nothing in the reply matters for a notification.
+            r.body.close()
             return ok(())
         }
         return self.send_line(line)
     }
 
     /// Shuts the connection down: closes stdin, gives the server a moment to exit, then kills its
-    /// process group. Pending calls fail. Safe to call twice.
+    /// process group (also when the server already hung up) and cancels the reader coroutines.
+    /// Pending calls fail. Safe to call twice.
     pub fn close(self) {
         if self.closed {
             return
@@ -206,6 +218,15 @@ impl Client {
                 }
             }
             let _ = child.kill()
+            // reap it so no zombie is left behind
+            let reaping = time.now()
+            while time.now() - reaping < 0.5 {
+                match child.try_wait() {
+                    ok(some(_)) => break
+                    ok(none)    => wait(0.01)
+                    err(_)      => break
+                }
+            }
         }
         self.group.cancel()
         if let some(web) = self.web {
@@ -315,24 +336,42 @@ impl Client {
                     self.pending.remove(id)
                     ch.send(line)
                 }
-            } else if m.is_server_request() {
-                let id = m.id or continue
-                let reply = if m.method == some("ping") {
-                    jsonrpc.result_line(id, jsonx.empty_obj())
-                } else {
-                    jsonrpc.error_line(id, -32601, "mora does not support this request")
-                }
+            } else if let some(reply) = jsonrpc.answer_server_request(m) {
                 let _ = self.send_line(reply)
+            } else if m.is_null_id_error() {
+                self.null_id_error(m)
             }
         }
         if !self.closed {
             // let the stderr reader deliver what the server printed before it died
-            wait(0.05)
-            let tail = self.stderr_tail.trim()
-            let extra = if tail.is_empty() { "" } else { ": {tail}" }
-            self.fail_all("MCP server `{self.name}` exited{extra}")
-            self.closed = true
+            let mut waited = 0.0
+            while !self.stderr_done && waited < 0.5 {
+                wait(0.01)
+                waited += 0.01
+            }
+            self.fail_all("MCP server `{self.name}` exited{self.exit_detail()}")
+            self.dead = true
         }
+    }
+
+    fn exit_detail(self) -> str {
+        let tail = self.stderr_tail.trim()
+        return if tail.is_empty() { "" } else { ": {tail}" }
+    }
+
+    /// An error with `"id": null` does not say which call failed. With exactly one call waiting it
+    /// must be that one; otherwise it is only logged with the server's diagnostics.
+    fn null_id_error(self, m: jsonrpc.Message) {
+        let e = m.error or return
+        let ids = self.pending.keys()
+        if ids.len() == 1 {
+            if let some(ch) = self.pending.get(ids[0]) {
+                self.pending.remove(ids[0])
+                ch.send(jsonrpc.error_line(ids[0], e.code, e.message))
+                return
+            }
+        }
+        self.stderr_tail = tail_of("{self.stderr_tail}[null-id error {e.code}] {e.message}\n", 2000)
     }
 
     fn drain_stderr(self, err_stream: process.Stream) {
@@ -342,6 +381,7 @@ impl Client {
                 _           => break
             }
         }
+        self.stderr_done = true
     }
 
     // ---- http ----
@@ -369,9 +409,7 @@ impl Client {
         o.headers = self.request_headers()
         o.body = line
         o.timeout = some(timeout)
-        let r = web.request_stream("POST", self.url, o).map_err(
-            fn(e) => error("MCP http request to `{self.name}` failed: {describe(e)}"),
-        )?
+        let r = self.post_cancellable(web, o, ab)?
         if let some(sid) = r.headers.get("mcp-session-id") {
             if !sid.trim().is_empty() {
                 self.session_id = some(sid.trim())
@@ -383,6 +421,44 @@ impl Client {
             return err("MCP http {r.status} from `{self.name}`: {tail_of(detail.trim(), 300)}")
         }
         return ok(r)
+    }
+
+    /// Sends the POST in a coroutine that an abort cancels, so an abort is honoured while the
+    /// server has not answered yet (the response headers can take as long as the tool runs).
+    fn post_cancellable(
+        self,
+        web: http.Client,
+        o: http.Options,
+        ab: abort.Abort?,
+    ) -> Result[http.StreamResponse] {
+        let a = match ab {
+            some(a) => a
+            none => {
+                return web.request_stream("POST", self.url, o).map_err(
+                    fn(e) => error("MCP http request to `{self.name}` failed: {describe(e)}"),
+                )
+            }
+        }
+        if a.is_aborted() {
+            return err("aborted")
+        }
+        let job = go post_stream(web, self.url, o)
+        let token = a.on_abort(fn() { job.cancel() })
+        let joined = job.join_result()
+        a.remove(token)
+        if a.is_aborted() {
+            if let ok(ok(r)) = joined {
+                r.body.close()
+            }
+            return err("aborted")
+        }
+        let res = match joined {
+            ok(r)  => r
+            err(e) => return err("MCP http request to `{self.name}` failed: {describe(e)}")
+        }
+        return res.map_err(
+            fn(e) => error("MCP http request to `{self.name}` failed: {describe(e)}"),
+        )
     }
 
     fn http_request(
@@ -454,6 +530,18 @@ impl Client {
             ok(m)  => m
             err(_) => return none
         }
+        if let some(reply) = jsonrpc.answer_server_request(m) {
+            // A request from the server inside the stream (ping, ...): answer it in a new POST.
+            if let ok(r) = self.http_post(reply, 5.0, none) {
+                r.body.close()
+            }
+            return none
+        }
+        if m.is_null_id_error() {
+            // Only this request is in flight on this stream, so the error is its answer.
+            let e = m.error or return none
+            return some(err("MCP error {e.code}: {e.message}"))
+        }
         if !m.is_response() || m.id != some(id) {
             return none
         }
@@ -462,6 +550,10 @@ impl Client {
         }
         return some(ok(m.result or jsonx.empty_obj()))
     }
+}
+
+fn post_stream(web: http.Client, url: str, o: http.Options) -> Result[http.StreamResponse] {
+    return web.request_stream("POST", url, o)
 }
 
 /// Reads a body to its end (at most `max` bytes) as text.

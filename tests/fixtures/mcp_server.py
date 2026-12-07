@@ -1,7 +1,9 @@
 """A tiny MCP server for mora's tests. Run with `python3 -I mcp_server.py stdio`
 or `python3 -I mcp_server.py http PORTFILE`.
 
-Tools: echo(text), add(a, b), fail(), image(), slow(seconds), notify(text).
+Tools: echo(text), add(a, b), fail(), image(), slow(seconds), needs_ping(), null_error().
+needs_ping makes the server send a request with the string id "srv-1" and wait for the answer;
+null_error answers with an error whose id is null instead of answering the call.
 tools/list is paginated with a page size of 2 so the client's cursor handling is tested.
 """
 import json
@@ -19,8 +21,14 @@ TOOLS = [
      "inputSchema": {"type": "object", "properties": {}}},
     {"name": "slow", "description": "Sleeps, then answers",
      "inputSchema": {"type": "object", "properties": {"seconds": {"type": "number"}}}},
+    {"name": "needs_ping", "description": "Pings the client first",
+     "inputSchema": {"type": "object", "properties": {}}},
+    {"name": "null_error", "description": "Answers with a null-id error",
+     "inputSchema": {"type": "object", "properties": {}}},
 ]
 PAGE = 2
+PING = {"jsonrpc": "2.0", "id": "srv-1", "method": "ping"}
+NULL_ERROR = {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}}
 SESSION = "sess-123"
 
 
@@ -34,6 +42,8 @@ def call_tool(name, args):
     if name == "image":
         return {"content": [{"type": "text", "text": "here"},
                             {"type": "image", "data": "AAAA", "mimeType": "image/png"}]}
+    if name == "needs_ping":
+        return None
     if name == "slow":
         time.sleep(float(args.get("seconds", 1)))
         return {"content": [{"type": "text", "text": "slept"}]}
@@ -71,6 +81,8 @@ def handle(msg):
 def stdio():
     import threading
     lock = threading.Lock()
+    ping_answer = {}
+    ping_done = threading.Event()
 
     def out(obj):
         with lock:
@@ -78,6 +90,16 @@ def stdio():
             sys.stdout.flush()
 
     def serve(msg):
+        params = msg.get("params") or {}
+        if msg.get("method") == "tools/call" and params.get("name") == "needs_ping":
+            out(PING)
+            ping_done.wait(5)
+            text = "ping answered: " + json.dumps(ping_answer, sort_keys=True)
+            out({"jsonrpc": "2.0", "id": msg["id"], "result": {"content": [{"type": "text", "text": text}]}})
+            return
+        if msg.get("method") == "tools/call" and params.get("name") == "null_error":
+            out(NULL_ERROR)
+            return
         if msg.get("method") == "tools/call":
             # an unrelated notification before the answer: the client must route around it
             out({"jsonrpc": "2.0", "method": "notifications/message",
@@ -91,6 +113,10 @@ def stdio():
         if not line:
             continue
         msg = json.loads(line)
+        if "method" not in msg and msg.get("id") == "srv-1":
+            ping_answer.update(msg)
+            ping_done.set()
+            continue
         sys.stderr.write("handled " + str(msg.get("method")) + "\n")
         sys.stderr.flush()
         # one thread per request so a slow tool does not block the others
@@ -98,7 +124,10 @@ def stdio():
 
 
 def http(portfile):
-    from http.server import BaseHTTPRequestHandler, HTTPServer
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    ping_answer = {}
+    ping_done = threading.Event()
 
     class H(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -125,6 +154,32 @@ def http(portfile):
                 self.end_headers()
                 self.wfile.write(body)
                 return
+            if "method" not in msg and msg.get("id") == "srv-1":
+                ping_answer.update(msg)
+                ping_done.set()
+                self.send_response(202)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            params = msg.get("params") or {}
+            if method == "tools/call" and params.get("name") in ("needs_ping", "null_error"):
+                # a streamed answer: first a message of the server's own, then the final one
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                first = PING if params.get("name") == "needs_ping" else NULL_ERROR
+                self.wfile.write(("data: " + json.dumps(first) + "\n\n").encode())
+                self.wfile.flush()
+                if params.get("name") == "needs_ping":
+                    ping_done.wait(5)
+                    text = "ping answered: " + json.dumps(ping_answer, sort_keys=True)
+                    final = {"jsonrpc": "2.0", "id": msg["id"],
+                             "result": {"content": [{"type": "text", "text": text}]}}
+                    self.wfile.write(("data: " + json.dumps(final) + "\n\n").encode())
+                    self.wfile.flush()
+                self.close_connection = True
+                return
             resp = handle(msg)
             if resp is None:
                 self.send_response(202)
@@ -148,7 +203,8 @@ def http(portfile):
             self.end_headers()
             self.wfile.write(body)
 
-    srv = HTTPServer(("127.0.0.1", 0), H)
+    ThreadingHTTPServer.daemon_threads = True
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
     with open(portfile, "w") as f:
         f.write(str(srv.server_address[1]))
     srv.serve_forever()
