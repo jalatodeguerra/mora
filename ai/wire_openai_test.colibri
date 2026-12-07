@@ -1,0 +1,146 @@
+import json
+import ai.request
+import ai.sse
+import ai.types
+import ai.wire_openai
+import util.jsonx
+
+fn feed_text(p: wire_openai.Parser, raw: str) -> Result[bool] {
+    let d = sse.SseDecoder.new()
+    let mut done = false
+    for line in raw.split("\n") {
+        if let some(ev) = d.feed(line) {
+            if p.feed(ev)? {
+                done = true
+            }
+        }
+    }
+    return ok(done)
+}
+
+fn sample_request(cache: bool) -> request.Request {
+    return request.Request {
+        model: types.ModelRef { provider: "p", model: "m" },
+        system: "You are mora.",
+        messages: [
+            types.Message.user("list files"),
+            types.Message.Assistant(
+                msg: types.AssistantMessage {
+                    text: "ok",
+                    thinking: "plan",
+                    tool_calls: [types.ToolCall { id: "c1", name: "ls", arguments: r#"{"path":"."}"# }],
+                },
+            ),
+            types.Message.ToolResult(call_id: "c1", name: "ls", content: "a\nb", is_error: false),
+        ],
+        tools: [
+            types.ToolDef { name: "zed", description: "z", input_schema: jsonx.empty_obj() },
+            types.ToolDef { name: "alpha", description: "a", input_schema: jsonx.empty_obj() },
+        ],
+        max_tokens: some(1000),
+        cache_control: cache,
+    }
+}
+
+test "openai request: shape, sorted tools, stream options" {
+    let body = json.parse(wire_openai.build_request(sample_request(false))).expect("valid json")
+    assert_eq(jsonx.get_str(body, "model"), some("m"))
+    assert_eq(jsonx.get_bool(body, "stream"), some(true))
+    assert_eq(jsonx.get_bool(body.get("stream_options").expect("so"), "include_usage"), some(true))
+    assert_eq(jsonx.get_int(body, "max_tokens"), some(1000))
+    let tools = jsonx.get_list(body, "tools").expect("tools")
+    assert_eq(jsonx.get_str(tools[0].get("function").expect("f"), "name"), some("alpha"))
+    let msgs = jsonx.get_list(body, "messages").expect("messages")
+    assert_eq(msgs.len(), 4)
+    assert_eq(jsonx.get_str(msgs[0], "role"), some("system"))
+    assert_eq(jsonx.get_str(msgs[0], "content"), some("You are mora."))
+    assert_eq(jsonx.get_str(msgs[2], "reasoning_content"), some("plan"))
+    let call = jsonx.get_list(msgs[2], "tool_calls").expect("calls")[0]
+    assert_eq(jsonx.get_str(call, "id"), some("c1"))
+    assert_eq(jsonx.get_str(call.get("function").expect("fn"), "arguments"), some(r#"{"path":"."}"#))
+    assert_eq(jsonx.get_str(msgs[3], "role"), some("tool"))
+    assert_eq(jsonx.get_str(msgs[3], "tool_call_id"), some("c1"))
+}
+
+test "openai request is byte-stable" {
+    assert_eq(wire_openai.build_request(sample_request(true)), wire_openai.build_request(sample_request(true)))
+}
+
+test "openai request: cache_control on system and last message only when enabled" {
+    let off = wire_openai.build_request(sample_request(false))
+    assert(!off.contains("cache_control"))
+    let on = json.parse(wire_openai.build_request(sample_request(true))).expect("json")
+    let msgs = jsonx.get_list(on, "messages").expect("messages")
+    let sys = jsonx.get_list(msgs[0], "content").expect("blocks")
+    assert(sys[0].get("cache_control").is_some())
+    let last = jsonx.get_list(msgs[3], "content").expect("blocks")
+    assert(last[0].get("cache_control").is_some())
+    assert(msgs[1].get("content").expect("c").kind() == "string")
+}
+
+const TOOL_STREAM = r#"data: {"choices":[{"delta":{"role":"assistant","reasoning_content":"Let me "}}]}
+
+data: {"choices":[{"delta":{"reasoning_content":"look."}}]}
+
+data: {"choices":[{"delta":{"content":"Checking"}}]}
+
+data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_a","type":"function","function":{"name":"read","arguments":""}}]}}]}
+
+data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"pa"}}]}}]}
+
+data: {"choices":[{"delta":{"tool_calls":[{"index":1,"id":"call_b","function":{"name":"ls","arguments":"{}"}}]}}]}
+
+data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"th\":\"a.txt\"}"}}]}}]}
+
+data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}
+
+data: {"choices":[],"usage":{"prompt_tokens":120,"completion_tokens":30,"prompt_tokens_details":{"cached_tokens":100}}}
+
+data: [DONE]
+
+"#
+
+test "openai stream: text, thinking and tool-call deltas split across chunks" {
+    let events: List[types.StreamEvent] = []
+    let p = wire_openai.Parser.new("p/m", fn(e) { events.push(e) })
+    let done = feed_text(p, TOOL_STREAM).expect("parses")
+    assert(done)
+    let msg = p.finish()
+    assert_eq(msg.text, "Checking")
+    assert_eq(msg.thinking, "Let me look.")
+    assert_eq(msg.tool_calls.len(), 2)
+    assert_eq(msg.tool_calls[0], types.ToolCall { id: "call_a", name: "read", arguments: r#"{"path":"a.txt"}"# })
+    assert_eq(msg.tool_calls[1].name, "ls")
+    assert_eq(msg.stop, types.StopReason.ToolUse)
+    assert_eq(msg.usage, types.Usage { input: 20, output: 30, cache_read: 100, cache_write: 0 })
+    assert_eq(events[0], types.StreamEvent.ThinkingDelta(text: "Let me "))
+    assert_eq(events.len(), 8)
+    let starts = events.filter(fn(e) => match e {
+        ToolCallStart(_, _, _) => true
+        _ => false
+    })
+    assert_eq(starts.len(), 2)
+}
+
+test "openai stream: plain text, stop, deepseek cache usage" {
+    let p = wire_openai.Parser.new("p/m", fn(e) {})
+    let raw = r#"data: {"choices":[{"delta":{"content":"Hel"}}]}
+
+data: {"choices":[{"delta":{"content":"lo"},"finish_reason":"stop"}],"usage":{"prompt_tokens":50,"completion_tokens":2,"prompt_cache_hit_tokens":40,"prompt_cache_miss_tokens":10}}
+
+"#
+    assert(!feed_text(p, raw).expect("parses"))
+    let msg = p.finish()
+    assert_eq(msg.text, "Hello")
+    assert_eq(msg.stop, types.StopReason.Stop)
+    assert_eq(msg.usage, types.Usage { input: 10, output: 2, cache_read: 40, cache_write: 0 })
+}
+
+test "openai stream: length finish and error chunk" {
+    let p = wire_openai.Parser.new("p/m", fn(e) {})
+    let _ = feed_text(p, "data: \{\"choices\":[\{\"delta\":\{\"content\":\"x\"\},\"finish_reason\":\"length\"\}]\}\n\n").expect("ok")
+    assert_eq(p.finish().stop, types.StopReason.Length)
+    let q = wire_openai.Parser.new("p/m", fn(e) {})
+    let res = feed_text(q, "data: \{\"error\":\{\"message\":\"Overloaded\",\"type\":\"overloaded_error\"\}\}\n\n")
+    assert(res.is_err())
+}

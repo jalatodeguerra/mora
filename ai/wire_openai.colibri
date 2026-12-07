@@ -1,0 +1,333 @@
+/// OpenAI Chat Completions wire: request JSON building and streaming SSE parsing.
+import json
+import ai.errors
+import ai.parser
+import ai.request
+import ai.sse
+import ai.types
+import util.jsonx
+
+fn text_block(text: str, cache: bool) -> json.Value {
+    let b = jsonx.obj()
+    b.str("type", "text")
+    b.str("text", text)
+    if cache {
+        b.val("cache_control", ephemeral())
+    }
+    return b.build()
+}
+
+fn ephemeral() -> json.Value {
+    let c = jsonx.obj()
+    c.str("type", "ephemeral")
+    return c.build()
+}
+
+/// Builds the JSON body of a streaming chat completion request (sorted keys, sorted tools).
+///
+/// With `req.cache_control`, the system prompt and the last message with text get a
+/// `cache_control: {"type":"ephemeral"}` breakpoint (providers that ignore it are unaffected).
+pub fn build_request(req: request.Request) -> str {
+    let root = jsonx.obj()
+    root.str("model", req.model.model)
+    root.bool("stream", true)
+    let so = jsonx.obj()
+    so.bool("include_usage", true)
+    root.val("stream_options", so.build())
+    if let some(n) = req.max_tokens {
+        root.int("max_tokens", n)
+    }
+    if !req.tools.is_empty() {
+        let tools: List[json.Value] = []
+        for t in request.sorted_tools(req.tools) {
+            let f = jsonx.obj()
+            f.str("name", t.name)
+            f.str("description", t.description)
+            f.val("parameters", t.input_schema)
+            let o = jsonx.obj()
+            o.str("type", "function")
+            o.val("function", f.build())
+            tools.push(o.build())
+        }
+        root.list("tools", tools)
+    }
+
+    // Index of the message that gets the trailing cache breakpoint: the last one with text.
+    let mut cache_idx = -1
+    if req.cache_control {
+        for (i, m) in req.messages.iter().enumerate() {
+            let has_text = match m {
+                User(t)                => !t.is_empty()
+                Assistant(a)           => !a.text.is_empty()
+                ToolResult(_, _, c, _) => !c.is_empty()
+            }
+            if has_text {
+                cache_idx = i
+            }
+        }
+    }
+
+    let msgs: List[json.Value] = []
+    if !req.system.is_empty() {
+        let o = jsonx.obj()
+        o.str("role", "system")
+        if req.cache_control {
+            o.list("content", [text_block(req.system, true)])
+        } else {
+            o.str("content", req.system)
+        }
+        msgs.push(o.build())
+    }
+    for (i, m) in req.messages.iter().enumerate() {
+        let cache = i == cache_idx
+        let o = jsonx.obj()
+        match m {
+            User(text) => {
+                o.str("role", "user")
+                if cache {
+                    o.list("content", [text_block(text, true)])
+                } else {
+                    o.str("content", text)
+                }
+            }
+            Assistant(a) => {
+                o.str("role", "assistant")
+                if cache {
+                    o.list("content", [text_block(a.text, true)])
+                } else {
+                    o.str("content", a.text)
+                }
+                if !a.thinking.is_empty() {
+                    o.str("reasoning_content", a.thinking)
+                }
+                if !a.tool_calls.is_empty() {
+                    let calls: List[json.Value] = []
+                    for c in a.tool_calls {
+                        let f = jsonx.obj()
+                        f.str("name", c.name)
+                        f.str("arguments", c.arguments)
+                        let co = jsonx.obj()
+                        co.str("id", c.id)
+                        co.str("type", "function")
+                        co.val("function", f.build())
+                        calls.push(co.build())
+                    }
+                    o.list("tool_calls", calls)
+                }
+            }
+            ToolResult(id, _, content, is_error) => {
+                o.str("role", "tool")
+                o.str("tool_call_id", id)
+                let shown = if is_error { "Error: {content}" } else { content }
+                if cache {
+                    o.list("content", [text_block(shown, true)])
+                } else {
+                    o.str("content", shown)
+                }
+            }
+        }
+        msgs.push(o.build())
+    }
+    root.list("messages", msgs)
+    return jsonx.stable_encode(root.build())
+}
+
+class CallAcc {
+    id: str
+    name: str
+    args: StrBuilder
+    started: bool = false
+}
+
+/// Incremental parser for the Chat Completions SSE stream. Feed it decoded events; it emits
+/// `StreamEvent`s through the callback and accumulates the final message.
+pub class Parser {
+    model: str
+    on_event: fn(types.StreamEvent)
+    text: StrBuilder
+    thinking: StrBuilder
+    calls: Map[int, CallAcc]
+    finish_reason: str = ""
+    usage: types.Usage = types.Usage {}
+    last_index: int = -1
+}
+
+impl Parser {
+    /// A parser that reports `model` (as `provider/model`) in the final message.
+    pub fn new(model: str, on_event: fn(types.StreamEvent)) -> Parser {
+        return Parser {
+            model: model,
+            on_event: on_event,
+            text: StrBuilder(),
+            thinking: StrBuilder(),
+            calls: Map[int, CallAcc](),
+        }
+    }
+
+    fn emit(self, ev: types.StreamEvent) {
+        let f = self.on_event
+        f(ev)
+    }
+
+    /// Handles one SSE event. `ok(true)` means the stream is finished (`[DONE]`).
+    pub fn handle(self, ev: sse.SseEvent) -> Result[bool] {
+        let data = ev.data.trim()
+        if data.is_empty() {
+            return ok(false)
+        }
+        if data == "[DONE]" {
+            return ok(true)
+        }
+        let v = json.parse(data) or |e| {
+            return err(errors.from_stream("malformed stream chunk: {e}", ""))
+        }
+        if let some(e) = v.get("error") {
+            if !e.is_null() {
+                let msg = jsonx.get_str(e, "message") or (e.as_str() or e.to_json() or "error")
+                let kind = jsonx.get_str(e, "type") or ""
+                return err(errors.from_stream(msg, kind))
+            }
+        }
+        if let some(choices) = jsonx.get_list(v, "choices") {
+            if let some(c0) = choices.first() {
+                if let some(fr) = jsonx.get_str(c0, "finish_reason") {
+                    if !fr.is_empty() {
+                        self.finish_reason = fr
+                    }
+                }
+                if let some(delta) = c0.get("delta") {
+                    self.on_delta(delta)
+                }
+            }
+        }
+        if let some(u) = v.get("usage") {
+            if u.kind() == "map" {
+                self.usage = parse_usage(u)
+            }
+        }
+        return ok(false)
+    }
+
+    fn on_delta(self, delta: json.Value) {
+        if let some(t) = jsonx.get_str(delta, "content") {
+            if !t.is_empty() {
+                self.text.push(t)
+                self.emit(types.StreamEvent.TextDelta(text: t))
+            }
+        }
+        let reasoning = jsonx.get_str(delta, "reasoning_content") or jsonx.get_str(delta, "reasoning")
+        if let some(r) = reasoning {
+            if !r.is_empty() {
+                self.thinking.push(r)
+                self.emit(types.StreamEvent.ThinkingDelta(text: r))
+            }
+        }
+        for tc in jsonx.get_list(delta, "tool_calls") or [] {
+            self.on_tool_delta(tc)
+        }
+    }
+
+    fn on_tool_delta(self, tc: json.Value) {
+        let id = jsonx.get_str(tc, "id") or ""
+        // Some gateways omit `index`: a chunk with an id starts a new call, otherwise it
+        // continues the last one.
+        let idx = match jsonx.get_int(tc, "index") {
+            some(i) => i
+            none    => if !id.is_empty() { self.last_index + 1 } else { self.last_index.max(0) }
+        }
+        self.last_index = idx
+        let acc = match self.calls.get(idx) {
+            some(a) => a
+            none => {
+                let a = CallAcc { id: "", name: "", args: StrBuilder() }
+                self.calls[idx] = a
+                a
+            }
+        }
+        if !id.is_empty() {
+            acc.id = id
+        }
+        let f = tc.get("function") or jsonx.empty_obj()
+        if let some(n) = jsonx.get_str(f, "name") {
+            acc.name = "{acc.name}{n}"
+        }
+        if !acc.started && !acc.name.is_empty() {
+            acc.started = true
+            self.emit(types.StreamEvent.ToolCallStart(index: idx, id: acc.id, name: acc.name))
+        }
+        if let some(a) = jsonx.get_str(f, "arguments") {
+            if !a.is_empty() {
+                acc.args.push(a)
+                self.emit(types.StreamEvent.ToolCallDelta(index: idx, arguments: a))
+            }
+        }
+    }
+
+    /// The assembled assistant message (call after the stream ended).
+    pub fn assemble(self) -> types.AssistantMessage {
+        let keys = self.calls.keys()
+        keys.sort()
+        let calls: List[types.ToolCall] = []
+        for k in keys {
+            let a = self.calls[k]
+            let args = a.args.to_str()
+            let id = if a.id.is_empty() { "call_{k}" } else { a.id }
+            calls.push(
+                types.ToolCall {
+                    id: id,
+                    name: a.name,
+                    arguments: if args.is_empty() { "{{}}" } else { args },
+                },
+            )
+        }
+        let stop = if self.finish_reason == "length" {
+            types.StopReason.Length
+        } else if !calls.is_empty() {
+            types.StopReason.ToolUse
+        } else {
+            types.StopReason.Stop
+        }
+        return types.AssistantMessage {
+            text: self.text.to_str(),
+            thinking: self.thinking.to_str(),
+            tool_calls: calls,
+            stop: stop,
+            usage: self.usage,
+            model: self.model,
+        }
+    }
+}
+
+/// Reads an OpenAI `usage` object. `input` counts only uncached prompt tokens, so
+/// `input + cache_read + cache_write` is the prompt size. DeepSeek's `prompt_cache_hit_tokens`
+/// / `prompt_cache_miss_tokens` are understood too.
+pub fn parse_usage(u: json.Value) -> types.Usage {
+    let prompt = jsonx.get_int(u, "prompt_tokens") or 0
+    let output = jsonx.get_int(u, "completion_tokens") or 0
+    let hit = jsonx.get_int(u, "prompt_cache_hit_tokens")
+    let miss = jsonx.get_int(u, "prompt_cache_miss_tokens")
+    if hit.is_some() || miss.is_some() {
+        let h = hit or 0
+        return types.Usage {
+            input: miss or (prompt - h).max(0),
+            output: output,
+            cache_read: h,
+            cache_write: 0,
+        }
+    }
+    let details = u.get("prompt_tokens_details") or jsonx.empty_obj()
+    let read = jsonx.get_int(details, "cached_tokens") or 0
+    let write = jsonx.get_int(details, "cache_write_tokens") or 0
+    return types.Usage {
+        input: (prompt - read - write).max(0),
+        output: output,
+        cache_read: read,
+        cache_write: write,
+    }
+}
+
+impl parser.StreamParser for Parser {
+    fn feed(self, ev: sse.SseEvent) -> Result[bool] => self.handle(ev)
+
+    fn finish(self) -> types.AssistantMessage => self.assemble()
+}

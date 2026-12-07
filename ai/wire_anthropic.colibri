@@ -1,0 +1,280 @@
+/// Anthropic Messages wire: request JSON building and streaming SSE parsing.
+import json
+import ai.errors
+import ai.parser
+import ai.request
+import ai.sse
+import ai.types
+import util.jsonx
+
+/// `max_tokens` is mandatory on this wire; used when the request does not set one.
+pub const DEFAULT_MAX_TOKENS = 8192
+
+fn ephemeral() -> json.Value {
+    let c = jsonx.obj()
+    c.str("type", "ephemeral")
+    return c.build()
+}
+
+fn text_block(text: str) -> jsonx.Obj {
+    let b = jsonx.obj()
+    b.str("type", "text")
+    b.str("text", text)
+    return b
+}
+
+class OutMsg {
+    role: str
+    blocks: List[jsonx.Obj]
+    tool_results: bool
+}
+
+/// Builds the JSON body of a streaming Messages request (sorted keys, sorted tools).
+///
+/// Consecutive tool results are merged into one user message. With `req.cache_control`,
+/// breakpoints go on the last tool, the system prompt and the last block of the last message
+/// (three of the four allowed).
+pub fn build_request(req: request.Request) -> str {
+    let root = jsonx.obj()
+    root.str("model", req.model.model)
+    root.bool("stream", true)
+    root.int("max_tokens", req.max_tokens or DEFAULT_MAX_TOKENS)
+
+    if !req.tools.is_empty() {
+        let sorted = request.sorted_tools(req.tools)
+        let tools: List[json.Value] = []
+        for (i, t) in sorted.iter().enumerate() {
+            let o = jsonx.obj()
+            o.str("name", t.name)
+            o.str("description", t.description)
+            o.val("input_schema", t.input_schema)
+            if req.cache_control && i == sorted.len() - 1 {
+                o.val("cache_control", ephemeral())
+            }
+            tools.push(o.build())
+        }
+        root.list("tools", tools)
+    }
+    if !req.system.is_empty() {
+        let b = text_block(req.system)
+        if req.cache_control {
+            b.val("cache_control", ephemeral())
+        }
+        root.list("system", [b.build()])
+    }
+
+    let out: List[OutMsg] = []
+    for m in req.messages {
+        match m {
+            User(text) => {
+                let t = if text.is_empty() { "(empty message)" } else { text }
+                out.push(OutMsg { role: "user", blocks: [text_block(t)], tool_results: false })
+            }
+            Assistant(a) => {
+                let blocks: List[jsonx.Obj] = []
+                if !a.text.is_empty() {
+                    blocks.push(text_block(a.text))
+                }
+                for c in a.tool_calls {
+                    let b = jsonx.obj()
+                    b.str("type", "tool_use")
+                    b.str("id", c.id)
+                    b.str("name", c.name)
+                    let input = json.parse(c.arguments) or jsonx.empty_obj()
+                    b.val("input", input)
+                    blocks.push(b)
+                }
+                if blocks.is_empty() {
+                    blocks.push(text_block("(no content)"))
+                }
+                out.push(OutMsg { role: "assistant", blocks: blocks, tool_results: false })
+            }
+            ToolResult(id, _, content, is_error) => {
+                let b = jsonx.obj()
+                b.str("type", "tool_result")
+                b.str("tool_use_id", id)
+                b.str("content", if content.is_empty() { "(no output)" } else { content })
+                if is_error {
+                    b.bool("is_error", true)
+                }
+                let n = out.len()
+                if n > 0 && out[n - 1].tool_results {
+                    out[n - 1].blocks.push(b)
+                } else {
+                    out.push(OutMsg { role: "user", blocks: [b], tool_results: true })
+                }
+            }
+        }
+    }
+    if req.cache_control && !out.is_empty() {
+        let last = out[out.len() - 1]
+        last.blocks[last.blocks.len() - 1].val("cache_control", ephemeral())
+    }
+    let msgs: List[json.Value] = []
+    for m in out {
+        let o = jsonx.obj()
+        o.str("role", m.role)
+        o.list("content", m.blocks.map(fn(b) => b.build()))
+        msgs.push(o.build())
+    }
+    root.list("messages", msgs)
+    return jsonx.stable_encode(root.build())
+}
+
+class CallAcc {
+    id: str
+    name: str
+    args: StrBuilder
+}
+
+/// Incremental parser for the Messages SSE stream (`message_start` ... `message_stop`).
+pub class Parser {
+    model: str
+    on_event: fn(types.StreamEvent)
+    text: StrBuilder
+    thinking: StrBuilder
+    calls: Map[int, CallAcc]
+    stop_reason: str = ""
+    usage: types.Usage = types.Usage {}
+}
+
+impl Parser {
+    /// A parser that reports `model` (as `provider/model`) in the final message.
+    pub fn new(model: str, on_event: fn(types.StreamEvent)) -> Parser {
+        return Parser {
+            model: model,
+            on_event: on_event,
+            text: StrBuilder(),
+            thinking: StrBuilder(),
+            calls: Map[int, CallAcc](),
+        }
+    }
+
+    fn emit(self, ev: types.StreamEvent) {
+        let f = self.on_event
+        f(ev)
+    }
+
+    /// Handles one SSE event. `ok(true)` means the stream is finished (`message_stop`).
+    pub fn handle(self, ev: sse.SseEvent) -> Result[bool] {
+        let data = ev.data.trim()
+        if data.is_empty() {
+            return ok(false)
+        }
+        let v = json.parse(data) or |e| {
+            return err(errors.from_stream("malformed stream chunk: {e}", ""))
+        }
+        let kind = if ev.event.is_empty() { jsonx.get_str(v, "type") or "" } else { ev.event }
+        match kind {
+            "error" => {
+                let e = v.get("error") or v
+                let msg = jsonx.get_str(e, "message") or "stream error"
+                return err(errors.from_stream(msg, jsonx.get_str(e, "type") or ""))
+            }
+            "message_start" => {
+                let m = v.get("message") or jsonx.empty_obj()
+                self.merge_usage(m.get("usage") or jsonx.empty_obj())
+            }
+            "content_block_start" => {
+                let idx = jsonx.get_int(v, "index") or 0
+                let cb = v.get("content_block") or jsonx.empty_obj()
+                if (jsonx.get_str(cb, "type") or "") == "tool_use" {
+                    let acc = CallAcc {
+                        id: jsonx.get_str(cb, "id") or "",
+                        name: jsonx.get_str(cb, "name") or "",
+                        args: StrBuilder(),
+                    }
+                    self.calls[idx] = acc
+                    self.emit(types.StreamEvent.ToolCallStart(index: idx, id: acc.id, name: acc.name))
+                }
+            }
+            "content_block_delta" => {
+                let idx = jsonx.get_int(v, "index") or 0
+                let d = v.get("delta") or jsonx.empty_obj()
+                match jsonx.get_str(d, "type") or "" {
+                    "text_delta" => {
+                        let t = jsonx.get_str(d, "text") or ""
+                        if !t.is_empty() {
+                            self.text.push(t)
+                            self.emit(types.StreamEvent.TextDelta(text: t))
+                        }
+                    }
+                    "thinking_delta" => {
+                        let t = jsonx.get_str(d, "thinking") or ""
+                        if !t.is_empty() {
+                            self.thinking.push(t)
+                            self.emit(types.StreamEvent.ThinkingDelta(text: t))
+                        }
+                    }
+                    "input_json_delta" => {
+                        let t = jsonx.get_str(d, "partial_json") or ""
+                        if !t.is_empty() {
+                            if let some(acc) = self.calls.get(idx) {
+                                acc.args.push(t)
+                            }
+                            self.emit(types.StreamEvent.ToolCallDelta(index: idx, arguments: t))
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            "message_delta" => {
+                let d = v.get("delta") or jsonx.empty_obj()
+                if let some(sr) = jsonx.get_str(d, "stop_reason") {
+                    self.stop_reason = sr
+                }
+                self.merge_usage(v.get("usage") or jsonx.empty_obj())
+            }
+            "message_stop" => return ok(true)
+            _ => {}
+        }
+        return ok(false)
+    }
+
+    fn merge_usage(self, u: json.Value) {
+        let p = self.usage
+        self.usage = types.Usage {
+            input: jsonx.get_int(u, "input_tokens") or p.input,
+            output: jsonx.get_int(u, "output_tokens") or p.output,
+            cache_read: jsonx.get_int(u, "cache_read_input_tokens") or p.cache_read,
+            cache_write: jsonx.get_int(u, "cache_creation_input_tokens") or p.cache_write,
+        }
+    }
+
+    /// The assembled assistant message (call after the stream ended).
+    pub fn assemble(self) -> types.AssistantMessage {
+        let keys = self.calls.keys()
+        keys.sort()
+        let calls: List[types.ToolCall] = []
+        for k in keys {
+            let a = self.calls[k]
+            let args = a.args.to_str()
+            calls.push(
+                types.ToolCall {
+                    id: a.id,
+                    name: a.name,
+                    arguments: if args.is_empty() { "{{}}" } else { args },
+                },
+            )
+        }
+        let stop = match self.stop_reason {
+            "max_tokens" => types.StopReason.Length
+            "refusal"    => types.StopReason.Error
+            _            => if calls.is_empty() { types.StopReason.Stop } else { types.StopReason.ToolUse }
+        }
+        return types.AssistantMessage {
+            text: self.text.to_str(),
+            thinking: self.thinking.to_str(),
+            tool_calls: calls,
+            stop: stop,
+            usage: self.usage,
+            model: self.model,
+        }
+    }
+}
+
+impl parser.StreamParser for Parser {
+    fn feed(self, ev: sse.SseEvent) -> Result[bool] => self.handle(ev)
+
+    fn finish(self) -> types.AssistantMessage => self.assemble()
+}

@@ -1,0 +1,141 @@
+import json
+import ai.request
+import ai.sse
+import ai.types
+import ai.wire_anthropic
+import util.jsonx
+
+fn feed_text(p: wire_anthropic.Parser, raw: str) -> Result[bool] {
+    let d = sse.SseDecoder.new()
+    let mut done = false
+    for line in raw.split("\n") {
+        if let some(ev) = d.feed(line) {
+            if p.feed(ev)? {
+                done = true
+            }
+        }
+    }
+    return ok(done)
+}
+
+fn sample_request(cache: bool) -> request.Request {
+    return request.Request {
+        model: types.ModelRef { provider: "p", model: "claude-x" },
+        system: "You are mora.",
+        messages: [
+            types.Message.user("go"),
+            types.Message.Assistant(
+                msg: types.AssistantMessage {
+                    text: "",
+                    tool_calls: [
+                        types.ToolCall { id: "c1", name: "ls", arguments: r#"{"path":"."}"# },
+                        types.ToolCall { id: "c2", name: "ls", arguments: r#"{"path":"src"}"# },
+                    ],
+                },
+            ),
+            types.Message.ToolResult(call_id: "c1", name: "ls", content: "a", is_error: false),
+            types.Message.ToolResult(call_id: "c2", name: "ls", content: "boom", is_error: true),
+        ],
+        tools: [
+            types.ToolDef { name: "zed", description: "z", input_schema: jsonx.empty_obj() },
+            types.ToolDef { name: "alpha", description: "a", input_schema: jsonx.empty_obj() },
+        ],
+        cache_control: cache,
+    }
+}
+
+test "anthropic request: system blocks, merged tool results, sorted tools" {
+    let body = json.parse(wire_anthropic.build_request(sample_request(false))).expect("json")
+    assert_eq(jsonx.get_int(body, "max_tokens"), some(8192))
+    assert_eq(jsonx.get_str(jsonx.get_list(body, "tools").expect("t")[0], "name"), some("alpha"))
+    let sys = jsonx.get_list(body, "system").expect("system")
+    assert_eq(jsonx.get_str(sys[0], "text"), some("You are mora."))
+    let msgs = jsonx.get_list(body, "messages").expect("messages")
+    assert_eq(msgs.len(), 3)
+    let results = jsonx.get_list(msgs[2], "content").expect("blocks")
+    assert_eq(results.len(), 2)
+    assert_eq(jsonx.get_str(results[0], "tool_use_id"), some("c1"))
+    assert_eq(jsonx.get_bool(results[1], "is_error"), some(true))
+    let uses = jsonx.get_list(msgs[1], "content").expect("blocks")
+    assert_eq(jsonx.get_str(uses[0], "type"), some("tool_use"))
+    assert_eq(jsonx.get_str(uses[1].get("input").expect("in"), "path"), some("src"))
+}
+
+test "anthropic request: three cache breakpoints when enabled" {
+    let off = wire_anthropic.build_request(sample_request(false))
+    assert(!off.contains("cache_control"))
+    let on = wire_anthropic.build_request(sample_request(true))
+    assert_eq(on.split("cache_control").len(), 4)
+    let body = json.parse(on).expect("json")
+    let tools = jsonx.get_list(body, "tools").expect("tools")
+    assert(tools[0].get("cache_control").is_none())
+    assert(tools[1].get("cache_control").is_some())
+    let msgs = jsonx.get_list(body, "messages").expect("m")
+    let last = jsonx.get_list(msgs[2], "content").expect("blocks")
+    assert(last[1].get("cache_control").is_some())
+    assert(last[0].get("cache_control").is_none())
+}
+
+const STREAM = r#"event: message_start
+data: {"type":"message_start","message":{"id":"m1","usage":{"input_tokens":12,"cache_read_input_tokens":300,"cache_creation_input_tokens":5,"output_tokens":1}}}
+
+event: ping
+data: {"type":"ping"}
+
+event: content_block_start
+data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Hmm"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"abc"}}
+
+event: content_block_start
+data: {"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"Reading "}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"it."}}
+
+event: content_block_start
+data: {"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"toolu_1","name":"read","input":{}}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{\"path\""}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":": \"x.md\"}"}}
+
+event: message_delta
+data: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":42}}
+
+event: message_stop
+data: {"type":"message_stop"}
+
+"#
+
+test "anthropic stream: thinking, text, tool_use deltas and usage" {
+    let events: List[types.StreamEvent] = []
+    let p = wire_anthropic.Parser.new("p/claude-x", fn(e) { events.push(e) })
+    assert(feed_text(p, STREAM).expect("parses"))
+    let msg = p.finish()
+    assert_eq(msg.thinking, "Hmm")
+    assert_eq(msg.text, "Reading it.")
+    assert_eq(msg.tool_calls, [types.ToolCall { id: "toolu_1", name: "read", arguments: r#"{"path": "x.md"}"# }])
+    assert_eq(msg.stop, types.StopReason.ToolUse)
+    assert_eq(msg.usage, types.Usage { input: 12, output: 42, cache_read: 300, cache_write: 5 })
+    assert_eq(events.len(), 6)
+}
+
+test "anthropic stream: max_tokens and error events" {
+    let p = wire_anthropic.Parser.new("p/m", fn(e) {})
+    let raw = "data: \{\"type\":\"message_delta\",\"delta\":\{\"stop_reason\":\"max_tokens\"\}\}\n\n"
+    let _ = feed_text(p, raw).expect("ok")
+    assert_eq(p.finish().stop, types.StopReason.Length)
+    let q = wire_anthropic.Parser.new("p/m", fn(e) {})
+    let bad = feed_text(q, "event: error\ndata: \{\"type\":\"error\",\"error\":\{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"\}\}\n\n")
+    assert(bad.is_err())
+}

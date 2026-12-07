@@ -1,0 +1,137 @@
+/// Errors from provider calls, classified so callers can retry, fall back or give up.
+
+/// A failed model call. `retryable` marks transient failures (rate limits, 5xx, dropped
+/// connections); `context_overflow` marks a prompt that does not fit the model's window.
+pub struct ApiError {
+    /// HTTP status, or 0 for a transport failure or an error inside a stream.
+    pub status: int
+    pub message: str
+    pub retryable: bool
+    pub context_overflow: bool
+}
+
+impl Show for ApiError {
+    fn show(self) -> str {
+        if self.status > 0 {
+            return "HTTP {self.status}: {self.message}"
+        }
+        return self.message
+    }
+}
+
+impl IntoError for ApiError {}
+
+const OVERFLOW_MARKERS = [
+    "prompt is too long",
+    "context_length_exceeded",
+    "maximum context length",
+    "exceeds the context window",
+    "context window exceeds",
+    "input is too long",
+    "too many tokens",
+    "request too large",
+    "exceeds the maximum number of tokens",
+    "reduce the length of the messages",
+]
+
+const TRANSIENT_MARKERS = ["overloaded", "rate limit", "rate_limit", "try again", "temporarily"]
+
+/// Whether an error message says the prompt did not fit the context window.
+pub fn is_context_overflow(message: str) -> bool {
+    let low = message.to_lower()
+    for m in OVERFLOW_MARKERS {
+        if low.contains(m) {
+            return true
+        }
+    }
+    return false
+}
+
+/// Whether an HTTP status is worth retrying.
+pub fn is_retryable_status(status: int) -> bool {
+    return status == 408 || status == 409 || status == 425 || status == 429 || status >= 500
+}
+
+/// Classifies a non-2xx HTTP response. The provider's JSON error message is extracted when the
+/// body has one.
+pub fn from_http(status: int, body: str) -> ApiError {
+    let message = extract_message(body, status)
+    let overflow = is_context_overflow(message) || (status == 413)
+    return ApiError {
+        status: status,
+        message: message,
+        retryable: !overflow && is_retryable_status(status),
+        context_overflow: overflow,
+    }
+}
+
+/// A transport-level failure (connect, DNS, TLS, reset, timeout): always retryable.
+pub fn from_transport(message: str) -> ApiError {
+    return ApiError { status: 0, message: message, retryable: true, context_overflow: false }
+}
+
+/// An error event received inside a stream; `kind` is the provider's error type if any.
+pub fn from_stream(message: str, kind: str) -> ApiError {
+    let overflow = is_context_overflow(message)
+    let low = "{kind} {message}".to_lower()
+    let mut transient = false
+    for m in TRANSIENT_MARKERS {
+        if low.contains(m) {
+            transient = true
+        }
+    }
+    return ApiError {
+        status: 0,
+        message: message,
+        retryable: transient && !overflow,
+        context_overflow: overflow,
+    }
+}
+
+/// Pulls `error.message` / `message` out of a JSON error body, else a trimmed snippet.
+pub fn extract_message(body: str, status: int) -> str {
+    let trimmed = body.trim()
+    if trimmed.is_empty() {
+        return "empty response body (status {status})"
+    }
+    if let ok(v) = json_parse(trimmed) {
+        return v
+    }
+    return if trimmed.len() > 400 { trimmed[0..400] } else { trimmed }
+}
+
+import json
+
+fn json_parse(text: str) -> Result[str] {
+    let v = json.parse(text)?
+    if let some(e) = v.get("error") {
+        if let some(s) = e.as_str() {
+            return ok(s)
+        }
+        if let some(m) = e.get("message") {
+            if let some(s) = m.as_str() {
+                return ok(s)
+            }
+        }
+    }
+    if let some(m) = v.get("message") {
+        if let some(s) = m.as_str() {
+            return ok(s)
+        }
+    }
+    return err("no message")
+}
+
+test "http errors are classified" {
+    assert(from_http(429, "").retryable)
+    assert(from_http(503, "oops").retryable)
+    assert(!from_http(401, r#"{"error":{"message":"bad key"}}"#).retryable)
+    assert_eq(from_http(401, r#"{"error":{"message":"bad key"}}"#).message, "bad key")
+    let o = from_http(400, r#"{"error":{"message":"prompt is too long: 250000 tokens"}}"#)
+    assert(o.context_overflow)
+    assert(!o.retryable)
+    assert(from_http(413, "x").context_overflow)
+    assert(from_transport("connection reset").retryable)
+    assert(from_stream("Overloaded", "overloaded_error").retryable)
+    assert(!from_stream("bad request", "invalid_request_error").retryable)
+}

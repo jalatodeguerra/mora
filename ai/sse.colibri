@@ -1,0 +1,67 @@
+/// Server-Sent Events decoding, one line at a time (so it works with `Body.read_line`).
+
+/// One decoded event: its optional `event:` name and the joined `data:` lines.
+pub struct SseEvent {
+    pub event: str
+    pub data: str
+}
+
+/// Accumulates SSE lines and yields an event at each blank line.
+pub class SseDecoder {
+    event: str = ""
+    data: List[str] = []
+    has_data: bool = false
+}
+
+impl SseDecoder {
+    /// A decoder with nothing pending.
+    pub fn new() -> SseDecoder => SseDecoder {}
+
+    /// Feeds one line (without its line ending). Returns an event when the line ends one.
+    pub fn feed(self, line: str) -> SseEvent? {
+        if line.is_empty() {
+            return self.flush()
+        }
+        if line.starts_with(":") {
+            return none
+        }
+        let (field, value) = match line.split_once(":") {
+            some((f, v)) => (f, if v.starts_with(" ") { v[1..v.len()] } else { v })
+            none => (line, "")
+        }
+        if field == "event" {
+            self.event = value
+        } else if field == "data" {
+            self.data.push(value)
+            self.has_data = true
+        }
+        return none
+    }
+
+    /// Emits the pending event, if any (call at end of stream for a final unterminated event).
+    pub fn flush(self) -> SseEvent? {
+        if !self.has_data {
+            self.event = ""
+            return none
+        }
+        let ev = SseEvent { event: self.event, data: self.data.join("\n") }
+        self.event = ""
+        self.data.clear()
+        self.has_data = false
+        return some(ev)
+    }
+}
+
+test "decoder joins data lines and skips comments" {
+    let d = SseDecoder.new()
+    assert_eq(d.feed(": keepalive"), none)
+    assert_eq(d.feed("event: message_start"), none)
+    assert_eq(d.feed(r#"data: {"a":"#), none)
+    assert_eq(d.feed("data:1\}"), none)
+    let ev = d.feed("").expect("event")
+    assert_eq(ev.event, "message_start")
+    assert_eq(ev.data, "\{\"a\":\n1\}")
+    assert_eq(d.feed(""), none)
+    assert_eq(d.feed("data: tail"), none)
+    assert_eq(d.flush().expect("tail").data, "tail")
+}

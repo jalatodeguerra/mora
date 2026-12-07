@@ -1,0 +1,70 @@
+/// A tiny cancellation primitive shared by every layer.
+///
+/// An `Abort` is created by whoever owns an operation (the agent loop, a CLI) and handed down to
+/// the code that does the waiting. The waiting code registers a callback with `on_abort` that
+/// unblocks it (closing an HTTP body, killing a child process); `abort()` runs those callbacks once.
+
+/// A one-shot abort flag with callbacks.
+pub class Abort {
+    aborted: bool = false
+    hooks: Map[int, fn()] = Map[int, fn()]()
+    next_id: int = 1
+}
+
+impl Abort {
+    /// A fresh handle that is not aborted.
+    pub fn new() -> Abort => Abort {}
+
+    /// Whether `abort` was called.
+    pub fn is_aborted(self) -> bool => self.aborted
+
+    /// Marks the handle aborted and runs the registered callbacks (once, in registration order).
+    pub fn abort(self) {
+        if self.aborted {
+            return
+        }
+        self.aborted = true
+        let ids = self.hooks.keys()
+        ids.sort()
+        for id in ids {
+            if let some(f) = self.hooks.get(id) {
+                f()
+            }
+        }
+        self.hooks.clear()
+    }
+
+    /// Registers `f` to run on abort and returns a token for `remove`. When the handle is already
+    /// aborted, `f` runs at once.
+    pub fn on_abort(self, f: fn()) -> int {
+        let id = self.next_id
+        self.next_id += 1
+        if self.aborted {
+            f()
+            return id
+        }
+        self.hooks[id] = f
+        return id
+    }
+
+    /// Drops a callback registered with `on_abort`.
+    pub fn remove(self, token: int) {
+        self.hooks.remove(token)
+    }
+}
+
+test "abort runs hooks once and honours late registration" {
+    let a = Abort.new()
+    let hits = [0]
+    let t = a.on_abort(fn() { hits[0] += 1 })
+    let t2 = a.on_abort(fn() { hits[0] += 10 })
+    a.remove(t2)
+    assert(!a.is_aborted())
+    a.abort()
+    a.abort()
+    assert(a.is_aborted())
+    assert_eq(hits[0], 1)
+    a.on_abort(fn() { hits[0] += 100 })
+    assert_eq(hits[0], 101)
+    a.remove(t)
+}

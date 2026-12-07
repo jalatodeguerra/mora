@@ -1,0 +1,269 @@
+/// Provider-independent types: model references, messages, usage, stream events and tool definitions.
+import json
+import util.jsonx
+
+/// A model addressed as `provider/model` (the model id may itself contain slashes).
+pub struct ModelRef {
+    pub provider: str
+    pub model: str
+}
+
+impl ModelRef {
+    /// Parses `"provider/model"`, splitting on the first `/`.
+    pub fn parse(spec: str) -> Result[ModelRef] {
+        let s = spec.trim()
+        let (p, m) = s.split_once("/") or {
+            return err("model must look like `provider/model`, got `{s}`")
+        }
+        if p.is_empty() || m.is_empty() {
+            return err("model must look like `provider/model`, got `{s}`")
+        }
+        return ok(ModelRef { provider: p, model: m })
+    }
+
+    /// The `provider/model` text.
+    pub fn to_str(self) -> str => "{self.provider}/{self.model}"
+}
+
+/// Token accounting for one model call (or a sum of several).
+pub struct Usage {
+    pub input: int = 0
+    pub output: int = 0
+    pub cache_read: int = 0
+    pub cache_write: int = 0
+}
+
+impl Add for Usage {
+    fn add(self, o: Usage) -> Usage {
+        return Usage {
+            input: self.input + o.input,
+            output: self.output + o.output,
+            cache_read: self.cache_read + o.cache_read,
+            cache_write: self.cache_write + o.cache_write,
+        }
+    }
+}
+
+impl Usage {
+    /// All zeros.
+    pub fn zero() -> Usage => Usage {}
+
+    /// Total tokens counted.
+    pub fn total(self) -> int => self.input + self.output + self.cache_read + self.cache_write
+
+    /// JSON object form (used by session files and `--json` output).
+    pub fn to_value(self) -> json.Value {
+        let o = jsonx.obj()
+        o.int("input", self.input)
+        o.int("output", self.output)
+        o.int("cache_read", self.cache_read)
+        o.int("cache_write", self.cache_write)
+        return o.build()
+    }
+
+    /// Reads the form written by `to_value`; missing fields are zero.
+    pub fn from_value(v: json.Value) -> Usage {
+        return Usage {
+            input: jsonx.get_int(v, "input") or 0,
+            output: jsonx.get_int(v, "output") or 0,
+            cache_read: jsonx.get_int(v, "cache_read") or 0,
+            cache_write: jsonx.get_int(v, "cache_write") or 0,
+        }
+    }
+}
+
+/// Why a model call (or a whole agent run) ended.
+pub enum StopReason {
+    Stop
+    ToolUse
+    Length
+    Aborted
+    Error
+}
+
+impl StopReason {
+    /// Stable lower-case name.
+    pub fn to_str(self) -> str {
+        return match self {
+            Stop    => "stop"
+            ToolUse => "tool_use"
+            Length  => "length"
+            Aborted => "aborted"
+            Error   => "error"
+        }
+    }
+
+    /// Inverse of `to_str`; unknown names give `Stop`.
+    pub fn from_str(s: str) -> StopReason {
+        return match s {
+            "tool_use" => StopReason.ToolUse
+            "length"   => StopReason.Length
+            "aborted"  => StopReason.Aborted
+            "error"    => StopReason.Error
+            _          => StopReason.Stop
+        }
+    }
+}
+
+/// A tool the model may call: JSON-schema described.
+pub struct ToolDef {
+    pub name: str
+    pub description: str
+    pub input_schema: json.Value
+}
+
+/// A tool call requested by the model. `arguments` is the raw JSON text the model produced.
+pub struct ToolCall {
+    pub id: str
+    pub name: str
+    pub arguments: str
+}
+
+/// What the assistant produced in one model call.
+pub struct AssistantMessage {
+    pub text: str = ""
+    pub thinking: str = ""
+    pub tool_calls: List[ToolCall] = []
+    pub stop: StopReason = StopReason.Stop
+    pub usage: Usage = Usage {}
+    /// `provider/model` that produced the message.
+    pub model: str = ""
+    /// Error text when `stop` is `Error`.
+    pub error: str? = none
+}
+
+/// One entry of the conversation.
+pub enum Message {
+    User(text: str)
+    Assistant(msg: AssistantMessage)
+    ToolResult(call_id: str, name: str, content: str, is_error: bool)
+}
+
+impl Message {
+    /// A user message.
+    pub fn user(text: str) -> Message => Message.User(text: text)
+
+    /// Role name: `user`, `assistant` or `tool_result`.
+    pub fn role(self) -> str {
+        return match self {
+            User(_)             => "user"
+            Assistant(_)        => "assistant"
+            ToolResult(_, _, _, _) => "tool_result"
+        }
+    }
+
+    /// JSON form used by session files.
+    pub fn to_value(self) -> json.Value {
+        let o = jsonx.obj()
+        match self {
+            User(text) => {
+                o.str("role", "user")
+                o.str("text", text)
+            }
+            Assistant(m) => {
+                o.str("role", "assistant")
+                o.str("text", m.text)
+                o.str("thinking", m.thinking)
+                o.str("stop", m.stop.to_str())
+                o.str("model", m.model)
+                o.val("usage", m.usage.to_value())
+                o.str_opt("error", m.error)
+                let calls: List[json.Value] = []
+                for c in m.tool_calls {
+                    let co = jsonx.obj()
+                    co.str("id", c.id)
+                    co.str("name", c.name)
+                    co.str("arguments", c.arguments)
+                    calls.push(co.build())
+                }
+                o.list("tool_calls", calls)
+            }
+            ToolResult(id, name, content, is_error) => {
+                o.str("role", "tool_result")
+                o.str("call_id", id)
+                o.str("name", name)
+                o.str("content", content)
+                o.bool("is_error", is_error)
+            }
+        }
+        return o.build()
+    }
+
+    /// Reads the form written by `to_value`.
+    pub fn from_value(v: json.Value) -> Result[Message] {
+        let role = jsonx.get_str(v, "role") or return err("message without a role")
+        return match role {
+            "user" => ok(Message.User(text: jsonx.get_str(v, "text") or ""))
+            "tool_result" => ok(
+                Message.ToolResult(
+                    call_id: jsonx.get_str(v, "call_id") or "",
+                    name: jsonx.get_str(v, "name") or "",
+                    content: jsonx.get_str(v, "content") or "",
+                    is_error: jsonx.get_bool(v, "is_error") or false,
+                ),
+            )
+            "assistant" => {
+                let calls: List[ToolCall] = []
+                for c in jsonx.get_list(v, "tool_calls") or [] {
+                    calls.push(
+                        ToolCall {
+                            id: jsonx.get_str(c, "id") or "",
+                            name: jsonx.get_str(c, "name") or "",
+                            arguments: jsonx.get_str(c, "arguments") or "{{}}",
+                        },
+                    )
+                }
+                ok(
+                    Message.Assistant(
+                        msg: AssistantMessage {
+                            text: jsonx.get_str(v, "text") or "",
+                            thinking: jsonx.get_str(v, "thinking") or "",
+                            tool_calls: calls,
+                            stop: StopReason.from_str(jsonx.get_str(v, "stop") or "stop"),
+                            usage: Usage.from_value(v.get("usage") or jsonx.empty_obj()),
+                            model: jsonx.get_str(v, "model") or "",
+                            error: jsonx.get_str(v, "error"),
+                        },
+                    ),
+                )
+            }
+            _ => err("unknown message role `{role}`")
+        }
+    }
+}
+
+/// Incremental output of a streaming model call.
+pub enum StreamEvent {
+    TextDelta(text: str)
+    ThinkingDelta(text: str)
+    ToolCallStart(index: int, id: str, name: str)
+    ToolCallDelta(index: int, arguments: str)
+    /// The finished assistant message (always the last event of a successful stream).
+    Done(msg: AssistantMessage)
+}
+
+test "model refs split on the first slash" {
+    let r = ModelRef.parse("openrouter/anthropic/claude").expect("parses")
+    assert_eq(r.provider, "openrouter")
+    assert_eq(r.model, "anthropic/claude")
+    assert(ModelRef.parse("nomodel").is_err())
+    assert(ModelRef.parse("/x").is_err())
+}
+
+test "messages round trip through JSON" {
+    let m = Message.Assistant(
+        msg: AssistantMessage {
+            text: "hi",
+            thinking: "hmm",
+            tool_calls: [ToolCall { id: "c1", name: "read", arguments: r#"{"path":"a"}"# }],
+            stop: StopReason.ToolUse,
+            usage: Usage { input: 1, output: 2, cache_read: 3, cache_write: 4 },
+            model: "p/m",
+        },
+    )
+    let text = m.to_value().to_json().expect("encodes")
+    let back = Message.from_value(json.parse(text).expect("parses")).expect("decodes")
+    assert_eq(back, m)
+    let r = Message.ToolResult(call_id: "c1", name: "read", content: "x", is_error: true)
+    assert_eq(Message.from_value(r.to_value()).expect("decodes"), r)
+}

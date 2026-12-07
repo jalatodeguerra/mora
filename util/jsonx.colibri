@@ -1,0 +1,137 @@
+/// Deterministic JSON helpers: an object builder that omits absent fields and encodes with
+/// sorted keys (byte-stable output keeps provider prompt caches warm), plus safe getters.
+/// Ported from the Flora project's `json_util`.
+import json
+
+/// Mutable builder for JSON objects. `none` optionals are omitted, keys are sorted on build.
+pub class Obj {
+    entries: Map[str, json.Value]
+}
+
+impl Obj {
+    /// An empty object.
+    pub fn new() -> Obj => Obj { entries: Map[str, json.Value]() }
+
+    /// Sets a string field.
+    pub fn str(self, k: str, v: str) {
+        self.entries[k] = json.Value.str(v)
+    }
+
+    /// Sets a string field when `v` is present.
+    pub fn str_opt(self, k: str, v: str?) {
+        if let some(x) = v {
+            self.entries[k] = json.Value.str(x)
+        }
+    }
+
+    /// Sets an integer field.
+    pub fn int(self, k: str, v: int) {
+        self.entries[k] = json.Value.int(v)
+    }
+
+    /// Sets a boolean field.
+    pub fn bool(self, k: str, v: bool) {
+        self.entries[k] = json.Value.bool(v)
+    }
+
+    /// Sets any JSON value.
+    pub fn val(self, k: str, v: json.Value) {
+        self.entries[k] = v
+    }
+
+    /// Sets an array field.
+    pub fn list(self, k: str, v: List[json.Value]) {
+        self.entries[k] = json.Value.list(v)
+    }
+
+    /// Builds the object with keys in sorted order.
+    pub fn build(self) -> json.Value {
+        let sorted = Map[str, json.Value]()
+        let ks = self.entries.keys()
+        ks.sort()
+        for k in ks {
+            if let some(v) = self.entries.get(k) {
+                sorted[k] = v
+            }
+        }
+        return json.Value.map(sorted)
+    }
+
+    /// Builds and encodes with sorted keys.
+    pub fn to_json(self) -> str => stable_encode(self.build())
+}
+
+/// Convenience constructor for `Obj.new()`.
+pub fn obj() -> Obj => Obj.new()
+
+/// Encodes a value as compact JSON with every object's keys sorted.
+pub fn stable_encode(v: json.Value) -> str {
+    let sb = StrBuilder()
+    encode_into(v, sb)
+    return sb.to_str()
+}
+
+fn encode_into(v: json.Value, sb: StrBuilder) {
+    match v.kind() {
+        "list" => {
+            sb.push("[")
+            let items = v.as_list() or []
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    sb.push(",")
+                }
+                encode_into(item, sb)
+            }
+            sb.push("]")
+        }
+        "map" => {
+            sb.push("\{")
+            let m = v.as_map() or Map[str, json.Value]()
+            let ks = m.keys()
+            ks.sort()
+            for (i, k) in ks.iter().enumerate() {
+                if i > 0 {
+                    sb.push(",")
+                }
+                sb.push(json.Value.str(k).to_json() or "\"\"")
+                sb.push(":")
+                if let some(x) = m.get(k) {
+                    encode_into(x, sb)
+                } else {
+                    sb.push("null")
+                }
+            }
+            sb.push("\}")
+        }
+        _ => sb.push(v.to_json() or "null")
+    }
+}
+
+/// String field of an object.
+pub fn get_str(v: json.Value, key: str) -> str? => v.get(key)?.as_str()
+
+/// Integer field of an object.
+pub fn get_int(v: json.Value, key: str) -> int? => v.get(key)?.as_int()
+
+/// Float field of an object.
+pub fn get_float(v: json.Value, key: str) -> float? => v.get(key)?.as_float()
+
+/// Boolean field of an object.
+pub fn get_bool(v: json.Value, key: str) -> bool? => v.get(key)?.as_bool()
+
+/// Array field of an object.
+pub fn get_list(v: json.Value, key: str) -> List[json.Value]? => v.get(key)?.as_list()
+
+/// An empty JSON object value.
+pub fn empty_obj() -> json.Value => json.Value.map(Map[str, json.Value]())
+
+test "stable_encode sorts nested keys" {
+    let inner = obj()
+    inner.int("z", 1)
+    inner.int("a", 2)
+    let o = obj()
+    o.val("b", inner.build())
+    o.str("a", "x\"y")
+    o.str_opt("skip", none)
+    assert_eq(o.to_json(), "\{\"a\":\"x\\\"y\",\"b\":\{\"a\":2,\"z\":1\}\}")
+}
