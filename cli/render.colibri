@@ -4,6 +4,7 @@ import json
 import agent.events
 import ai.types
 import util.jsonx
+import util.text
 
 /// How events are shown.
 pub struct Style {
@@ -13,13 +14,21 @@ pub struct Style {
     pub verbose: bool = false
 }
 
+/// `s` cut to at most `max` bytes (including the `...` marker) on a character boundary.
+pub fn shorten(s: str, max: int) -> str {
+    if s.len() <= max {
+        return s
+    }
+    return "{text.truncate_bytes(s, max - 3)}..."
+}
+
 /// A one-line summary of a tool call's arguments for progress output.
 pub fn summarize_call(call: types.ToolCall) -> str {
     let v = json.parse(call.arguments) or return ""
     for key in ["command", "path", "pattern"] {
         if let some(s) = jsonx.get_str(v, key) {
             let one = s.replace("\n", " ")
-            return if one.len() > 100 { "{one[0..97]}..." } else { one }
+            return shorten(one, 100)
         }
     }
     return ""
@@ -121,7 +130,7 @@ impl Renderer {
             ToolStart(c) => io.eprintln("{tag} [{c.name}] {summarize_call(c)}")
             ToolEnd(c, r) => {
                 let first = r.content.lines().first() or ""
-                let shown = if first.len() > 100 { "{first[0..97]}..." } else { first }
+                let shown = shorten(first, 100)
                 io.eprintln("{tag}   {if r.is_error { "error" } else { "ok" }}: {shown}")
             }
             ThinkingDelta(t) => {
@@ -155,7 +164,7 @@ impl Renderer {
             }
             ToolEnd(c, r) => {
                 let first = r.content.lines().first() or ""
-                let shown = if first.len() > 120 { "{first[0..117]}..." } else { first }
+                let shown = shorten(first, 120)
                 io.eprintln("  {if r.is_error { "error" } else { "ok" }}: {shown}")
             }
             Retry(model, attempt, delay, reason) => {
@@ -198,4 +207,13 @@ impl Renderer {
             _ => {}
         }
     }
+}
+
+test "render: shorten cuts on character boundaries" {
+    assert_eq(shorten("short", 100), "short")
+    let s = "é".repeat(80)
+    let t = shorten(s, 100)
+    assert(t.ends_with("..."))
+    assert(t.len() <= 100)
+    assert_eq(shorten("日本語日本語", 10), "日本...")
 }

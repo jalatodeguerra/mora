@@ -1,0 +1,51 @@
+/// Text helpers that are safe on multi-byte (UTF-8) text. Byte slices such as `s[0..n]` panic when
+/// `n` falls inside a character, so anything cutting text of unknown content goes through here.
+
+/// The largest character boundary of `s` that is `<= i` (clamped to `0..=s.len()`).
+pub fn floor_boundary(s: str, i: int) -> int {
+    let mut j = if i > s.len() { s.len() } else { i }
+    if j < 0 {
+        j = 0
+    }
+    while j > 0 && !s.is_char_boundary(j) {
+        j -= 1
+    }
+    return j
+}
+
+/// The first `max` bytes of `s`, stepping back to a character boundary; no marker is added.
+pub fn truncate_bytes(s: str, max: int) -> str {
+    if s.len() <= max {
+        return s
+    }
+    return s[0..floor_boundary(s, max)]
+}
+
+/// The first byte of `s` as a string only when it is a whole one-byte character, else "".
+pub fn first_char(s: str) -> str {
+    if s.is_empty() {
+        return ""
+    }
+    let end = floor_boundary(s, 1)
+    if end == 0 {
+        return ""
+    }
+    return s[0..end]
+}
+
+test "truncate_bytes keeps whole characters" {
+    assert_eq(truncate_bytes("hello", 10), "hello")
+    assert_eq(truncate_bytes("hello", 3), "hel")
+    assert_eq(truncate_bytes("éé", 3), "é")
+    assert_eq(truncate_bytes("éé", 1), "")
+    assert_eq(truncate_bytes("日本語", 4), "日")
+    assert_eq(truncate_bytes("😀x", 3), "")
+    assert_eq(truncate_bytes("abc", 0), "")
+}
+
+test "floor_boundary clamps" {
+    assert_eq(floor_boundary("é", 1), 0)
+    assert_eq(floor_boundary("é", 2), 2)
+    assert_eq(floor_boundary("é", 99), 2)
+    assert_eq(floor_boundary("abc", -3), 0)
+}

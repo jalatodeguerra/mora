@@ -12,6 +12,7 @@ import ai.request
 import ai.types
 import util.abort
 import util.jsonx
+import util.text
 
 /// Window assumed when nothing says otherwise.
 pub const DEFAULT_CONTEXT_WINDOW = 128000
@@ -159,7 +160,8 @@ fn clip(s: str, max: int) -> str {
     if s.len() <= max {
         return s
     }
-    return "{s[0..max]}... [{s.len() - max} more bytes]"
+    let head = text.truncate_bytes(s, max)
+    return "{head}... [{s.len() - head.len()} more bytes]"
 }
 
 /// The conversation as plain text for the summarizer. Tool results and long texts are clipped.
@@ -555,4 +557,11 @@ test "rebuild picks the newest todo state" {
     }
     let r = rebuild([t1, t2, other])
     assert_eq(jsonx.get_str(r.todos.expect("todos").as_list().expect("list")[0], "id"), some("2"))
+}
+
+test "clip never splits a multibyte character" {
+    let c = clip("é".repeat(10), 5)
+    assert(c.starts_with("éé..."))
+    assert(c.contains("[16 more bytes]"))
+    assert_eq(clip("abc", 5), "abc")
 }

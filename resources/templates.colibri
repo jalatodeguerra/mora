@@ -6,6 +6,7 @@
 import fs
 import str
 import resources.frontmatter
+import util.text
 
 /// A discovered template.
 pub struct Template {
@@ -33,7 +34,7 @@ fn first_text_line(body: str) -> str {
         let t = l.trim()
         if !t.is_empty() {
             let clean = if t.starts_with("#") { t.trim_start_matches("#").trim() } else { t }
-            return if clean.len() > 120 { clean[0..120] } else { clean }
+            return text.truncate_bytes(clean, 120)
         }
     }
     return ""
@@ -170,12 +171,13 @@ pub fn expand_prompt(prompt: str, templates: List[Template]) -> str? {
         return none
     }
     let mut end = t.len()
-    for i in 0..t.len() {
-        let ch = t[i..(i + 1)]
-        if ch == " " || ch == "\t" || ch == "\n" {
-            end = i
+    let mut off = 0
+    for c in t.chars() {
+        if c == ' ' || c == '\t' || c == '\n' {
+            end = off
             break
         }
+        off += c.to_str().len()
     }
     let name = t[1..end]
     let args = t[end..t.len()].trim()
@@ -241,4 +243,12 @@ test "templates: discovery, priority, descriptions and /name expansion" {
     assert_eq(expand_prompt("/nosuch x", ts), none)
     assert_eq(expand_prompt("plain text", ts), none)
     assert_eq(expand_prompt("/review\nmulti", ts), some("Review multi carefully."))
+}
+
+test "templates: multibyte text never panics on byte slices" {
+    let ts = [Template { name: "log", description: "", body: "Read $ARGUMENTS", path: "" }]
+    assert_eq(expand_prompt("/log /tmp/josé.log what", ts), some("Read /tmp/josé.log what"))
+    assert_eq(expand_prompt("/é x", ts), none)
+    let long = "é".repeat(100)
+    assert_eq(first_text_line(long).len(), 120)
 }
