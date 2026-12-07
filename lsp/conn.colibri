@@ -1,0 +1,566 @@
+/// An LSP client over a piped child process: `Content-Length` framed JSON-RPC, requests routed to
+/// their callers by id, server requests answered, diagnostics collected per document.
+///
+/// A reader coroutine owns the server's stdout. It hands each response to the coroutine waiting
+/// for that id, answers the requests servers send to clients (`workspace/configuration`,
+/// `window/workDoneProgress/create`, `client/registerCapability`, ...) and stores
+/// `textDocument/publishDiagnostics` per document URI with a counter that tells a fresh
+/// publication from an old one.
+import json
+import os
+import process
+import time
+import lsp.frame
+import lsp.uri
+import mcp.jsonrpc
+import util.jsonx
+
+/// One diagnostic as the server sent it: 0-based line, UTF-16 column.
+pub struct Diagnostic {
+    pub line: int
+    pub col: int
+    pub end_line: int
+    pub end_col: int
+    /// 1 error, 2 warning, 3 information, 4 hint.
+    pub severity: int = 1
+    pub message: str
+    pub source: str = ""
+    pub code: str = ""
+}
+
+/// What `check_document` found.
+pub struct CheckResult {
+    pub items: List[Diagnostic]
+    /// The server published diagnostics after the document was synced (not an old list).
+    pub fresh: bool
+}
+
+/// How to start a server.
+pub struct StartSpec {
+    pub name: str
+    pub command: str
+    pub args: List[str] = []
+    pub env: Map[str, str] = Map[str, str]()
+    /// Directory the server runs in and `rootUri`.
+    pub root: str
+    /// `initializationOptions`, or `none`.
+    pub init_options: json.Value? = none
+    /// `languageId` for every document, instead of the one derived from the extension.
+    pub language_id: str? = none
+    /// Seconds to wait for `initialize`.
+    pub startup_timeout: float = 10.0
+    pub windows: bool = false
+}
+
+/// `languageId` of a file, from its extension.
+pub fn language_id_for(file: str) -> str {
+    let name = (file.replace("\\", "/").rsplit_once("/") or ("", file)).1
+    let ext = match name.rsplit_once(".") {
+        some(pair) => pair.1.to_lower()
+        none       => ""
+    }
+    return match ext {
+        "rs"      => "rust"
+        "go"      => "go"
+        "ts"      => "typescript"
+        "tsx"     => "typescriptreact"
+        "js"      => "javascript"
+        "mjs"     => "javascript"
+        "cjs"     => "javascript"
+        "jsx"     => "javascriptreact"
+        "py"      => "python"
+        "c"       => "c"
+        "h"       => "c"
+        "cc"      => "cpp"
+        "cpp"     => "cpp"
+        "cxx"     => "cpp"
+        "hpp"     => "cpp"
+        "hh"      => "cpp"
+        "colibri" => "colibri"
+        _         => "plaintext"
+    }
+}
+
+fn tail_of(s: str, max: int) -> str {
+    if s.len() <= max {
+        return s
+    }
+    let mut from = s.len() - max
+    while from < s.len() && !s.is_char_boundary(from) {
+        from += 1
+    }
+    return s[from..s.len()]
+}
+
+/// A connected, initialized server.
+pub class Connection {
+    pub name: str
+    pub root: str
+    pub windows: bool = false
+    /// Last lines the server wrote to stderr.
+    pub stderr_tail: str = ""
+    /// The server's `capabilities` from `initialize`.
+    pub capabilities: json.Value = jsonx.empty_obj()
+    language_id: str? = none
+    closed: bool = false
+    dead: bool = false
+    stderr_done: bool = false
+    next_id: int = 1
+    pending: Map[int, Channel[str]] = Map[int, Channel[str]]()
+    child: process.Child? = none
+    stdin: process.Stdin? = none
+    group: CoGroup = CoGroup()
+    diags: Map[str, List[Diagnostic]] = Map[str, List[Diagnostic]]()
+    counts: Map[str, int] = Map[str, int]()
+    versions: Map[str, int] = Map[str, int]()
+    texts: Map[str, str] = Map[str, str]()
+    folders: json.Value = jsonx.empty_obj()
+}
+
+impl Connection {
+    /// Starts the server and performs `initialize` / `initialized`.
+    pub fn connect(spec: StartSpec) -> Result[Connection] {
+        let c = Connection {
+            name: spec.name,
+            root: spec.root,
+            windows: spec.windows,
+            language_id: spec.language_id,
+        }
+        let root_uri = uri.path_to_uri_for(spec.root, spec.windows)
+        let folder = jsonx.obj()
+        folder.str("uri", root_uri)
+        folder.str("name", (spec.root.rsplit_once("/") or ("", spec.root)).1)
+        c.folders = json.Value.list([folder.build()])
+        let mut opts = process.options()
+        opts.group = true
+        opts.piped = true
+        opts.cwd = some(spec.root)
+        opts.env = spec.env
+        let child = process.spawn_with(spec.command, spec.args, opts).map_err(
+            fn(e) => error("cannot start `{spec.command}`: {e.message()}"),
+        )?
+        c.child = some(child)
+        let stdout = child.stdout()?
+        let stderr = child.stderr()?
+        c.stdin = some(child.stdin()?)
+        c.group.go(c.read_loop(stdout))
+        c.group.go(c.drain_stderr(stderr))
+
+        let p = jsonx.obj()
+        p.int("processId", os_pid())
+        p.str("rootUri", root_uri)
+        p.str("rootPath", spec.root)
+        p.val("workspaceFolders", c.folders)
+        p.val("capabilities", client_capabilities())
+        let info = jsonx.obj()
+        info.str("name", "mora")
+        info.str("version", "0.1.0")
+        p.val("clientInfo", info.build())
+        p.str("locale", "en")
+        if let some(io) = spec.init_options {
+            p.val("initializationOptions", io)
+        }
+        let res = match c.request("initialize", p.build(), spec.startup_timeout) {
+            ok(r) => r
+            err(e) => {
+                c.close()
+                return err("initialize failed: {e.message()}")
+            }
+        }
+        c.capabilities = res.get("capabilities") or jsonx.empty_obj()
+        if let err(e) = c.notify("initialized", jsonx.empty_obj()) {
+            c.close()
+            return err("initialized notification failed: {e.message()}")
+        }
+        return ok(c)
+    }
+
+    /// Whether the server process is still talking to us.
+    pub fn alive(self) -> bool => !self.closed && !self.dead
+
+    /// Sends a request and waits for its `result` (JSON null when the server answers null).
+    pub fn request(self, method: str, params: json.Value, timeout: float) -> Result[json.Value] {
+        if self.closed {
+            return err("language server `{self.name}` is closed")
+        }
+        if self.dead {
+            return err("language server `{self.name}` exited{self.exit_detail()}")
+        }
+        let id = self.next_id
+        self.next_id += 1
+        let ch = Channel[str]()
+        self.pending[id] = ch
+        if let err(e) = self.send(jsonrpc.request_line(id, method, params)) {
+            self.pending.remove(id)
+            return err(e)
+        }
+        let got = task.select([ch], timeout: timeout)
+        let text = match got {
+            some((_, some(t))) => t
+            some((_, none))    => return err("language server `{self.name}` closed the call")
+            none => {
+                self.pending.remove(id)
+                let cancel = jsonx.obj()
+                cancel.int("id", id)
+                let _ = self.notify("$/cancelRequest", cancel.build())
+                return err("`{method}` timed out after {timeout}s")
+            }
+        }
+        let v = json.parse(text)?
+        if let some(e) = v.get("error") {
+            let msg = jsonx.get_str(e, "message") or "unknown error"
+            return err("language server error {jsonx.get_int(e, "code") or 0}: {msg}")
+        }
+        return ok(v.get("result") or json.Value.null())
+    }
+
+    /// Sends a notification.
+    pub fn notify(self, method: str, params: json.Value) -> Result[()] {
+        return self.send(jsonrpc.notification_line(method, params))
+    }
+
+    fn send(self, body: str) -> Result[()] {
+        let s = self.stdin or return err("language server `{self.name}` has no stdin")
+        s.write_bytes(frame.encode(body)).map_err(
+            fn(e) => error("cannot write to language server `{self.name}`: {e.message()}"),
+        )?
+        return ok(())
+    }
+
+    /// The URI this client uses for a file path.
+    pub fn uri_of(self, p: str) -> str => uri.path_to_uri_for(p, self.windows)
+
+    /// Tells the server the document's content: `didOpen` the first time, `didChange` (full
+    /// text) afterwards. Returns `false` when the server already had exactly this text.
+    pub fn sync_document(self, p: str, text: str) -> Result[bool] {
+        let u = self.uri_of(p)
+        let doc = jsonx.obj()
+        doc.str("uri", u)
+        if let some(old) = self.texts.get(u) {
+            if old == text {
+                return ok(false)
+            }
+            let v = (self.versions.get(u) or 1) + 1
+            self.versions[u] = v
+            self.texts[u] = text
+            doc.int("version", v)
+            let change = jsonx.obj()
+            change.str("text", text)
+            let params = jsonx.obj()
+            params.val("textDocument", doc.build())
+            params.list("contentChanges", [change.build()])
+            self.notify("textDocument/didChange", params.build())?
+            return ok(true)
+        }
+        self.versions[u] = 1
+        self.texts[u] = text
+        doc.str("languageId", self.language_id or language_id_for(p))
+        doc.int("version", 1)
+        doc.str("text", text)
+        let params = jsonx.obj()
+        params.val("textDocument", doc.build())
+        self.notify("textDocument/didOpen", params.build())?
+        return ok(true)
+    }
+
+    /// Whether the document is open on the server.
+    pub fn is_open(self, p: str) -> bool => self.texts.contains_key(self.uri_of(p))
+
+    /// Paths of the documents open on the server.
+    pub fn open_paths(self) -> List[str] {
+        let out: List[str] = []
+        for u in self.texts.keys() {
+            if let some(p) = uri.uri_to_path_for(u, self.windows) {
+                out.push(p)
+            }
+        }
+        return out
+    }
+
+    /// `didClose`: the server forgets the document (and clears its diagnostics).
+    pub fn close_document(self, p: str) -> Result[()] {
+        let u = self.uri_of(p)
+        if !self.texts.contains_key(u) {
+            return ok(())
+        }
+        self.texts.remove(u)
+        self.versions.remove(u)
+        let doc = jsonx.obj()
+        doc.str("uri", u)
+        let params = jsonx.obj()
+        params.val("textDocument", doc.build())
+        return self.notify("textDocument/didClose", params.build())
+    }
+
+    /// The diagnostics last published for a document.
+    pub fn diagnostics_of(self, p: str) -> List[Diagnostic] {
+        return self.diags.get(self.uri_of(p)) or []
+    }
+
+    /// How many times diagnostics were published for a document so far.
+    pub fn publish_count(self, p: str) -> int => self.counts.get(self.uri_of(p)) or 0
+
+    /// Syncs `text` as the content of `p`, then waits up to `timeout` seconds for the server to
+    /// publish diagnostics for it and `settle` more seconds for further publications to stop (a
+    /// server often sends a quick syntax pass, then the full analysis). If the server already had
+    /// this text the stored diagnostics are returned at once.
+    pub fn check_document(
+        self,
+        p: str,
+        text: str,
+        timeout: float,
+        settle: float,
+    ) -> Result[CheckResult] {
+        let before = self.publish_count(p)
+        let had = self.is_open(p)
+        let changed = self.sync_document(p, text)?
+        if !changed && had {
+            return ok(CheckResult { items: self.diagnostics_of(p), fresh: true })
+        }
+        let started = time.now()
+        let mut last = before
+        let mut last_change = started
+        while time.now() - started < timeout && self.alive() {
+            let n = self.publish_count(p)
+            if n != last {
+                last = n
+                last_change = time.now()
+            }
+            if n > before && time.now() - last_change >= settle {
+                break
+            }
+            wait(0.01)
+        }
+        return ok(
+            CheckResult { items: self.diagnostics_of(p), fresh: self.publish_count(p) > before },
+        )
+    }
+
+    /// Orderly shutdown: `shutdown` + `exit`, then closes stdin, gives the server half a second to
+    /// leave and kills its process group. Safe to call twice.
+    pub fn close(self) {
+        if self.closed {
+            return
+        }
+        if !self.dead {
+            let _ = self.request("shutdown", json.Value.null(), 2.0)
+            let _ = self.notify("exit", jsonx.empty_obj())
+        }
+        self.closed = true
+        self.fail_all("language server `{self.name}` was closed")
+        if let some(s) = self.stdin {
+            s.close()
+        }
+        if let some(child) = self.child {
+            let started = time.now()
+            while time.now() - started < 0.5 {
+                match child.try_wait() {
+                    ok(some(_)) => break
+                    ok(none)    => wait(0.01)
+                    err(_)      => break
+                }
+            }
+            let _ = child.kill()
+            let reaping = time.now()
+            while time.now() - reaping < 0.5 {
+                match child.try_wait() {
+                    ok(some(_)) => break
+                    ok(none)    => wait(0.01)
+                    err(_)      => break
+                }
+            }
+        }
+        self.group.cancel()
+    }
+
+    fn exit_detail(self) -> str {
+        let tail = self.stderr_tail.trim()
+        return if tail.is_empty() { "" } else { ": {tail}" }
+    }
+
+    fn fail_all(self, why: str) {
+        for id in self.pending.keys() {
+            if let some(ch) = self.pending.get(id) {
+                self.pending.remove(id)
+                ch.send(jsonrpc.error_line(id, -32000, why))
+            }
+        }
+    }
+
+    fn drain_stderr(self, err_stream: process.Stream) {
+        while true {
+            match err_stream.read_line() {
+                ok(some(l)) => self.stderr_tail = tail_of("{self.stderr_tail}{l}\n", 2000)
+                _           => break
+            }
+        }
+        self.stderr_done = true
+    }
+
+    fn read_loop(self, out: process.Stream) {
+        let dec = frame.Decoder.new()
+        while true {
+            let chunk = match out.read(65536) {
+                ok(b)  => b
+                err(_) => break
+            }
+            if chunk.is_empty() {
+                break
+            }
+            let msgs = match dec.push(chunk) {
+                ok(m)  => m
+                err(_) => break
+            }
+            for m in msgs {
+                self.dispatch(m)
+            }
+        }
+        if !self.closed {
+            let mut waited = 0.0
+            while !self.stderr_done && waited < 0.5 {
+                wait(0.01)
+                waited += 0.01
+            }
+            self.dead = true
+            self.fail_all("language server `{self.name}` exited{self.exit_detail()}")
+        }
+    }
+
+    fn dispatch(self, text: str) {
+        let v = match json.parse(text) {
+            ok(v)  => v
+            err(_) => return
+        }
+        let method = jsonx.get_str(v, "method")
+        if let some(m) = method {
+            if let some(id) = v.get("id") {
+                self.answer_request(id, m, v.get("params") or jsonx.empty_obj())
+            } else {
+                self.on_notification(m, v.get("params") or jsonx.empty_obj())
+            }
+            return
+        }
+        let id = jsonx.get_int(v, "id") or return
+        if let some(ch) = self.pending.get(id) {
+            self.pending.remove(id)
+            ch.send(text)
+        }
+    }
+
+    /// Requests a server sends to its client. Everything it may ask during start-up gets a polite
+    /// answer; anything else is "method not found".
+    fn answer_request(self, id: json.Value, method: str, params: json.Value) {
+        let nothing = json.Value.null()
+        let reply = if method == "workspace/configuration" {
+            let items = jsonx.get_list(params, "items") or []
+            jrpc_result(id, json.Value.list(items.map(fn(x) => json.Value.null())))
+        } else if method == "window/workDoneProgress/create"
+            || method == "client/registerCapability"
+            || method == "client/unregisterCapability"
+            || method == "window/showMessageRequest"
+            || method == "workspace/diagnostic/refresh"
+            || method == "workspace/semanticTokens/refresh"
+            || method == "workspace/inlayHint/refresh"
+            || method == "workspace/codeLens/refresh" {
+            jrpc_result(id, nothing)
+        } else if method == "workspace/workspaceFolders" {
+            jrpc_result(id, self.folders)
+        } else if method == "window/showDocument" {
+            let o = jsonx.obj()
+            o.bool("success", false)
+            jrpc_result(id, o.build())
+        } else if method == "workspace/applyEdit" {
+            let o = jsonx.obj()
+            o.bool("applied", false)
+            o.str("failureReason", "mora applies edits itself")
+            jrpc_result(id, o.build())
+        } else {
+            mcp_error(id, method)
+        }
+        let _ = self.send(reply)
+    }
+
+    fn on_notification(self, method: str, params: json.Value) {
+        if method != "textDocument/publishDiagnostics" {
+            return
+        }
+        let u = jsonx.get_str(params, "uri") or return
+        let list: List[Diagnostic] = []
+        for d in jsonx.get_list(params, "diagnostics") or [] {
+            let range = d.get("range") or continue
+            let s = range.get("start") or continue
+            let e = range.get("end") or s
+            let code = match d.get("code") {
+                some(c) => c.as_str() or (if let some(n) = c.as_int() { n.to_str() } else { "" })
+                none    => ""
+            }
+            list.push(
+                Diagnostic {
+                    line: jsonx.get_int(s, "line") or 0,
+                    col: jsonx.get_int(s, "character") or 0,
+                    end_line: jsonx.get_int(e, "line") or 0,
+                    end_col: jsonx.get_int(e, "character") or 0,
+                    severity: jsonx.get_int(d, "severity") or 1,
+                    message: jsonx.get_str(d, "message") or "",
+                    source: jsonx.get_str(d, "source") or "",
+                    code: code,
+                },
+            )
+        }
+        self.diags[u] = list
+        self.counts[u] = (self.counts.get(u) or 0) + 1
+    }
+}
+
+fn os_pid() -> int => os.pid()
+
+fn jrpc_result(id: json.Value, result: json.Value) -> str => jsonrpc.result_line_for(id, result)
+
+fn mcp_error(id: json.Value, method: str) -> str {
+    return jsonrpc.error_line_for(id, -32601, "mora does not handle `{method}`")
+}
+
+/// What mora tells servers it can do: full-text sync, diagnostics, and the handful of requests
+/// the `lsp` tool makes.
+pub fn client_capabilities() -> json.Value {
+    let sync = jsonx.obj()
+    sync.bool("dynamicRegistration", false)
+    sync.bool("didSave", false)
+    sync.bool("willSave", false)
+    let diag = jsonx.obj()
+    diag.bool("relatedInformation", false)
+    diag.bool("versionSupport", true)
+    let hover = jsonx.obj()
+    hover.list("contentFormat", [json.Value.str("markdown"), json.Value.str("plaintext")])
+    let sym = jsonx.obj()
+    sym.bool("hierarchicalDocumentSymbolSupport", true)
+    let link = jsonx.obj()
+    link.bool("linkSupport", true)
+    let rename = jsonx.obj()
+    rename.bool("prepareSupport", false)
+    let td = jsonx.obj()
+    td.val("synchronization", sync.build())
+    td.val("publishDiagnostics", diag.build())
+    td.val("hover", hover.build())
+    td.val("documentSymbol", sym.build())
+    td.val("definition", link.build())
+    td.val("references", jsonx.empty_obj())
+    td.val("rename", rename.build())
+    let edit = jsonx.obj()
+    edit.bool("documentChanges", true)
+    edit.list(
+        "resourceOperations",
+        [json.Value.str("create"), json.Value.str("rename"), json.Value.str("delete")],
+    )
+    let ws = jsonx.obj()
+    ws.bool("workspaceFolders", true)
+    ws.bool("configuration", true)
+    ws.val("workspaceEdit", edit.build())
+    let win = jsonx.obj()
+    win.bool("workDoneProgress", true)
+    let caps = jsonx.obj()
+    caps.val("textDocument", td.build())
+    caps.val("workspace", ws.build())
+    caps.val("window", win.build())
+    return caps.build()
+}
