@@ -245,9 +245,11 @@ every compaction (it stays right after the summary). At most 3 rule retries happ
 (`max_rule_retries`); after that the turn streams unchecked. Events: `RuleTriggered(name)` (`--json`:
 `rule_triggered`; text mode prints `[rule] ...` on stderr). Matching looks at the newest ~256 bytes plus
 each delta while streaming and at the whole message once it is complete, so a short reply that arrives in
-one piece is still caught; anchors (`^`, `$`) are therefore not meaningful. Text already printed to the
-terminal before the match stays there (it cannot be taken back); the retried answer follows after a blank
-line. Rules apply to the main agent, not to subagents. `.claude/rules` is not read: in Claude Code it
+one piece is still caught; anchors (`^`, `$`) are therefore not meaningful. So that nothing of a
+discarded answer is ever shown (terminal, `--json`, ACP client), the stream of a call is held back while a
+rule is armed and shown when the call ended without a hit: with rules loaded the text appears per model call
+instead of token by token (once every rule has fired, or the retry cap is reached, streaming is live again).
+A rule retry is the same turn: one `TurnStart`/`TurnEnd`, and it does not count against `max_steps`. Rules apply to the main agent, not to subagents. `.claude/rules` is not read: in Claude Code it
 holds always-on instructions, not triggers.
 
 ### Advisor

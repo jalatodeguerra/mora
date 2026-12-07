@@ -3,9 +3,11 @@
 import fs
 import json
 import os
+import regex
 import agent.events
 import agent.hooks
 import agent.provider
+import agent.rules
 import agent.tool
 import acp.server
 import ai.request
@@ -78,6 +80,7 @@ fn rig(
     concurrent: bool = true,
     max_steps: int = 20,
     extra: hooks.Hooks = hooks.NoHooks {},
+    rule_list: List[rules.Rule] = [],
 ) -> Rig {
     let lines: List[str] = []
     let inbox = Channel[str]()
@@ -88,7 +91,7 @@ fn rig(
         max_steps: max_steps,
         build: fn(a) {
             let mine = tools.map(fn(t) => a.wrap(t))
-            return server.Built { tools: mine, system: "sys", hooks: extra }
+            return server.Built { tools: mine, system: "sys", hooks: extra, rules: rule_list }
         },
     }
     let srv = server.Server.new(env, fn(l) { lines.push(l) }, fn() => inbox.recv(), concurrent)
@@ -214,6 +217,27 @@ test "initialize negotiates the version and advertises the capabilities" {
     send(r, "this is not json")
     let bad = await_line(r, "parse error", fn(m) => (m.get("id") or json.Value.int(0)).is_null())
     assert_eq(jsonx.get_int(bad.get("error") or jsonx.empty_obj(), "code"), some(-32700))
+    finish(r)
+}
+
+test "a stream rule hit sends the client nothing of the discarded answer" {
+    let rule = rules.Rule {
+        name: "f",
+        patterns: [regex.compile("FORBIDDEN").expect("regex")],
+        body: "Do not write FORBIDDEN.",
+    }
+    let script = Script { steps: [say("draft with FORBIDDEN in it"), say("clean answer")] }
+    let r = rig(script, [], rule_list: [rule])
+    let sid = open(r, here())
+    prompt(r, 3, sid, "go")
+    assert_eq(stop_reason(response(r, 3)), "end_turn")
+    let texts: List[str] = []
+    for u in updates(r) {
+        if jsonx.get_str(u, "sessionUpdate") == some("agent_message_chunk") {
+            texts.push(jsonx.get_str(u.get("content") or jsonx.empty_obj(), "text") or "")
+        }
+    }
+    assert_eq(texts, ["clean answer"])
     finish(r)
 }
 

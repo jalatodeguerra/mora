@@ -392,6 +392,9 @@ impl Agent {
         self.record(types.Message.user(prompt)) or |e| {
             return self.finish(st, types.StopReason.Error, some("cannot save message: {e}"))
         }
+        // True when the loop goes round again for the same turn (a rule fired, the context was
+        // shrunk): the turn is not counted again against `max_steps` and starts only once.
+        let mut redo = false
         while true {
             if self.current.is_aborted() {
                 return self.finish(st, types.StopReason.Aborted, none)
@@ -403,7 +406,7 @@ impl Agent {
                 }
             }
             if let some(limit) = self.cfg.max_steps {
-                if st.steps >= limit {
+                if st.steps >= limit && !redo {
                     return self.finish(
                         st,
                         types.StopReason.Length,
@@ -415,8 +418,11 @@ impl Agent {
             if self.current.is_aborted() {
                 return self.finish(st, types.StopReason.Aborted, none)
             }
-            st.steps += 1
-            self.emit(events.Event.TurnStart(turn: st.steps))
+            if !redo {
+                st.steps += 1
+                self.emit(events.Event.TurnStart(turn: st.steps))
+            }
+            redo = false
             let msg = match self.call_model(st.rule_retries < self.cfg.max_rule_retries) {
                 ok(m) => m
                 err(e) => {
@@ -429,7 +435,7 @@ impl Agent {
                         match self.do_compact("overflow", "", true) {
                             ok(info) => {
                                 st.usage = st.usage + info.usage
-                                st.steps -= 1
+                                redo = true
                                 continue
                             }
                             err(ce) => {
@@ -442,7 +448,7 @@ impl Agent {
                                     self.trim_budget()
                                 }
                                 if self.shrink_context(budget) {
-                                    st.steps -= 1
+                                    redo = true
                                     continue
                                 }
                                 return self.finish(
@@ -463,6 +469,7 @@ impl Agent {
                 self.rule_hit = none
                 st.usage = st.usage + msg.usage
                 st.rule_retries += 1
+                redo = true
                 self.inject_rule(rule) or |e| {
                     return self.finish(st, types.StopReason.Error, some("cannot save message: {e}"))
                 }
@@ -651,13 +658,21 @@ impl Agent {
                 }
                 // This call has its own abort so a rule can cut it short without ending the run.
                 let det = self.detector(rules_on)
+                // While a rule is armed the stream is held back and shown only once the call
+                // ended without a hit: a discarded answer must never reach the screen or ACP
+                // client, and nothing already shown could be taken back.
+                let held: List[types.StreamEvent] = []
                 let call_abort = abort.Abort.new()
                 let token = self.current.on_abort(fn() { call_abort.abort() })
                 let res = self.cfg.backend.stream(
                     req,
                     call_abort,
                     fn(ev) {
-                        self.forward(ev)
+                        if det.is_some() {
+                            held.push(ev)
+                        } else {
+                            self.forward(ev)
+                        }
                         if let some(d) = det {
                             if self.rule_hit.is_none() {
                                 if let some(r) = d.feed(ev) {
@@ -683,7 +698,12 @@ impl Agent {
                     }
                 }
                 match res {
-                    ok(m) => return ok(m)
+                    ok(m) => {
+                        for ev in held {
+                            self.forward(ev)
+                        }
+                        return ok(m)
+                    }
                     err(e) => {
                         if self.current.is_aborted() {
                             return ok(types.AssistantMessage { stop: types.StopReason.Aborted })

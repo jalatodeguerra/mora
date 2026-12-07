@@ -105,7 +105,10 @@ test "detector: a very long stream costs linear time, and only wanted scopes are
     let only_text = rules.Detector.new([rule("t", "needle")])
     for i in 0..1000 {
         assert(only_text.feed(types.StreamEvent.ThinkingDelta(text: "needle")).is_none())
-        assert(only_text.feed(types.StreamEvent.ToolCallDelta(index: 0, arguments: "needle")).is_none())
+        assert(
+            only_text.feed(types.StreamEvent.ToolCallDelta(index: 0, arguments: "needle"))
+                .is_none(),
+        )
     }
 }
 
@@ -226,7 +229,64 @@ test "usage of a discarded message still counts, Outcome keeps working" {
     let out = a.run("go")
     assert_eq(out.text, "clean")
     assert_eq(out.usage.input, 20)
-    assert_eq(out.steps, 2)
+    // a retry because of a rule is the same turn: one step, one TurnStart, one TurnEnd
+    assert_eq(out.steps, 1)
+}
+
+test "a rule retry does not count against max_steps and starts one turn" {
+    let b = testkit.Scripted {
+        steps: [
+            stream_of(["a FORBIDDEN b"], "a FORBIDDEN b"),
+            testkit.Step.Reply(msg: testkit.reply("clean")),
+        ],
+    }
+    let evs: List[events.Event] = []
+    let a = testkit.make_agent(
+        b,
+        store.MemoryStore.new(),
+        [],
+        evs: evs,
+        rule_list: [rule("f", "FORBIDDEN")],
+        max_steps: some(1),
+    )
+    let out = a.run("go")
+    assert_eq(out.stop, types.StopReason.Stop)
+    assert_eq(out.text, "clean")
+    let names = testkit.event_names(evs)
+    assert_eq(names.filter(fn(n) => n == "turn1").len(), 1)
+    assert_eq(names.filter(fn(n) => n == "turnend").len(), 1)
+}
+
+test "text of a discarded answer never reaches the event stream" {
+    let b = testkit.Scripted {
+        steps: [
+            stream_of(["Sure, I will ", "use FORBIDDEN ", "now and more text"], "never recorded"),
+            stream_of(["done ", "properly"], "done properly"),
+        ],
+    }
+    let evs: List[events.Event] = []
+    let a = testkit.make_agent(
+        b,
+        store.MemoryStore.new(),
+        [],
+        evs: evs,
+        rule_list: [rule("forbidden", "FORBIDDEN")],
+    )
+    let out = a.run("go")
+    assert_eq(out.text, "done properly")
+    let shown = StrBuilder()
+    for e in evs {
+        if let TextDelta(t) = e {
+            shown.push(t)
+        }
+    }
+    assert_eq(shown.to_str(), "done properly")
+    // with no rule armed any more, the stream is shown as it comes
+    let b2 = testkit.Scripted { steps: [stream_of(["a", "b"], "ab")] }
+    let evs2: List[events.Event] = []
+    let a2 = testkit.make_agent(b2, store.MemoryStore.new(), [], evs: evs2)
+    let _ = a2.run("go")
+    assert_eq(testkit.event_names(evs2).filter(fn(n) => n == "text").len(), 2)
 }
 
 test "tool_args rules stop a tool call before it runs" {
