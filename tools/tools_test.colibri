@@ -1,4 +1,5 @@
 import fs
+import time
 import json
 import agent.tool
 import tools.all
@@ -12,6 +13,7 @@ import tools.support
 import tools.write
 import util.abort
 import util.jsonx
+import util.platform
 
 fn args(pairs: List[(str, json.Value)]) -> json.Value {
     let o = jsonx.obj()
@@ -156,14 +158,20 @@ test "bash: timeout kills the whole process group" {
     let dir = sandbox()
     defer fs.remove_tree(dir)
     let b = bash.BashTool {}
+    // bash itself can take seconds to start on Windows, so the timeout must outlast that
+    let limit = if platform.is_windows() { 8 } else { 1 }
+    let started = time.now()
     let r = b.run(
-        args([("command", s("echo start; sleep 30 & sleep 30")), ("timeout", n(1))]),
+        args([("command", s("echo start; sleep 60 & sleep 60")), ("timeout", n(limit))]),
         ctx(dir),
     )
         .expect("run")
+    let took = time.now() - started
     assert(r.is_error)
-    assert(r.content.contains("timed out after 1s"))
+    assert(r.content.contains("timed out after {limit}s"))
     assert(r.content.contains("start"))
+    // the background sleep did not keep the call alive: it ended long before the sleeps would
+    assert(took < 40.0, "took {took}s")
 }
 
 test "bash: abort kills a running command" {
