@@ -84,6 +84,7 @@ pub fn make_parser() -> args.Parser {
         default: 1,
         help: "Levels of subagents the `task` tool allows (0 disables the tool)",
     )
+    p.flag("all", help: "With `models`: also list embedding models")
     p.flag("version", help: "Print the version")
     return p
 }
@@ -107,7 +108,7 @@ pub fn parse_models(spec: str) -> Result[List[types.ModelRef]] {
     return ok(out)
 }
 
-fn list_models(reg: providers.Registry, name: str) -> int {
+fn list_models(reg: providers.Registry, name: str, show_all: bool, verbose: bool) -> int {
     let spec = match reg.get(name) {
         some(s) => s
         none    => return fail("unknown provider `{name}` (known: {reg.ids().join(", ")})")
@@ -116,12 +117,50 @@ fn list_models(reg: providers.Registry, name: str) -> int {
         ok(m)  => m
         err(e) => return fail("cannot list models of `{name}`: {e}")
     }
+    io.write(format_models(name, models, show_all, verbose))
+    return 0
+}
+
+/// Ids of embedding models: not usable for chat, hidden unless `--all`.
+fn is_embedding(m: providers.ModelInfo) -> bool => m.id.to_lower().contains("embedding")
+
+/// The `models` listing. Embedding models are left out unless `show_all` (a note says how many);
+/// `verbose` adds each model's display name when it differs from the id.
+pub fn format_models(
+    name: str,
+    models: List[providers.ModelInfo],
+    show_all: bool,
+    verbose: bool,
+) -> str {
+    let sb = StrBuilder()
+    let mut hidden = 0
     for m in models {
+        if !show_all && is_embedding(m) {
+            hidden += 1
+            continue
+        }
         let eps = if m.endpoints.is_empty() { "" } else { "  [{m.endpoints.join(", ")}]" }
         let ctx = if m.context_length > 0 { "  ctx={m.context_length}" } else { "" }
-        io.write("{name}/{m.id}{ctx}{eps}\n")
+        sb.push("{name}/{m.id}{ctx}{eps}\n")
+        if verbose && !m.name.is_empty() && m.name != m.id {
+            sb.push("    {m.name}\n")
+        }
     }
-    return 0
+    if hidden > 0 {
+        sb.push("({hidden} embedding models hidden; use --all to show them)\n")
+    }
+    return sb.to_str()
+}
+
+test "models listing hides embeddings unless --all and shows names with -v" {
+    let ms = [
+        providers.ModelInfo { id: "glm-5.4", name: "GLM 5.4", context_length: 200000 },
+        providers.ModelInfo { id: "text-embedding-3-small", name: "x" },
+    ]
+    let plain = format_models("p", ms, false, false)
+    assert_eq(plain, "p/glm-5.4  ctx=200000\n(1 embedding models hidden; use --all to show them)\n")
+    assert(format_models("p", ms, true, false).contains("p/text-embedding-3-small"))
+    assert(format_models("p", ms, false, true).contains("    GLM 5.4\n"))
 }
 
 /// Runs the CLI and returns the process exit code.
@@ -196,7 +235,7 @@ pub fn run() -> int {
     }
     if positional.first() == some("models") {
         let name = positional.get(1) or models[0].provider
-        return list_models(reg, name)
+        return list_models(reg, name, parsed.flag("all"), parsed.flag("verbose"))
     }
 
     let prompt_text = match parsed.option("prompt") {
