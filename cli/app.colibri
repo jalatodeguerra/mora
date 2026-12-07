@@ -1,0 +1,243 @@
+/// The command line: argument parsing, wiring and the print-mode run.
+import args
+import io
+import os
+import agent.loop
+import agent.provider
+import agent.store
+import ai.providers
+import ai.types
+import cli.config
+import cli.prompt
+import cli.render
+import session.jsonl
+import tools.all
+
+/// Model run in print mode when nothing else is configured: see `config.DEFAULT_MODEL`.
+pub const MAX_STEPS_DEFAULT = 50
+
+/// Builds the argument parser (also used for `--help`).
+pub fn make_parser() -> args.Parser {
+    let p = args.parser(
+        "mora",
+        about: "A minimal coding agent. Usage: mora [-p PROMPT | PROMPT...] | mora models [PROVIDER]",
+    )
+    p.option("prompt", short: "p", help: "Prompt to run in print mode")
+    p.option(
+        "model",
+        short: "m",
+        help: "provider/model; comma-separate fallbacks (default: $MORA_MODEL, config.json, then {config.DEFAULT_MODEL})",
+    )
+    p.option(
+        "base-url",
+        help: "Define the provider of --model as an OpenAI/Anthropic-compatible endpoint at this URL",
+    )
+    p.option(
+        "wire",
+        help: "openai or anthropic: force the wire (with --base-url: the endpoint's wire)",
+    )
+    p.option(
+        "api-key-env",
+        help: "Environment variable holding the key for the --base-url provider",
+    )
+    p.option("cwd", help: "Working directory (default: current directory)")
+    p.int_option("max-steps", default: MAX_STEPS_DEFAULT, help: "Stop after this many model calls")
+    p.flag("continue", short: "c", help: "Resume the latest session of this directory")
+    p.flag("no-session", help: "Do not write a session file")
+    p.flag("json", help: "Print events as JSON lines")
+    p.flag("verbose", short: "v", help: "Show thinking, usage and session details on stderr")
+    p.flag("version", help: "Print the version")
+    return p
+}
+
+fn fail(msg: str) -> int {
+    io.eprintln("mora: {msg}")
+    return 1
+}
+
+/// Splits a `--model` value on commas into model refs.
+pub fn parse_models(spec: str) -> Result[List[types.ModelRef]] {
+    let out: List[types.ModelRef] = []
+    for part in spec.split(",") {
+        if !part.trim().is_empty() {
+            out.push(types.ModelRef.parse(part)?)
+        }
+    }
+    if out.is_empty() {
+        return err("no model given")
+    }
+    return ok(out)
+}
+
+fn list_models(reg: providers.Registry, name: str) -> int {
+    let spec = match reg.get(name) {
+        some(s) => s
+        none    => return fail("unknown provider `{name}` (known: {reg.ids().join(", ")})")
+    }
+    let models = match providers.fetch_models(spec) {
+        ok(m)  => m
+        err(e) => return fail("cannot list models of `{name}`: {e}")
+    }
+    for m in models {
+        let eps = if m.endpoints.is_empty() { "" } else { "  [{m.endpoints.join(", ")}]" }
+        let ctx = if m.context_length > 0 { "  ctx={m.context_length}" } else { "" }
+        io.write("{name}/{m.id}{ctx}{eps}\n")
+    }
+    return 0
+}
+
+/// Runs the CLI and returns the process exit code.
+pub fn run() -> int {
+    let parser = make_parser()
+    let parsed = match parser.parse_args() {
+        ok(p) => p
+        err(e) => {
+            io.eprintln("mora: {e}")
+            io.eprintln(parser.help_text())
+            return 2
+        }
+    }
+    if parsed.help_requested() {
+        io.write("{parser.help_text()}\n")
+        return 0
+    }
+    if parsed.flag("version") {
+        io.write("mora {providers.VERSION}\n")
+        return 0
+    }
+    let home = jsonl.mora_home()
+    let cfg = match config.load(home) {
+        ok(c)  => c
+        err(e) => return fail("{e}")
+    }
+    let reg = providers.Registry.new()
+    for s in cfg.providers {
+        reg.add(s)
+    }
+    let model_spec = parsed.option("model")
+        or (os.env("MORA_MODEL") or (cfg.default_model or config.DEFAULT_MODEL))
+    let models = match parse_models(model_spec) {
+        ok(m)  => m
+        err(e) => return fail("{e}")
+    }
+    let wire_name = parsed.option("wire")
+    let wire: providers.Wire? = match wire_name {
+        some(w) => match providers.Wire.parse(w) {
+            some(x) => some(x)
+            none    => return fail("unknown wire `{w}` (use openai or anthropic)")
+        }
+        none => none
+    }
+    if let some(url) = parsed.option("base-url") {
+        let w = wire or providers.Wire.OpenAi
+        reg.add(providers.custom(models[0].provider, w, url, parsed.option("api-key-env") or ""))
+    } else {
+        reg.wire_override = wire
+    }
+
+    let positional = parsed.positionals()
+    if positional.first() == some("models") {
+        let name = positional.get(1) or models[0].provider
+        return list_models(reg, name)
+    }
+
+    let prompt_text = match parsed.option("prompt") {
+        some(p) => p
+        none    => positional.join(" ")
+    }
+    if prompt_text.trim().is_empty() {
+        io.eprintln("mora: no prompt given (use -p \"...\")")
+        io.eprintln(parser.help_text())
+        return 2
+    }
+
+    let cwd = match parsed.option("cwd") {
+        some(c) => c
+        none    => os.cwd() or "."
+    }
+    let tool_list = all.default_tools()
+    let files = prompt.load_context_files(home, cwd)
+    let verbose = parsed.flag("verbose")
+
+    let mut session_id = ""
+    let st: store.SessionStore = if parsed.flag("no-session") {
+        store.MemoryStore.new()
+    } else {
+        let js = match open_session(home, cwd, parsed.flag("continue")) {
+            ok(s)  => s
+            err(e) => return fail("cannot open session: {e}")
+        }
+        session_id = js.id
+        if verbose {
+            io.eprintln("[session] {js.path}")
+        }
+        js
+    }
+
+    let renderer = render.Renderer.new(render.Style { json: parsed.flag("json"), verbose: verbose })
+    let agent = loop.Agent.new(
+        loop.AgentConfig {
+            system: prompt.build(tool_list, cwd, files),
+            models: models,
+            backend: provider.RegistryBackend { registry: reg },
+            store: st,
+            tools: tool_list,
+            max_steps: some(parsed.int_option("max-steps") or MAX_STEPS_DEFAULT),
+            on_event: fn(e) { renderer.show(e) },
+            cwd: cwd,
+            session_id: session_id,
+        },
+    )
+    if parsed.flag("continue") {
+        let n = match agent.resume() {
+            ok(n)  => n
+            err(e) => return fail("cannot load session: {e}")
+        }
+        if verbose {
+            io.eprintln("[session] resumed {n} message(s)")
+        }
+    }
+
+    // Ctrl-C aborts the run (kills the stream and any running command) instead of the process.
+    let interrupts = os.interrupted()
+    let watcher = go watch_interrupts(interrupts, agent)
+    let outcome = agent.run(prompt_text)
+    watcher.cancel()
+
+    return match outcome.stop {
+        Aborted => 130
+        Error => {
+            io.eprintln("mora: {outcome.reason or "error"}")
+            1
+        }
+        _ => {
+            if let some(r) = outcome.reason {
+                io.eprintln("mora: stopped: {r}")
+            }
+            0
+        }
+    }
+}
+
+fn watch_interrupts(ch: Channel[str], agent: loop.Agent) {
+    for _ in ch {
+        agent.abort()
+    }
+}
+
+fn open_session(home: str, cwd: str, resume: bool) -> Result[jsonl.JsonlStore] {
+    if resume {
+        if let some(s) = jsonl.JsonlStore.latest(home, cwd)? {
+            return ok(s)
+        }
+    }
+    return jsonl.JsonlStore.create(home, cwd)
+}
+
+test "model lists split on commas" {
+    let ms = parse_models("a/x, b/y/z").expect("parses")
+    assert_eq(ms.len(), 2)
+    assert_eq(ms[1].model, "y/z")
+    assert(parse_models(" ").is_err())
+    assert(parse_models("nomodel").is_err())
+}

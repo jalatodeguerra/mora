@@ -1,0 +1,164 @@
+"""Mock LLM provider for mora's end-to-end test.
+
+Speaks OpenAI Chat Completions (/v1/chat/completions) and Anthropic Messages (/v1/messages)
+streaming SSE, plus GET /v1/models. The model name picks a behaviour:
+
+  default  first call -> `read hello.txt` tool call (arguments split over several chunks),
+           after a tool result -> final text that quotes the file content
+  flaky    first request per server run answers 503, then behaves like `default`
+  badkey   always 401
+  hang     streams one word, then stalls for 60 s (to test abort)
+
+Every request is appended as one JSON line to the log file (argv[2]) so the test can assert on
+headers and bodies. The chosen port is written to the file argv[1].
+"""
+import json
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+PORT_FILE, LOG_FILE = sys.argv[1], sys.argv[2]
+seen = {}
+lock = threading.Lock()
+
+
+def log(entry):
+    with lock:
+        with open(LOG_FILE, "a") as f:
+            f.write(json.dumps(entry) + "\n")
+
+
+def last_tool_text(messages, wire):
+    """Content of the newest tool result, or None when the last turn is not a tool result."""
+    last = messages[-1]
+    if wire == "openai":
+        if last.get("role") == "tool":
+            return last["content"] if isinstance(last["content"], str) else last["content"][0]["text"]
+        return None
+    content = last.get("content")
+    if last.get("role") == "user" and isinstance(content, list):
+        for b in content:
+            if b.get("type") == "tool_result":
+                c = b["content"]
+                return c if isinstance(c, str) else c[0]["text"]
+    return None
+
+
+def final_text(tool_text):
+    body = tool_text.split("\t", 1)[-1].strip()
+    return ["The file says: ", body, ". Done."]
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *a):
+        pass
+
+    def send_json(self, status, obj):
+        data = json.dumps(obj).encode()
+        self.send_response(status)
+        self.send_header("content-type", "application/json")
+        self.send_header("content-length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def sse_start(self):
+        self.send_response(200)
+        self.send_header("content-type", "text/event-stream")
+        self.send_header("transfer-encoding", "chunked")
+        self.end_headers()
+
+    def sse(self, data, event=None):
+        text = (f"event: {event}\n" if event else "") + "data: " + (data if isinstance(data, str) else json.dumps(data)) + "\n\n"
+        raw = text.encode()
+        self.wfile.write(f"{len(raw):x}\r\n".encode() + raw + b"\r\n")
+        self.wfile.flush()
+
+    def sse_end(self):
+        self.wfile.write(b"0\r\n\r\n")
+        self.wfile.flush()
+
+    def do_GET(self):
+        log({"method": "GET", "path": self.path, "headers": dict(self.headers)})
+        if self.path.endswith("/models"):
+            self.send_json(200, {"data": [
+                {"id": "mock-a", "context_length": 1000, "supported_endpoints": ["/chat/completions"]},
+                {"id": "mock-b", "supported_endpoints": ["/messages"]},
+            ]})
+        else:
+            self.send_json(404, {"error": {"message": "not found"}})
+
+    def do_POST(self):
+        n = int(self.headers.get("content-length", "0"))
+        body = json.loads(self.rfile.read(n))
+        wire = "anthropic" if self.path.endswith("/messages") else "openai"
+        log({"method": "POST", "path": self.path, "headers": dict(self.headers), "body": body})
+        model = body.get("model", "")
+        with lock:
+            seen[model] = seen.get(model, 0) + 1
+            count = seen[model]
+        if model == "badkey":
+            return self.send_json(401, {"error": {"message": "invalid api key"}})
+        if model == "flaky" and count == 1:
+            return self.send_json(503, {"error": {"message": "upstream busy"}})
+        tool_text = last_tool_text(body["messages"], wire)
+        self.sse_start()
+        if model == "hang":
+            if wire == "openai":
+                self.sse({"choices": [{"delta": {"content": "partial "}}]})
+            time.sleep(60)
+            return
+        if tool_text is None:
+            self.emit_tool_call(wire)
+        else:
+            self.emit_text(wire, final_text(tool_text), usage=True)
+        self.sse_end()
+
+    # --- OpenAI -----------------------------------------------------------------------
+    def emit_tool_call(self, wire):
+        args = ['{"pa', 'th": "hel', 'lo.txt"}']
+        if wire == "openai":
+            self.sse({"choices": [{"delta": {"role": "assistant", "reasoning_content": "I should read the file."}}]})
+            self.sse({"choices": [{"delta": {"content": "Let me look. "}}]})
+            self.sse({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "call_1", "type": "function", "function": {"name": "read", "arguments": ""}}]}}]})
+            for a in args:
+                self.sse({"choices": [{"delta": {"tool_calls": [{"index": 0, "function": {"arguments": a}}]}}]})
+            self.sse({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]})
+            self.sse({"choices": [], "usage": {"prompt_tokens": 100, "completion_tokens": 20, "prompt_tokens_details": {"cached_tokens": 40}}})
+            self.sse("[DONE]")
+        else:
+            self.sse({"type": "message_start", "message": {"id": "m", "usage": {"input_tokens": 60, "cache_read_input_tokens": 40, "output_tokens": 1}}}, "message_start")
+            self.sse({"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": ""}}, "content_block_start")
+            self.sse({"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": "I should read the file."}}, "content_block_delta")
+            self.sse({"type": "content_block_start", "index": 1, "content_block": {"type": "text", "text": ""}}, "content_block_start")
+            self.sse({"type": "content_block_delta", "index": 1, "delta": {"type": "text_delta", "text": "Let me look. "}}, "content_block_delta")
+            self.sse({"type": "content_block_start", "index": 2, "content_block": {"type": "tool_use", "id": "toolu_1", "name": "read", "input": {}}}, "content_block_start")
+            for a in args:
+                self.sse({"type": "content_block_delta", "index": 2, "delta": {"type": "input_json_delta", "partial_json": a}}, "content_block_delta")
+            self.sse({"type": "message_delta", "delta": {"stop_reason": "tool_use"}, "usage": {"output_tokens": 20}}, "message_delta")
+            self.sse({"type": "message_stop"}, "message_stop")
+
+    def emit_text(self, wire, pieces, usage=False):
+        if wire == "openai":
+            for p in pieces:
+                self.sse({"choices": [{"delta": {"content": p}}]})
+            self.sse({"choices": [{"delta": {}, "finish_reason": "stop"}]})
+            if usage:
+                self.sse({"choices": [], "usage": {"prompt_tokens": 150, "completion_tokens": 9}})
+            self.sse("[DONE]")
+        else:
+            self.sse({"type": "message_start", "message": {"id": "m", "usage": {"input_tokens": 90, "output_tokens": 1}}}, "message_start")
+            self.sse({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}, "content_block_start")
+            for p in pieces:
+                self.sse({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": p}}, "content_block_delta")
+            self.sse({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 9}}, "message_delta")
+            self.sse({"type": "message_stop"}, "message_stop")
+
+
+srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+srv.daemon_threads = True
+with open(PORT_FILE, "w") as f:
+    f.write(str(srv.server_address[1]))
+srv.serve_forever()

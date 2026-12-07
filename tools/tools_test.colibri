@@ -47,13 +47,25 @@ test "edit tool edits the file and reports failures as error results" {
     defer fs.remove_tree(dir)
     fs.write("{dir}/f.txt", "hello world\nhello moon\n").expect("w")
     let t = edit.EditTool {}
-    let ok1 = t.run(args([("path", s("f.txt")), ("old_string", s("world")), ("new_string", s("mora"))]), ctx(dir)).expect("run")
+    let ok1 = t.run(
+        args([("path", s("f.txt")), ("old_string", s("world")), ("new_string", s("mora"))]),
+        ctx(dir),
+    )
+        .expect("run")
     assert(!ok1.is_error)
     assert_eq(fs.read("{dir}/f.txt").expect("r"), "hello mora\nhello moon\n")
-    let dup = t.run(args([("path", s("f.txt")), ("old_string", s("hello")), ("new_string", s("bye"))]), ctx(dir)).expect("run")
+    let dup = t.run(
+        args([("path", s("f.txt")), ("old_string", s("hello")), ("new_string", s("bye"))]),
+        ctx(dir),
+    )
+        .expect("run")
     assert(dup.is_error)
     assert(dup.content.contains("2 times"))
-    let missing = t.run(args([("path", s("nope.txt")), ("old_string", s("a")), ("new_string", s("b"))]), ctx(dir)).expect("run")
+    let missing = t.run(
+        args([("path", s("nope.txt")), ("old_string", s("a")), ("new_string", s("b"))]),
+        ctx(dir),
+    )
+        .expect("run")
     assert(missing.is_error)
     let noarg = t.run(args([("path", s("f.txt"))]), ctx(dir)).expect("run")
     assert(noarg.is_error)
@@ -65,13 +77,18 @@ test "write creates parent directories; read numbers lines with offset and limit
     let dir = sandbox()
     defer fs.remove_tree(dir)
     let w = write.WriteTool {}
-    let r = w.run(args([("path", s("a/b/c.txt")), ("content", s("one\ntwo\nthree\nfour\n"))]), ctx(dir)).expect("run")
+    let r = w.run(
+        args([("path", s("a/b/c.txt")), ("content", s("one\ntwo\nthree\nfour\n"))]),
+        ctx(dir),
+    )
+        .expect("run")
     assert(!r.is_error)
     assert(fs.is_file("{dir}/a/b/c.txt"))
     let rd = read.ReadTool {}
     let all = rd.run(args([("path", s("a/b/c.txt"))]), ctx(dir)).expect("run")
     assert_eq(all.content, "     1\tone\n     2\ttwo\n     3\tthree\n     4\tfour\n")
-    let part = rd.run(args([("path", s("a/b/c.txt")), ("offset", n(2)), ("limit", n(2))]), ctx(dir)).expect("run")
+    let part = rd.run(args([("path", s("a/b/c.txt")), ("offset", n(2)), ("limit", n(2))]), ctx(dir))
+        .expect("run")
     assert(part.content.starts_with("     2\ttwo\n     3\tthree\n"))
     assert(part.content.contains("use offset=4 to continue"))
     let past = rd.run(args([("path", s("a/b/c.txt")), ("offset", n(99))]), ctx(dir)).expect("run")
@@ -98,10 +115,15 @@ test "ls, find and grep" {
     let g = grep.GrepTool {}
     let hits = g.run(args([("pattern", s("todo"))]), ctx(dir)).expect("run")
     assert_eq(hits.content, "src/a.colibri:2:    todo()")
-    let ci = g.run(args([("pattern", s("todo")), ("ignore_case", json.Value.bool(true))]), ctx(dir)).expect("run")
+    let ci = g.run(args([("pattern", s("todo")), ("ignore_case", json.Value.bool(true))]), ctx(dir))
+        .expect("run")
     assert_eq(ci.content.lines().len(), 3)
     assert(!ci.content.contains(".git"))
-    let globbed = g.run(args([("pattern", s("todo")), ("ignore_case", json.Value.bool(true)), ("glob", s("*.md"))]), ctx(dir)).expect("run")
+    let globbed = g.run(
+        args([("pattern", s("todo")), ("ignore_case", json.Value.bool(true)), ("glob", s("*.md"))]),
+        ctx(dir),
+    )
+        .expect("run")
     assert_eq(globbed.content, "README.md:1:Todo list")
     let nomatch = g.run(args([("pattern", s("zzzz"))]), ctx(dir)).expect("run")
     assert(nomatch.content.starts_with("No matches"))
@@ -128,7 +150,11 @@ test "bash: timeout kills the whole process group" {
     let dir = sandbox()
     defer fs.remove_tree(dir)
     let b = bash.BashTool {}
-    let r = b.run(args([("command", s("echo start; sleep 30 & sleep 30")), ("timeout", n(1))]), ctx(dir)).expect("run")
+    let r = b.run(
+        args([("command", s("echo start; sleep 30 & sleep 30")), ("timeout", n(1))]),
+        ctx(dir),
+    )
+        .expect("run")
     assert(r.is_error)
     assert(r.content.contains("timed out after 1s"))
     assert(r.content.contains("start"))
@@ -151,7 +177,18 @@ test "bash output keeps the tail when huge" {
     let dir = sandbox()
     defer fs.remove_tree(dir)
     let b = bash.BashTool {}
-    let r = b.run(args([("command", s("i=0; while [ $i -lt 5000 ]; do echo line-$i-xxxxxxxxxx; i=$((i+1)); done"))]), ctx(dir)).expect("run")
+    let r = b.run(
+        args(
+            [
+                (
+                    "command",
+                    s("i=0; while [ $i -lt 5000 ]; do echo line-$i-xxxxxxxxxx; i=$((i+1)); done"),
+                ),
+            ],
+        ),
+        ctx(dir),
+    )
+        .expect("run")
     assert(r.content.starts_with("[output truncated"))
     assert(r.content.ends_with("line-4999-xxxxxxxxxx\n"))
     assert(r.content.len() < 30200)

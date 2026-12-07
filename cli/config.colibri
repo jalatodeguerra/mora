@@ -1,0 +1,72 @@
+/// `$MORA_HOME/config.json`: default model and extra providers.
+///
+/// ```json
+/// {
+///   "default_model": "opencode-go/deepseek-v4.1-flash",
+///   "providers": [
+///     {"id": "local", "wire": "openai", "base_url": "http://localhost:11434/v1",
+///      "api_key_env": "", "headers": {"X-Foo": "bar"}}
+///   ]
+/// }
+/// ```
+import fs
+import json
+import ai.providers
+import util.jsonx
+
+/// Model used when neither `--model`, `$MORA_MODEL` nor the config file name one.
+pub const DEFAULT_MODEL = "opencode-go/deepseek-v4.1-flash"
+
+/// What the config file contributes.
+pub struct Config {
+    pub default_model: str? = none
+    pub providers: List[providers.ProviderSpec] = []
+}
+
+/// Parses config JSON text.
+pub fn parse(text: str) -> Result[Config] {
+    let v = json.parse(text)?
+    let specs: List[providers.ProviderSpec] = []
+    for p in jsonx.get_list(v, "providers") or [] {
+        let id = jsonx.get_str(p, "id") or return err("provider entry without an `id`")
+        let base = jsonx.get_str(p, "base_url") or return err("provider `{id}` needs a `base_url`")
+        let wire_name = jsonx.get_str(p, "wire") or "openai"
+        let wire = providers.Wire.parse(wire_name) or {
+            return err("provider `{id}`: unknown wire `{wire_name}` (use openai or anthropic)")
+        }
+        let spec = providers.custom(id, wire, base, jsonx.get_str(p, "api_key_env") or "")
+        if let some(hs) = p.get("headers") {
+            for k in hs.keys() {
+                if let some(val) = jsonx.get_str(hs, k) {
+                    spec.headers[k] = val
+                }
+            }
+        }
+        specs.push(spec)
+    }
+    return ok(Config { default_model: jsonx.get_str(v, "default_model"), providers: specs })
+}
+
+/// Loads `<home>/config.json`; a missing file is an empty config.
+pub fn load(home: str) -> Result[Config] {
+    let file = "{home}/config.json"
+    if !fs.exists(file) {
+        return ok(Config {})
+    }
+    let text = fs.read(file)?
+    return parse(text).map_err(fn(e) => error("{file}: {e}"))
+}
+
+test "config parses providers and default model" {
+    let c = parse(
+        r#"{"default_model":"local/qwen","providers":[{"id":"local","wire":"openai","base_url":"http://h:1/v1/","headers":{"X-A":"b"}},{"id":"ant","wire":"anthropic","base_url":"http://a","api_key_env":"K"}]}"#,
+    ).expect("parses")
+    assert_eq(c.default_model, some("local/qwen"))
+    assert_eq(c.providers.len(), 2)
+    assert_eq(c.providers[0].openai_base, "http://h:1/v1")
+    assert_eq(c.providers[0].headers["X-A"], "b")
+    assert(!c.providers[0].requires_key)
+    assert_eq(c.providers[1].key_envs, ["K"])
+    assert(parse(r#"{"providers":[{"id":"x"}]}"#).is_err())
+    assert(parse(r#"{"providers":[{"id":"x","base_url":"u","wire":"smtp"}]}"#).is_err())
+}

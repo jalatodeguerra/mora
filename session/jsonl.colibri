@@ -1,0 +1,142 @@
+/// JSONL session files: `<mora home>/sessions/<cwd-slug>/<timestamp>_<id>.jsonl`.
+///
+/// Line 1 is a header `{"type":"session","version":1,"id":..,"cwd":..,"created":..}`; every
+/// further line is `{"type":"message","id":..,"parent_id":..,"ts":..,"message":{..}}`.
+import datetime
+import fs
+import json
+import os
+import rand
+import agent.store
+import ai.types
+import util.jsonx
+
+/// Format version written into the header.
+pub const VERSION = 1
+
+/// The mora data directory: `$MORA_HOME` or `~/.mora`.
+pub fn mora_home() -> str {
+    if let some(h) = os.env("MORA_HOME") {
+        if !h.is_empty() {
+            return h
+        }
+    }
+    return "{os.env("HOME") or "."}/.mora"
+}
+
+/// A filesystem-safe directory name for a working directory (`/a/b` becomes `a-b`).
+pub fn cwd_slug(cwd: str) -> str {
+    let sb = StrBuilder()
+    for c in cwd.chars() {
+        if c.is_alphanumeric() || c == '.' || c == '_' {
+            sb.push_char(c)
+        } else {
+            sb.push_char('-')
+        }
+    }
+    let s = sb.to_str().trim_matches("-")
+    return if s.is_empty() { "root" } else { s }
+}
+
+fn random_id() -> str => "{rand.int(0, 4294967295):08x}"
+
+/// A session file. Create with `create`, or reopen with `open_file` / `latest`.
+pub class JsonlStore {
+    pub path: str
+    pub id: str
+    pub cwd: str
+}
+
+impl JsonlStore {
+    /// Creates a new session file for `cwd` under `home` and writes its header.
+    pub fn create(home: str, cwd: str) -> Result[JsonlStore] {
+        let dir = "{home}/sessions/{cwd_slug(cwd)}"
+        fs.create_dir(dir)?
+        let id = random_id()
+        let now = datetime.now()
+        let file = "{dir}/{now.format("%Y%m%dT%H%M%S")}_{id}.jsonl"
+        let h = jsonx.obj()
+        h.str("type", "session")
+        h.int("version", VERSION)
+        h.str("id", id)
+        h.str("cwd", cwd)
+        h.str("created", now.to_iso())
+        fs.write(file, "{jsonx.stable_encode(h.build())}\n")?
+        return ok(JsonlStore { path: file, id: id, cwd: cwd })
+    }
+
+    /// Opens an existing session file, reading its id and cwd from the header.
+    pub fn open_file(file: str) -> Result[JsonlStore] {
+        let text = fs.read(file)?
+        let first = text.lines().first() or return err("empty session file `{file}`")
+        let v = json.parse(first)?
+        if (jsonx.get_str(v, "type") or "") != "session" {
+            return err("`{file}` has no session header")
+        }
+        return ok(
+            JsonlStore {
+                path: file,
+                id: jsonx.get_str(v, "id") or "unknown",
+                cwd: jsonx.get_str(v, "cwd") or "",
+            },
+        )
+    }
+
+    /// The most recent session of `cwd` under `home`, if there is one.
+    pub fn latest(home: str, cwd: str) -> Result[JsonlStore?] {
+        let dir = "{home}/sessions/{cwd_slug(cwd)}"
+        if !fs.is_dir(dir) {
+            return ok(none)
+        }
+        let files = fs.list(dir)?.filter(fn(n) => n.ends_with(".jsonl"))
+        let newest = files.last() or return ok(none)
+        return ok(some(JsonlStore.open_file("{dir}/{newest}")?))
+    }
+}
+
+impl store.SessionStore for JsonlStore {
+    fn append(self, entry: store.Entry) -> Result[str] {
+        let id = if entry.id.is_empty() { random_id() } else { entry.id }
+        let o = jsonx.obj()
+        o.str("type", "message")
+        o.str("id", id)
+        o.str_opt("parent_id", entry.parent_id)
+        o.str("ts", datetime.now().to_iso())
+        o.val("message", entry.message.to_value())
+        fs.append(self.path, "{jsonx.stable_encode(o.build())}\n")?
+        return ok(id)
+    }
+
+    fn load(self) -> Result[List[store.Entry]] {
+        let text = fs.read(self.path)?
+        let lines = text.lines()
+        let out: List[store.Entry] = []
+        for (i, line) in lines.iter().enumerate() {
+            if line.trim().is_empty() {
+                continue
+            }
+            let v = match json.parse(line) {
+                ok(v) => v
+                err(e) => {
+                    // A torn last line (crash mid-append) is dropped; corruption elsewhere is an error.
+                    if i == lines.len() - 1 {
+                        break
+                    }
+                    return err("{self.path}:{i + 1}: {e}")
+                }
+            }
+            if (jsonx.get_str(v, "type") or "") != "message" {
+                continue
+            }
+            let m = types.Message.from_value(v.get("message") or jsonx.empty_obj())?
+            out.push(
+                store.Entry {
+                    id: jsonx.get_str(v, "id") or "",
+                    parent_id: jsonx.get_str(v, "parent_id"),
+                    message: m,
+                },
+            )
+        }
+        return ok(out)
+    }
+}

@@ -1,0 +1,137 @@
+/// Turns agent events into terminal output (text mode) or JSON lines (`--json`).
+import io
+import json
+import agent.events
+import ai.types
+import util.jsonx
+
+/// How events are shown.
+pub struct Style {
+    /// Emit one JSON object per event on stdout instead of plain text.
+    pub json: bool = false
+    /// Also show thinking text (on stderr).
+    pub verbose: bool = false
+}
+
+/// A one-line summary of a tool call's arguments for progress output.
+pub fn summarize_call(call: types.ToolCall) -> str {
+    let v = json.parse(call.arguments) or return ""
+    for key in ["command", "path", "pattern"] {
+        if let some(s) = jsonx.get_str(v, key) {
+            let one = s.replace("\n", " ")
+            return if one.len() > 100 { "{one[0..97]}..." } else { one }
+        }
+    }
+    return ""
+}
+
+/// Event as a JSON object (the `--json` line format).
+pub fn event_to_json(ev: events.Event) -> json.Value {
+    let o = jsonx.obj()
+    match ev {
+        AgentStart => o.str("type", "agent_start")
+        TurnStart(n) => {
+            o.str("type", "turn_start")
+            o.int("turn", n)
+        }
+        TextDelta(t) => {
+            o.str("type", "text_delta")
+            o.str("text", t)
+        }
+        ThinkingDelta(t) => {
+            o.str("type", "thinking_delta")
+            o.str("text", t)
+        }
+        ToolCallStart(name) => {
+            o.str("type", "tool_call_start")
+            o.str("name", name)
+        }
+        ToolStart(c) => {
+            o.str("type", "tool_start")
+            o.str("id", c.id)
+            o.str("name", c.name)
+            o.str("arguments", c.arguments)
+        }
+        ToolEnd(c, r) => {
+            o.str("type", "tool_end")
+            o.str("id", c.id)
+            o.str("name", c.name)
+            o.bool("is_error", r.is_error)
+            o.str("content", r.content)
+        }
+        TurnEnd(m, u) => {
+            o.str("type", "turn_end")
+            o.str("stop", m.stop.to_str())
+            o.val("usage", u.to_value())
+        }
+        Retry(model, attempt, delay, reason) => {
+            o.str("type", "retry")
+            o.str("model", model)
+            o.int("attempt", attempt)
+            o.str("reason", reason)
+        }
+        AgentEnd(out) => {
+            o.str("type", "agent_end")
+            o.str("text", out.text)
+            o.str("stop", out.stop.to_str())
+            o.val("usage", out.usage.to_value())
+            o.int("steps", out.steps)
+            o.str_opt("reason", out.reason)
+        }
+    }
+    return o.build()
+}
+
+/// Renders agent events. Remembers whether the last thing written to stdout was a newline.
+pub class Renderer {
+    style: Style
+    at_line_start: bool = true
+}
+
+impl Renderer {
+    /// A renderer with the given style.
+    pub fn new(style: Style) -> Renderer => Renderer { style: style }
+
+    /// Shows one event.
+    pub fn show(self, ev: events.Event) {
+        if self.style.json {
+            io.write("{jsonx.stable_encode(event_to_json(ev))}\n")
+            return
+        }
+        match ev {
+            TextDelta(t) => {
+                io.write(t)
+                self.at_line_start = t.ends_with("\n")
+            }
+            ThinkingDelta(t) => {
+                if self.style.verbose {
+                    io.eprint(t)
+                }
+            }
+            ToolStart(c) => {
+                io.eprintln("[{c.name}] {summarize_call(c)}")
+            }
+            ToolEnd(c, r) => {
+                let first = r.content.lines().first() or ""
+                let shown = if first.len() > 120 { "{first[0..117]}..." } else { first }
+                io.eprintln("  {if r.is_error { "error" } else { "ok" }}: {shown}")
+            }
+            Retry(model, attempt, delay, reason) => {
+                io.eprintln("[retry] {model} attempt {attempt} in {delay}s: {reason}")
+            }
+            AgentEnd(out) => {
+                if !self.at_line_start {
+                    io.write("\n")
+                    self.at_line_start = true
+                }
+                if self.style.verbose {
+                    let u = out.usage
+                    io.eprintln(
+                        "[done] {out.steps} step(s), tokens in={u.input} out={u.output} cache_read={u.cache_read} cache_write={u.cache_write}",
+                    )
+                }
+            }
+            _ => {}
+        }
+    }
+}

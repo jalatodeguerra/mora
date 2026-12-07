@@ -51,7 +51,7 @@ impl tool.Tool for BashTool {
         opts.group = true
         // `exec 2>&1` merges the streams in the shell so their interleaving is preserved.
         let child = match process.spawn_with("sh", ["-c", "exec 2>&1\n{command}"], opts) {
-            ok(c) => c
+            ok(c)  => c
             err(e) => return ok(tool.ToolResult.error("Cannot start the shell: {e.message()}"))
         }
         let token = ctx.abort.on_abort(fn() {
@@ -64,7 +64,7 @@ impl tool.Tool for BashTool {
                 return ok(tool.ToolResult.error("[aborted]"))
             }
             let done = match child.try_wait() {
-                ok(d) => d
+                ok(d)  => d
                 err(e) => return ok(tool.ToolResult.error("Command failed: {e.message()}"))
             }
             if let some(out) = done {
@@ -72,11 +72,13 @@ impl tool.Tool for BashTool {
             }
             if time.now() - started > float(timeout) {
                 let partial = match child.kill() {
-                    ok(o) => "{o.stdout}{o.stderr}"
+                    ok(o)  => "{o.stdout}{o.stderr}"
                     err(_) => ""
                 }
                 let body = support.keep_tail(partial, MAX_OUTPUT)
-                return ok(tool.ToolResult.error("{body}\n[timed out after {timeout}s and was killed]"))
+                return ok(
+                    tool.ToolResult.error("{body}\n[timed out after {timeout}s and was killed]"),
+                )
             }
             wait(0.02)
         }

@@ -1,0 +1,134 @@
+#!/usr/bin/env bash
+# End-to-end test: runs the real mora CLI against a local mock provider.
+#
+#   tests/e2e/run.sh            (needs python3 and the colibri binary)
+#   COLIBRI=/path/to/colibri tests/e2e/run.sh
+set -u
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+COLIBRI="${COLIBRI:-/home/claude/colibri/target/release/colibri}"
+WORK="$(mktemp -d)"
+PASS=0
+FAIL=0
+SERVER_PID=""
+
+cleanup() {
+  [ -n "$SERVER_PID" ] && kill "$SERVER_PID" 2>/dev/null
+  rm -rf "$WORK"
+}
+trap cleanup EXIT
+
+ok()   { PASS=$((PASS + 1)); echo "  ok   $1"; }
+bad()  { FAIL=$((FAIL + 1)); echo "  FAIL $1"; }
+check() { # check "name" <command...>
+  local name="$1"; shift
+  if "$@" >/dev/null 2>&1; then ok "$name"; else bad "$name"; fi
+}
+contains() { grep -qF -- "$2" <<<"$1"; }
+
+python3 -I "$ROOT/tests/e2e/mock_server.py" "$WORK/port" "$WORK/requests.jsonl" &
+SERVER_PID=$!
+for _ in $(seq 1 50); do [ -s "$WORK/port" ] && break; sleep 0.1; done
+PORT="$(cat "$WORK/port")"
+BASE="http://127.0.0.1:$PORT/v1"
+echo "mock provider on :$PORT"
+
+PROJ="$WORK/proj"
+mkdir -p "$PROJ"
+echo "hello from mora" > "$PROJ/hello.txt"
+export MORA_HOME="$WORK/home"
+export MOCK_KEY="secret-key"
+
+mora() { "$COLIBRI" run "$ROOT" -- --cwd "$PROJ" --base-url "$BASE" --api-key-env MOCK_KEY "$@"; }
+requests() { python3 -I -c '
+import json,sys
+for l in open(sys.argv[1]):
+    print(json.dumps(json.loads(l)))' "$WORK/requests.jsonl"; }
+req_query() { python3 -I -c '
+import json,sys
+reqs=[json.loads(l) for l in open(sys.argv[1])]
+posts=[r for r in reqs if r["method"]=="POST"]
+print(eval(sys.argv[2]))' "$WORK/requests.jsonl" "$1"; }
+
+echo "== openai wire: tool call round trip"
+OUT="$(mora -p "Read hello.txt and tell me what it says" --model mock/default --no-session 2>"$WORK/err1")"
+RC=$?
+[ "$RC" = 0 ] && ok "exit code 0" || bad "exit code 0 (got $RC)"
+[ "$OUT" = "Let me look. The file says: hello from mora. Done." ] && ok "streamed text on stdout" || { bad "stdout: $OUT"; }
+contains "$(cat "$WORK/err1")" "[read] hello.txt" && ok "tool activity on stderr" || bad "tool activity on stderr"
+[ "$(req_query 'len(posts)')" = 2 ] && ok "two model calls" || bad "two model calls"
+[ "$(req_query 'posts[0]["headers"]["authorization"]')" = "Bearer secret-key" ] && ok "bearer auth" || bad "bearer auth"
+[ "$(req_query 'posts[0]["body"]["stream_options"]')" = "{'include_usage': True}" ] && ok "stream_options.include_usage" || bad "stream_options"
+[ "$(req_query '[t["function"]["name"] for t in posts[0]["body"]["tools"]]')" = "['bash', 'edit', 'find', 'grep', 'ls', 'read', 'write']" ] && ok "tools sent sorted by name" || bad "tools sorted"
+[ "$(req_query 'posts[1]["body"]["messages"][-1]["role"]')" = "tool" ] && ok "tool result sent back" || bad "tool result sent back"
+[ "$(req_query 'posts[1]["body"]["messages"][-2].get("reasoning_content")')" = "I should read the file." ] && ok "reasoning replayed" || bad "reasoning replayed"
+contains "$(req_query 'posts[0]["body"]["messages"][0]["content"]')" "You are mora" && ok "system prompt present" || bad "system prompt"
+
+echo "== anthropic wire: tool call round trip"
+: > "$WORK/requests.jsonl"
+OUT="$(mora -p "Read hello.txt" --model mock/default --wire anthropic --no-session 2>/dev/null)"
+[ "$OUT" = "Let me look. The file says: hello from mora. Done." ] && ok "streamed text on stdout" || bad "anthropic stdout: $OUT"
+[ "$(req_query 'posts[0]["path"]')" = "/v1/messages" ] && ok "posted to /v1/messages" || bad "path /v1/messages"
+[ "$(req_query 'posts[0]["headers"]["anthropic-version"]')" = "2023-06-01" ] && ok "anthropic-version header" || bad "anthropic-version"
+[ "$(req_query 'posts[0]["headers"]["x-api-key"]')" = "secret-key" ] && ok "x-api-key auth for generic anthropic provider" || bad "x-api-key"
+[ "$(req_query 'posts[1]["body"]["messages"][-1]["content"][0]["type"]')" = "tool_result" ] && ok "tool_result block sent back" || bad "tool_result block"
+[ "$(req_query 'sum(1 for m in posts[0]["body"]["messages"] if "cache_control" in json.dumps(m))')" = 1 ] && ok "cache_control on last message" || bad "cache_control"
+
+echo "== --json output"
+JSON="$(mora -p "Read hello.txt" --model mock/default --no-session --json 2>/dev/null)"
+echo "$JSON" | python3 -I -c '
+import json,sys
+evs=[json.loads(l) for l in sys.stdin if l.strip()]
+types=[e["type"] for e in evs]
+assert types[0]=="agent_start" and types[-1]=="agent_end", types
+assert "tool_start" in types and "tool_end" in types and "thinking_delta" in types, types
+end=evs[-1]
+assert end["text"]=="The file says: hello from mora. Done.", end
+assert end["steps"]==2 and end["stop"]=="stop", end
+assert end["usage"]["input"]==60+150 and end["usage"]["cache_read"]==40, end["usage"]
+' && ok "JSONL events and usage totals" || bad "JSONL events and usage totals"
+
+echo "== sessions and --continue"
+mora -p "Read hello.txt" --model mock/default >/dev/null 2>&1
+SESSION="$(ls "$MORA_HOME"/sessions/*/*.jsonl | head -1)"
+[ "$(wc -l < "$SESSION")" = 5 ] && ok "session file: header + 4 messages" || bad "session lines: $(wc -l < "$SESSION")"
+head -1 "$SESSION" | python3 -I -c 'import json,sys; h=json.loads(sys.stdin.read()); assert h["type"]=="session" and h["version"]==1 and h["cwd"]' \
+  && ok "session header" || bad "session header"
+sleep 1.1
+: > "$WORK/requests.jsonl"
+OUT="$(mora -p "and again" --model mock/default --continue 2>/dev/null)"
+[ "$(req_query 'len(posts[0]["body"]["messages"])')" = 6 ] && ok "--continue replays 4 stored messages + system + new prompt" || bad "--continue message count: $(req_query 'len(posts[0]["body"]["messages"])')"
+[ "$(ls "$MORA_HOME"/sessions/*/*.jsonl | wc -l)" = 1 ] && ok "--continue reuses the session file" || bad "--continue reuses file"
+
+echo "== retry on 503"
+OUT="$(mora -p "Read hello.txt" --model mock/flaky --no-session 2>"$WORK/err2")"
+[ "$OUT" = "Let me look. The file says: hello from mora. Done." ] && ok "recovered after retry" || bad "retry stdout: $OUT"
+contains "$(cat "$WORK/err2")" "[retry]" && ok "retry reported" || bad "retry reported"
+
+echo "== fatal error"
+mora -p "hi" --model mock/badkey --no-session >"$WORK/out3" 2>"$WORK/err3"; RC=$?
+[ "$RC" = 1 ] && ok "exit code 1" || bad "exit code 1 (got $RC)"
+contains "$(cat "$WORK/err3")" "invalid api key" && ok "provider message shown" || bad "provider message shown"
+
+echo "== missing key"
+env -u MOCK_KEY "$COLIBRI" run "$ROOT" -- --cwd "$PROJ" --base-url "$BASE" --api-key-env MOCK_KEY -p hi --model mock/default --no-session >/dev/null 2>"$WORK/err4"; RC=$?
+[ "$RC" = 1 ] && contains "$(cat "$WORK/err4")" "no API key" && ok "clear error without a key" || bad "missing key handling"
+
+echo "== models subcommand"
+OUT="$(mora models --model mock/x 2>&1)"
+contains "$OUT" "mock/mock-a  ctx=1000  [/chat/completions]" && contains "$OUT" "mock/mock-b  [/messages]" && ok "models lists the catalog" || bad "models: $OUT"
+
+echo "== Ctrl-C aborts a hanging stream"
+mora -p "go" --model mock/hang --no-session >"$WORK/out5" 2>"$WORK/err5" &
+MPID=$!
+sleep 4
+pkill -INT -P "$MPID" 2>/dev/null; kill -INT "$MPID" 2>/dev/null
+for _ in $(seq 1 30); do kill -0 "$MPID" 2>/dev/null || break; sleep 0.2; done
+if kill -0 "$MPID" 2>/dev/null; then kill -9 "$MPID" 2>/dev/null; bad "process exited after SIGINT"; else
+  wait "$MPID"; RC=$?
+  [ "$RC" = 130 ] && ok "exit code 130 after SIGINT" || bad "exit code after SIGINT: $RC"
+fi
+contains "$(cat "$WORK/out5")" "partial" && ok "partial output kept" || bad "partial output kept"
+
+echo
+echo "e2e: $PASS passed, $FAIL failed"
+[ "$FAIL" = 0 ]

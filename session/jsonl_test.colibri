@@ -1,0 +1,56 @@
+import fs
+import agent.store
+import ai.types
+import session.jsonl
+
+test "cwd slugs are filesystem safe" {
+    assert_eq(jsonl.cwd_slug("/home/claude/mora"), "home-claude-mora")
+    assert_eq(jsonl.cwd_slug("/"), "root")
+}
+
+test "sessions round trip through the file and are found again" {
+    let home = fs.make_temp_dir("mora-home-").expect("tmp")
+    defer fs.remove_tree(home)
+    let s = jsonl.JsonlStore.create(home, "/work/proj").expect("create")
+    assert(s.path.starts_with("{home}/sessions/work-proj/"))
+    assert(s.path.ends_with("_{s.id}.jsonl"))
+    let id1 = s.append(store.Entry { id: "", parent_id: none, message: types.Message.user("hi") })
+        .expect("append")
+    let reply = types.Message.Assistant(
+        msg: types.AssistantMessage {
+            text: "yo \"quoted\"\nline2",
+            tool_calls: [types.ToolCall { id: "c", name: "ls", arguments: r#"{"path":"."}"# }],
+            stop: types.StopReason.ToolUse,
+        },
+    )
+    let id2 = s.append(store.Entry { id: "", parent_id: some(id1), message: reply })
+        .expect("append")
+    assert(id1 != id2)
+    let header = fs.read(s.path).expect("read").lines()[0]
+    assert(header.contains("\"version\":1"))
+    assert(header.contains("\"cwd\":\"/work/proj\""))
+    let loaded = s.load().expect("load")
+    assert_eq(loaded.len(), 2)
+    assert_eq(loaded[0].message, types.Message.user("hi"))
+    assert_eq(loaded[1].parent_id, some(id1))
+    assert_eq(loaded[1].message, reply)
+    let found = jsonl.JsonlStore.latest(home, "/work/proj").expect("latest").expect("some")
+    assert_eq(found.id, s.id)
+    assert_eq(found.cwd, "/work/proj")
+    assert_eq(found.load().expect("load").len(), 2)
+    assert(jsonl.JsonlStore.latest(home, "/other").expect("latest").is_none())
+}
+
+test "a torn last line is ignored but earlier corruption is an error" {
+    let home = fs.make_temp_dir("mora-home-").expect("tmp")
+    defer fs.remove_tree(home)
+    let s = jsonl.JsonlStore.create(home, "/w").expect("create")
+    let _ = s.append(store.Entry { id: "", parent_id: none, message: types.Message.user("a") })
+        .expect("append")
+    fs.append(s.path, "\{\"type\":\"message\",\"id\":\"x\",\"mess").expect("append")
+    assert_eq(s.load().expect("load").len(), 1)
+    fs.append(s.path, "\n").expect("append")
+    let _ = s.append(store.Entry { id: "", parent_id: none, message: types.Message.user("b") })
+        .expect("append")
+    assert(s.load().is_err())
+}

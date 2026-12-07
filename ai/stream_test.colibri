@@ -1,0 +1,76 @@
+import json
+import os
+import ai.errors
+import ai.providers
+import ai.request
+import ai.stream
+import ai.types
+import util.jsonx
+
+fn req(model: str) -> request.Request {
+    return request.Request {
+        model: types.ModelRef.parse(model).expect("model"),
+        system: "sys",
+        messages: [types.Message.user("hi")],
+        tools: [types.ToolDef { name: "read", description: "r", input_schema: jsonx.empty_obj() }],
+        session_id: "sess-42",
+    }
+}
+
+test "opencode-go requests carry User-Agent, session header, bearer key and cache_control" {
+    os.set_env("OPENCODE_API_KEY", "oc-key")
+    let reg = providers.Registry.new()
+    let p = stream.prepare(reg, req("opencode-go/deepseek-v4.1-flash")).expect("prepared")
+    assert_eq(p.wire, providers.Wire.OpenAi)
+    assert_eq(p.url, "https://opencode.ai/inference/go/openai/v1/chat/completions")
+    assert_eq(p.headers["authorization"], "Bearer oc-key")
+    assert_eq(p.headers["User-Agent"], "mora/0.1.0")
+    assert_eq(p.headers["x-opencode-session"], "sess-42")
+    assert(p.body.contains("cache_control"))
+    let c = stream.prepare(reg, req("opencode-go/claude-sonnet-4")).expect("prepared")
+    assert_eq(c.wire, providers.Wire.Anthropic)
+    assert_eq(c.url, "https://opencode.ai/inference/go/anthropic/v1/messages")
+    assert_eq(c.headers["x-opencode-session"], "sess-42")
+    assert_eq(c.headers["authorization"], "Bearer oc-key")
+    assert_eq(jsonx.get_str(json.parse(c.body).expect("json"), "model"), some("claude-sonnet-4"))
+}
+
+test "command-code picks the wire from the catalog and accepts both key variables" {
+    os.unset_env("COMMAND_CODE_API_KEY")
+    os.set_env("COMMANDCODE_API_KEY", "cc-key")
+    let reg = providers.Registry.new()
+    reg.set_catalog(
+        "command-code",
+        [
+            providers.ModelInfo { id: "claude-opus", name: "o", endpoints: ["/messages"] },
+            providers.ModelInfo { id: "kimi-k3", name: "k", endpoints: ["/chat/completions"] },
+        ],
+    )
+    let a = stream.prepare(reg, req("command-code/claude-opus")).expect("prepared")
+    assert_eq(a.url, "https://api.commandcode.ai/provider/v1/messages")
+    assert_eq(a.headers["authorization"], "Bearer cc-key")
+    let o = stream.prepare(reg, req("command-code/kimi-k3")).expect("prepared")
+    assert_eq(o.url, "https://api.commandcode.ai/provider/v1/chat/completions")
+    assert(!o.headers.contains_key("x-opencode-session"))
+    os.set_env("COMMAND_CODE_API_KEY", "preferred")
+    let b = stream.prepare(reg, req("command-code/kimi-k3")).expect("prepared")
+    assert_eq(b.headers["authorization"], "Bearer preferred")
+}
+
+test "unknown providers and missing keys are errors; missing keys are not retryable" {
+    let reg = providers.Registry.new()
+    assert(stream.prepare(reg, req("nope/x")).is_err())
+    os.unset_env("OPENCODE_API_KEY")
+    let e = stream.prepare(reg, req("opencode-go/x")).err().expect("error")
+    let api = e.as[errors.ApiError]().expect("api error")
+    assert(!api.retryable)
+    assert(api.message.contains("OPENCODE_API_KEY"))
+}
+
+test "local providers need no key" {
+    let reg = providers.Registry.new()
+    reg.add(providers.custom("local", providers.Wire.OpenAi, "http://127.0.0.1:1/v1"))
+    let p = stream.prepare(reg, req("local/m")).expect("prepared")
+    assert(!p.headers.contains_key("authorization"))
+    assert_eq(p.url, "http://127.0.0.1:1/v1/chat/completions")
+}

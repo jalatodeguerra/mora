@@ -123,13 +123,17 @@ impl Agent {
             }
             if let some(limit) = self.cfg.max_steps {
                 if st.steps >= limit {
-                    return self.finish(st, types.StopReason.Length, some("max_steps ({limit}) reached"))
+                    return self.finish(
+                        st,
+                        types.StopReason.Length,
+                        some("max_steps ({limit}) reached"),
+                    )
                 }
             }
             st.steps += 1
             self.emit(events.Event.TurnStart(turn: st.steps))
             let msg = match self.call_model() {
-                ok(m) => m
+                ok(m)  => m
                 err(e) => return self.finish(st, types.StopReason.Error, some("{e}"))
             }
             st.usage = st.usage + msg.usage
@@ -140,8 +144,12 @@ impl Agent {
             self.emit(events.Event.TurnEnd(msg: msg, usage: msg.usage))
             match msg.stop {
                 Aborted => return self.finish(st, types.StopReason.Aborted, none)
-                Error => return self.finish(st, types.StopReason.Error, msg.error or some("model error"))
-                _ => {}
+                Error   => return self.finish(
+                    st,
+                    types.StopReason.Error,
+                    msg.error or some("model error"),
+                )
+                _       => {}
             }
             if msg.tool_calls.is_empty() {
                 if !self.steering.is_empty() {
@@ -150,8 +158,12 @@ impl Agent {
                 return self.finish(st, msg.stop, none)
             }
             let stopped = match self.run_tools(msg) {
-                ok(s) => s
-                err(e) => return self.finish(st, types.StopReason.Error, some("cannot save message: {e}"))
+                ok(s)  => s
+                err(e) => return self.finish(
+                    st,
+                    types.StopReason.Error,
+                    some("cannot save message: {e}"),
+                )
             }
             if let some(reason) = stopped {
                 return self.finish(st, types.StopReason.Stop, some(reason))
@@ -171,10 +183,10 @@ impl Agent {
 
     fn forward(self, ev: types.StreamEvent) {
         match ev {
-            TextDelta(t) => self.emit(events.Event.TextDelta(text: t))
-            ThinkingDelta(t) => self.emit(events.Event.ThinkingDelta(text: t))
+            TextDelta(t)              => self.emit(events.Event.TextDelta(text: t))
+            ThinkingDelta(t)          => self.emit(events.Event.ThinkingDelta(text: t))
             ToolCallStart(_, _, name) => self.emit(events.Event.ToolCallStart(name: name))
-            _ => {}
+            _                         => {}
         }
     }
 
@@ -271,7 +283,7 @@ impl Agent {
                 Allow => {
                     let r = self.execute(call)
                     match self.cfg.hooks.after_tool(call, r) {
-                        Keep => r
+                        Keep        => r
                         Replace(nr) => nr
                         Stop(reason) => {
                             stop = some(reason)

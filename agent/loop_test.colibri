@@ -127,7 +127,9 @@ fn tool_result_contents(a: loop.Agent) -> List[str] {
 }
 
 test "tool call then final text" {
-    let b = Scripted { steps: [Step.Reply(msg: call_msg([echo_call("c1", "hi")])), Step.Reply(msg: reply("done"))] }
+    let b = Scripted {
+        steps: [Step.Reply(msg: call_msg([echo_call("c1", "hi")])), Step.Reply(msg: reply("done"))],
+    }
     let st = store.MemoryStore.new()
     let evs: List[events.Event] = []
     let t = EchoTool {}
@@ -150,19 +152,24 @@ test "tool call then final text" {
     assert_eq(b.requests[1].messages.len(), 3)
     assert_eq(b.requests[0].tools[0].name, "echo")
     // event order
-    let names = evs.map(fn(e) => match e {
-        AgentStart => "start"
-        TurnStart(n) => "turn{n}"
-        TextDelta(_) => "text"
-        ThinkingDelta(_) => "think"
-        ToolCallStart(_) => "callstart"
-        ToolStart(_) => "tool+"
-        ToolEnd(_, _) => "tool-"
-        TurnEnd(_, _) => "turnend"
-        Retry(_, _, _, _) => "retry"
-        AgentEnd(_) => "end"
-    })
-    assert_eq(names, ["start", "turn1", "turnend", "tool+", "tool-", "turn2", "text", "turnend", "end"])
+    let names = evs.map(
+        fn(e) => match e {
+            AgentStart        => "start"
+            TurnStart(n)      => "turn{n}"
+            TextDelta(_)      => "text"
+            ThinkingDelta(_)  => "think"
+            ToolCallStart(_)  => "callstart"
+            ToolStart(_)      => "tool+"
+            ToolEnd(_, _)     => "tool-"
+            TurnEnd(_, _)     => "turnend"
+            Retry(_, _, _, _) => "retry"
+            AgentEnd(_)       => "end"
+        },
+    )
+    assert_eq(
+        names,
+        ["start", "turn1", "turnend", "tool+", "tool-", "turn2", "text", "turnend", "end"],
+    )
 }
 
 test "unknown tools and bad arguments become error results" {
@@ -255,7 +262,9 @@ impl hooks.Hooks for Steerer {
 }
 
 test "steering is injected before the next model call" {
-    let b = Scripted { steps: [Step.Reply(msg: call_msg([echo_call("c1", "x")])), Step.Reply(msg: reply("brief"))] }
+    let b = Scripted {
+        steps: [Step.Reply(msg: call_msg([echo_call("c1", "x")])), Step.Reply(msg: reply("brief"))],
+    }
     let s = Steerer {}
     let a = make_agent(b, store.MemoryStore.new(), [EchoTool {}], h: s)
     s.agent.push(a)
@@ -268,24 +277,47 @@ test "steering is injected before the next model call" {
 }
 
 test "retryable errors are retried, then fall back to the next model" {
-    let flaky = errors.ApiError { status: 503, message: "busy", retryable: true, context_overflow: false }
+    let flaky = errors.ApiError {
+        status: 503,
+        message: "busy",
+        retryable: true,
+        context_overflow: false,
+    }
     let b = Scripted {
-        steps: [Step.Fail(error: flaky), Step.Fail(error: flaky), Step.Fail(error: flaky), Step.Reply(msg: reply("from b"))],
+        steps: [
+            Step.Fail(error: flaky),
+            Step.Fail(error: flaky),
+            Step.Fail(error: flaky),
+            Step.Reply(msg: reply("from b")),
+        ],
     }
     let evs: List[events.Event] = []
-    let a = make_agent(b, store.MemoryStore.new(), [], evs: evs, models: [model("p/a"), model("p/b")])
+    let a = make_agent(
+        b,
+        store.MemoryStore.new(),
+        [],
+        evs: evs,
+        models: [model("p/a"), model("p/b")],
+    )
     let out = a.run("hi")
     assert_eq(out.text, "from b")
     assert_eq(b.requests.map(fn(r) => r.model.model), ["a", "a", "a", "b"])
-    let retries = evs.filter(fn(e) => match e {
-        Retry(_, _, _, _) => true
-        _ => false
-    })
+    let retries = evs.filter(
+        fn(e) => match e {
+            Retry(_, _, _, _) => true
+            _                 => false
+        },
+    )
     assert_eq(retries.len(), 3)
 }
 
 test "a retry that succeeds keeps the primary model" {
-    let flaky = errors.ApiError { status: 429, message: "slow down", retryable: true, context_overflow: false }
+    let flaky = errors.ApiError {
+        status: 429,
+        message: "slow down",
+        retryable: true,
+        context_overflow: false,
+    }
     let b = Scripted { steps: [Step.Fail(error: flaky), Step.Reply(msg: reply("ok"))] }
     let a = make_agent(b, store.MemoryStore.new(), [], models: [model("p/a"), model("p/b")])
     assert_eq(a.run("hi").text, "ok")
@@ -293,7 +325,12 @@ test "a retry that succeeds keeps the primary model" {
 }
 
 test "non-retryable errors end the run without fallback" {
-    let fatal = errors.ApiError { status: 401, message: "bad key", retryable: false, context_overflow: false }
+    let fatal = errors.ApiError {
+        status: 401,
+        message: "bad key",
+        retryable: false,
+        context_overflow: false,
+    }
     let b = Scripted { steps: [Step.Fail(error: fatal)] }
     let a = make_agent(b, store.MemoryStore.new(), [], models: [model("p/a"), model("p/b")])
     let out = a.run("hi")
@@ -311,7 +348,9 @@ impl hooks.Hooks for Pruner {
 }
 
 test "transform_context changes what the model sees, not the history" {
-    let b = Scripted { steps: [Step.Reply(msg: call_msg([echo_call("c1", "x")])), Step.Reply(msg: reply("ok"))] }
+    let b = Scripted {
+        steps: [Step.Reply(msg: call_msg([echo_call("c1", "x")])), Step.Reply(msg: reply("ok"))],
+    }
     let a = make_agent(b, store.MemoryStore.new(), [EchoTool {}], h: Pruner {})
     let _ = a.run("go")
     assert_eq(b.requests[1].messages.len(), 2)

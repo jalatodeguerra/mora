@@ -1,0 +1,58 @@
+/// The system prompt: a short Pi-style prompt, the tool list and project context files.
+///
+/// It contains nothing that changes between calls of one session (no clock), so provider
+/// prompt caches stay valid.
+import fs
+import agent.tool
+
+/// A context file included in the prompt.
+pub struct ContextFile {
+    pub path: str
+    pub content: str
+}
+
+/// Loads `~/.mora/AGENTS.md` (global) and `<cwd>/AGENTS.md` (project), in that order, skipping
+/// missing or empty files.
+pub fn load_context_files(home: str, cwd: str) -> List[ContextFile] {
+    let out: List[ContextFile] = []
+    for p in ["{home}/AGENTS.md", "{cwd}/AGENTS.md"] {
+        if let ok(text) = fs.read(p) {
+            if !text.trim().is_empty() {
+                out.push(ContextFile { path: p, content: text.trim_end() })
+            }
+        }
+    }
+    return out
+}
+
+/// Builds the system prompt.
+pub fn build(tools: List[tool.Tool], cwd: str, files: List[ContextFile]) -> str {
+    let sb = StrBuilder()
+    sb.push("You are mora, a minimal coding agent running in the user's terminal. ")
+    sb.push("You help with software tasks by reading files, running commands, searching, ")
+    sb.push("editing code and writing new files, using the tools below.\n\n")
+    sb.push("Available tools:\n")
+    for t in tools {
+        sb.push("- {t.name()}: {t.description()}\n")
+    }
+    sb.push("\nGuidelines:\n")
+    sb.push(
+        "- Read a file before you edit it. Use edit for precise changes and write for new files.\n",
+    )
+    sb.push("- Prefer grep, find and ls over bash for exploring the project.\n")
+    sb.push(
+        "- Use bash to run builds, tests and other commands; check their output before claiming success.\n",
+    )
+    sb.push(
+        "- Keep going until the task is done, but do not take actions the user did not ask for.\n",
+    )
+    sb.push("- Be concise. When you refer to files, show their paths.\n")
+    sb.push("\nCurrent working directory: {cwd}\n")
+    if !files.is_empty() {
+        sb.push("\n# Project context\n")
+        for f in files {
+            sb.push("\n## {f.path}\n\n{f.content}\n")
+        }
+    }
+    return sb.to_str()
+}

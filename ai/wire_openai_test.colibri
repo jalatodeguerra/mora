@@ -28,7 +28,9 @@ fn sample_request(cache: bool) -> request.Request {
                 msg: types.AssistantMessage {
                     text: "ok",
                     thinking: "plan",
-                    tool_calls: [types.ToolCall { id: "c1", name: "ls", arguments: r#"{"path":"."}"# }],
+                    tool_calls: [
+                        types.ToolCall { id: "c1", name: "ls", arguments: r#"{"path":"."}"# },
+                    ],
                 },
             ),
             types.Message.ToolResult(call_id: "c1", name: "ls", content: "a\nb", is_error: false),
@@ -57,13 +59,19 @@ test "openai request: shape, sorted tools, stream options" {
     assert_eq(jsonx.get_str(msgs[2], "reasoning_content"), some("plan"))
     let call = jsonx.get_list(msgs[2], "tool_calls").expect("calls")[0]
     assert_eq(jsonx.get_str(call, "id"), some("c1"))
-    assert_eq(jsonx.get_str(call.get("function").expect("fn"), "arguments"), some(r#"{"path":"."}"#))
+    assert_eq(
+        jsonx.get_str(call.get("function").expect("fn"), "arguments"),
+        some(r#"{"path":"."}"#),
+    )
     assert_eq(jsonx.get_str(msgs[3], "role"), some("tool"))
     assert_eq(jsonx.get_str(msgs[3], "tool_call_id"), some("c1"))
 }
 
 test "openai request is byte-stable" {
-    assert_eq(wire_openai.build_request(sample_request(true)), wire_openai.build_request(sample_request(true)))
+    assert_eq(
+        wire_openai.build_request(sample_request(true)),
+        wire_openai.build_request(sample_request(true)),
+    )
 }
 
 test "openai request: cache_control on system and last message only when enabled" {
@@ -109,16 +117,21 @@ test "openai stream: text, thinking and tool-call deltas split across chunks" {
     assert_eq(msg.text, "Checking")
     assert_eq(msg.thinking, "Let me look.")
     assert_eq(msg.tool_calls.len(), 2)
-    assert_eq(msg.tool_calls[0], types.ToolCall { id: "call_a", name: "read", arguments: r#"{"path":"a.txt"}"# })
+    assert_eq(
+        msg.tool_calls[0],
+        types.ToolCall { id: "call_a", name: "read", arguments: r#"{"path":"a.txt"}"# },
+    )
     assert_eq(msg.tool_calls[1].name, "ls")
     assert_eq(msg.stop, types.StopReason.ToolUse)
     assert_eq(msg.usage, types.Usage { input: 20, output: 30, cache_read: 100, cache_write: 0 })
     assert_eq(events[0], types.StreamEvent.ThinkingDelta(text: "Let me "))
     assert_eq(events.len(), 8)
-    let starts = events.filter(fn(e) => match e {
-        ToolCallStart(_, _, _) => true
-        _ => false
-    })
+    let starts = events.filter(
+        fn(e) => match e {
+            ToolCallStart(_, _, _) => true
+            _                      => false
+        },
+    )
     assert_eq(starts.len(), 2)
 }
 
@@ -138,9 +151,15 @@ data: {"choices":[{"delta":{"content":"lo"},"finish_reason":"stop"}],"usage":{"p
 
 test "openai stream: length finish and error chunk" {
     let p = wire_openai.Parser.new("p/m", fn(e) {})
-    let _ = feed_text(p, "data: \{\"choices\":[\{\"delta\":\{\"content\":\"x\"\},\"finish_reason\":\"length\"\}]\}\n\n").expect("ok")
+    let _ = feed_text(
+        p,
+        "data: \{\"choices\":[\{\"delta\":\{\"content\":\"x\"\},\"finish_reason\":\"length\"\}]\}\n\n",
+    ).expect("ok")
     assert_eq(p.finish().stop, types.StopReason.Length)
     let q = wire_openai.Parser.new("p/m", fn(e) {})
-    let res = feed_text(q, "data: \{\"error\":\{\"message\":\"Overloaded\",\"type\":\"overloaded_error\"\}\}\n\n")
+    let res = feed_text(
+        q,
+        "data: \{\"error\":\{\"message\":\"Overloaded\",\"type\":\"overloaded_error\"\}\}\n\n",
+    )
     assert(res.is_err())
 }
