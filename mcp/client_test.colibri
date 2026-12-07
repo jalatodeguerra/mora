@@ -10,6 +10,7 @@ import mcp.config
 import mcp.tools
 import util.abort
 import util.jsonx
+import util.platform
 
 fn fixture() -> str => "{os.cwd().expect("cwd")}/tests/fixtures/mcp_server.py"
 
@@ -134,8 +135,8 @@ test "stdio: a server that cannot start or dies is reported" {
     let dies = config.ServerConfig {
         name: "dies",
         transport: config.Transport.Stdio(
-            command: "sh",
-            args: ["-c", "echo boom >&2; exit 3"],
+            command: "python3",
+            args: ["-I", "-c", "import sys; sys.stderr.write('boom\\n'); sys.exit(3)"],
             env: Map[str, str](),
             cwd: none,
         ),
@@ -364,15 +365,23 @@ time.sleep(60)
     assert(!alive(pid))
 }
 
-/// Whether the process `pid` still exists (`kill -0`; `tasklist` on Windows).
-@when(os != "windows")
+/// Whether the process `pid` still exists: `kill -0`, or `tasklist` on Windows. One function
+/// with a runtime branch, so no `@when` variant can be left unselected.
 fn alive(pid: str) -> bool {
+    if platform.is_windows() {
+        let r = process.run("tasklist", ["/FI", "PID eq {pid}", "/NH"])
+        if r.is_err() {
+            return false
+        }
+        for line in r.expect("run").stdout.lines() {
+            for word in line.split(" ") {
+                if word.trim() == pid {
+                    return true
+                }
+            }
+        }
+        return false
+    }
     let r = process.run("kill", ["-0", pid])
     return r.is_ok() && r.expect("run").status == 0
-}
-
-@when(os == "windows")
-fn alive(pid: str) -> bool {
-    let r = process.run("tasklist", ["/FI", "PID eq {pid}", "/NH", "/FO", "CSV"])
-    return r.is_ok() && r.expect("run").stdout.contains("\"{pid}\"")
 }
