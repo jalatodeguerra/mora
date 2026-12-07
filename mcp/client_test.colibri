@@ -369,19 +369,40 @@ time.sleep(60)
 /// with a runtime branch, so no `@when` variant can be left unselected.
 fn alive(pid: str) -> bool {
     if platform.is_windows() {
-        let r = process.run("tasklist", ["/FI", "PID eq {pid}", "/NH"])
-        if r.is_err() {
-            return false
-        }
-        for line in r.expect("run").stdout.lines() {
-            for word in line.split(" ") {
-                if word.trim() == pid {
-                    return true
-                }
-            }
-        }
-        return false
+        return tasklist_lists(pid)
     }
     let r = process.run("kill", ["-0", pid])
     return r.is_ok() && r.expect("run").status == 0
+}
+
+/// Asks `tasklist` (CSV, no header: `"image","pid","session","#","mem"`) whether `pid` runs. The
+/// pid is matched as the second quoted field, so localized messages and column widths of the
+/// table format cannot matter.
+fn tasklist_lists(pid: str) -> bool {
+    let r = process.run("tasklist", ["/FI", "PID eq {pid}", "/FO", "CSV", "/NH"])
+    if r.is_err() {
+        return false
+    }
+    return csv_has_pid(r.expect("run").stdout, pid)
+}
+
+fn csv_has_pid(out: str, pid: str) -> bool {
+    for line in out.lines() {
+        let fields = line.trim().split("\",\"")
+        if fields.len() >= 2 && fields[1].replace("\"", "").trim() == pid {
+            return true
+        }
+    }
+    return false
+}
+
+test "tasklist CSV output is parsed by the pid field" {
+    let row = "\"python.exe\",\"4242\",\"Console\",\"1\",\"10,512 K\"\r\n"
+    assert(csv_has_pid(row, "4242"))
+    assert(!csv_has_pid(row, "1"))
+    assert(!csv_has_pid(row, "10"))
+    assert(
+        !csv_has_pid("INFO: No tasks are running which match the specified criteria.\r\n", "4242"),
+    )
+    assert(!csv_has_pid("", "4242"))
 }
