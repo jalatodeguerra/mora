@@ -1,0 +1,56 @@
+import fs
+import json
+import memory.store as mem
+import agent.tool
+import tools.memory
+import util.abort
+
+fn ctx() -> tool.ToolContext {
+    return tool.ToolContext { cwd: ".", abort: abort.Abort.new() }
+}
+
+fn call(t: tool.Tool, body: str) -> tool.ToolResult {
+    return t.run(json.parse(body).expect("json"), ctx()).expect("runs")
+}
+
+fn sandbox() -> mem.Paths {
+    let root = fs.make_temp_dir("mora-memtool-").expect("tmp")
+    return mem.paths("{root}/home", "{root}/proj")
+}
+
+test "memory tools: save, search, forget round trip" {
+    let p = sandbox()
+    let ts = memory.tools_for(p)
+    assert_eq(ts.map(fn(t) => t.name()), ["memory_save", "memory_search", "memory_forget"])
+    let saved = call(
+        ts[0],
+        r#"{"content":"Deploys go through ops/deploy.sh","tags":"ops, deploy","pinned":true}"#,
+    )
+    assert(!saved.is_error)
+    assert(saved.content.starts_with("Saved project memory "))
+    let g = call(
+        ts[0],
+        r#"{"content":"User likes terse answers","scope":"global","tags":["style"]}"#,
+    )
+    assert(g.content.starts_with("Saved global memory "))
+    let found = call(ts[1], r#"{"query":"how to deploy"}"#)
+    assert(found.content.contains("ops/deploy.sh"))
+    assert(found.content.contains("(#ops #deploy)"))
+    assert(found.content.contains("(project,"))
+    assert(!found.content.contains("terse"))
+    let id = mem.load_all(p)[0].id
+    let gone = call(ts[2], "\{\"id\":\"{id}\"\}")
+    assert(!gone.is_error)
+    assert_eq(call(ts[1], r#"{"query":"deploy"}"#).content, "No matching memories.")
+    assert(call(ts[2], r#"{"id":"zzz"}"#).is_error)
+}
+
+test "memory tools: bad input comes back as an error result" {
+    let p = sandbox()
+    let ts = memory.tools_for(p)
+    assert(call(ts[0], r#"{"content":"  "}"#).is_error)
+    assert(call(ts[0], r#"{"content":"x","scope":"moon"}"#).is_error)
+    assert(call(ts[0], "{{}}").is_error)
+    assert(ts[0].sequential())
+    assert(!ts[1].sequential())
+}

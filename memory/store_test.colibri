@@ -1,0 +1,94 @@
+import fs
+import memory.store as mem
+
+fn sandbox() -> mem.Paths {
+    let root = fs.make_temp_dir("mora-mem-").expect("tmp")
+    return mem.paths("{root}/home", "{root}/proj")
+}
+
+test "save writes JSONL in the right scope file, with unique ids and clean tags" {
+    let p = sandbox()
+    let a = mem.save(
+        p,
+        "  Tests run with make t  ",
+        ["Build", "#build", " ci "],
+        mem.PROJECT,
+        false,
+    )
+        .expect("saves")
+    let b = mem.save(p, "I prefer tabs", [], mem.GLOBAL, true).expect("saves")
+    assert(a.id != b.id)
+    assert_eq(a.content, "Tests run with make t")
+    assert_eq(a.tags, ["build", "ci"])
+    assert(fs.is_file(p.project))
+    assert(fs.is_file(p.global))
+    assert_eq(mem.load_file(p.project, mem.PROJECT).len(), 1)
+    let all = mem.load_all(p)
+    assert_eq(all.len(), 2)
+    assert_eq(all[0].scope, mem.PROJECT)
+    assert_eq(all[1].scope, mem.GLOBAL)
+    assert(all[1].pinned)
+    assert(all[0].ts.len() > 0)
+    assert(mem.save(p, "  ", [], mem.PROJECT, false).is_err())
+    assert(mem.save(p, "x", [], "galaxy", false).is_err())
+}
+
+test "forget removes one note and leaves the rest" {
+    let p = sandbox()
+    let a = mem.save(p, "alpha note", [], mem.PROJECT, false).expect("saves")
+    let b = mem.save(p, "beta note", [], mem.PROJECT, false).expect("saves")
+    let g = mem.save(p, "gamma note", [], mem.GLOBAL, false).expect("saves")
+    assert_eq(mem.forget(p, a.id), ok(true))
+    assert_eq(mem.forget(p, a.id), ok(false))
+    assert_eq(mem.load_all(p).map(fn(m) => m.id), [b.id, g.id])
+    assert_eq(mem.forget(p, "[{g.id}]"), ok(true))
+    assert_eq(mem.load_all(p).map(fn(m) => m.id), [b.id])
+    assert_eq(mem.forget(p, "nope"), ok(false))
+}
+
+test "search ranks by word overlap, tags and phrases; zero matches are dropped" {
+    let p = sandbox()
+    let _ = mem.save(p, "The deploy script lives in ops/deploy.sh", ["ops"], mem.PROJECT, false)
+    let _ = mem.save(p, "Unit tests run with cargo test", ["testing"], mem.PROJECT, false)
+    let _ = mem.save(p, "Prefers short commit messages", [], mem.GLOBAL, false)
+    let all = mem.load_all(p)
+    let r = mem.search(all, "how do I run the tests", 5)
+    assert_eq(r[0].memory.content, "Unit tests run with cargo test")
+    assert(r.len() >= 1)
+    let t = mem.search(all, "testing", 5)
+    assert_eq(t.len(), 1)
+    assert_eq(t[0].memory.tags, ["testing"])
+    // partial words count a little, a miss is not returned
+    assert_eq(mem.search(all, "commit", 5)[0].memory.scope, mem.GLOBAL)
+    assert_eq(mem.search(all, "deplo", 5).len(), 1)
+    assert(mem.search(all, "kubernetes", 5).is_empty())
+    // limit and the empty query (newest first)
+    assert_eq(mem.search(all, "", 2).len(), 2)
+    assert_eq(mem.search(all, "the", 1).len(), 1)
+}
+
+test "prompt section: hint always, pinned first, capped by the token budget" {
+    let empty = mem.prompt_section([], 400)
+    assert(empty.contains("# Memories"))
+    assert(empty.contains("memory_search"))
+    assert(!empty.contains("Saved notes"))
+    let p = sandbox()
+    let _ = mem.save(p, "old pinned fact", [], mem.GLOBAL, true)
+    for i in 0..30 {
+        let _ = mem.save(p, "filler note number {i} {"x".repeat(100)}", [], mem.PROJECT, false)
+    }
+    let s = mem.prompt_section(mem.load_all(p), 100)
+    assert(s.contains("old pinned fact"))
+    assert(s.find("old pinned fact").expect("at") < s.find("filler").expect("at"))
+    assert(s.len() < 1200)
+    assert(s.contains("more; memory_search finds them"))
+    assert(s.contains("(global)"))
+}
+
+test "unreadable lines are skipped" {
+    let p = sandbox()
+    let _ = mem.save(p, "one", [], mem.PROJECT, false)
+    fs.append(p.project, "not json\n{{\"id\":\"x\"}}\n").expect("w")
+    let _ = mem.save(p, "two", [], mem.PROJECT, false)
+    assert_eq(mem.load_file(p.project, mem.PROJECT).map(fn(m) => m.content), ["one", "two"])
+}

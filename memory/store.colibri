@@ -1,0 +1,317 @@
+/// Long-term memory: short notes the model saves with `memory_save` and finds again, in later
+/// sessions, with `memory_search`. Two JSONL files, one note per line:
+///
+/// - project scope: `<project>/.mora/memory.jsonl`
+/// - global scope: `<mora home>/memory.jsonl` (`~/.mora/memory.jsonl`)
+///
+/// ```json
+/// {"id":"a1b2c3","ts":"2026-01-02T03:04:05","scope":"project","content":"Tests run with `make t`","tags":["build"],"pinned":false}
+/// ```
+///
+/// Every function takes the file locations explicitly (`Paths`), so tests use temp directories.
+import datetime
+import fs
+import json
+import path
+import rand
+import util.jsonx
+import util.text
+
+/// Scope names.
+pub const PROJECT = "project"
+pub const GLOBAL = "global"
+
+/// Longest note kept, in bytes.
+pub const MAX_CONTENT = 2000
+
+/// Where the two memory files live.
+pub struct Paths {
+    pub project: str
+    pub global: str
+}
+
+/// The memory files for a project directory and the mora home.
+pub fn paths(mora_home: str, cwd: str) -> Paths {
+    return Paths { project: "{cwd}/.mora/memory.jsonl", global: "{mora_home}/memory.jsonl" }
+}
+
+/// One saved note.
+pub struct Memory {
+    pub id: str
+    pub ts: str
+    pub scope: str
+    pub content: str
+    pub tags: List[str] = []
+    pub pinned: bool = false
+}
+
+impl Memory {
+    /// JSON form (one line of the file).
+    pub fn to_value(self) -> json.Value {
+        let o = jsonx.obj()
+        o.str("id", self.id)
+        o.str("ts", self.ts)
+        o.str("scope", self.scope)
+        o.str("content", self.content)
+        o.list("tags", self.tags.map(fn(t) => json.Value.str(t)))
+        o.bool("pinned", self.pinned)
+        return o.build()
+    }
+
+    /// Reads one line; `scope` is the file's scope when the line does not say.
+    pub fn from_value(v: json.Value, scope: str) -> Memory? {
+        let id = jsonx.get_str(v, "id")?
+        let content = jsonx.get_str(v, "content")?
+        let tags: List[str] = []
+        for t in jsonx.get_list(v, "tags") or [] {
+            if let some(s) = t.as_str() {
+                tags.push(s)
+            }
+        }
+        return some(
+            Memory {
+                id: id,
+                ts: jsonx.get_str(v, "ts") or "",
+                scope: scope,
+                content: content,
+                tags: tags,
+                pinned: jsonx.get_bool(v, "pinned") or false,
+            },
+        )
+    }
+
+    /// `[id] content (tags)`, one line.
+    pub fn line(self, max: int) -> str {
+        let one = self.content.replace("\r", "").replace("\n", " ")
+        let shown = if one.len() > max { "{text.truncate_bytes(one, max)}..." } else { one }
+        let tags = if self.tags.is_empty() { "" } else { " (#{self.tags.join(" #")})" }
+        return "[{self.id}] {shown}{tags}"
+    }
+}
+
+fn file_for(p: Paths, scope: str) -> str => if scope == GLOBAL { p.global } else { p.project }
+
+/// The notes of one file, in file order. Unreadable lines are skipped.
+pub fn load_file(file: str, scope: str) -> List[Memory] {
+    let out: List[Memory] = []
+    let text = fs.read(file) or return out
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            continue
+        }
+        let v = json.parse(line) or continue
+        if let some(m) = Memory.from_value(v, scope) {
+            out.push(m)
+        }
+    }
+    return out
+}
+
+/// Every note, project scope first.
+pub fn load_all(p: Paths) -> List[Memory] {
+    let out = load_file(p.project, PROJECT)
+    out.extend(load_file(p.global, GLOBAL))
+    return out
+}
+
+/// Cleans a tag list: trimmed, lower-case, no `#`, no duplicates.
+pub fn clean_tags(tags: List[str]) -> List[str] {
+    let out: List[str] = []
+    for t in tags {
+        let c = t.trim().trim_matches("#").to_lower()
+        if !c.is_empty() && !out.contains(c) {
+            out.push(c)
+        }
+    }
+    return out
+}
+
+/// Appends a note. `err` for an empty note, an unknown scope or a file that cannot be written.
+pub fn save(
+    p: Paths,
+    content: str,
+    tags: List[str],
+    scope: str,
+    pinned: bool,
+) -> Result[Memory] {
+    let body = content.trim()
+    if body.is_empty() {
+        return err("nothing to save: `content` is empty")
+    }
+    if scope != PROJECT && scope != GLOBAL {
+        return err("unknown scope `{scope}` (use project or global)")
+    }
+    let file = file_for(p, scope)
+    if file.starts_with("/.mora") || file.is_empty() {
+        return err("no location for {scope} memory")
+    }
+    let taken = Set[str]()
+    for m in load_all(p) {
+        taken.add(m.id)
+    }
+    let mut id = "{rand.int(0, 16777215):06x}"
+    while taken.contains(id) {
+        id = "{rand.int(0, 16777215):06x}"
+    }
+    let m = Memory {
+        id: id,
+        ts: datetime.now().to_iso(),
+        scope: scope,
+        content: text.truncate_bytes(body, MAX_CONTENT),
+        tags: clean_tags(tags),
+        pinned: pinned,
+    }
+    let parent = path.parent(file) or "."
+    fs.create_dir(parent)?
+    fs.append(file, "{jsonx.stable_encode(m.to_value())}\n")?
+    return ok(m)
+}
+
+/// Removes the note `id` from whichever file holds it. `ok(false)` when there is none.
+pub fn forget(p: Paths, id: str) -> Result[bool] {
+    let want = id.trim().trim_matches("[").trim_matches("]")
+    for scope in [PROJECT, GLOBAL] {
+        let file = file_for(p, scope)
+        let text = fs.read(file) or continue
+        let keep: List[str] = []
+        let mut found = false
+        for line in text.lines() {
+            if line.trim().is_empty() {
+                continue
+            }
+            let mut drop = false
+            if let ok(v) = json.parse(line) {
+                drop = jsonx.get_str(v, "id") == some(want)
+            }
+            if drop {
+                found = true
+            } else {
+                keep.push(line)
+            }
+        }
+        if found {
+            fs.write(file, if keep.is_empty() { "" } else { "{keep.join("\n")}\n" })?
+            return ok(true)
+        }
+    }
+    return ok(false)
+}
+
+/// A search hit.
+pub struct Hit {
+    pub memory: Memory
+    pub score: int
+}
+
+fn is_word(c: char) -> bool => c.is_alphanumeric() || c == '_'
+
+/// Lower-case words of `s` (at least two characters), without duplicates.
+pub fn tokens(s: str) -> List[str] {
+    let out: List[str] = []
+    let words: List[str] = []
+    let mut cur = ""
+    for c in "{s.to_lower()} ".chars() {
+        if is_word(c) {
+            cur = "{cur}{c}"
+        } else {
+            words.push(cur)
+            cur = ""
+        }
+    }
+    for w in words {
+        if w.chars().count() >= 2 && !out.contains(w) {
+            out.push(w)
+        }
+    }
+    return out
+}
+
+/// How well a note answers `query` (0 = not at all): per query word 3 for an exact word of the
+/// note, 2 for a tag, 1 for a part of a longer word; 4 more when the whole query appears as a
+/// phrase; pinned notes get 1 extra once they match at all.
+pub fn score(m: Memory, query: str) -> int {
+    let q = query.trim().to_lower()
+    let words = tokens(q)
+    if words.is_empty() {
+        return 0
+    }
+    let body = m.content.to_lower()
+    let have = tokens(body)
+    let mut s = 0
+    for w in words {
+        if have.contains(w) {
+            s += 3
+        } else if m.tags.contains(w) {
+            s += 2
+        } else if body.contains(w) || m.tags.any(fn(t) => t.contains(w)) {
+            s += 1
+        }
+    }
+    if s > 0 && words.len() > 1 && body.contains(q) {
+        s += 4
+    }
+    if s > 0 && m.pinned {
+        s += 1
+    }
+    return s
+}
+
+/// The best `limit` notes for `query`, best first (newer first among equals). An empty query
+/// gives the newest notes.
+pub fn search(all: List[Memory], query: str, limit: int) -> List[Hit] {
+    let hits: List[Hit] = []
+    let blank = tokens(query).is_empty()
+    for m in all {
+        let s = if blank { 1 } else { score(m, query) }
+        if s > 0 {
+            hits.push(Hit { memory: m, score: s })
+        }
+    }
+    let sorted = hits.sorted_by(
+        fn(a, b) => if a.score != b.score {
+            b.score.cmp(a.score)
+        } else if a.memory.ts != b.memory.ts {
+            b.memory.ts.cmp(a.memory.ts)
+        } else {
+            a.memory.id.cmp(b.memory.id)
+        },
+    )
+    return sorted.iter().take(limit).to_list()
+}
+
+/// The "Memories" section of the system prompt: pinned notes first, then the newest, as many as
+/// fit in about `max_tokens` (4 bytes a token), plus a hint about the tools. Stable for a session
+/// because it is built once at the start.
+pub fn prompt_section(all: List[Memory], max_tokens: int) -> str {
+    let sb = StrBuilder()
+    sb.push("\n# Memories\n\n")
+    sb.push(
+        "Use memory_search to look up notes saved in earlier sessions, memory_save to keep a durable fact (project conventions, user preferences, decisions) and memory_forget to drop one that is outdated.\n",
+    )
+    if all.is_empty() {
+        return sb.to_str()
+    }
+    let ordered = all.sorted_by(
+        fn(a, b) => if a.pinned != b.pinned {
+            if a.pinned { -1 } else { 1 }
+        } else {
+            b.ts.cmp(a.ts)
+        },
+    )
+    let mut budget = max_tokens * 4
+    let lines: List[str] = []
+    for m in ordered {
+        let l = "- {m.line(240)}{if m.scope == GLOBAL { " (global)" } else { "" }}"
+        if l.len() > budget && !lines.is_empty() {
+            break
+        }
+        budget -= l.len()
+        lines.push(l)
+    }
+    let more = all.len() - lines.len()
+    sb.push("\nSaved notes, pinned and newest first:\n{lines.join("\n")}\n")
+    if more > 0 {
+        sb.push("({more} more; memory_search finds them)\n")
+    }
+    return sb.to_str()
+}
