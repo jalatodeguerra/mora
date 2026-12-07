@@ -1,4 +1,5 @@
 import fs
+import time
 import regex
 import agent.compaction
 import agent.events
@@ -82,6 +83,30 @@ test "discovery: project rules win over home rules, bad files give warnings" {
     assert_eq(d.warnings.len(), 1)
     assert(d.warnings[0].contains("broken.md"))
     assert(rules.discover("{root}/none", "{root}/none").rules.is_empty())
+}
+
+test "detector: a very long stream costs linear time, and only wanted scopes are buffered" {
+    let det = rules.Detector.new([rule("secret", "api_key=\\w+")])
+    let t0 = time.now()
+    for i in 0..400000 {
+        if det.feed(types.StreamEvent.TextDelta(text: "word ")).is_some() {
+            assert(false, "no match expected")
+        }
+    }
+    assert(time.now() - t0 < 10.0)
+    // the match is still found after all that, also split over deltas
+    assert(det.feed(types.StreamEvent.TextDelta(text: "api_k")).is_none())
+    assert(det.feed(types.StreamEvent.TextDelta(text: "ey=1")).is_some())
+    // one delta far longer than the window
+    let big = rules.Detector.new([rule("secret", "needle")])
+    let filler = "x".repeat(100000)
+    assert(big.feed(types.StreamEvent.TextDelta(text: "{filler}needle{filler}")).is_some())
+    // a text rule does not look at (or keep) thinking and tool arguments
+    let only_text = rules.Detector.new([rule("t", "needle")])
+    for i in 0..1000 {
+        assert(only_text.feed(types.StreamEvent.ThinkingDelta(text: "needle")).is_none())
+        assert(only_text.feed(types.StreamEvent.ToolCallDelta(index: 0, arguments: "needle")).is_none())
+    }
 }
 
 test "detector: a match split over deltas, scopes and the tools filter" {

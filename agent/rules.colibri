@@ -243,12 +243,25 @@ pub fn discover(mora_home: str, cwd: str) -> Discovery {
 /// A tool call being streamed.
 class CallBuf {
     name: str
+    /// The newest `OVERLAP` bytes of the arguments (all a later scan can need).
     args: str = ""
+}
+
+/// `buf` + `t` as (the part to scan: `t` and the `OVERLAP` bytes before it, the new `buf`). The
+/// stored text stays at most `OVERLAP` bytes, so a stream of any length costs time linear in its
+/// size, not quadratic.
+fn grow(buf: str, t: str) -> (str, str) {
+    let full = "{buf}{t}"
+    return (text.tail_bytes(full, t.len() + OVERLAP), text.tail_bytes(full, OVERLAP))
 }
 
 /// Matches the output of one model call against the rules that are still armed.
 pub class Detector {
     armed: List[Rule]
+    /// Which kinds of output some armed rule looks at (the rest is not even buffered).
+    wants_text: bool = false
+    wants_thinking: bool = false
+    wants_args: bool = false
     text: str = ""
     thinking: str = ""
     calls: Map[int, CallBuf] = Map[int, CallBuf]()
@@ -256,7 +269,14 @@ pub class Detector {
 
 impl Detector {
     /// A detector for `rules` (already without the ones that fired).
-    pub fn new(rules: List[Rule]) -> Detector => Detector { armed: rules }
+    pub fn new(rules: List[Rule]) -> Detector {
+        return Detector {
+            armed: rules,
+            wants_text: rules.any(fn(r) => r.scope.text()),
+            wants_thinking: rules.any(fn(r) => r.scope.thinking()),
+            wants_args: rules.any(fn(r) => r.scope.args()),
+        }
+    }
 
     /// Whether any rule is armed.
     pub fn is_empty(self) -> bool => self.armed.is_empty()
@@ -265,41 +285,40 @@ impl Detector {
     pub fn feed(self, ev: types.StreamEvent) -> Rule? {
         return match ev {
             TextDelta(t) => {
-                self.text = "{self.text}{t}"
-                self.scan_tail(self.text, t.len(), fn(r) => r.scope.text(), "", false)
+                if !self.wants_text {
+                    return none
+                }
+                let (window, kept) = grow(self.text, t)
+                self.text = kept
+                self.scan(window, fn(r) => r.scope.text(), "", false)
             }
             ThinkingDelta(t) => {
-                self.thinking = "{self.thinking}{t}"
-                self.scan_tail(self.thinking, t.len(), fn(r) => r.scope.thinking(), "", false)
+                if !self.wants_thinking {
+                    return none
+                }
+                let (window, kept) = grow(self.thinking, t)
+                self.thinking = kept
+                self.scan(window, fn(r) => r.scope.thinking(), "", false)
             }
             ToolCallStart(i, _, name) => {
                 self.calls[i] = CallBuf { name: name }
                 none
             }
             ToolCallDelta(i, a) => {
+                if !self.wants_args {
+                    return none
+                }
                 let buf = self.calls.get(i) or {
                     let b = CallBuf { name: "" }
                     self.calls[i] = b
                     b
                 }
-                buf.args = "{buf.args}{a}"
-                self.scan_tail(buf.args, a.len(), fn(r) => r.scope.args(), buf.name, true)
+                let (window, kept) = grow(buf.args, a)
+                buf.args = kept
+                self.scan(window, fn(r) => r.scope.args(), buf.name, true)
             }
             Done(_) => none
         }
-    }
-
-    fn scan_tail(
-        self,
-        buf: str,
-        fresh: int,
-        wants: fn(Rule) -> bool,
-        tool: str,
-        is_call: bool,
-    ) -> Rule? {
-        let start = text.floor_boundary(buf, buf.len() - fresh - OVERLAP)
-        let window = buf[start..buf.len()]
-        return self.scan(window, wants, tool, is_call)
     }
 
     fn scan(self, s: str, wants: fn(Rule) -> bool, tool: str, is_call: bool) -> Rule? {
