@@ -402,3 +402,19 @@ test "two task calls in one parent turn run in parallel through the agent loop" 
     assert(results[0].starts_with("child alpha"))
     assert(results[1].starts_with("child beta"))
 }
+
+test "subagent tokens are part of the parent's outcome usage, shown separately as children" {
+    let b = simple_brain()
+    let evs: List[events.Event] = []
+    let tt = task_tool.TaskTool.new(config(b, evs))
+    let out = parent_agent(tt, b, evs).run("please delegate")
+    // two parent model calls and one child call, 10 in / 5 out each
+    assert_eq(out.usage.input, 30)
+    assert_eq(out.usage.output, 15)
+    assert_eq(out.children.input, 10)
+    assert_eq(out.children.output, 5)
+    // a second run starts from zero again
+    let again = parent_agent(tt, b, evs)
+    let o2 = again.run("please delegate")
+    assert_eq(o2.children.input, 10)
+}

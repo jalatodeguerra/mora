@@ -73,6 +73,8 @@ pub class Agent {
     files_modified: List[str] = []
     /// The model's task list (the `todo` tool edits it).
     pub todos: todo.TodoList = todo.TodoList.new()
+    /// Tokens reported by subagents during the current run.
+    child_usage: types.Usage = types.Usage {}
 }
 
 impl Agent {
@@ -169,6 +171,7 @@ impl Agent {
     /// `abort()` is called. Store failures end the run with `Error`.
     pub fn run(self, prompt: str) -> events.Outcome {
         self.current = abort.Abort.new()
+        self.child_usage = types.Usage {}
         let st = RunState {}
         self.emit(events.Event.AgentStart)
         let outcome = self.drive(prompt, st)
@@ -334,7 +337,8 @@ impl Agent {
         return events.Outcome {
             text: st.text,
             stop: stop,
-            usage: st.usage,
+            usage: st.usage + self.child_usage,
+            children: self.child_usage,
             steps: st.steps,
             reason: reason,
         }
@@ -699,6 +703,7 @@ impl Agent {
             session_id: self.cfg.session_id,
             todos: self.todos,
             on_todos: fn() { self.todos_changed() },
+            add_usage: fn(u) { self.child_usage = self.child_usage + u },
         }
         return t.run(args, ctx) or |e| => tool.ToolResult.error("Tool `{call.name}` failed: {e}")
     }
