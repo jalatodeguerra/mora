@@ -1,0 +1,38 @@
+/// Extension points of the agent loop.
+import ai.types
+import agent.tool
+
+/// A `before_tool` verdict.
+pub enum ToolDecision {
+    Allow
+    /// Skip the call; the model gets `reason` as an error result.
+    Deny(reason: str)
+}
+
+/// An `after_tool` verdict.
+pub enum AfterTool {
+    /// Use the result as produced.
+    Keep
+    /// Use this result instead.
+    Replace(result: tool.ToolResult)
+    /// Record the result and end the run with `reason`.
+    Stop(reason: str)
+}
+
+/// Hooks with pass-through defaults: implement only what you need.
+pub interface Hooks {
+    /// Called before a tool runs; may deny it.
+    fn before_tool(self, call: types.ToolCall) -> ToolDecision => ToolDecision.Allow
+
+    /// Called after a tool ran; may replace the result or stop the run.
+    fn after_tool(self, call: types.ToolCall, result: tool.ToolResult) -> AfterTool => AfterTool.Keep
+
+    /// Called before each model call with the full history; the returned list is what the model
+    /// sees (the stored history is not changed). Use it to prune or annotate.
+    fn transform_context(self, messages: List[types.Message]) -> List[types.Message] => messages
+}
+
+/// The hooks that do nothing.
+pub class NoHooks {}
+
+impl Hooks for NoHooks {}

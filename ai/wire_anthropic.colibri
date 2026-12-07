@@ -68,7 +68,14 @@ pub fn build_request(req: request.Request) -> str {
         match m {
             User(text) => {
                 let t = if text.is_empty() { "(empty message)" } else { text }
-                out.push(OutMsg { role: "user", blocks: [text_block(t)], tool_results: false })
+                let n = out.len()
+                // Consecutive user turns (e.g. a steering message right after tool results)
+                // become one message with several blocks.
+                if n > 0 && out[n - 1].role == "user" {
+                    out[n - 1].blocks.push(text_block(t))
+                } else {
+                    out.push(OutMsg { role: "user", blocks: [text_block(t)], tool_results: false })
+                }
             }
             Assistant(a) => {
                 let blocks: List[jsonx.Obj] = []

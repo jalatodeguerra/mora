@@ -1,0 +1,42 @@
+/// The tool interface and the context tools run in.
+import json
+import util.abort
+
+/// What a tool returns to the model. `is_error` marks failures the model should react to.
+pub struct ToolResult {
+    pub content: str
+    pub is_error: bool = false
+}
+
+impl ToolResult {
+    /// A successful result.
+    pub fn text(content: str) -> ToolResult => ToolResult { content: content }
+
+    /// A failed result; the model sees the message and can correct itself.
+    pub fn error(content: str) -> ToolResult => ToolResult { content: content, is_error: true }
+}
+
+/// Where and on whose behalf a tool runs.
+pub class ToolContext {
+    /// Working directory; relative paths in tool arguments resolve against it.
+    pub cwd: str
+    /// Abort handle of the current run; long-running tools register a callback on it.
+    pub abort: abort.Abort
+    pub session_id: str = ""
+}
+
+/// A capability the model can call. `run` returns `err` only for failures the tool cannot
+/// express to the model; ordinary failures (file not found) are `ToolResult.error(..)`.
+pub interface Tool {
+    /// Unique tool name (what the model calls).
+    fn name(self) -> str
+
+    /// One-paragraph description shown to the model.
+    fn description(self) -> str
+
+    /// JSON schema of the arguments.
+    fn schema(self) -> json.Value
+
+    /// Executes the tool with the model's arguments.
+    fn run(self, args: json.Value, ctx: ToolContext) -> Result[ToolResult]
+}

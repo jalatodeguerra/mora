@@ -1,0 +1,313 @@
+/// The agent loop: prompt -> model -> tools -> model ... until the model stops asking for tools.
+import json
+import ai.errors
+import ai.request
+import ai.types
+import agent.events
+import agent.hooks
+import agent.provider
+import agent.store
+import agent.tool
+import util.abort
+
+/// Everything an `Agent` needs. Only `system`, `models`, `backend` and `store` are required.
+pub struct AgentConfig {
+    pub system: str
+    /// First is primary; the rest are fallbacks tried when the primary keeps failing retryably.
+    pub models: List[types.ModelRef]
+    pub backend: provider.ModelBackend
+    pub store: store.SessionStore
+    pub tools: List[tool.Tool] = []
+    pub hooks: hooks.Hooks = hooks.NoHooks {}
+    /// Stop after this many model calls (`none` for no limit).
+    pub max_steps: int? = none
+    pub on_event: fn(events.Event) = fn(e) {}
+    pub cwd: str = "."
+    pub session_id: str = ""
+    pub max_tokens: int? = none
+    /// Retries per model for retryable errors (so 2 means 3 attempts).
+    pub max_retries: int = 2
+    /// Delay before the first retry in seconds; doubles each time.
+    pub retry_base_delay: float = 1.0
+}
+
+/// Mutable bookkeeping of one `run`.
+class RunState {
+    usage: types.Usage = types.Usage {}
+    steps: int = 0
+    text: str = ""
+}
+
+/// A conversation with tools. Create with `Agent.new`, optionally `resume`, then `run` prompts.
+pub class Agent {
+    cfg: AgentConfig
+    history: List[types.Message] = []
+    last_id: str? = none
+    steering: List[str] = []
+    current: abort.Abort = abort.Abort.new()
+}
+
+impl Agent {
+    /// A fresh agent with an empty history.
+    pub fn new(cfg: AgentConfig) -> Agent => Agent { cfg: cfg }
+
+    /// Loads the history from the store (for `--continue`). Returns the number of messages.
+    pub fn resume(self) -> Result[int] {
+        let entries = self.cfg.store.load()?
+        self.history = entries.map(fn(e) => e.message)
+        self.last_id = entries.last().map(fn(e) => e.id)
+        return ok(self.history.len())
+    }
+
+    /// The conversation so far.
+    pub fn messages(self) -> List[types.Message] => self.history
+
+    /// Queues a user message that is injected before the next model call, even while a run is
+    /// in progress.
+    pub fn steer(self, text: str) {
+        self.steering.push(text)
+    }
+
+    /// Cancels the run in progress: the model stream is closed and a running tool is killed.
+    /// Calling it while no run is in progress does nothing useful (each run starts fresh).
+    pub fn abort(self) {
+        self.current.abort()
+    }
+
+    /// Runs the agent on `prompt` until the model stops, a limit is hit, a hook stops it, or
+    /// `abort()` is called. Store failures end the run with `Error`.
+    pub fn run(self, prompt: str) -> events.Outcome {
+        self.current = abort.Abort.new()
+        let st = RunState {}
+        self.emit(events.Event.AgentStart)
+        let outcome = self.drive(prompt, st)
+        self.emit(events.Event.AgentEnd(outcome: outcome))
+        return outcome
+    }
+
+    fn emit(self, ev: events.Event) {
+        let f = self.cfg.on_event
+        f(ev)
+    }
+
+    fn record(self, m: types.Message) -> Result[()] {
+        self.history.push(m)
+        let id = self.cfg.store.append(store.Entry { id: "", parent_id: self.last_id, message: m })?
+        self.last_id = some(id)
+        return ok(())
+    }
+
+    fn finish(self, st: RunState, stop: types.StopReason, reason: str?) -> events.Outcome {
+        return events.Outcome {
+            text: st.text,
+            stop: stop,
+            usage: st.usage,
+            steps: st.steps,
+            reason: reason,
+        }
+    }
+
+    fn drive(self, prompt: str, st: RunState) -> events.Outcome {
+        self.record(types.Message.user(prompt)) or |e| {
+            return self.finish(st, types.StopReason.Error, some("cannot save message: {e}"))
+        }
+        while true {
+            if self.current.is_aborted() {
+                return self.finish(st, types.StopReason.Aborted, none)
+            }
+            while !self.steering.is_empty() {
+                let s = self.steering.remove(0)
+                self.record(types.Message.user(s)) or |e| {
+                    return self.finish(st, types.StopReason.Error, some("cannot save message: {e}"))
+                }
+            }
+            if let some(limit) = self.cfg.max_steps {
+                if st.steps >= limit {
+                    return self.finish(st, types.StopReason.Length, some("max_steps ({limit}) reached"))
+                }
+            }
+            st.steps += 1
+            self.emit(events.Event.TurnStart(turn: st.steps))
+            let msg = match self.call_model() {
+                ok(m) => m
+                err(e) => return self.finish(st, types.StopReason.Error, some("{e}"))
+            }
+            st.usage = st.usage + msg.usage
+            st.text = msg.text
+            self.record(types.Message.Assistant(msg: msg)) or |e| {
+                return self.finish(st, types.StopReason.Error, some("cannot save message: {e}"))
+            }
+            self.emit(events.Event.TurnEnd(msg: msg, usage: msg.usage))
+            match msg.stop {
+                Aborted => return self.finish(st, types.StopReason.Aborted, none)
+                Error => return self.finish(st, types.StopReason.Error, msg.error or some("model error"))
+                _ => {}
+            }
+            if msg.tool_calls.is_empty() {
+                if !self.steering.is_empty() {
+                    continue
+                }
+                return self.finish(st, msg.stop, none)
+            }
+            let stopped = match self.run_tools(msg) {
+                ok(s) => s
+                err(e) => return self.finish(st, types.StopReason.Error, some("cannot save message: {e}"))
+            }
+            if let some(reason) = stopped {
+                return self.finish(st, types.StopReason.Stop, some(reason))
+            }
+        }
+    }
+
+    fn tool_defs(self) -> List[types.ToolDef] {
+        return self.cfg.tools.map(
+            fn(t) => types.ToolDef {
+                name: t.name(),
+                description: t.description(),
+                input_schema: t.schema(),
+            },
+        )
+    }
+
+    fn forward(self, ev: types.StreamEvent) {
+        match ev {
+            TextDelta(t) => self.emit(events.Event.TextDelta(text: t))
+            ThinkingDelta(t) => self.emit(events.Event.ThinkingDelta(text: t))
+            ToolCallStart(_, _, name) => self.emit(events.Event.ToolCallStart(name: name))
+            _ => {}
+        }
+    }
+
+    /// Waits `secs`, waking early when the run is aborted.
+    fn pause(self, secs: float) {
+        let mut left = secs
+        while left > 0.0 && !self.current.is_aborted() {
+            let step = if left < 0.05 { left } else { 0.05 }
+            wait(step)
+            left -= step
+        }
+    }
+
+    /// One assistant message, with retries and model fallback.
+    fn call_model(self) -> Result[types.AssistantMessage] {
+        let messages = self.cfg.hooks.transform_context(self.history.clone())
+        let defs = self.tool_defs()
+        let mut last: Error = error("no model configured")
+        for model in self.cfg.models {
+            let mut attempt = 0
+            while true {
+                let req = request.Request {
+                    model: model,
+                    system: self.cfg.system,
+                    messages: messages,
+                    tools: defs,
+                    max_tokens: self.cfg.max_tokens,
+                    session_id: self.cfg.session_id,
+                }
+                let res = self.cfg.backend.stream(req, self.current, fn(ev) { self.forward(ev) })
+                match res {
+                    ok(m) => return ok(m)
+                    err(e) => {
+                        if self.current.is_aborted() {
+                            return ok(types.AssistantMessage { stop: types.StopReason.Aborted })
+                        }
+                        last = e
+                        let retryable = match e.as[errors.ApiError]() {
+                            some(api) => api.retryable
+                            none      => false
+                        }
+                        if !retryable {
+                            return err(e)
+                        }
+                        if attempt >= self.cfg.max_retries {
+                            self.emit(
+                                events.Event.Retry(
+                                    model: model.to_str(),
+                                    attempt: attempt,
+                                    delay: 0.0,
+                                    reason: "giving up on {model.to_str()}: {e}",
+                                ),
+                            )
+                            break
+                        }
+                        let delay = self.cfg.retry_base_delay * float(1 << attempt)
+                        attempt += 1
+                        self.emit(
+                            events.Event.Retry(
+                                model: model.to_str(),
+                                attempt: attempt,
+                                delay: delay,
+                                reason: "{e}",
+                            ),
+                        )
+                        self.pause(delay)
+                    }
+                }
+            }
+        }
+        return err(last)
+    }
+
+    /// Executes the tool calls of `msg` in order. Returns `some(reason)` when a hook stopped the
+    /// run. Every call gets a recorded result, so the history stays valid for the next request.
+    fn run_tools(self, msg: types.AssistantMessage) -> Result[str?] {
+        let mut stop: str? = none
+        for call in msg.tool_calls {
+            if stop.is_some() || self.current.is_aborted() {
+                let why = if stop.is_some() { "skipped: run stopped" } else { "skipped: aborted" }
+                self.record(
+                    types.Message.ToolResult(
+                        call_id: call.id,
+                        name: call.name,
+                        content: why,
+                        is_error: true,
+                    ),
+                )?
+                continue
+            }
+            self.emit(events.Event.ToolStart(call: call))
+            let result = match self.cfg.hooks.before_tool(call) {
+                Deny(reason) => tool.ToolResult.error("Tool call denied: {reason}")
+                Allow => {
+                    let r = self.execute(call)
+                    match self.cfg.hooks.after_tool(call, r) {
+                        Keep => r
+                        Replace(nr) => nr
+                        Stop(reason) => {
+                            stop = some(reason)
+                            r
+                        }
+                    }
+                }
+            }
+            self.emit(events.Event.ToolEnd(call: call, result: result))
+            self.record(
+                types.Message.ToolResult(
+                    call_id: call.id,
+                    name: call.name,
+                    content: result.content,
+                    is_error: result.is_error,
+                ),
+            )?
+        }
+        return ok(stop)
+    }
+
+    fn execute(self, call: types.ToolCall) -> tool.ToolResult {
+        let found = self.cfg.tools.find(fn(t) => t.name() == call.name)
+        let t = found or {
+            let known = self.cfg.tools.map(fn(x) => x.name()).join(", ")
+            return tool.ToolResult.error("Unknown tool `{call.name}`. Available tools: {known}")
+        }
+        let raw = if call.arguments.trim().is_empty() { "{{}}" } else { call.arguments }
+        let args = json.parse(raw) or |e| {
+            return tool.ToolResult.error("Invalid JSON arguments for `{call.name}`: {e}")
+        }
+        let ctx = tool.ToolContext {
+            cwd: self.cfg.cwd,
+            abort: self.current,
+            session_id: self.cfg.session_id,
+        }
+        return t.run(args, ctx) or |e| => tool.ToolResult.error("Tool `{call.name}` failed: {e}")
+    }
+}

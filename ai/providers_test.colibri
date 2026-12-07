@@ -1,0 +1,66 @@
+import fs
+import ai.providers
+
+test "model ids parse into catalog entries with endpoints" {
+    let text = r#"{"data":[{"id":"claude-sonnet","supported_endpoints":["/messages"]},{"id":"kimi","name":"Kimi","context_length":262144,"supported_endpoints":["/chat/completions"]},{"name":"x"}]}"#
+    let ms = providers.parse_models(text).expect("parses")
+    assert_eq(ms.len(), 3)
+    assert_eq(ms[1].context_length, 262144)
+    assert_eq(ms[0].endpoints, ["/messages"])
+}
+
+test "wire choice: catalog first, then claude naming, then default" {
+    let cc = providers.command_code()
+    let cat = [
+        providers.ModelInfo { id: "claude-sonnet", name: "c", endpoints: ["/messages"] },
+        providers.ModelInfo { id: "both", name: "b", endpoints: ["/messages", "/chat/completions"] },
+    ]
+    assert_eq(providers.pick_wire(cc, "claude-sonnet", cat), providers.Wire.Anthropic)
+    assert_eq(providers.pick_wire(cc, "both", cat), providers.Wire.OpenAi)
+    assert_eq(providers.pick_wire(cc, "claude-haiku", []), providers.Wire.Anthropic)
+    assert_eq(providers.pick_wire(cc, "kimi-k3", []), providers.Wire.OpenAi)
+    let oc = providers.opencode_go()
+    assert_eq(providers.pick_wire(oc, "claude-sonnet-4", []), providers.Wire.Anthropic)
+    assert_eq(providers.pick_wire(oc, "deepseek-v4.1-flash", []), providers.Wire.OpenAi)
+    let a = providers.custom("anth", providers.Wire.Anthropic, "http://x/", "K")
+    assert_eq(providers.pick_wire(a, "whatever", []), providers.Wire.Anthropic)
+}
+
+test "endpoint urls and headers" {
+    let oc = providers.opencode_go()
+    assert_eq(
+        providers.endpoint_url(oc, providers.Wire.OpenAi),
+        "https://opencode.ai/inference/go/openai/v1/chat/completions",
+    )
+    assert_eq(
+        providers.endpoint_url(oc, providers.Wire.Anthropic),
+        "https://opencode.ai/inference/go/anthropic/v1/messages",
+    )
+    let cc = providers.command_code()
+    assert_eq(providers.endpoint_url(cc, providers.Wire.OpenAi), "https://api.commandcode.ai/provider/v1/chat/completions")
+    assert_eq(providers.endpoint_url(cc, providers.Wire.Anthropic), "https://api.commandcode.ai/provider/v1/messages")
+    let h = providers.build_headers(oc, providers.Wire.OpenAi, some("sk"), "sess-1")
+    assert_eq(h["authorization"], "Bearer sk")
+    assert_eq(h["User-Agent"], "mora/0.1.0")
+    assert_eq(h["x-opencode-session"], "sess-1")
+    let ha = providers.build_headers(oc, providers.Wire.Anthropic, some("sk"), "s")
+    assert_eq(ha["anthropic-version"], "2023-06-01")
+    assert_eq(ha["authorization"], "Bearer sk")
+    let g = providers.custom("g", providers.Wire.Anthropic, "http://h/v1", "")
+    assert_eq(providers.endpoint_url(g, providers.Wire.Anthropic), "http://h/v1/messages")
+    let hg = providers.build_headers(g, providers.Wire.Anthropic, some("k"), "s")
+    assert_eq(hg["x-api-key"], "k")
+    assert(!hg.contains_key("x-opencode-session"))
+}
+
+test "auth file keys" {
+    let dir = fs.make_temp_dir("mora-auth-").expect("tmp")
+    defer fs.remove_tree(dir)
+    fs.write("{dir}/a.json", r#"{"apiKey":"k1"}"#).expect("w")
+    fs.write("{dir}/b.json", r#"{"auth":{"token":"k2"}}"#).expect("w")
+    fs.write("{dir}/c.json", "not json").expect("w")
+    assert_eq(providers.read_auth_file("{dir}/a.json"), some("k1"))
+    assert_eq(providers.read_auth_file("{dir}/b.json"), some("k2"))
+    assert_eq(providers.read_auth_file("{dir}/c.json"), none)
+    assert_eq(providers.read_auth_file("{dir}/missing.json"), none)
+}

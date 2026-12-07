@@ -1,0 +1,39 @@
+/// Session persistence interface and an in-memory implementation.
+import ai.types
+
+/// One stored message. `parent_id` links entries into a tree; the MVP only writes a line.
+pub struct Entry {
+    /// Empty before `append`; the store assigns it.
+    pub id: str
+    pub parent_id: str? = none
+    pub message: types.Message
+}
+
+/// Where a conversation is persisted.
+pub interface SessionStore {
+    /// Stores the entry (assigning an id when `entry.id` is empty) and returns its id.
+    fn append(self, entry: Entry) -> Result[str]
+
+    /// All entries in the order they were appended.
+    fn load(self) -> Result[List[Entry]]
+}
+
+/// A store that keeps entries in memory only.
+pub class MemoryStore {
+    entries: List[Entry] = []
+}
+
+impl MemoryStore {
+    /// An empty store.
+    pub fn new() -> MemoryStore => MemoryStore {}
+}
+
+impl SessionStore for MemoryStore {
+    fn append(self, entry: Entry) -> Result[str] {
+        let id = if entry.id.is_empty() { "m{self.entries.len() + 1}" } else { entry.id }
+        self.entries.push(Entry { id: id, ..entry })
+        return ok(id)
+    }
+
+    fn load(self) -> Result[List[Entry]] => ok(self.entries.clone())
+}

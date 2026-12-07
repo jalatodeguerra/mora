@@ -1,0 +1,351 @@
+/// Providers as data: specs, built-in presets, API-key resolution, wire selection and the
+/// `/models` catalog.
+import fs
+import http
+import json
+import os
+import ai.errors
+import util.jsonx
+
+/// Version reported in the `User-Agent` header and by `mora --version`.
+pub const VERSION = "0.1.0"
+
+/// `User-Agent` sent to every provider (OpenCode Go requires it).
+pub const USER_AGENT = "mora/0.1.0"
+
+/// Which HTTP API a call speaks.
+pub enum Wire {
+    OpenAi
+    Anthropic
+}
+
+impl Wire {
+    /// `openai` or `anthropic`.
+    pub fn to_str(self) -> str {
+        return match self {
+            OpenAi    => "openai"
+            Anthropic => "anthropic"
+        }
+    }
+
+    /// Parses `openai` / `anthropic` (also `openai-compatible`, `messages`, ...).
+    pub fn parse(s: str) -> Wire? {
+        return match s.to_lower() {
+            "openai" | "openai-compatible" | "chat" | "chat-completions" => some(Wire.OpenAi)
+            "anthropic" | "anthropic-compatible" | "messages"              => some(Wire.Anthropic)
+            _                                                              => none
+        }
+    }
+}
+
+/// Static description of a provider. All fields except `id` have defaults, so a custom
+/// provider only names what differs.
+pub struct ProviderSpec {
+    pub id: str
+    /// Base URL of the OpenAI wire; `/chat/completions` is appended. Empty when unsupported.
+    pub openai_base: str = ""
+    /// Base URL of the Anthropic wire; `/v1/messages` is appended. Empty when unsupported.
+    pub anthropic_base: str = ""
+    /// URL of the model catalog (`GET`).
+    pub models_url: str = ""
+    /// Environment variables holding the API key, in order of preference.
+    pub key_envs: List[str] = []
+    /// Auth file (relative to `$HOME`) with an `apiKey`/`token` field, used when no env var is set.
+    pub auth_file: str = ""
+    /// Headers sent with every request.
+    pub headers: Map[str, str] = Map[str, str]()
+    /// Header that carries the conversation id (`x-opencode-session`), or empty.
+    pub session_header: str = ""
+    /// `bearer` (`Authorization: Bearer`) or `x-api-key` on the Anthropic wire.
+    pub anthropic_auth: str = "bearer"
+    /// Wire used when nothing more specific is known.
+    pub default_wire: Wire = Wire.OpenAi
+    /// Route model ids containing `claude` to the Anthropic wire.
+    pub claude_on_anthropic: bool = false
+    /// Consult the `/models` catalog (`supported_endpoints`) to pick the wire.
+    pub discover_wire: bool = false
+    /// Send explicit `cache_control` breakpoints.
+    pub explicit_cache: bool = false
+    /// Fail early when no API key can be found (false for local servers).
+    pub requires_key: bool = true
+}
+
+/// OpenCode Go: OpenAI and Anthropic wires, mandatory `User-Agent`, sticky session header.
+pub fn opencode_go() -> ProviderSpec {
+    return ProviderSpec {
+        id: "opencode-go",
+        openai_base: "https://opencode.ai/inference/go/openai/v1",
+        anthropic_base: "https://opencode.ai/inference/go/anthropic",
+        models_url: "https://opencode.ai/inference/go/v1/models",
+        key_envs: ["OPENCODE_API_KEY"],
+        headers: {"User-Agent": USER_AGENT},
+        session_header: "x-opencode-session",
+        claude_on_anthropic: true,
+        explicit_cache: true,
+    }
+}
+
+/// Command Code: wire chosen from the catalog's `supported_endpoints`, key from env or
+/// `~/.commandcode/auth.json`.
+pub fn command_code() -> ProviderSpec {
+    return ProviderSpec {
+        id: "command-code",
+        openai_base: "https://api.commandcode.ai/provider/v1",
+        anthropic_base: "https://api.commandcode.ai/provider",
+        models_url: "https://api.commandcode.ai/provider/v1/models",
+        key_envs: ["COMMAND_CODE_API_KEY", "COMMANDCODE_API_KEY"],
+        auth_file: ".commandcode/auth.json",
+        headers: {"User-Agent": USER_AGENT},
+        claude_on_anthropic: true,
+        discover_wire: true,
+        explicit_cache: true,
+    }
+}
+
+/// All built-in providers.
+pub fn builtin() -> List[ProviderSpec] => [opencode_go(), command_code()]
+
+fn trim_slashes(s: str) -> str => s.trim().trim_end_matches("/")
+
+/// A generic provider for an OpenAI-compatible or Anthropic-compatible endpoint.
+/// `key_env` may be empty for servers that need no key.
+pub fn custom(id: str, wire: Wire, base_url: str, key_env: str = "") -> ProviderSpec {
+    let base = trim_slashes(base_url)
+    let envs = if key_env.is_empty() { [] } else { [key_env] }
+    return match wire {
+        OpenAi => ProviderSpec {
+            id: id,
+            openai_base: base,
+            models_url: "{base}/models",
+            key_envs: envs,
+            headers: {"User-Agent": USER_AGENT},
+            requires_key: !key_env.is_empty(),
+        }
+        Anthropic => ProviderSpec {
+            id: id,
+            anthropic_base: base,
+            models_url: if base.ends_with("/v1") { "{base}/models" } else { "{base}/v1/models" },
+            key_envs: envs,
+            headers: {"User-Agent": USER_AGENT},
+            anthropic_auth: "x-api-key",
+            default_wire: Wire.Anthropic,
+            explicit_cache: true,
+            requires_key: !key_env.is_empty(),
+        }
+    }
+}
+
+/// One entry of a provider's model catalog.
+pub struct ModelInfo {
+    pub id: str
+    pub name: str
+    pub context_length: int = 0
+    /// Raw `supported_endpoints` such as `/chat/completions` or `/messages`.
+    pub endpoints: List[str] = []
+}
+
+/// Reads `apiKey`, `token` or `access_token` (top level or under `auth`) from a JSON auth file.
+pub fn read_auth_file(path: str) -> str? {
+    let raw = fs.read(path) or return none
+    let v = json.parse(raw) or return none
+    let scopes = [some(v), v.get("auth")]
+    for scope in scopes {
+        if let some(s) = scope {
+            for key in ["apiKey", "token", "access_token"] {
+                if let some(k) = jsonx.get_str(s, key) {
+                    if !k.is_empty() {
+                        return some(k)
+                    }
+                }
+            }
+        }
+    }
+    return none
+}
+
+/// Finds the API key for `spec`: the first non-empty env var of `key_envs`, then the auth file.
+pub fn resolve_api_key(spec: ProviderSpec) -> str? {
+    for name in spec.key_envs {
+        if let some(k) = os.env(name) {
+            if !k.trim().is_empty() {
+                return some(k.trim())
+            }
+        }
+    }
+    if !spec.auth_file.is_empty() {
+        if let some(home) = os.env("HOME") {
+            return read_auth_file("{home}/{spec.auth_file}")
+        }
+    }
+    return none
+}
+
+/// Chooses the wire for a model. Order: the catalog's `supported_endpoints` (when it names
+/// exactly one wire the provider can speak), then the `claude` naming rule, then the default.
+pub fn pick_wire(spec: ProviderSpec, model: str, catalog: List[ModelInfo]) -> Wire {
+    for m in catalog {
+        if m.id != model || m.endpoints.is_empty() {
+            continue
+        }
+        let chat = m.endpoints.any(fn(e) => e.ends_with("/chat/completions"))
+        let msgs = m.endpoints.any(fn(e) => e.ends_with("/messages"))
+        if msgs && !chat && !spec.anthropic_base.is_empty() {
+            return Wire.Anthropic
+        }
+        if chat && !spec.openai_base.is_empty() {
+            return Wire.OpenAi
+        }
+    }
+    if spec.claude_on_anthropic && model.to_lower().contains("claude") && !spec.anthropic_base.is_empty() {
+        return Wire.Anthropic
+    }
+    if spec.default_wire == Wire.Anthropic && !spec.anthropic_base.is_empty() {
+        return Wire.Anthropic
+    }
+    if spec.openai_base.is_empty() && !spec.anthropic_base.is_empty() {
+        return Wire.Anthropic
+    }
+    return Wire.OpenAi
+}
+
+/// Full endpoint URL for the wire.
+pub fn endpoint_url(spec: ProviderSpec, wire: Wire) -> str {
+    return match wire {
+        OpenAi => {
+            let b = trim_slashes(spec.openai_base)
+            if b.ends_with("/chat/completions") { b } else { "{b}/chat/completions" }
+        }
+        Anthropic => {
+            let b = trim_slashes(spec.anthropic_base)
+            if b.ends_with("/v1/messages") {
+                b
+            } else if b.ends_with("/v1") {
+                "{b}/messages"
+            } else {
+                "{b}/v1/messages"
+            }
+        }
+    }
+}
+
+/// Request headers: provider defaults, content negotiation, auth, and the session header.
+pub fn build_headers(spec: ProviderSpec, wire: Wire, key: str?, session_id: str) -> Map[str, str] {
+    let h = Map[str, str]()
+    for (k, v) in spec.headers {
+        h[k] = v
+    }
+    h["content-type"] = "application/json"
+    h["accept"] = "text/event-stream"
+    if wire == Wire.Anthropic {
+        h["anthropic-version"] = "2023-06-01"
+    }
+    if let some(k) = key {
+        if wire == Wire.Anthropic && spec.anthropic_auth == "x-api-key" {
+            h["x-api-key"] = k
+        } else {
+            h["authorization"] = "Bearer {k}"
+        }
+    }
+    if !spec.session_header.is_empty() && !session_id.is_empty() {
+        h[spec.session_header] = session_id
+    }
+    return h
+}
+
+/// Parses a `/models` response (`{"data": [...]}`, `{"models": [...]}` or a bare array).
+pub fn parse_models(text: str) -> Result[List[ModelInfo]] {
+    let v = json.parse(text)?
+    let items = jsonx.get_list(v, "data") or (jsonx.get_list(v, "models") or (v.as_list() or []))
+    let out: List[ModelInfo] = []
+    for it in items {
+        let id = jsonx.get_str(it, "id") or (jsonx.get_str(it, "name") or "")
+        if id.is_empty() {
+            continue
+        }
+        let eps: List[str] = []
+        for e in jsonx.get_list(it, "supported_endpoints") or [] {
+            if let some(s) = e.as_str() {
+                eps.push(s)
+            }
+        }
+        out.push(
+            ModelInfo {
+                id: id,
+                name: jsonx.get_str(it, "name") or id,
+                context_length: jsonx.get_int(it, "context_length")
+                    or (jsonx.get_int(it, "context_window") or 0),
+                endpoints: eps,
+            },
+        )
+    }
+    return ok(out)
+}
+
+/// Fetches the model catalog of `spec`.
+pub fn fetch_models(spec: ProviderSpec) -> Result[List[ModelInfo]] {
+    if spec.models_url.is_empty() {
+        return err("provider `{spec.id}` has no model catalog URL")
+    }
+    let key = resolve_api_key(spec)
+    let h = build_headers(spec, spec.default_wire, key, "")
+    h["accept"] = "application/json"
+    h.remove("content-type")
+    let c = http.client()
+    c.set_timeout(30.0)
+    let mut opts = http.options()
+    opts.headers = h
+    let r = c.request("GET", spec.models_url, opts) or |e| {
+        return err(errors.from_transport("{e}"))
+    }
+    if r.status < 200 || r.status >= 300 {
+        return err(errors.from_http(r.status, r.body))
+    }
+    return parse_models(r.body)
+}
+
+/// The set of known providers, with a per-provider catalog cache.
+pub class Registry {
+    specs: Map[str, ProviderSpec]
+    catalogs: Map[str, List[ModelInfo]]
+    /// Forces a wire for every call (set from `--wire`).
+    pub wire_override: Wire? = none
+}
+
+impl Registry {
+    /// A registry holding the built-in providers.
+    pub fn new() -> Registry {
+        let r = Registry { specs: Map[str, ProviderSpec](), catalogs: Map[str, List[ModelInfo]]() }
+        for s in builtin() {
+            r.specs[s.id] = s
+        }
+        return r
+    }
+
+    /// Adds or replaces a provider.
+    pub fn add(self, spec: ProviderSpec) {
+        self.specs[spec.id] = spec
+    }
+
+    /// Looks a provider up by id.
+    pub fn get(self, id: str) -> ProviderSpec? => self.specs.get(id)
+
+    /// Provider ids, sorted.
+    pub fn ids(self) -> List[str] => self.specs.keys().sorted()
+
+    /// Pre-seeds the catalog of a provider (used by tests, and after `models`).
+    pub fn set_catalog(self, id: str, catalog: List[ModelInfo]) {
+        self.catalogs[id] = catalog
+    }
+
+    /// The wire for `model` on `spec`, consulting (and caching) the catalog when the provider
+    /// asks for it. A failing catalog fetch falls back to the naming rule.
+    pub fn wire_for(self, spec: ProviderSpec, model: str) -> Wire {
+        if let some(w) = self.wire_override {
+            return w
+        }
+        if spec.discover_wire && !self.catalogs.contains_key(spec.id) {
+            self.catalogs[spec.id] = fetch_models(spec) or []
+        }
+        return pick_wire(spec, model, self.catalogs.get(spec.id) or [])
+    }
+}

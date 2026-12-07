@@ -1,0 +1,34 @@
+/// The agent's view of "something that streams assistant messages".
+import ai.providers
+import ai.request
+import ai.stream
+import ai.types
+import util.abort
+
+/// A model backend. The production implementation wraps the `ai` layer; tests script one.
+pub interface ModelBackend {
+    /// Streams one assistant message, calling `on_event` for deltas. Errors that carry an
+    /// `ai.errors.ApiError` are classified for retry/fallback.
+    fn stream(
+        self,
+        req: request.Request,
+        abort: abort.Abort,
+        on_event: fn(types.StreamEvent),
+    ) -> Result[types.AssistantMessage]
+}
+
+/// Backend that talks to real providers through a registry.
+pub class RegistryBackend {
+    pub registry: providers.Registry
+}
+
+impl ModelBackend for RegistryBackend {
+    fn stream(
+        self,
+        req: request.Request,
+        abort: abort.Abort,
+        on_event: fn(types.StreamEvent),
+    ) -> Result[types.AssistantMessage] {
+        return stream.stream(self.registry, req, abort, on_event)
+    }
+}

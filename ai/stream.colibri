@@ -1,0 +1,172 @@
+/// The streaming entry point of the provider layer.
+import http
+import ai.errors
+import ai.parser
+import ai.providers
+import ai.request
+import ai.sse
+import ai.types
+import ai.wire_anthropic
+import ai.wire_openai
+import util.abort
+
+/// Seconds a stream may stay silent before it counts as a (retryable) timeout.
+pub const IDLE_TIMEOUT = 120.0
+
+/// Everything `stream` needs to turn a `Request` into HTTP: URL, headers and body.
+pub struct Prepared {
+    pub wire: providers.Wire
+    pub url: str
+    pub headers: Map[str, str]
+    pub body: str
+}
+
+/// Resolves provider, wire, credentials and builds the HTTP request (no I/O except the catalog
+/// fetch some providers use to choose the wire).
+pub fn prepare(reg: providers.Registry, req: request.Request) -> Result[Prepared] {
+    let spec = reg.get(req.model.provider) or {
+        return err(
+            "unknown provider `{req.model.provider}` (known: {reg.ids().join(", ")}); use --base-url to define one",
+        )
+    }
+    let wire = reg.wire_for(spec, req.model.model)
+    let key = providers.resolve_api_key(spec)
+    if key.is_none() && spec.requires_key {
+        let hint = if spec.key_envs.is_empty() { "" } else { ": set {spec.key_envs[0]}" }
+        return err(
+            errors.ApiError {
+                status: 0,
+                message: "no API key for provider `{spec.id}`{hint}",
+                retryable: false,
+                context_overflow: false,
+            },
+        )
+    }
+    let r = request.Request { cache_control: spec.explicit_cache, ..req }
+    let body = match wire {
+        OpenAi    => wire_openai.build_request(r)
+        Anthropic => wire_anthropic.build_request(r)
+    }
+    return ok(
+        Prepared {
+            wire: wire,
+            url: providers.endpoint_url(spec, wire),
+            headers: providers.build_headers(spec, wire, key, req.session_id),
+            body: body,
+        },
+    )
+}
+
+fn make_parser(wire: providers.Wire, model: str, on_event: fn(types.StreamEvent)) -> parser.StreamParser {
+    return match wire {
+        OpenAi    => wire_openai.Parser.new(model, on_event)
+        Anthropic => wire_anthropic.Parser.new(model, on_event)
+    }
+}
+
+fn aborted_message(p: parser.StreamParser, model: str) -> types.AssistantMessage {
+    let m = p.finish()
+    return types.AssistantMessage { stop: types.StopReason.Aborted, model: model, ..m }
+}
+
+fn read_all_text(body: http.Body) -> str {
+    let b = BytesBuilder()
+    body.set_timeout(10.0)
+    while true {
+        let chunk = body.read(8192) or break
+        if chunk.is_empty() {
+            break
+        }
+        b.push_bytes(chunk)
+    }
+    return b.to_bytes().to_str_lossy()
+}
+
+/// Streams one assistant message from the model named in `req`.
+///
+/// `on_event` receives text, thinking and tool-call deltas as they arrive and finally `Done`.
+/// Calling `abort.abort()` (from any coroutine) closes the connection; the call then returns
+/// `ok` with `stop == Aborted` and whatever had arrived. Failures are `ApiError`s
+/// (`e.as[errors.ApiError]()`) that say whether a retry makes sense.
+pub fn stream(
+    reg: providers.Registry,
+    req: request.Request,
+    abort: abort.Abort,
+    on_event: fn(types.StreamEvent),
+) -> Result[types.AssistantMessage] {
+    let model = req.model.to_str()
+    let p = prepare(reg, req)?
+    return stream_prepared(p, model, abort, on_event)
+}
+
+/// Like `stream`, for an already `prepare`d request.
+pub fn stream_prepared(
+    p: Prepared,
+    model: str,
+    abort: abort.Abort,
+    on_event: fn(types.StreamEvent),
+) -> Result[types.AssistantMessage] {
+    let ps = make_parser(p.wire, model, on_event)
+    if abort.is_aborted() {
+        return ok(aborted_message(ps, model))
+    }
+    let client = http.client()
+    client.set_timeout(60.0)
+    let mut opts = http.options()
+    opts.headers = p.headers
+    opts.body = p.body
+    let resp = match client.request_stream("POST", p.url, opts) {
+        ok(r) => r
+        err(e) => {
+            if abort.is_aborted() {
+                return ok(aborted_message(ps, model))
+            }
+            return err(errors.from_transport("request failed: {e}"))
+        }
+    }
+    let body = resp.body
+    if resp.status < 200 || resp.status >= 300 {
+        let text = read_all_text(body)
+        body.close()
+        return err(errors.from_http(resp.status, text))
+    }
+    let token = abort.on_abort(fn() { body.close() })
+    defer abort.remove(token)
+    defer body.close()
+    body.set_timeout(IDLE_TIMEOUT)
+
+    let dec = sse.SseDecoder.new()
+    let mut finished = false
+    let mut seen_event = false
+    while !finished {
+        let line = match body.read_line() {
+            ok(some(l)) => l
+            ok(none) => break
+            err(e) => {
+                if abort.is_aborted() {
+                    return ok(aborted_message(ps, model))
+                }
+                return err(errors.from_transport("stream interrupted: {e}"))
+            }
+        }
+        if let some(ev) = dec.feed(line) {
+            seen_event = true
+            finished = ps.feed(ev)?
+        }
+    }
+    if abort.is_aborted() {
+        return ok(aborted_message(ps, model))
+    }
+    if !finished {
+        if let some(ev) = dec.flush() {
+            seen_event = true
+            let _ = ps.feed(ev)?
+        }
+    }
+    if !seen_event {
+        return err(errors.from_transport("stream ended without any events"))
+    }
+    let msg = ps.finish()
+    on_event(types.StreamEvent.Done(msg: msg))
+    return ok(msg)
+}

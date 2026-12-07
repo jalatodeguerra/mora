@@ -1,0 +1,366 @@
+import json
+import ai.errors
+import ai.request
+import ai.types
+import agent.events
+import agent.hooks
+import agent.loop
+import agent.provider
+import agent.store
+import agent.tool
+import util.abort
+import util.jsonx
+
+/// One scripted model response.
+enum Step {
+    Reply(msg: types.AssistantMessage)
+    Fail(error: errors.ApiError)
+}
+
+/// A backend that plays back a script and records every request it receives.
+class Scripted {
+    steps: List[Step]
+    requests: List[request.Request] = []
+}
+
+impl provider.ModelBackend for Scripted {
+    fn stream(
+        self,
+        req: request.Request,
+        abort: abort.Abort,
+        on_event: fn(types.StreamEvent),
+    ) -> Result[types.AssistantMessage] {
+        self.requests.push(req)
+        let step = if self.steps.is_empty() { self.steps_last() } else { self.steps.remove(0) }
+        return match step {
+            Reply(m) => {
+                if !m.text.is_empty() {
+                    on_event(types.StreamEvent.TextDelta(text: m.text))
+                }
+                on_event(types.StreamEvent.Done(msg: m))
+                ok(m)
+            }
+            Fail(e) => err(e)
+        }
+    }
+}
+
+impl Scripted {
+    fn steps_last(self) -> Step {
+        return Step.Reply(msg: reply("(script exhausted)"))
+    }
+}
+
+fn reply(text: str) -> types.AssistantMessage {
+    return types.AssistantMessage {
+        text: text,
+        stop: types.StopReason.Stop,
+        usage: types.Usage { input: 10, output: 5 },
+    }
+}
+
+fn call_msg(calls: List[types.ToolCall]) -> types.AssistantMessage {
+    return types.AssistantMessage {
+        text: "",
+        tool_calls: calls,
+        stop: types.StopReason.ToolUse,
+        usage: types.Usage { input: 10, output: 5 },
+    }
+}
+
+fn echo_call(id: str, text: str) -> types.ToolCall {
+    return types.ToolCall { id: id, name: "echo", arguments: "\{\"text\":\"{text}\"\}" }
+}
+
+class EchoTool {
+    seen: List[str] = []
+}
+
+impl tool.Tool for EchoTool {
+    fn name(self) -> str => "echo"
+
+    fn description(self) -> str => "Echoes its text"
+
+    fn schema(self) -> json.Value => jsonx.empty_obj()
+
+    fn run(self, args: json.Value, ctx: tool.ToolContext) -> Result[tool.ToolResult] {
+        let t = jsonx.get_str(args, "text") or ""
+        self.seen.push(t)
+        return ok(tool.ToolResult.text("echo: {t}"))
+    }
+}
+
+fn model(spec: str) -> types.ModelRef => types.ModelRef.parse(spec).expect("model")
+
+fn make_agent(
+    backend: provider.ModelBackend,
+    st: store.SessionStore,
+    tools: List[tool.Tool],
+    h: hooks.Hooks = hooks.NoHooks {},
+    evs: List[events.Event] = [],
+    max_steps: int? = none,
+    models: List[types.ModelRef] = [model("p/m")],
+) -> loop.Agent {
+    return loop.Agent.new(
+        loop.AgentConfig {
+            system: "sys",
+            models: models,
+            backend: backend,
+            store: st,
+            tools: tools,
+            hooks: h,
+            max_steps: max_steps,
+            on_event: fn(e) { evs.push(e) },
+            retry_base_delay: 0.0,
+        },
+    )
+}
+
+fn tool_result_contents(a: loop.Agent) -> List[str] {
+    let out: List[str] = []
+    for m in a.messages() {
+        if let ToolResult(_, _, c, _) = m {
+            out.push(c)
+        }
+    }
+    return out
+}
+
+test "tool call then final text" {
+    let b = Scripted { steps: [Step.Reply(msg: call_msg([echo_call("c1", "hi")])), Step.Reply(msg: reply("done"))] }
+    let st = store.MemoryStore.new()
+    let evs: List[events.Event] = []
+    let t = EchoTool {}
+    let a = make_agent(b, st, [t], evs: evs)
+    let out = a.run("say hi")
+    assert_eq(out.text, "done")
+    assert_eq(out.stop, types.StopReason.Stop)
+    assert_eq(out.steps, 2)
+    assert_eq(out.usage, types.Usage { input: 20, output: 10 })
+    assert_eq(t.seen, ["hi"])
+    assert_eq(tool_result_contents(a), ["echo: hi"])
+    // history and store agree: user, assistant(tool), tool_result, assistant
+    assert_eq(a.messages().len(), 4)
+    let entries = st.load().expect("load")
+    assert_eq(entries.len(), 4)
+    assert_eq(entries[0].parent_id, none)
+    assert_eq(entries[2].parent_id, some(entries[1].id))
+    // the second request carried the tool result and the sorted tool defs
+    assert_eq(b.requests.len(), 2)
+    assert_eq(b.requests[1].messages.len(), 3)
+    assert_eq(b.requests[0].tools[0].name, "echo")
+    // event order
+    let names = evs.map(fn(e) => match e {
+        AgentStart => "start"
+        TurnStart(n) => "turn{n}"
+        TextDelta(_) => "text"
+        ThinkingDelta(_) => "think"
+        ToolCallStart(_) => "callstart"
+        ToolStart(_) => "tool+"
+        ToolEnd(_, _) => "tool-"
+        TurnEnd(_, _) => "turnend"
+        Retry(_, _, _, _) => "retry"
+        AgentEnd(_) => "end"
+    })
+    assert_eq(names, ["start", "turn1", "turnend", "tool+", "tool-", "turn2", "text", "turnend", "end"])
+}
+
+test "unknown tools and bad arguments become error results" {
+    let calls = [
+        types.ToolCall { id: "a", name: "nope", arguments: "{{}}" },
+        types.ToolCall { id: "b", name: "echo", arguments: "not json" },
+    ]
+    let b = Scripted { steps: [Step.Reply(msg: call_msg(calls)), Step.Reply(msg: reply("ok"))] }
+    let a = make_agent(b, store.MemoryStore.new(), [EchoTool {}])
+    let out = a.run("go")
+    assert_eq(out.text, "ok")
+    let results = tool_result_contents(a)
+    assert(results[0].contains("Unknown tool `nope`"))
+    assert(results[0].contains("echo"))
+    assert(results[1].contains("Invalid JSON arguments"))
+}
+
+class Gate {
+    denied: List[str] = []
+    stop_after: str = ""
+}
+
+impl hooks.Hooks for Gate {
+    fn before_tool(self, call: types.ToolCall) -> hooks.ToolDecision {
+        if call.id == "bad" {
+            self.denied.push(call.id)
+            return hooks.ToolDecision.Deny(reason: "not allowed")
+        }
+        return hooks.ToolDecision.Allow
+    }
+
+    fn after_tool(self, call: types.ToolCall, result: tool.ToolResult) -> hooks.AfterTool {
+        if call.id == self.stop_after {
+            return hooks.AfterTool.Stop(reason: "enough")
+        }
+        if call.id == "redact" {
+            return hooks.AfterTool.Replace(result: tool.ToolResult.text("[redacted]"))
+        }
+        return hooks.AfterTool.Keep
+    }
+}
+
+test "before_tool deny skips execution; after_tool replace changes the result" {
+    let calls = [echo_call("bad", "x"), echo_call("redact", "secret"), echo_call("fine", "y")]
+    let b = Scripted { steps: [Step.Reply(msg: call_msg(calls)), Step.Reply(msg: reply("ok"))] }
+    let t = EchoTool {}
+    let g = Gate {}
+    let a = make_agent(b, store.MemoryStore.new(), [t], h: g)
+    let out = a.run("go")
+    assert_eq(out.stop, types.StopReason.Stop)
+    assert_eq(t.seen, ["secret", "y"])
+    assert_eq(g.denied, ["bad"])
+    assert_eq(tool_result_contents(a), ["Tool call denied: not allowed", "[redacted]", "echo: y"])
+}
+
+test "after_tool stop ends the run and records skipped results" {
+    let calls = [echo_call("one", "a"), echo_call("two", "b")]
+    let b = Scripted { steps: [Step.Reply(msg: call_msg(calls)), Step.Reply(msg: reply("never"))] }
+    let t = EchoTool {}
+    let a = make_agent(b, store.MemoryStore.new(), [t], h: Gate { stop_after: "one" })
+    let out = a.run("go")
+    assert_eq(out.reason, some("enough"))
+    assert_eq(out.steps, 1)
+    assert_eq(b.requests.len(), 1)
+    assert_eq(t.seen, ["a"])
+    assert_eq(tool_result_contents(a), ["echo: a", "skipped: run stopped"])
+}
+
+test "max_steps ends a looping run" {
+    let looping = Step.Reply(msg: call_msg([echo_call("c", "again")]))
+    let b = Scripted { steps: [looping, looping, looping, looping] }
+    let a = make_agent(b, store.MemoryStore.new(), [EchoTool {}], max_steps: some(3))
+    let out = a.run("loop")
+    assert_eq(out.stop, types.StopReason.Length)
+    assert_eq(out.steps, 3)
+    assert_eq(out.reason, some("max_steps (3) reached"))
+    assert_eq(b.requests.len(), 3)
+}
+
+/// A hook that steers the agent from inside the first tool call.
+class Steerer {
+    agent: List[loop.Agent] = []
+}
+
+impl hooks.Hooks for Steerer {
+    fn before_tool(self, call: types.ToolCall) -> hooks.ToolDecision {
+        self.agent[0].steer("actually, be brief")
+        return hooks.ToolDecision.Allow
+    }
+}
+
+test "steering is injected before the next model call" {
+    let b = Scripted { steps: [Step.Reply(msg: call_msg([echo_call("c1", "x")])), Step.Reply(msg: reply("brief"))] }
+    let s = Steerer {}
+    let a = make_agent(b, store.MemoryStore.new(), [EchoTool {}], h: s)
+    s.agent.push(a)
+    let out = a.run("long task")
+    assert_eq(out.text, "brief")
+    let second = b.requests[1].messages
+    assert_eq(second.len(), 4)
+    assert_eq(second[3], types.Message.user("actually, be brief"))
+    assert_eq(second[2].role(), "tool_result")
+}
+
+test "retryable errors are retried, then fall back to the next model" {
+    let flaky = errors.ApiError { status: 503, message: "busy", retryable: true, context_overflow: false }
+    let b = Scripted {
+        steps: [Step.Fail(error: flaky), Step.Fail(error: flaky), Step.Fail(error: flaky), Step.Reply(msg: reply("from b"))],
+    }
+    let evs: List[events.Event] = []
+    let a = make_agent(b, store.MemoryStore.new(), [], evs: evs, models: [model("p/a"), model("p/b")])
+    let out = a.run("hi")
+    assert_eq(out.text, "from b")
+    assert_eq(b.requests.map(fn(r) => r.model.model), ["a", "a", "a", "b"])
+    let retries = evs.filter(fn(e) => match e {
+        Retry(_, _, _, _) => true
+        _ => false
+    })
+    assert_eq(retries.len(), 3)
+}
+
+test "a retry that succeeds keeps the primary model" {
+    let flaky = errors.ApiError { status: 429, message: "slow down", retryable: true, context_overflow: false }
+    let b = Scripted { steps: [Step.Fail(error: flaky), Step.Reply(msg: reply("ok"))] }
+    let a = make_agent(b, store.MemoryStore.new(), [], models: [model("p/a"), model("p/b")])
+    assert_eq(a.run("hi").text, "ok")
+    assert_eq(b.requests.map(fn(r) => r.model.model), ["a", "a"])
+}
+
+test "non-retryable errors end the run without fallback" {
+    let fatal = errors.ApiError { status: 401, message: "bad key", retryable: false, context_overflow: false }
+    let b = Scripted { steps: [Step.Fail(error: fatal)] }
+    let a = make_agent(b, store.MemoryStore.new(), [], models: [model("p/a"), model("p/b")])
+    let out = a.run("hi")
+    assert_eq(out.stop, types.StopReason.Error)
+    assert(out.reason.expect("reason").contains("bad key"))
+    assert_eq(b.requests.len(), 1)
+}
+
+class Pruner {}
+
+impl hooks.Hooks for Pruner {
+    fn transform_context(self, messages: List[types.Message]) -> List[types.Message] {
+        return messages.filter(fn(m) => m.role() != "tool_result")
+    }
+}
+
+test "transform_context changes what the model sees, not the history" {
+    let b = Scripted { steps: [Step.Reply(msg: call_msg([echo_call("c1", "x")])), Step.Reply(msg: reply("ok"))] }
+    let a = make_agent(b, store.MemoryStore.new(), [EchoTool {}], h: Pruner {})
+    let _ = a.run("go")
+    assert_eq(b.requests[1].messages.len(), 2)
+    assert_eq(a.messages().len(), 4)
+}
+
+class Aborter {
+    agent: List[loop.Agent] = []
+}
+
+impl tool.Tool for Aborter {
+    fn name(self) -> str => "halt"
+
+    fn description(self) -> str => "aborts the run"
+
+    fn schema(self) -> json.Value => jsonx.empty_obj()
+
+    fn run(self, args: json.Value, ctx: tool.ToolContext) -> Result[tool.ToolResult] {
+        self.agent[0].abort()
+        return ok(tool.ToolResult.text("halting"))
+    }
+}
+
+test "abort during a tool call ends the run as Aborted" {
+    let calls = [
+        types.ToolCall { id: "h", name: "halt", arguments: "{{}}" },
+        echo_call("e", "later"),
+    ]
+    let b = Scripted { steps: [Step.Reply(msg: call_msg(calls)), Step.Reply(msg: reply("never"))] }
+    let t = Aborter {}
+    let e = EchoTool {}
+    let a = make_agent(b, store.MemoryStore.new(), [t, e])
+    t.agent.push(a)
+    let out = a.run("go")
+    assert_eq(out.stop, types.StopReason.Aborted)
+    assert_eq(e.seen, [])
+    assert_eq(tool_result_contents(a), ["halting", "skipped: aborted"])
+    assert_eq(b.requests.len(), 1)
+}
+
+test "resume loads history from the store" {
+    let st = store.MemoryStore.new()
+    let b = Scripted { steps: [Step.Reply(msg: reply("one")), Step.Reply(msg: reply("two"))] }
+    let a1 = make_agent(b, st, [])
+    let _ = a1.run("first")
+    let a2 = make_agent(b, st, [])
+    assert_eq(a2.resume().expect("resume"), 2)
+    let out = a2.run("second")
+    assert_eq(out.text, "two")
+    assert_eq(b.requests[1].messages.len(), 3)
+    assert_eq(st.load().expect("load").len(), 4)
+}

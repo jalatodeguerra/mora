@@ -1,0 +1,33 @@
+/// Events the agent loop reports, and the final outcome.
+import ai.types
+import agent.tool
+
+/// What a run produced.
+pub struct Outcome {
+    /// Text of the last assistant message.
+    pub text: str
+    /// `Stop` normal; `ToolUse` never; `Length` output limit or `max_steps`; `Aborted`; `Error`.
+    pub stop: types.StopReason
+    /// Tokens summed over every model call of the run.
+    pub usage: types.Usage
+    /// Model calls made.
+    pub steps: int
+    /// Why the run ended abnormally (error text, `max_steps`, a hook's stop reason).
+    pub reason: str? = none
+}
+
+/// A notification from the loop.
+pub enum Event {
+    AgentStart
+    TurnStart(turn: int)
+    TextDelta(text: str)
+    ThinkingDelta(text: str)
+    /// The model started to write a tool call (arguments still streaming).
+    ToolCallStart(name: str)
+    ToolStart(call: types.ToolCall)
+    ToolEnd(call: types.ToolCall, result: tool.ToolResult)
+    TurnEnd(msg: types.AssistantMessage, usage: types.Usage)
+    /// A model call failed with a retryable error and will be tried again, possibly on the next model.
+    Retry(model: str, attempt: int, delay: float, reason: str)
+    AgentEnd(outcome: Outcome)
+}
