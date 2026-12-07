@@ -1,0 +1,240 @@
+/// End-to-end tests of the MCP client against tests/fixtures/mcp_server.py (stdio and HTTP).
+import fs
+import json
+import os
+import process
+import time
+import agent.tool
+import mcp.client
+import mcp.config
+import mcp.tools
+import util.abort
+import util.jsonx
+
+fn fixture() -> str => "{os.cwd().expect("cwd")}/tests/fixtures/mcp_server.py"
+
+fn stdio_cfg(name: str = "fx", timeout: float = 10.0) -> config.ServerConfig {
+    return config.ServerConfig {
+        name: name,
+        transport: config.Transport.Stdio(
+            command: "python3",
+            args: ["-I", fixture(), "stdio"],
+            env: Map[str, str](),
+            cwd: none,
+        ),
+        call_timeout: timeout,
+        startup_timeout: 10.0,
+    }
+}
+
+fn args_of(k: str, v: str) -> json.Value {
+    let o = jsonx.obj()
+    o.str(k, v)
+    return o.build()
+}
+
+fn ctx() -> tool.ToolContext {
+    return tool.ToolContext { cwd: ".", abort: abort.Abort.new() }
+}
+
+test "stdio: handshake, paginated listing, calls and shutdown" {
+    let c = client.Client.connect(stdio_cfg()).expect("connect")
+    assert_eq(c.protocol, "2025-03-26")
+    let tools = c.list_tools().expect("list")
+    assert_eq(tools.map(fn(t) => t.name), ["echo", "add", "fail", "image", "slow"])
+    assert_eq(tools[0].description, "Echo the text back")
+    assert_eq(jsonx.get_str(tools[0].schema, "type"), some("object"))
+
+    let (text, bad) = c.call_tool("echo", args_of("text", "hi")).expect("echo")
+    assert_eq(text, "echo: hi")
+    assert(!bad)
+
+    let add = jsonx.obj()
+    add.int("a", 2)
+    add.int("b", 40)
+    let (sum, _) = c.call_tool("add", add.build()).expect("add")
+    assert_eq(sum, "42")
+
+    let (msg, failed) = c.call_tool("fail", jsonx.empty_obj()).expect("fail")
+    assert_eq(msg, "something broke")
+    assert(failed)
+
+    let (img, _) = c.call_tool("image", jsonx.empty_obj()).expect("image")
+    assert_eq(img, "here\n[image/png image, 4 bytes of base64 omitted]")
+
+    let missing = c.call_tool("nope", jsonx.empty_obj())
+    assert(missing.is_err())
+    assert(missing.err().expect("err").message().contains("unknown tool nope"))
+
+    c.close()
+    assert(c.call_tool("echo", args_of("text", "x")).is_err())
+    c.close()
+}
+
+test "stdio: calls run concurrently and responses are routed by id" {
+    let c = client.Client.connect(stdio_cfg()).expect("connect")
+    defer c.close()
+    let slow = jsonx.obj()
+    slow.int("seconds", 1)
+    let started = time.now()
+    let a = go c.call_tool("slow", slow.build())
+    let b = go c.call_tool("echo", args_of("text", "fast"))
+    let (fast, _) = b.join().expect("fast")
+    let fast_took = time.now() - started
+    let (s, _) = a.join().expect("slow")
+    assert_eq(fast, "echo: fast")
+    assert_eq(s, "slept")
+    // the echo came back while the slow call was still sleeping
+    assert(fast_took < 0.7, "echo took {fast_took}s")
+}
+
+test "stdio: a call that exceeds its timeout fails and the client stays usable" {
+    let c = client.Client.connect(stdio_cfg(timeout: 0.3)).expect("connect")
+    defer c.close()
+    let slow = jsonx.obj()
+    slow.int("seconds", 1)
+    let r = c.call_tool("slow", slow.build())
+    assert(r.is_err())
+    assert(r.err().expect("timeout").message().contains("timed out"))
+    wait(1.0)
+    let (t, _) = c.call_tool("echo", args_of("text", "after")).expect("echo")
+    assert_eq(t, "echo: after")
+}
+
+test "stdio: aborting stops the wait" {
+    let c = client.Client.connect(stdio_cfg()).expect("connect")
+    defer c.close()
+    let ab = abort.Abort.new()
+    let slow = jsonx.obj()
+    slow.int("seconds", 5)
+    let h = go c.call_tool("slow", slow.build(), some(ab))
+    wait(0.1)
+    ab.abort()
+    let started = time.now()
+    let r = h.join()
+    assert(r.is_err())
+    assert(time.now() - started < 1.0)
+}
+
+test "stdio: a server that cannot start or dies is reported" {
+    let bad = config.ServerConfig {
+        name: "ghost",
+        transport: config.Transport.Stdio(
+            command: "definitely-not-a-program-xyz",
+            args: [],
+            env: Map[str, str](),
+            cwd: none,
+        ),
+    }
+    let r = client.Client.connect(bad)
+    assert(r.is_err())
+    let dies = config.ServerConfig {
+        name: "dies",
+        transport: config.Transport.Stdio(
+            command: "sh",
+            args: ["-c", "echo boom >&2; exit 3"],
+            env: Map[str, str](),
+            cwd: none,
+        ),
+        startup_timeout: 5.0,
+    }
+    let started = time.now()
+    let r2 = client.Client.connect(dies)
+    assert(r2.is_err())
+    assert(r2.err().expect("dies").message().contains("boom"))
+    assert(time.now() - started < 3.0)
+}
+
+test "tools: names, schemas, results and error mapping" {
+    assert_eq(tools.exposed_name("my srv", "do.thing"), "mcp__my_srv__do_thing")
+    assert_eq(tools.exposed_name("s", "t").len(), 9)
+    assert_eq(tools.exposed_name("s", "x".repeat(100)).len(), 64)
+    let c = client.Client.connect(stdio_cfg()).expect("connect")
+    defer c.close()
+    let ts = tools.wrap(c, c.list_tools().expect("list"))
+    assert_eq(ts[0].name(), "mcp__fx__echo")
+    assert(ts[0].description().contains("[MCP: fx] Echo the text back"))
+    let echo = ts[0].run(args_of("text", "yo"), ctx()).expect("run")
+    assert_eq(echo.content, "echo: yo")
+    assert(!echo.is_error)
+    let fail = ts[2].run(jsonx.empty_obj(), ctx()).expect("run")
+    assert(fail.is_error)
+    assert_eq(fail.content, "something broke")
+}
+
+test "connect_all skips failing servers and sorts tools" {
+    let bad = config.ServerConfig {
+        name: "ghost",
+        transport: config.Transport.Stdio(
+            command: "definitely-not-a-program-xyz",
+            args: [],
+            env: Map[str, str](),
+            cwd: none,
+        ),
+    }
+    let res = tools.connect_all([stdio_cfg(name: "b"), bad, stdio_cfg(name: "a")])
+    defer tools.close_all(res.clients)
+    assert_eq(res.clients.len(), 2)
+    assert_eq(res.tools.len(), 10)
+    assert_eq(res.tools[0].name(), "mcp__a__add")
+    assert_eq(res.tools[9].name(), "mcp__b__slow")
+    assert_eq(res.warnings.len(), 1)
+    assert(res.warnings[0].contains("`ghost` skipped"))
+}
+
+/// Starts the fixture's HTTP mode; returns the child and its base URL.
+fn start_http() -> (process.Child, str) {
+    let dir = fs.make_temp_dir("mora-mcp-http-").expect("tmp")
+    let portfile = "{dir}/port"
+    let mut o = process.options()
+    o.group = true
+    let child = process.spawn_with("python3", ["-I", fixture(), "http", portfile], o)
+        .expect("spawn")
+    let mut waited = 0.0
+    while waited < 10.0 {
+        if let ok(p) = fs.read(portfile) {
+            if !p.trim().is_empty() {
+                fs.remove_tree(dir) or {}
+                return (child, "http://127.0.0.1:{p.trim()}/mcp")
+            }
+        }
+        wait(0.05)
+        waited += 0.05
+    }
+    panic("fixture http server did not start")
+}
+
+test "http: json and sse replies, session id and headers" {
+    let (child, url) = start_http()
+    defer child.kill()
+    let headers = Map[str, str]()
+    headers["X-Test"] = "yes"
+    let cfg = config.ServerConfig {
+        name: "web",
+        transport: config.Transport.Http(url: url, headers: headers),
+        call_timeout: 10.0,
+        startup_timeout: 10.0,
+    }
+    let c = client.Client.connect(cfg).expect("connect")
+    assert_eq(c.session_id, some("sess-123"))
+    assert_eq(c.list_tools().expect("list").len(), 5)
+    // tools/call is answered as an SSE stream with a notification before the response
+    let (t, _) = c.call_tool("echo", args_of("text", "over http")).expect("call")
+    assert_eq(t, "echo: over http")
+    let (m, failed) = c.call_tool("fail", jsonx.empty_obj()).expect("fail")
+    assert(failed)
+    assert_eq(m, "something broke")
+    let r = c.call_tool("nope", jsonx.empty_obj())
+    assert(r.err().expect("rpc error").message().contains("unknown tool nope"))
+    c.close()
+
+    // without the required header the server answers 401
+    let bare = config.ServerConfig {
+        name: "web",
+        transport: config.Transport.Http(url: url, headers: Map[str, str]()),
+        startup_timeout: 5.0,
+    }
+    let r2 = client.Client.connect(bare)
+    assert(r2.is_err())
+    assert(r2.err().expect("401").message().contains("401"))
+}
