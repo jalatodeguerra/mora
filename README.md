@@ -20,10 +20,11 @@ Rust shim.
 $ export OPENCODE_API_KEY=...
 $ colibri run . -- -p "Summarise what src/ does"                # default model
 $ colibri run . -- -p "Fix the failing test" --model opencode-go/deepseek-v4.1-flash
-$ colibri run . -- -p "..." --model command-code/kimi-k3,opencode-go/glm-5   # fallbacks after the first
+$ colibri run . -- -p "..." --model command-code/deepseek-v4.1-flash,opencode-go/glm-5.4   # fallbacks after the first
 $ colibri run . -- -p "And now add docs" --continue              # resume the latest session of this directory
 $ colibri run . -- -p "..." --json                               # events as JSON lines
-$ colibri run . -- models opencode-go                            # list a provider's models
+$ colibri run . -- models opencode-go                            # list a provider's models (--all adds embedding models, -v names)
+$ colibri run . -- models command-code                          # ids differ per provider: check before using one
 $ colibri build . -o mora && ./mora -p "..."                      # one executable
 ```
 
@@ -118,6 +119,8 @@ an unknown `/name` is sent unchanged. `mora config` lists everything that was di
   ]
 }
 ```
+
+`"shell": "<program>"` (or `$MORA_SHELL`) picks the shell of the `bash` tool.
 
 Context windows and compaction can also be set in `config.json`: `"context_window": 200000`,
 `"context_windows": {"provider/model": 200000}` (per model) and
@@ -241,9 +244,24 @@ Providers are data (`ai/providers.colibri`, `ProviderSpec`):
 
 | id | wires | key | notes |
 | --- | --- | --- | --- |
-| `opencode-go` | OpenAI `…/inference/go/openai/v1/chat/completions`, Anthropic `…/inference/go/anthropic/v1/messages` | `OPENCODE_API_KEY` (Bearer) | sends `User-Agent: mora/0.1.0` and a stable `x-opencode-session: <session id>`; model ids containing `claude` use the Anthropic wire |
+| `opencode-go` | OpenAI `…/inference/go/openai/v1/chat/completions`, Anthropic `…/inference/go/anthropic/v1/messages` | `OPENCODE_API_KEY` (Bearer), else the OpenCode CLI's `auth.json` (see below) | sends `User-Agent: mora/0.1.0` and a stable `x-opencode-session: <session id>`; model ids containing `claude` use the Anthropic wire |
 | `command-code` | `…/provider/v1/chat/completions`, `…/provider/v1/messages` | `COMMAND_CODE_API_KEY` or `COMMANDCODE_API_KEY`, else `~/.commandcode/auth.json` | wire chosen from `GET /models` `supported_endpoints` (once per run, cached), `claude` models fall back to `/messages` |
 | any (`--base-url`, `config.json`) | OpenAI-compatible or Anthropic-compatible | optional env var | Anthropic-compatible uses `x-api-key` |
+
+**OpenCode CLI credentials.** When `OPENCODE_API_KEY` is unset, `opencode-go` reads the key from the
+OpenCode CLI's auth store (what `opencode auth login` writes): `$XDG_DATA_HOME/opencode/auth.json`, then
+`~/.local/share/opencode/auth.json` (`%USERPROFILE%\.local\share\opencode\auth.json` on Windows). The
+file is `{"<provider id>": {"type": "api", "key": "..."}}`; the entries `opencode-go`, then `opencode`, of
+type `api` are used (OAuth entries are ignored). Keys are never printed or logged.
+
+### Windows
+
+mora runs natively on Windows. The `bash` tool picks its shell like this: `$MORA_SHELL` (or `shell` in
+`config.json`), else Git Bash (`bash.exe` / `sh.exe` under `%ProgramFiles%\Git`, `%ProgramFiles(x86)%\Git`
+or `%LOCALAPPDATA%\Programs\Git`; never WSL's `C:\Windows\System32\bash.exe`), else
+`powershell -NoProfile -Command`. On Unix it is `sh -c`. The tool description tells the model which shell
+it got, so it writes the right syntax. The home directory is `$HOME`, else `%USERPROFILE%`. The e2e script
+runs under Git Bash and skips the Ctrl-C scenario there (signals cannot reach native programs).
 
 Both wires are streaming SSE: OpenAI content / `reasoning_content`+`reasoning` / tool-call deltas
 accumulated by index / `stream_options.include_usage`; Anthropic `message_start`, `content_block_*`

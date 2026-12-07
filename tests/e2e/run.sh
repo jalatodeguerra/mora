@@ -4,9 +4,23 @@
 #   tests/e2e/run.sh            (needs python3 and the colibri binary)
 #   COLIBRI=/path/to/colibri tests/e2e/run.sh
 set -u
-ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+
+# Native Windows (Git Bash / MSYS2): programs started from here are native, so paths handed to
+# them must be in Windows form, and MSYS must not rewrite arguments such as "/greet bob".
+case "$(uname -s 2>/dev/null)" in MINGW*|MSYS*|CYGWIN*) WINDOWS=1 ;; *) WINDOWS=0 ;; esac
+export MSYS2_ARG_CONV_EXCL='*' MSYS_NO_PATHCONV=1
+np() { if command -v cygpath >/dev/null 2>&1; then cygpath -m "$1"; else printf '%s\n' "$1"; fi; }
+
+ROOT="$(np "$(cd "$(dirname "$0")/../.." && pwd)")"
 COLIBRI="${COLIBRI:-/home/claude/colibri/target/release/colibri}"
-WORK="$(mktemp -d)"
+WORK="$(np "$(mktemp -d)")"
+# `-I` ignores PYTHONUTF8 / PYTHONIOENCODING, so UTF-8 is forced with `-X utf8`.
+if command -v python3 >/dev/null 2>&1; then PYCMD=python3; else PYCMD=python; fi
+PY=("$PYCMD" -I -X utf8)
+# Never read the real home: compat skills/commands/auth files come from an empty one.
+mkdir -p "$WORK/userhome"
+export HOME="$WORK/userhome" USERPROFILE="$WORK/userhome"
+unset XDG_DATA_HOME OPENCODE_API_KEY MORA_SHELL
 PASS=0
 FAIL=0
 SERVER_PID=""
@@ -25,7 +39,7 @@ check() { # check "name" <command...>
 }
 contains() { grep -qF -- "$2" <<<"$1"; }
 
-python3 -I "$ROOT/tests/e2e/mock_server.py" "$WORK/port" "$WORK/requests.jsonl" &
+"${PY[@]}" "$ROOT/tests/e2e/mock_server.py" "$WORK/port" "$WORK/requests.jsonl" &
 SERVER_PID=$!
 for _ in $(seq 1 50); do [ -s "$WORK/port" ] && break; sleep 0.1; done
 PORT="$(cat "$WORK/port")"
@@ -39,11 +53,11 @@ export MORA_HOME="$WORK/home"
 export MOCK_KEY="secret-key"
 
 mora() { "$COLIBRI" run "$ROOT" -- --cwd "$PROJ" --base-url "$BASE" --api-key-env MOCK_KEY --edit-mode "${EDIT_MODE:-replace}" "$@"; }
-requests() { python3 -I -c '
+requests() { "${PY[@]}" -c '
 import json,sys
 for l in open(sys.argv[1]):
     print(json.dumps(json.loads(l)))' "$WORK/requests.jsonl"; }
-req_query() { python3 -I -c '
+req_query() { "${PY[@]}" -c '
 import json,sys
 reqs=[json.loads(l) for l in open(sys.argv[1])]
 posts=[r for r in reqs if r["method"]=="POST"]
@@ -75,7 +89,7 @@ OUT="$(mora -p "Read hello.txt" --model mock/default --wire anthropic --no-sessi
 
 echo "== --json output"
 JSON="$(mora -p "Read hello.txt" --model mock/default --no-session --json 2>/dev/null)"
-echo "$JSON" | python3 -I -c '
+echo "$JSON" | "${PY[@]}" -c '
 import json,sys
 evs=[json.loads(l) for l in sys.stdin if l.strip()]
 types=[e["type"] for e in evs]
@@ -91,7 +105,7 @@ echo "== sessions and --continue"
 mora -p "Read hello.txt" --model mock/default >/dev/null 2>&1
 SESSION="$(ls "$MORA_HOME"/sessions/*/*.jsonl | head -1)"
 [ "$(wc -l < "$SESSION")" = 5 ] && ok "session file: header + 4 messages" || bad "session lines: $(wc -l < "$SESSION")"
-head -1 "$SESSION" | python3 -I -c 'import json,sys; h=json.loads(sys.stdin.read()); assert h["type"]=="session" and h["version"]==1 and h["cwd"]' \
+head -1 "$SESSION" | "${PY[@]}" -c 'import json,sys; h=json.loads(sys.stdin.read()); assert h["type"]=="session" and h["version"]==1 and h["cwd"]' \
   && ok "session header" || bad "session header"
 sleep 1.1
 : > "$WORK/requests.jsonl"
@@ -109,7 +123,7 @@ contains "$(req_query 'posts[0]["body"]["messages"][0]["content"]')" "You compre
 contains "$(req_query 'json.dumps(posts[1]["body"]["messages"][1])')" "E2E SUMMARY" && ok "next request starts with the summary" || bad "summary in next request"
 SESSION="$(ls "$MORA_HOME"/sessions/*/*.jsonl | head -1)"
 [ "$(grep -c '"type":"compaction"' "$SESSION")" = 1 ] && ok "compaction entry stored in the session" || bad "compaction entry stored"
-grep '"type":"compaction"' "$SESSION" | python3 -I -c 'import json,sys; e=json.loads(sys.stdin.read()); d=e["data"]; assert d["summary"].startswith("E2E SUMMARY") and d["first_kept_entry_id"] and e["parent_id"]' \
+grep '"type":"compaction"' "$SESSION" | "${PY[@]}" -c 'import json,sys; e=json.loads(sys.stdin.read()); d=e["data"]; assert d["summary"].startswith("E2E SUMMARY") and d["first_kept_entry_id"] and e["parent_id"]' \
   && ok "compaction entry has summary and first_kept_entry_id" || bad "compaction entry fields"
 sleep 1.1
 : > "$WORK/requests.jsonl"
@@ -166,13 +180,16 @@ mora -p "/tmp/josé.log what" --model mock/default --no-session >/dev/null 2>&1;
 : > "$WORK/requests.jsonl"
 mora -p "/greet josé" --model mock/default --no-session >/dev/null 2>&1
 [ "$(req_query 'posts[0]["body"]["messages"][-1]["content"]')" = "Say hi to josé about josé" ] && ok "multibyte template arguments expand" || bad "multibyte template args"
-OUT="$(mora config 2>&1)"
+OUT="$(mora config 2>&1 | tr '\\' '/')"
 contains "$OUT" "/greet" && contains "$OUT" "/sum" && contains "$OUT" "demo" && contains "$OUT" "$PROJ/CLAUDE.md" && ok "mora config lists resources" || bad "mora config: $OUT"
 mora -p hi --edit-mode bogus >/dev/null 2>"$WORK/err6"; RC=$?
 [ "$RC" = 1 ] && contains "$(cat "$WORK/err6")" "unknown edit mode" && ok "bad --edit-mode is rejected" || bad "bad edit mode (rc $RC)"
 rm -rf "$PROJ/.mora" "$PROJ/.claude" "$PROJ/CLAUDE.md"
 
 echo "== Ctrl-C aborts a hanging stream"
+if [ "$WINDOWS" = 1 ]; then
+echo "  skip Ctrl-C scenario: skipped on Windows (signals cannot reach native executables from Git Bash)"
+else
 mora -p "go" --model mock/hang --no-session >"$WORK/out5" 2>"$WORK/err5" &
 MPID=$!
 sleep 4
@@ -183,13 +200,14 @@ if kill -0 "$MPID" 2>/dev/null; then kill -9 "$MPID" 2>/dev/null; bad "process e
   [ "$RC" = 130 ] && ok "exit code 130 after SIGINT" || bad "exit code after SIGINT: $RC"
 fi
 contains "$(cat "$WORK/out5")" "partial" && ok "partial output kept" || bad "partial output kept"
+fi
 
 echo "== MCP servers from .mcp.json (stdio) and --no-mcp"
 MCPPROJ="$WORK/mcpproj"
 mkdir -p "$MCPPROJ"
 cat > "$MCPPROJ/.mcp.json" <<JSON
 {"mcpServers": {
-  "fx": {"command": "python3", "args": ["-I", "$ROOT/tests/fixtures/mcp_server.py", "stdio"]},
+  "fx": {"command": "$PYCMD", "args": ["-I", "-X", "utf8", "$ROOT/tests/fixtures/mcp_server.py", "stdio"]},
   "ghost": {"command": "definitely-not-a-program-xyz"}
 }}
 JSON
@@ -213,7 +231,7 @@ contains "$(cat "$WORK/err8")" "[task]" && ok "task call shown" || bad "task cal
 SUBFILE="$(ls "$MORA_HOME"/sessions/*/subagents/*.jsonl 2>/dev/null | head -1)"
 [ -n "$SUBFILE" ] && contains "$(cat "$SUBFILE")" "child report" && ok "child session saved as its own file" || bad "child session file"
 JSON="$(mora -p "delegate please" --model mock/delegate --no-session --json 2>/dev/null)"
-echo "$JSON" | python3 -I -c '
+echo "$JSON" | "${PY[@]}" -c '
 import json,sys
 evs=[json.loads(l) for l in sys.stdin if l.strip()]
 subs=[e for e in evs if e["type"]=="subagent"]
