@@ -1,0 +1,158 @@
+/// `mora acp`: the Agent Client Protocol server on stdin / stdout (see `acp.server`).
+import fs
+import io
+import agent.compaction
+import agent.provider
+import agent.tool
+import acp.server
+import ai.providers
+import ai.types
+import cli.prompt
+import mcp.client as mcp_client
+import mcp.config as mcp_config
+import mcp.tools as mcp_tools
+import resources.context
+import resources.skills
+import subagent.agents
+import subagent.task_tool
+import tools.all
+import util.platform
+
+/// What the command needs from `cli.app` (which owns the flag handling).
+pub struct Options {
+    pub home: str
+    pub models: List[types.ModelRef]
+    pub registry: providers.Registry
+    pub edit_mode: str
+    pub settings: compaction.Settings
+    pub max_steps: int
+    pub no_session: bool
+    pub no_mcp: bool
+    pub no_skills: bool
+    pub subagent_depth: int
+    pub verbose: bool
+}
+
+/// The line source of the transport: the next line of stdin, and whether reading it suspends only
+/// the calling coroutine. `io.read_line` blocks every coroutine (Colibri #210) and is not usable
+/// from a thread task either (stdin is empty there), so on Unix stdin is opened as a file, whose
+/// reads do suspend only the caller. Elsewhere (Windows has no `/dev/stdin`) the blocking read is
+/// the fallback and the server runs requests one at a time.
+fn stdin_source() -> (fn() -> str?, bool) {
+    if !platform.is_windows() {
+        if let ok(f) = fs.open("/dev/stdin") {
+            return (
+                fn() {
+                    return match f.read_line() {
+                        ok(l)  => l
+                        err(_) => none
+                    }
+                },
+                true,
+            )
+        }
+    }
+    return (
+        fn() {
+            return match io.read_line() {
+                ok(l)  => l
+                err(_) => none
+            }
+        },
+        false,
+    )
+}
+
+/// Assembles the tools and the system prompt of one session: the built-in tools (file access
+/// wrapped for the client), MCP servers from mora's config plus the client's, the `task` tool.
+fn build_session(o: Options, a: server.BuildArgs) -> server.Built {
+    let warnings: List[str] = []
+    let base = match all.tools_for(o.edit_mode) {
+        ok(t)  => t
+        err(_) => []
+    }
+    let tool_list: List[tool.Tool] = base.map(fn(t) => a.wrap(t))
+    let clients: List[mcp_client.Client] = []
+    let mut servers: List[mcp_config.ServerConfig] = []
+    if !o.no_mcp {
+        let loaded = mcp_config.load(o.home, a.cwd)
+        for w in loaded.warnings {
+            warnings.push(w)
+        }
+        servers = loaded.servers
+    }
+    for s in a.mcp {
+        servers = servers.filter(fn(x) => x.name != s.name)
+        servers.push(s)
+    }
+    if !servers.is_empty() {
+        let conn = mcp_tools.connect_all(servers)
+        for w in conn.warnings {
+            warnings.push(w)
+        }
+        for t in conn.tools {
+            tool_list.push(t)
+        }
+        for c in conn.clients {
+            clients.push(c)
+        }
+    }
+    let files = prompt.load_context_files(o.home, a.cwd)
+    let found_skills: List[skills.Skill] = if o.no_skills {
+        []
+    } else {
+        skills.discover(o.home, context.user_home(), a.cwd).skills
+    }
+    if o.subagent_depth > 0 {
+        let found = agents.discover(o.home, platform.user_home(), a.cwd)
+        for w in found.warnings {
+            warnings.push(w)
+        }
+        let children = tool_list.clone()
+        tool_list.push(
+            task_tool.TaskTool.new(
+                task_tool.TaskConfig {
+                    backend: provider.RegistryBackend { registry: o.registry },
+                    models: o.models,
+                    tools: children,
+                    base_system: fn(ts) => prompt.build_with(ts, a.cwd, files, found_skills),
+                    agents: found.agents,
+                    on_event: a.forward,
+                    hooks: a.hooks,
+                    home: if o.no_session { none } else { some(o.home) },
+                    max_depth: o.subagent_depth,
+                    max_steps: o.max_steps,
+                    compaction: o.settings,
+                },
+            ),
+        )
+    }
+    return server.Built {
+        tools: tool_list,
+        system: prompt.build_with(tool_list, a.cwd, files, found_skills),
+        close: fn() { mcp_tools.close_all(clients) },
+        warnings: warnings,
+    }
+}
+
+/// Runs the server until the client closes stdin. Returns the exit code.
+pub fn run(o: Options) -> int {
+    let env = server.Env {
+        models: o.models,
+        backend: provider.RegistryBackend { registry: o.registry },
+        home: if o.no_session { none } else { some(o.home) },
+        compaction: o.settings,
+        max_steps: o.max_steps,
+        version: providers.VERSION,
+        build: fn(a) => build_session(o, a),
+    }
+    let (source, concurrent) = stdin_source()
+    let srv = server.Server.new(env, fn(line) { io.write("{line}\n") }, source, concurrent)
+    if o.verbose {
+        io.eprintln(
+            "mora acp: ready ({if concurrent { "concurrent" } else { "sequential" }} transport)",
+        )
+    }
+    srv.run()
+    return 0
+}

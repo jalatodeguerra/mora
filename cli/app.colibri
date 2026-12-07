@@ -11,6 +11,7 @@ import agent.tool
 import agent.store
 import ai.providers
 import ai.types
+import cli.acp_cmd
 import cli.config
 import cli.listing
 import cli.prompt
@@ -34,7 +35,7 @@ pub const MAX_STEPS_DEFAULT = 50
 pub fn make_parser() -> args.Parser {
     let p = args.parser(
         "mora",
-        about: "A minimal coding agent. Usage: mora [-p PROMPT | PROMPT...] | mora models [PROVIDER]",
+        about: "A minimal coding agent. Usage: mora [-p PROMPT | PROMPT...] | mora models [PROVIDER] | mora acp",
     )
     p.option("prompt", short: "p", help: "Prompt to run in print mode")
     p.option(
@@ -237,6 +238,28 @@ pub fn run() -> int {
     if positional.first() == some("models") {
         let name = positional.get(1) or models[0].provider
         return list_models(reg, name, parsed.flag("all"), parsed.flag("verbose"))
+    }
+
+    if positional.first() == some("acp") {
+        let settings = match compaction_settings(parsed, cfg, models[0]) {
+            ok(x)  => x
+            err(e) => return fail("{e}")
+        }
+        return acp_cmd.run(
+            acp_cmd.Options {
+                home: home,
+                models: models,
+                registry: reg,
+                edit_mode: edit_mode,
+                settings: settings,
+                max_steps: parsed.int_option("max-steps") or MAX_STEPS_DEFAULT,
+                no_session: parsed.flag("no-session"),
+                no_mcp: parsed.flag("no-mcp"),
+                no_skills: parsed.flag("no-skills"),
+                subagent_depth: parsed.int_option("subagent-depth") or 1,
+                verbose: parsed.flag("verbose"),
+            },
+        )
     }
 
     let prompt_text = match parsed.option("prompt") {
