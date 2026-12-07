@@ -2,6 +2,7 @@
 import fs
 import json
 import agent.tool
+import tools.hashline
 import tools.support
 
 /// Default number of lines `read` returns.
@@ -11,7 +12,10 @@ pub const DEFAULT_LIMIT = 2000
 pub const MAX_LINE = 2000
 
 /// Reads a text file, optionally from a line offset, with `cat -n` style numbering.
-pub class ReadTool {}
+pub class ReadTool {
+    /// Show `LINE:HASH|text` anchors (for `hashline_edit`) instead of plain line numbers.
+    pub hashline: bool = false
+}
 
 /// Formats lines `offset..offset+limit` (1-based offset) of `text` with line numbers and a
 /// continuation hint when the file is longer.
@@ -37,7 +41,7 @@ impl tool.Tool for ReadTool {
     fn name(self) -> str => "read"
 
     fn description(self) -> str {
-        return "Read a text file. Output has line numbers. Use offset (1-based line) and limit to page through large files."
+        return "Read a text file. Output has line numbers{if self.hashline { " (as LINE:HASH| anchors for hashline_edit)" } else { "" }}. Use offset (1-based line) and limit to page through large files."
     }
 
     fn schema(self) -> json.Value {
@@ -70,6 +74,9 @@ impl tool.Tool for ReadTool {
         let limit = support.arg_int(args, "limit") or DEFAULT_LIMIT
         if text.is_empty() {
             return ok(tool.ToolResult.text("(empty file)"))
+        }
+        if self.hashline {
+            return ok(tool.ToolResult.text(hashline.format_lines(text, offset, limit, MAX_LINE)))
         }
         return ok(tool.ToolResult.text(format_lines(text, offset, limit)))
     }

@@ -71,3 +71,16 @@ opened; this is the list to triage. Already-known issues that mora also runs int
 - The channel never receives anything under `colibri test`, so the Ctrl-C path is covered by the shell e2e
   test (`tests/e2e/run.sh`, "Ctrl-C aborts a hanging stream") rather than a `test` block. By design per
   the docs; listed here only so it is not mistaken for an untested path.
+
+## 9. A literal `{` in a normal string literal needs escaping (papercut)
+
+- **What:** `"fn main() {"` and even `parse("{}")` fail with "unterminated/empty interpolation". Test
+  fixtures that contain braces (code, JSON) trip over it, as in #3.
+- **Workaround:** `"\{"` for a single brace, `r#"..."#` for JSON. Not a bug; the error message already
+  suggests `{{`, but `\{` is what works here (the `{{` hint from the compiler was not tried in a
+  multi-quote context). Mentioned only because it cost a round trip in two files.
+
+## 10. `Bytes`/hash of a `str` needs `.to_bytes()` and hex slicing by byte index
+
+- Nothing missing, but `hash.sha256_hex(line.to_bytes())[0..3]` is the whole API for a short content
+  hash; a `str.hash`-style helper is not needed. Listed so the next reader does not look for one.

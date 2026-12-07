@@ -36,6 +36,9 @@ $ colibri build . -o mora && ./mora -p "..."                      # one executab
 | `--json` | print agent events as JSONL on stdout |
 | `-v, --verbose` | show thinking, token usage and the session path on stderr |
 | `--cwd DIR` | working directory for tools (default: current) |
+| `--edit-mode hashline\|replace` | file editing style (default `hashline`, see below; also `$MORA_EDIT_MODE`, `edit_mode` in `config.json`) |
+| `--no-skills` | do not discover or list skills |
+| `--list-resources` | list discovered context files, skills and prompt templates, then exit (same as `mora config`) |
 | `--max-steps N` | model calls per run (default 50) |
 | `--base-url URL --wire openai\|anthropic --api-key-env VAR` | define the `--model` provider as any compatible endpoint (local servers, mocks) |
 
@@ -43,8 +46,57 @@ Tool activity goes to stderr (`[read] src/main.colibri`, `  ok: ...`), assistant
 code: 0 normal, 1 error, 2 usage, 130 aborted (Ctrl-C aborts the stream and kills a running command
 instead of killing mora).
 
-The system prompt is a short role + tool list + guidelines, followed by `~/.mora/AGENTS.md` and
-`./AGENTS.md` when present. It contains no clock, so provider prompt caches stay valid.
+The system prompt is a short role + tool list + guidelines, followed by the skills list and the project
+context files (below). It contains no clock, so provider prompt caches stay valid.
+
+### Hashline edits (default)
+
+In `hashline` mode `read` shows every line with a content-hash anchor and the model edits by pointing at
+anchors instead of retyping old text (an idea from [oh-my-pi](https://github.com/can1357/oh-my-pi)):
+
+```text
+12:a3f|    let x = compute(y)
+```
+
+The anchor is `LINE:HASH`, HASH being the first 3 hex digits of the line's SHA-256 (line ending
+excluded). The `hashline_edit` tool takes `path` and `edits`:
+
+```json
+{"path": "src/a.txt", "edits": [
+  {"op": "replace", "start": "12:a3f", "end": "14:9c1", "text": "new\nlines"},
+  {"op": "delete", "start": "20:0be"},
+  {"op": "insert_after", "anchor": "end", "text": "appended"}
+]}
+```
+
+Ops: `replace` (range `start..end`, `end` optional), `delete`, `insert_after`, `insert_before`; inserts
+also accept `start` / `end` as anchor for the file's ends. Every anchor is verified against the file as
+it is now; one stale anchor rejects the whole patch and the error shows the current lines around it with
+fresh anchors. All edits of a call refer to the file as last read, are checked for overlap and applied
+atomically, bottom-up. CRLF files stay CRLF, a missing or present final newline is preserved. After a
+successful edit the result shows the changed region with its new anchors. `--edit-mode replace` gives the
+classic `edit` tool (exact `old_string` -> `new_string`) and plain numbered `read` output.
+
+### Skills
+
+Agent Skills: a directory with a `SKILL.md` whose frontmatter has `name` and `description`. mora looks in
+`<cwd>/.mora/skills/*/`, `<cwd>/.claude/skills`, `.agents/skills`, `.opencode/skills|skill`, then
+`$MORA_HOME/skills` and the same compat dirs in `$HOME`; the first skill of a name wins. Only name,
+description and path go into the system prompt; the model reads the file with `read` when the task
+matches. `--no-skills` turns this off. The frontmatter parser is minimal (`key: value`, quoted values,
+`>`/`|` folded values; no nested YAML).
+
+### Context files and prompt templates
+
+Context files, in this order: `$MORA_HOME/AGENTS.md`, `~/.claude/CLAUDE.md`, then from the outermost
+ancestor down to the working directory (the walk up stops at the git root or `/`) one file per directory:
+`AGENTS.md`, else `CLAUDE.md`. Duplicates (same path or same text) are included once.
+
+Prompt templates are markdown files in `<cwd>/.mora/prompts`, `.claude/commands`, `.opencode/command(s)`,
+then `$MORA_HOME/prompts` and the same dirs in `$HOME` (project first, first name wins; no subdirectories).
+`mora -p "/review src/a.rs"` expands the template `review.md` (`$ARGUMENTS`/`$@` all arguments, `$1`..`$9`
+words, quotes group; a template without placeholders gets the arguments appended) and sends the result;
+an unknown `/name` is sent unchanged. `mora config` lists everything that was discovered.
 
 ### Config
 
@@ -93,7 +145,8 @@ ai/                     provider layer (imports only util): types, request, sse,
                         errors, stream (the entry point: prepare + stream)
 agent/                  the loop: tool (Tool interface), hooks, store (SessionStore, MemoryStore),
                         events, provider (ModelBackend interface), loop (Agent)
-tools/                  read write edit bash grep find ls, support (schemas, globs), all
+tools/                  read write edit hashline bash grep find ls, support (schemas, globs), all
+resources/              frontmatter, skills, context (AGENTS.md/CLAUDE.md), templates (slash commands)
 session/                jsonl.colibri: SessionStore on JSONL files
 util/                   abort (cancellation), jsonx (deterministic JSON)
 tests/e2e/              run.sh + mock_server.py: the real CLI against a mock provider

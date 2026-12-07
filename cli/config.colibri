@@ -20,6 +20,8 @@ pub const DEFAULT_MODEL = "opencode-go/deepseek-v4.1-flash"
 /// What the config file contributes.
 pub struct Config {
     pub default_model: str? = none
+    /// `hashline` or `replace`.
+    pub edit_mode: str? = none
     pub providers: List[providers.ProviderSpec] = []
 }
 
@@ -44,7 +46,13 @@ pub fn parse(text: str) -> Result[Config] {
         }
         specs.push(spec)
     }
-    return ok(Config { default_model: jsonx.get_str(v, "default_model"), providers: specs })
+    return ok(
+        Config {
+            default_model: jsonx.get_str(v, "default_model"),
+            edit_mode: jsonx.get_str(v, "edit_mode"),
+            providers: specs,
+        },
+    )
 }
 
 /// Loads `<home>/config.json`; a missing file is an empty config.
@@ -69,4 +77,9 @@ test "config parses providers and default model" {
     assert_eq(c.providers[1].key_envs, ["K"])
     assert(parse(r#"{"providers":[{"id":"x"}]}"#).is_err())
     assert(parse(r#"{"providers":[{"id":"x","base_url":"u","wire":"smtp"}]}"#).is_err())
+}
+
+test "config reads edit_mode" {
+    assert_eq(parse(r#"{"edit_mode":"replace"}"#).expect("parses").edit_mode, some("replace"))
+    assert_eq(parse(r#"{}"#).expect("parses").edit_mode, none)
 }

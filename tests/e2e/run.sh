@@ -38,7 +38,7 @@ echo "hello from mora" > "$PROJ/hello.txt"
 export MORA_HOME="$WORK/home"
 export MOCK_KEY="secret-key"
 
-mora() { "$COLIBRI" run "$ROOT" -- --cwd "$PROJ" --base-url "$BASE" --api-key-env MOCK_KEY "$@"; }
+mora() { "$COLIBRI" run "$ROOT" -- --cwd "$PROJ" --base-url "$BASE" --api-key-env MOCK_KEY --edit-mode "${EDIT_MODE:-replace}" "$@"; }
 requests() { python3 -I -c '
 import json,sys
 for l in open(sys.argv[1]):
@@ -116,6 +116,34 @@ env -u MOCK_KEY "$COLIBRI" run "$ROOT" -- --cwd "$PROJ" --base-url "$BASE" --api
 echo "== models subcommand"
 OUT="$(mora models --model mock/x 2>&1)"
 contains "$OUT" "mock/mock-a  ctx=1000  [/chat/completions]" && contains "$OUT" "mock/mock-b  [/messages]" && ok "models lists the catalog" || bad "models: $OUT"
+
+echo "== hashline mode (default), skills, context files, prompt templates"
+mkdir -p "$PROJ/.mora/skills/demo" "$PROJ/.mora/prompts" "$PROJ/.claude/commands"
+printf -- '---\nname: demo\ndescription: Demo skill for tests\n---\n# Demo\n' > "$PROJ/.mora/skills/demo/SKILL.md"
+echo "Claude-only project rules" > "$PROJ/CLAUDE.md"
+printf 'Say hi to $1 about $ARGUMENTS\n' > "$PROJ/.mora/prompts/greet.md"
+printf -- '---\ndescription: Summarise\n---\nSummarise the repo.\n' > "$PROJ/.claude/commands/sum.md"
+: > "$WORK/requests.jsonl"
+OUT="$(EDIT_MODE=hashline mora -p "Read hello.txt" --model mock/default --no-session 2>/dev/null)"
+contains "$OUT" "1:cf9|hello from mora" && ok "read shows LINE:HASH anchors in hashline mode" || bad "hashline read: $OUT"
+[ "$(req_query '[t["function"]["name"] for t in posts[0]["body"]["tools"]]')" = "['bash', 'find', 'grep', 'hashline_edit', 'ls', 'read', 'write']" ] && ok "hashline_edit replaces edit" || bad "hashline tool set"
+SYS="$(req_query 'posts[0]["body"]["messages"][0]["content"]')"
+contains "$SYS" "<name>demo</name>" && contains "$SYS" "Demo skill for tests" && contains "$SYS" ".mora/skills/demo/SKILL.md" && ok "skills listed in the system prompt" || bad "skills in system prompt"
+contains "$SYS" "Claude-only project rules" && ok "CLAUDE.md used when AGENTS.md is absent" || bad "CLAUDE.md fallback"
+: > "$WORK/requests.jsonl"
+mora -p "Read hello.txt" --model mock/default --no-session --no-skills >/dev/null 2>&1
+contains "$(req_query 'posts[0]["body"]["messages"][0]["content"]')" "available_skills" && bad "--no-skills hides skills" || ok "--no-skills hides skills"
+: > "$WORK/requests.jsonl"
+mora -p "/greet bob" --model mock/default --no-session >/dev/null 2>&1
+[ "$(req_query 'posts[0]["body"]["messages"][-1]["content"]')" = "Say hi to bob about bob" ] && ok "slash command expands \$1 and \$ARGUMENTS" || bad "template expansion: $(req_query 'posts[0]["body"]["messages"][-1]["content"]')"
+: > "$WORK/requests.jsonl"
+mora -p "/nosuch thing" --model mock/default --no-session >/dev/null 2>&1
+[ "$(req_query 'posts[0]["body"]["messages"][-1]["content"]')" = "/nosuch thing" ] && ok "unknown /command is sent as written" || bad "unknown slash command"
+OUT="$(mora config 2>&1)"
+contains "$OUT" "/greet" && contains "$OUT" "/sum" && contains "$OUT" "demo" && contains "$OUT" "$PROJ/CLAUDE.md" && ok "mora config lists resources" || bad "mora config: $OUT"
+mora -p hi --edit-mode bogus >/dev/null 2>"$WORK/err6"; RC=$?
+[ "$RC" = 1 ] && contains "$(cat "$WORK/err6")" "unknown edit mode" && ok "bad --edit-mode is rejected" || bad "bad edit mode (rc $RC)"
+rm -rf "$PROJ/.mora" "$PROJ/.claude" "$PROJ/CLAUDE.md"
 
 echo "== Ctrl-C aborts a hanging stream"
 mora -p "go" --model mock/hang --no-session >"$WORK/out5" 2>"$WORK/err5" &

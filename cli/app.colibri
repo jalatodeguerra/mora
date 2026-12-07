@@ -8,8 +8,12 @@ import agent.store
 import ai.providers
 import ai.types
 import cli.config
+import cli.listing
 import cli.prompt
 import cli.render
+import resources.context
+import resources.skills
+import resources.templates
 import session.jsonl
 import tools.all
 
@@ -46,6 +50,12 @@ pub fn make_parser() -> args.Parser {
     p.flag("no-session", help: "Do not write a session file")
     p.flag("json", help: "Print events as JSON lines")
     p.flag("verbose", short: "v", help: "Show thinking, usage and session details on stderr")
+    p.option(
+        "edit-mode",
+        help: "hashline (read shows LINE:HASH anchors, hashline_edit edits by them; default) or replace (string-replace edit)",
+    )
+    p.flag("no-skills", help: "Do not discover or list skills")
+    p.flag("list-resources", help: "List context files, skills and prompt templates, then exit")
     p.flag("version", help: "Print the version")
     return p
 }
@@ -136,6 +146,21 @@ pub fn run() -> int {
     }
 
     let positional = parsed.positionals()
+    let edit_mode = parsed.option("edit-mode")
+        or (os.env("MORA_EDIT_MODE") or (cfg.edit_mode or "hashline"))
+    let tool_list = match all.tools_for(edit_mode) {
+        ok(t)  => t
+        err(e) => return fail("{e}")
+    }
+    if (positional.first() == some("config") && parsed.option("prompt") == none)
+        || parsed.flag("list-resources") {
+        let dir = match parsed.option("cwd") {
+            some(c) => c
+            none    => os.cwd() or "."
+        }
+        io.write(listing.render(home, dir, edit_mode))
+        return 0
+    }
     if positional.first() == some("models") {
         let name = positional.get(1) or models[0].provider
         return list_models(reg, name)
@@ -155,9 +180,21 @@ pub fn run() -> int {
         some(c) => c
         none    => os.cwd() or "."
     }
-    let tool_list = all.default_tools()
-    let files = prompt.load_context_files(home, cwd)
     let verbose = parsed.flag("verbose")
+    let files = prompt.load_context_files(home, cwd)
+    let found_skills: List[skills.Skill] = if parsed.flag("no-skills") {
+        []
+    } else {
+        let d = skills.discover(home, context.user_home(), cwd)
+        if verbose {
+            for w in d.warnings {
+                io.eprintln("[skills] {w}")
+            }
+        }
+        d.skills
+    }
+    let templates_found = templates.discover(home, context.user_home(), cwd)
+    let final_prompt = templates.expand_prompt(prompt_text, templates_found) or prompt_text
 
     let mut session_id = ""
     let st: store.SessionStore = if parsed.flag("no-session") {
@@ -177,7 +214,7 @@ pub fn run() -> int {
     let renderer = render.Renderer.new(render.Style { json: parsed.flag("json"), verbose: verbose })
     let agent = loop.Agent.new(
         loop.AgentConfig {
-            system: prompt.build(tool_list, cwd, files),
+            system: prompt.build_with(tool_list, cwd, files, found_skills),
             models: models,
             backend: provider.RegistryBackend { registry: reg },
             store: st,
@@ -201,7 +238,7 @@ pub fn run() -> int {
     // Ctrl-C aborts the run (kills the stream and any running command) instead of the process.
     let interrupts = os.interrupted()
     let watcher = go watch_interrupts(interrupts, agent)
-    let outcome = agent.run(prompt_text)
+    let outcome = agent.run(final_prompt)
     watcher.cancel()
 
     return match outcome.stop {
