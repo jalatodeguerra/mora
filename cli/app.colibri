@@ -5,12 +5,14 @@ import os
 import rand
 import str
 import agent.compaction
+import agent.hooks
 import agent.loop
 import agent.provider
 import agent.tool
 import agent.store
 import ai.providers
 import ai.types
+import lsp.setup
 import cli.config
 import cli.listing
 import cli.prompt
@@ -80,6 +82,10 @@ pub fn make_parser() -> args.Parser {
     p.flag("no-skills", help: "Do not discover or list skills")
     p.flag("list-resources", help: "List context files, skills and prompt templates, then exit")
     p.flag("no-mcp", help: "Do not connect to MCP servers (mcp.json / .mcp.json)")
+    p.flag(
+        "no-lsp",
+        help: "Do not start language servers (no lsp tool, no diagnostics after edits)",
+    )
     p.int_option(
         "subagent-depth",
         default: 1,
@@ -295,6 +301,16 @@ pub fn run() -> int {
         err(e) => return fail("{e}")
     }
     let renderer = render.Renderer.new(render.Style { json: parsed.flag("json"), verbose: verbose })
+    let lsp_setup = match setup.install(
+        tool_list,
+        cfg.lsp,
+        cwd,
+        parsed.flag("no-lsp"),
+        hooks.NoHooks {},
+    ) {
+        ok(i)  => i
+        err(e) => return fail("{e}")
+    }
     let mcp_clients = add_ecosystem_tools(
         tool_list,
         parsed,
@@ -320,6 +336,7 @@ pub fn run() -> int {
             cwd: cwd,
             session_id: session_id,
             compaction: settings,
+            hooks: lsp_setup.hooks,
         },
     )
     if parsed.flag("continue") {
@@ -327,6 +344,7 @@ pub fn run() -> int {
             ok(n) => n
             err(e) => {
                 mcp_tools.close_all(mcp_clients)
+                setup.close(lsp_setup)
                 return fail("cannot load session: {e}")
             }
         }
@@ -341,6 +359,7 @@ pub fn run() -> int {
     let outcome = agent.run(final_prompt)
     watcher.cancel()
     mcp_tools.close_all(mcp_clients)
+    setup.close(lsp_setup)
 
     return match outcome.stop {
         Aborted => 130
