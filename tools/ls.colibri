@@ -1,0 +1,42 @@
+/// `ls`: list a directory.
+import fs
+import json
+import agent.tool
+import tools.support
+import util.jsonx
+
+/// Maximum entries listed.
+pub const MAX_ENTRIES = 500
+
+/// Lists a directory, marking subdirectories with `/`.
+pub class LsTool {}
+
+impl tool.Tool for LsTool {
+    fn name(self) -> str => "ls"
+
+    fn description(self) -> str => "List the entries of a directory (directories end with /)."
+
+    fn schema(self) -> json.Value {
+        return support.object_schema([support.opt("path", "string", "Directory (default: working directory)")])
+    }
+
+    fn run(self, args: json.Value, ctx: tool.ToolContext) -> Result[tool.ToolResult] {
+        let p = jsonx.get_str(args, "path") or "."
+        let full = support.resolve(ctx.cwd, p)
+        let names = match fs.list(full) {
+            ok(n) => n
+            err(e) => return ok(tool.ToolResult.error("Cannot list `{p}`: {e.message()}"))
+        }
+        if names.is_empty() {
+            return ok(tool.ToolResult.text("(empty directory)"))
+        }
+        let lines: List[str] = []
+        for n in names.iter().take(MAX_ENTRIES) {
+            lines.push(if fs.is_dir("{full}/{n}") { "{n}/" } else { n })
+        }
+        if names.len() > MAX_ENTRIES {
+            lines.push("[{names.len() - MAX_ENTRIES} more entries not shown]")
+        }
+        return ok(tool.ToolResult.text(lines.join("\n")))
+    }
+}

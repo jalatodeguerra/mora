@@ -1,0 +1,47 @@
+/// `write`: create or overwrite a file, creating parent directories.
+import fs
+import json
+import path
+import agent.tool
+import tools.support
+
+/// Writes a whole file.
+pub class WriteTool {}
+
+impl tool.Tool for WriteTool {
+    fn name(self) -> str => "write"
+
+    fn description(self) -> str {
+        return "Write content to a file, creating it (and parent directories) or overwriting it. Prefer edit for small changes to existing files."
+    }
+
+    fn schema(self) -> json.Value {
+        return support.object_schema(
+            [
+                support.req("path", "string", "File to write"),
+                support.req("content", "string", "Complete new content of the file"),
+            ],
+        )
+    }
+
+    fn run(self, args: json.Value, ctx: tool.ToolContext) -> Result[tool.ToolResult] {
+        let p = support.arg_str(args, "path") or |r| {
+            return ok(r)
+        }
+        let content = support.arg_str(args, "content") or |r| {
+            return ok(r)
+        }
+        let full = support.resolve(ctx.cwd, p)
+        if let some(dir) = path.parent(full) {
+            if !dir.is_empty() {
+                fs.create_dir(dir) or |e| {
+                    return ok(tool.ToolResult.error("Cannot create directory `{dir}`: {e.message()}"))
+                }
+            }
+        }
+        fs.write(full, content) or |e| {
+            return ok(tool.ToolResult.error("Cannot write `{p}`: {e.message()}"))
+        }
+        return ok(tool.ToolResult.text("Wrote {content.len()} bytes to {p}"))
+    }
+}

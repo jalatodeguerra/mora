@@ -1,0 +1,60 @@
+/// `find`: locate files by glob.
+import fs
+import json
+import agent.tool
+import tools.support
+import util.jsonx
+
+/// Maximum paths returned.
+pub const MAX_RESULTS = 200
+
+/// Finds files and directories whose path matches a glob.
+pub class FindTool {}
+
+impl tool.Tool for FindTool {
+    fn name(self) -> str => "find"
+
+    fn description(self) -> str {
+        return "Find files by glob (e.g. *.md, src/**/*.colibri). Patterns without / match file names. Skips .git and node_modules."
+    }
+
+    fn schema(self) -> json.Value {
+        return support.object_schema(
+            [
+                support.req("pattern", "string", "Glob pattern"),
+                support.opt("path", "string", "Directory to search (default: working directory)"),
+            ],
+        )
+    }
+
+    fn run(self, args: json.Value, ctx: tool.ToolContext) -> Result[tool.ToolResult] {
+        let pattern = support.arg_str(args, "pattern") or |r| {
+            return ok(r)
+        }
+        let p = jsonx.get_str(args, "path") or "."
+        let root = support.resolve(ctx.cwd, p)
+        let all = match fs.walk(root) {
+            ok(w) => w
+            err(e) => return ok(tool.ToolResult.error("Cannot search `{p}`: {e.message()}"))
+        }
+        let hits: List[str] = []
+        let mut more = 0
+        for rel in all {
+            if support.is_ignored(rel) || !support.glob_match(pattern, rel) {
+                continue
+            }
+            if hits.len() >= MAX_RESULTS {
+                more += 1
+                continue
+            }
+            hits.push(if fs.is_dir("{root}/{rel}") { "{rel}/" } else { rel })
+        }
+        if hits.is_empty() {
+            return ok(tool.ToolResult.text("No files match `{pattern}`."))
+        }
+        if more > 0 {
+            hits.push("[{more} more matches not shown]")
+        }
+        return ok(tool.ToolResult.text(hits.join("\n")))
+    }
+}

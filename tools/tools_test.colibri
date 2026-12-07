@@ -1,0 +1,167 @@
+import fs
+import json
+import agent.tool
+import tools.all
+import tools.bash
+import tools.edit
+import tools.find
+import tools.grep
+import tools.ls
+import tools.read
+import tools.write
+import util.abort
+import util.jsonx
+
+fn args(pairs: List[(str, json.Value)]) -> json.Value {
+    let o = jsonx.obj()
+    for (k, v) in pairs {
+        o.val(k, v)
+    }
+    return o.build()
+}
+
+fn s(v: str) -> json.Value => json.Value.str(v)
+
+fn n(v: int) -> json.Value => json.Value.int(v)
+
+fn ctx(cwd: str) -> tool.ToolContext {
+    return tool.ToolContext { cwd: cwd, abort: abort.Abort.new() }
+}
+
+fn sandbox() -> str => fs.make_temp_dir("mora-tools-").expect("tmp dir")
+
+test "apply_edit: unique replacement" {
+    assert_eq(edit.apply_edit("a b c", "b", "X"), ok("a X c"))
+    assert_eq(edit.apply_edit("line1\nline2\n", "line2\n", ""), ok("line1\n"))
+}
+
+test "apply_edit: errors for missing, ambiguous, empty and no-op" {
+    assert(edit.apply_edit("abc", "z", "y").err().expect("e").contains("not found"))
+    assert(edit.apply_edit("aa", "a", "b").err().expect("e").contains("2 times"))
+    assert(edit.apply_edit("abc", "", "b").err().expect("e").contains("must not be empty"))
+    assert(edit.apply_edit("abc", "a", "a").err().expect("e").contains("identical"))
+}
+
+test "edit tool edits the file and reports failures as error results" {
+    let dir = sandbox()
+    defer fs.remove_tree(dir)
+    fs.write("{dir}/f.txt", "hello world\nhello moon\n").expect("w")
+    let t = edit.EditTool {}
+    let ok1 = t.run(args([("path", s("f.txt")), ("old_string", s("world")), ("new_string", s("mora"))]), ctx(dir)).expect("run")
+    assert(!ok1.is_error)
+    assert_eq(fs.read("{dir}/f.txt").expect("r"), "hello mora\nhello moon\n")
+    let dup = t.run(args([("path", s("f.txt")), ("old_string", s("hello")), ("new_string", s("bye"))]), ctx(dir)).expect("run")
+    assert(dup.is_error)
+    assert(dup.content.contains("2 times"))
+    let missing = t.run(args([("path", s("nope.txt")), ("old_string", s("a")), ("new_string", s("b"))]), ctx(dir)).expect("run")
+    assert(missing.is_error)
+    let noarg = t.run(args([("path", s("f.txt"))]), ctx(dir)).expect("run")
+    assert(noarg.is_error)
+    assert(noarg.content.contains("old_string"))
+    assert_eq(fs.read("{dir}/f.txt").expect("r"), "hello mora\nhello moon\n")
+}
+
+test "write creates parent directories; read numbers lines with offset and limit" {
+    let dir = sandbox()
+    defer fs.remove_tree(dir)
+    let w = write.WriteTool {}
+    let r = w.run(args([("path", s("a/b/c.txt")), ("content", s("one\ntwo\nthree\nfour\n"))]), ctx(dir)).expect("run")
+    assert(!r.is_error)
+    assert(fs.is_file("{dir}/a/b/c.txt"))
+    let rd = read.ReadTool {}
+    let all = rd.run(args([("path", s("a/b/c.txt"))]), ctx(dir)).expect("run")
+    assert_eq(all.content, "     1\tone\n     2\ttwo\n     3\tthree\n     4\tfour\n")
+    let part = rd.run(args([("path", s("a/b/c.txt")), ("offset", n(2)), ("limit", n(2))]), ctx(dir)).expect("run")
+    assert(part.content.starts_with("     2\ttwo\n     3\tthree\n"))
+    assert(part.content.contains("use offset=4 to continue"))
+    let past = rd.run(args([("path", s("a/b/c.txt")), ("offset", n(99))]), ctx(dir)).expect("run")
+    assert(past.content.contains("past the end"))
+    let dirread = rd.run(args([("path", s("a"))]), ctx(dir)).expect("run")
+    assert(dirread.is_error)
+    let missing = rd.run(args([("path", s("zzz"))]), ctx(dir)).expect("run")
+    assert(missing.is_error)
+}
+
+test "ls, find and grep" {
+    let dir = sandbox()
+    defer fs.remove_tree(dir)
+    fs.create_dir("{dir}/src/deep").expect("mk")
+    fs.create_dir("{dir}/.git").expect("mk")
+    fs.write("{dir}/src/a.colibri", "fn main() \{\n    todo()\n\}\n").expect("w")
+    fs.write("{dir}/src/deep/b.colibri", "// TODO later\n").expect("w")
+    fs.write("{dir}/.git/c.colibri", "todo hidden\n").expect("w")
+    fs.write("{dir}/README.md", "Todo list\n").expect("w")
+    let listing = ls.LsTool {}.run(args([]), ctx(dir)).expect("run")
+    assert_eq(listing.content, ".git/\nREADME.md\nsrc/")
+    let found = find.FindTool {}.run(args([("pattern", s("*.colibri"))]), ctx(dir)).expect("run")
+    assert_eq(found.content, "src/a.colibri\nsrc/deep/b.colibri")
+    let g = grep.GrepTool {}
+    let hits = g.run(args([("pattern", s("todo"))]), ctx(dir)).expect("run")
+    assert_eq(hits.content, "src/a.colibri:2:    todo()")
+    let ci = g.run(args([("pattern", s("todo")), ("ignore_case", json.Value.bool(true))]), ctx(dir)).expect("run")
+    assert_eq(ci.content.lines().len(), 3)
+    assert(!ci.content.contains(".git"))
+    let globbed = g.run(args([("pattern", s("todo")), ("ignore_case", json.Value.bool(true)), ("glob", s("*.md"))]), ctx(dir)).expect("run")
+    assert_eq(globbed.content, "README.md:1:Todo list")
+    let nomatch = g.run(args([("pattern", s("zzzz"))]), ctx(dir)).expect("run")
+    assert(nomatch.content.starts_with("No matches"))
+    let bad = g.run(args([("pattern", s("(unclosed"))]), ctx(dir)).expect("run")
+    assert(bad.is_error)
+}
+
+test "bash: output, merged stderr, exit status, cwd" {
+    let dir = sandbox()
+    defer fs.remove_tree(dir)
+    let b = bash.BashTool {}
+    let r = b.run(args([("command", s("echo out; echo err >&2; pwd"))]), ctx(dir)).expect("run")
+    assert(!r.is_error)
+    assert(r.content.starts_with("out\nerr\n"))
+    assert(r.content.contains(dir))
+    let bad = b.run(args([("command", s("echo boom; exit 3"))]), ctx(dir)).expect("run")
+    assert(bad.is_error)
+    assert_eq(bad.content, "boom\n[exit code 3]")
+    let quiet = b.run(args([("command", s("true"))]), ctx(dir)).expect("run")
+    assert_eq(quiet.content, "(no output)")
+}
+
+test "bash: timeout kills the whole process group" {
+    let dir = sandbox()
+    defer fs.remove_tree(dir)
+    let b = bash.BashTool {}
+    let r = b.run(args([("command", s("echo start; sleep 30 & sleep 30")), ("timeout", n(1))]), ctx(dir)).expect("run")
+    assert(r.is_error)
+    assert(r.content.contains("timed out after 1s"))
+    assert(r.content.contains("start"))
+}
+
+test "bash: abort kills a running command" {
+    let dir = sandbox()
+    defer fs.remove_tree(dir)
+    let ab = abort.Abort.new()
+    let c = tool.ToolContext { cwd: dir, abort: ab }
+    let h = go bash.BashTool {}.run(args([("command", s("sleep 30"))]), c)
+    wait(0.1)
+    ab.abort()
+    let r = h.join().expect("joined")
+    assert(r.is_error)
+    assert_eq(r.content, "[aborted]")
+}
+
+test "bash output keeps the tail when huge" {
+    let dir = sandbox()
+    defer fs.remove_tree(dir)
+    let b = bash.BashTool {}
+    let r = b.run(args([("command", s("i=0; while [ $i -lt 5000 ]; do echo line-$i-xxxxxxxxxx; i=$((i+1)); done"))]), ctx(dir)).expect("run")
+    assert(r.content.starts_with("[output truncated"))
+    assert(r.content.ends_with("line-4999-xxxxxxxxxx\n"))
+    assert(r.content.len() < 30200)
+}
+
+test "default tool set has the seven tools with object schemas" {
+    let names = all.default_tools().map(fn(t) => t.name())
+    assert_eq(names, ["read", "write", "edit", "bash", "grep", "find", "ls"])
+    for t in all.default_tools() {
+        assert_eq(jsonx.get_str(t.schema(), "type"), some("object"))
+        assert(!t.description().is_empty())
+    }
+}

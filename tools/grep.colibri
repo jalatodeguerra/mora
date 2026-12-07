@@ -1,0 +1,104 @@
+/// `grep`: regex search over file contents.
+import fs
+import json
+import regex
+import agent.tool
+import tools.support
+import util.jsonx
+
+/// Maximum matching lines reported.
+pub const MAX_MATCHES = 100
+
+/// Files larger than this are skipped.
+pub const MAX_FILE_BYTES = 1000000
+
+/// Searches files below a directory for a regular expression.
+pub class GrepTool {}
+
+/// The matching lines of one file as `rel:line:text`.
+pub fn grep_text(rel: str, text: str, re: regex.Regex) -> List[str] {
+    let out: List[str] = []
+    for (i, line) in text.lines().iter().enumerate() {
+        if re.is_match(line) {
+            out.push("{rel}:{i + 1}:{support.keep_head(line.trim_end(), 300)}")
+        }
+    }
+    return out
+}
+
+impl tool.Tool for GrepTool {
+    fn name(self) -> str => "grep"
+
+    fn description(self) -> str {
+        return "Search file contents with a regular expression. Returns path:line:text. Skips .git, node_modules, binary and very large files."
+    }
+
+    fn schema(self) -> json.Value {
+        return support.object_schema(
+            [
+                support.req("pattern", "string", "Regular expression"),
+                support.opt("path", "string", "File or directory to search (default: working directory)"),
+                support.opt("glob", "string", "Only search files whose path matches this glob"),
+                support.opt("ignore_case", "boolean", "Case-insensitive match"),
+            ],
+        )
+    }
+
+    fn run(self, args: json.Value, ctx: tool.ToolContext) -> Result[tool.ToolResult] {
+        let pattern = support.arg_str(args, "pattern") or |r| {
+            return ok(r)
+        }
+        let ci = jsonx.get_bool(args, "ignore_case") or false
+        let source = if ci { "(?i){pattern}" } else { pattern }
+        let re = match regex.compile(source) {
+            ok(r) => r
+            err(e) => return ok(tool.ToolResult.error("Invalid regex: {e.message()}"))
+        }
+        let p = jsonx.get_str(args, "path") or "."
+        let glob = jsonx.get_str(args, "glob")
+        let root = support.resolve(ctx.cwd, p)
+        let files: List[(str, str)] = []
+        if fs.is_file(root) {
+            files.push((p, root))
+        } else {
+            let all = match fs.walk(root) {
+                ok(w) => w
+                err(e) => return ok(tool.ToolResult.error("Cannot search `{p}`: {e.message()}"))
+            }
+            for rel in all {
+                if support.is_ignored(rel) || !fs.is_file("{root}/{rel}") {
+                    continue
+                }
+                if let some(g) = glob {
+                    if !support.glob_match(g, rel) {
+                        continue
+                    }
+                }
+                files.push((rel, "{root}/{rel}"))
+            }
+        }
+        let hits: List[str] = []
+        let mut more = 0
+        for (rel, full) in files {
+            let size = (fs.stat(full) or |_| => fs.Stat { kind: "file", size: 0, modified: 0.0, created: none, readonly: false }).size
+            if size > MAX_FILE_BYTES {
+                continue
+            }
+            let text = fs.read(full) or continue
+            for h in grep_text(rel, text, re) {
+                if hits.len() < MAX_MATCHES {
+                    hits.push(h)
+                } else {
+                    more += 1
+                }
+            }
+        }
+        if hits.is_empty() {
+            return ok(tool.ToolResult.text("No matches for `{pattern}`."))
+        }
+        if more > 0 {
+            hits.push("[{more} more matches not shown; narrow the pattern or path]")
+        }
+        return ok(tool.ToolResult.text(hits.join("\n")))
+    }
+}

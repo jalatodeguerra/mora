@@ -1,0 +1,72 @@
+/// `read`: show a text file with line numbers.
+import fs
+import json
+import agent.tool
+import tools.support
+
+/// Default number of lines `read` returns.
+pub const DEFAULT_LIMIT = 2000
+
+/// Longest line shown in full.
+pub const MAX_LINE = 2000
+
+/// Reads a text file, optionally from a line offset, with `cat -n` style numbering.
+pub class ReadTool {}
+
+/// Formats lines `offset..offset+limit` (1-based offset) of `text` with line numbers and a
+/// continuation hint when the file is longer.
+pub fn format_lines(text: str, offset: int, limit: int) -> str {
+    let lines = text.lines()
+    let total = lines.len()
+    let start = (offset - 1).max(0)
+    if start >= total && total > 0 {
+        return "[offset {offset} is past the end of the file ({total} lines)]"
+    }
+    let end = (start + limit).min(total)
+    let sb = StrBuilder()
+    for i in start..end {
+        sb.push("{(i + 1).to_str().pad_left(6)}\t{support.keep_head(lines[i], MAX_LINE)}\n")
+    }
+    if end < total {
+        sb.push("[showing lines {start + 1}-{end} of {total}; use offset={end + 1} to continue]\n")
+    }
+    return sb.to_str()
+}
+
+impl tool.Tool for ReadTool {
+    fn name(self) -> str => "read"
+
+    fn description(self) -> str {
+        return "Read a text file. Output has line numbers. Use offset (1-based line) and limit to page through large files."
+    }
+
+    fn schema(self) -> json.Value {
+        return support.object_schema(
+            [
+                support.req("path", "string", "File to read (relative to the working directory or absolute)"),
+                support.opt("offset", "integer", "First line to show, 1-based (default 1)"),
+                support.opt("limit", "integer", "Maximum number of lines (default 2000)"),
+            ],
+        )
+    }
+
+    fn run(self, args: json.Value, ctx: tool.ToolContext) -> Result[tool.ToolResult] {
+        let p = support.arg_str(args, "path") or |r| {
+            return ok(r)
+        }
+        let full = support.resolve(ctx.cwd, p)
+        if fs.is_dir(full) {
+            return ok(tool.ToolResult.error("`{p}` is a directory; use the ls tool."))
+        }
+        let text = match fs.read(full) {
+            ok(t) => t
+            err(e) => return ok(tool.ToolResult.error("Cannot read `{p}`: {e.message()}"))
+        }
+        let offset = support.arg_int(args, "offset") or 1
+        let limit = support.arg_int(args, "limit") or DEFAULT_LIMIT
+        if text.is_empty() {
+            return ok(tool.ToolResult.text("(empty file)"))
+        }
+        return ok(tool.ToolResult.text(format_lines(text, offset, limit)))
+    }
+}

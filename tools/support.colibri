@@ -1,0 +1,197 @@
+/// Helpers shared by the built-in tools: path resolution, schemas, argument access, glob matching
+/// and text truncation.
+import json
+import path
+import regex
+import os
+import str
+import agent.tool
+import util.jsonx
+
+/// Resolves `p` against `cwd` (absolute paths and `~/` are honoured) and normalizes it.
+pub fn resolve(cwd: str, p: str) -> str {
+    let mut q = p
+    if q == "~" || q.starts_with("~/") {
+        let home = os.env("HOME") or ""
+        q = "{home}{q[1..q.len()]}"
+    }
+    if path.is_absolute(q) {
+        return path.normalize(q)
+    }
+    return path.normalize(path.join(cwd, q))
+}
+
+/// One property of a tool schema.
+pub struct Prop {
+    pub name: str
+    pub kind: str
+    pub description: str
+    pub required: bool = false
+}
+
+/// A required property.
+pub fn req(name: str, kind: str, description: str) -> Prop {
+    return Prop { name: name, kind: kind, description: description, required: true }
+}
+
+/// An optional property.
+pub fn opt(name: str, kind: str, description: str) -> Prop {
+    return Prop { name: name, kind: kind, description: description }
+}
+
+/// Builds the JSON schema `{type: object, properties, required}` for `props`.
+pub fn object_schema(props: List[Prop]) -> json.Value {
+    let properties = jsonx.obj()
+    let required: List[json.Value] = []
+    for p in props {
+        let o = jsonx.obj()
+        o.str("type", p.kind)
+        o.str("description", p.description)
+        properties.val(p.name, o.build())
+        if p.required {
+            required.push(json.Value.str(p.name))
+        }
+    }
+    let root = jsonx.obj()
+    root.str("type", "object")
+    root.val("properties", properties.build())
+    root.list("required", required)
+    return root.build()
+}
+
+/// A required string argument, or an error result the model can act on.
+pub fn arg_str(args: json.Value, name: str) -> Result[str, tool.ToolResult] {
+    return match jsonx.get_str(args, name) {
+        some(s) => ok(s)
+        none    => err(tool.ToolResult.error("Missing or non-string argument `{name}`."))
+    }
+}
+
+/// An optional integer argument (also accepts numbers sent as strings).
+pub fn arg_int(args: json.Value, name: str) -> int? {
+    if let some(v) = args.get(name) {
+        if let some(i) = v.as_int() {
+            return some(i)
+        }
+        if let some(f) = v.as_float() {
+            return some(int(f))
+        }
+        if let some(s) = v.as_str() {
+            return str_to_int(s)
+        }
+    }
+    return none
+}
+
+fn str_to_int(s: str) -> int? => str.parse_int(s.trim()).ok()
+
+/// Converts a glob (`*`, `**`, `?`) to an anchored regex source.
+pub fn glob_to_regex(glob: str) -> str {
+    let sb = StrBuilder()
+    sb.push("^")
+    let chars = glob.chars().to_list()
+    let mut i = 0
+    while i < chars.len() {
+        let c = chars[i]
+        if c == '*' {
+            if i + 1 < chars.len() && chars[i + 1] == '*' {
+                sb.push(".*")
+                i += 1
+                if i + 1 < chars.len() && chars[i + 1] == '/' {
+                    i += 1
+                }
+            } else {
+                sb.push("[^/]*")
+            }
+        } else if c == '?' {
+            sb.push("[^/]")
+        } else {
+            sb.push(regex.escape(c.to_str()))
+        }
+        i += 1
+    }
+    sb.push("$")
+    return sb.to_str()
+}
+
+/// Whether `rel_path` matches `glob`. A glob without `/` is matched against the file name only.
+pub fn glob_match(glob: str, rel_path: str) -> bool {
+    let re = regex.compile(glob_to_regex(glob)) or return false
+    if glob.contains("/") {
+        return re.is_match(rel_path)
+    }
+    let name = path.file_name(rel_path) or rel_path
+    return re.is_match(name)
+}
+
+/// Whether any component of `rel_path` is a directory the search tools skip.
+pub fn is_ignored(rel_path: str) -> bool {
+    for part in rel_path.split("/") {
+        if part == ".git" || part == "node_modules" {
+            return true
+        }
+    }
+    return false
+}
+
+fn char_boundary_at_or_after(s: str, i: int) -> int {
+    let mut j = i
+    while j < s.len() && !s.is_char_boundary(j) {
+        j += 1
+    }
+    return j
+}
+
+/// Keeps the last `max` bytes of `s` (on a character boundary), noting what was dropped.
+pub fn keep_tail(s: str, max: int) -> str {
+    if s.len() <= max {
+        return s
+    }
+    let from = char_boundary_at_or_after(s, s.len() - max)
+    return "[output truncated: showing the last {s.len() - from} of {s.len()} bytes]\n{s[from..s.len()]}"
+}
+
+/// Keeps the first `max` bytes of `s` (on a character boundary), marking the cut.
+pub fn keep_head(s: str, max: int) -> str {
+    if s.len() <= max {
+        return s
+    }
+    let mut to = max
+    while to > 0 && !s.is_char_boundary(to) {
+        to -= 1
+    }
+    return "{s[0..to]}…"
+}
+
+test "glob matching" {
+    assert(glob_match("*.md", "docs/readme.md"))
+    assert(!glob_match("*.md", "docs/readme.txt"))
+    assert(glob_match("src/**/*.colibri", "src/a/b/c.colibri"))
+    assert(glob_match("src/*.colibri", "src/c.colibri"))
+    assert(!glob_match("src/*.colibri", "src/a/c.colibri"))
+    assert(glob_match("file?.txt", "file1.txt"))
+    assert(glob_match("a.b", "a.b"))
+    assert(!glob_match("a.b", "axb"))
+}
+
+test "tail truncation respects characters" {
+    assert_eq(keep_tail("hello", 10), "hello")
+    let t = keep_tail("ééééé", 5)
+    assert(t.contains("showing the last 4 of 10 bytes"))
+    assert(t.ends_with("éé"))
+    assert_eq(keep_head("éé", 3), "é…")
+}
+
+test "schema building" {
+    let s = object_schema([req("path", "string", "File"), opt("limit", "integer", "Max")])
+    assert_eq(
+        jsonx.stable_encode(s),
+        r#"{"properties":{"limit":{"description":"Max","type":"integer"},"path":{"description":"File","type":"string"}},"required":["path"],"type":"object"}"#,
+    )
+}
+
+test "resolve paths against cwd" {
+    assert_eq(resolve("/w", "a/b.txt"), "/w/a/b.txt")
+    assert_eq(resolve("/w", "/etc/x"), "/etc/x")
+    assert_eq(resolve("/w/sub", "../x"), "/w/x")
+}

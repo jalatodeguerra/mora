@@ -1,0 +1,78 @@
+/// `edit`: replace one exact, unique occurrence of a string in a file.
+import fs
+import json
+import agent.tool
+import tools.support
+
+/// Exact-match single replacement.
+pub class EditTool {}
+
+/// Replaces the single occurrence of `old` in `content` with `new`.
+///
+/// Errors (as messages for the model): empty `old`, `old == new`, no occurrence, or more than
+/// one occurrence (the model must add context to make the match unique).
+pub fn apply_edit(content: str, old: str, new: str) -> Result[str, str] {
+    if old.is_empty() {
+        return err("old_string must not be empty (use the write tool to create files).")
+    }
+    if old == new {
+        return err("old_string and new_string are identical; nothing to change.")
+    }
+    let parts = content.split(old)
+    let count = parts.len() - 1
+    if count == 0 {
+        return err("old_string was not found. It must match the file exactly, including whitespace.")
+    }
+    if count > 1 {
+        return err(
+            "old_string occurs {count} times; include more surrounding context so it matches exactly once.",
+        )
+    }
+    let at = content.find(old).expect("counted one occurrence")
+    return ok("{content[0..at]}{new}{content[(at + old.len())..content.len()]}")
+}
+
+impl tool.Tool for EditTool {
+    fn name(self) -> str => "edit"
+
+    fn description(self) -> str {
+        return "Edit a file by replacing old_string with new_string. old_string must match the file exactly once (whitespace included); add surrounding context if it is not unique."
+    }
+
+    fn schema(self) -> json.Value {
+        return support.object_schema(
+            [
+                support.req("path", "string", "File to edit"),
+                support.req("old_string", "string", "Exact text to replace (must occur exactly once)"),
+                support.req("new_string", "string", "Replacement text"),
+            ],
+        )
+    }
+
+    fn run(self, args: json.Value, ctx: tool.ToolContext) -> Result[tool.ToolResult] {
+        let p = support.arg_str(args, "path") or |r| {
+            return ok(r)
+        }
+        let old = support.arg_str(args, "old_string") or |r| {
+            return ok(r)
+        }
+        let new = support.arg_str(args, "new_string") or |r| {
+            return ok(r)
+        }
+        let full = support.resolve(ctx.cwd, p)
+        let content = match fs.read(full) {
+            ok(t) => t
+            err(e) => return ok(tool.ToolResult.error("Cannot read `{p}`: {e.message()}"))
+        }
+        let updated = match apply_edit(content, old, new) {
+            ok(t) => t
+            err(msg) => return ok(tool.ToolResult.error("Edit failed in `{p}`: {msg}"))
+        }
+        fs.write(full, updated) or |e| {
+            return ok(tool.ToolResult.error("Cannot write `{p}`: {e.message()}"))
+        }
+        let removed = old.lines().len()
+        let added = new.lines().len()
+        return ok(tool.ToolResult.text("Edited {p}: replaced {removed} line(s) with {added} line(s)."))
+    }
+}

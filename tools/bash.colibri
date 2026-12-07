@@ -1,0 +1,84 @@
+/// `bash`: run a shell command with a timeout, in its own process group.
+import json
+import process
+import time
+import agent.tool
+import tools.support
+
+/// Longest output kept (the tail is kept: errors are usually at the end).
+pub const MAX_OUTPUT = 30000
+
+/// Default timeout in seconds.
+pub const DEFAULT_TIMEOUT = 120
+
+/// Runs `sh -c <command>` in the working directory. Standard error is merged into standard
+/// output; the process group is killed on timeout or abort, so background children go too.
+pub class BashTool {}
+
+/// Formats finished-command output: tail-truncated, with the exit code when it is not 0.
+pub fn format_output(output: str, status: int) -> tool.ToolResult {
+    let body = support.keep_tail(output, MAX_OUTPUT)
+    if status == 0 {
+        return tool.ToolResult.text(if body.is_empty() { "(no output)" } else { body })
+    }
+    let sep = if body.is_empty() || body.ends_with("\n") { "" } else { "\n" }
+    return tool.ToolResult.error("{body}{sep}[exit code {status}]")
+}
+
+impl tool.Tool for BashTool {
+    fn name(self) -> str => "bash"
+
+    fn description(self) -> str {
+        return "Run a shell command (sh -c) in the working directory and return combined stdout and stderr. Output is truncated to the last 30000 bytes. Commands time out after 120 seconds unless timeout is given."
+    }
+
+    fn schema(self) -> json.Value {
+        return support.object_schema(
+            [
+                support.req("command", "string", "Shell command to run"),
+                support.opt("timeout", "integer", "Timeout in seconds (default 120)"),
+            ],
+        )
+    }
+
+    fn run(self, args: json.Value, ctx: tool.ToolContext) -> Result[tool.ToolResult] {
+        let command = support.arg_str(args, "command") or |r| {
+            return ok(r)
+        }
+        let timeout = support.arg_int(args, "timeout") or DEFAULT_TIMEOUT
+        let mut opts = process.options()
+        opts.cwd = some(ctx.cwd)
+        opts.group = true
+        // `exec 2>&1` merges the streams in the shell so their interleaving is preserved.
+        let child = match process.spawn_with("sh", ["-c", "exec 2>&1\n{command}"], opts) {
+            ok(c) => c
+            err(e) => return ok(tool.ToolResult.error("Cannot start the shell: {e.message()}"))
+        }
+        let token = ctx.abort.on_abort(fn() {
+            let _ = child.kill()
+        })
+        defer ctx.abort.remove(token)
+        let started = time.now()
+        while true {
+            if ctx.abort.is_aborted() {
+                return ok(tool.ToolResult.error("[aborted]"))
+            }
+            let done = match child.try_wait() {
+                ok(d) => d
+                err(e) => return ok(tool.ToolResult.error("Command failed: {e.message()}"))
+            }
+            if let some(out) = done {
+                return ok(format_output("{out.stdout}{out.stderr}", out.status))
+            }
+            if time.now() - started > float(timeout) {
+                let partial = match child.kill() {
+                    ok(o) => "{o.stdout}{o.stderr}"
+                    err(_) => ""
+                }
+                let body = support.keep_tail(partial, MAX_OUTPUT)
+                return ok(tool.ToolResult.error("{body}\n[timed out after {timeout}s and was killed]"))
+            }
+            wait(0.02)
+        }
+    }
+}
