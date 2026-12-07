@@ -1,5 +1,6 @@
 /// OpenAI Chat Completions wire: request JSON building and streaming SSE parsing.
 import json
+import rand
 import ai.errors
 import ai.parser
 import ai.request
@@ -150,6 +151,8 @@ pub class Parser {
     finish_reason: str = ""
     usage: types.Usage = types.Usage {}
     last_index: int = -1
+    /// Makes the ids invented for calls without one differ from stream to stream.
+    nonce: str = "{rand.int(0, 16777215):06x}"
 }
 
 impl Parser {
@@ -253,7 +256,13 @@ impl Parser {
         }
         if !acc.started && !acc.name.is_empty() {
             acc.started = true
-            self.emit(types.StreamEvent.ToolCallStart(index: idx, id: acc.id, name: acc.name))
+            self.emit(
+                types.StreamEvent.ToolCallStart(
+                    index: idx,
+                    id: self.call_id(acc, idx),
+                    name: acc.name,
+                ),
+            )
         }
         if let some(a) = jsonx.get_str(f, "arguments") {
             if !a.is_empty() {
@@ -261,6 +270,12 @@ impl Parser {
                 self.emit(types.StreamEvent.ToolCallDelta(index: idx, arguments: a))
             }
         }
+    }
+
+    /// The id of a call: the provider's, else one made up that is unique to this stream (gateways
+    /// that send none would otherwise repeat `call_0` in every turn).
+    fn call_id(self, a: CallAcc, index: int) -> str {
+        return if a.id.is_empty() { "call_{self.nonce}_{index}" } else { a.id }
     }
 
     /// The assembled assistant message (call after the stream ended).
@@ -271,7 +286,7 @@ impl Parser {
         for k in keys {
             let a = self.calls[k]
             let args = a.args.to_str()
-            let id = if a.id.is_empty() { "call_{k}" } else { a.id }
+            let id = self.call_id(a, k)
             calls.push(
                 types.ToolCall {
                     id: id,
