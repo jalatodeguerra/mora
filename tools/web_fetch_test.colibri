@@ -1,0 +1,223 @@
+import httpd
+import json
+import time
+import agent.tool
+import tools.web_fetch
+import util.abort
+
+const PAGE = r#"<!doctype html><html><head><title>Docs &amp; More</title><style>p {{ color: red }}</style><script>var x = "<p>nope</p>";</script></head>
+<body><nav><a href="/menu">Menu</a></nav><h1>Welcome</h1><p>Read the <a href="/guide">guide</a>.</p><ul><li>one</li><li>two</li></ul><pre>a  b
+c</pre></body></html>"#
+
+fn fetched(status: int, content_type: str, body: str) -> web_fetch.Fetched {
+    return web_fetch.Fetched { status: status, content_type: content_type, body: body.to_bytes() }
+}
+
+test "urls must be absolute http or https" {
+    assert(web_fetch.check_url("https://example.com/a?b=1").is_ok())
+    assert(web_fetch.check_url("  http://localhost:8080  ").is_ok())
+    assert(web_fetch.check_url("ftp://example.com/x").is_err())
+    assert(web_fetch.check_url("file:///etc/passwd").is_err())
+    assert(web_fetch.check_url("example.com/x").is_err())
+    assert(web_fetch.check_url("javascript:alert(1)").is_err())
+    assert(web_fetch.check_url("").is_err())
+}
+
+test "content types are classified, with a sniff for missing ones" {
+    assert(web_fetch.classify("text/html; charset=utf-8", "") == web_fetch.Kind.Html)
+    assert(web_fetch.classify("application/xhtml+xml", "") == web_fetch.Kind.Html)
+    assert(web_fetch.classify("text/plain", "") == web_fetch.Kind.Text)
+    assert(web_fetch.classify("application/json", "") == web_fetch.Kind.Text)
+    assert(web_fetch.classify("application/vnd.api+json", "") == web_fetch.Kind.Text)
+    assert(web_fetch.classify("text/markdown", "") == web_fetch.Kind.Text)
+    assert(web_fetch.classify("image/png", "") == web_fetch.Kind.Unsupported)
+    assert(web_fetch.classify("application/pdf", "") == web_fetch.Kind.Unsupported)
+    assert(web_fetch.classify("", "  <!DOCTYPE html><p>") == web_fetch.Kind.Html)
+    assert(web_fetch.classify("", "plain words") == web_fetch.Kind.Text)
+}
+
+test "truncation counts characters and reports what was dropped" {
+    assert_eq(web_fetch.truncate("hello", 10), ("hello", 0))
+    assert_eq(web_fetch.truncate("hello world", 5), ("hello", 6))
+    assert_eq(web_fetch.truncate("ééééé", 3), ("ééé", 2))
+    assert_eq(web_fetch.truncate("日本語です", 5), ("日本語です", 0))
+    assert_eq(web_fetch.truncate("日本語です!", 5), ("日本語です", 1))
+}
+
+test "html is converted, text and json pass through, extras are noted" {
+    let r = web_fetch.render("https://x.test/p", fetched(200, "text/html", PAGE), 1000)
+    assert(!r.is_error)
+    assert(r.content.starts_with("URL: https://x.test/p\nTitle: Docs & More\n\n"))
+    assert(r.content.contains("# Welcome"))
+    assert(r.content.contains("Read the [guide](/guide)."))
+    assert(r.content.contains("- one\n- two"))
+    assert(r.content.contains("```\na  b\nc\n```"))
+    assert(!r.content.contains("Menu"))
+    assert(!r.content.contains("nope"))
+    assert(!r.content.contains("color"))
+    let j = web_fetch.render("u", fetched(200, "application/json", r#"{"a": [1, 2]}"#), 1000)
+    assert(j.content.ends_with(r#"{"a": [1, 2]}"#))
+    let t = web_fetch.render("u", fetched(200, "text/plain; charset=utf-8", "# not html <b>"), 1000)
+    assert(t.content.ends_with("# not html <b>"))
+    let long = web_fetch.render("u", fetched(200, "text/plain", "x".repeat(500)), 200)
+    assert(long.content.contains("[truncated: 300 more characters"))
+    let cut = web_fetch.Fetched {
+        status: 200,
+        content_type: "text/plain",
+        body: "y".to_bytes(),
+        cut: true,
+    }
+    assert(web_fetch.render("u", cut, 1000).content.contains("was cut"))
+}
+
+test "http errors, redirects left alone and binary content are errors" {
+    let e = web_fetch.render(
+        "https://x.test/gone",
+        fetched(404, "text/html", "<h1>Not   found</h1>"),
+        1000,
+    )
+    assert(e.is_error)
+    assert(e.content.starts_with("HTTP 404 fetching https://x.test/gone"))
+    let r = web_fetch.Fetched {
+        status: 302,
+        content_type: "",
+        location: "https://y.test/",
+        body: "".to_bytes(),
+    }
+    let rr = web_fetch.render("u", r, 1000)
+    assert(rr.is_error)
+    assert(rr.content.contains("https://y.test/"))
+    let b = web_fetch.render("u", fetched(200, "image/png", "\u{1}\u{2}"), 1000)
+    assert(b.is_error)
+    assert(b.content.contains("image/png"))
+}
+
+fn guard(server: httpd.Server, seconds: float) {
+    wait(seconds)
+    server.stop(0.0)
+}
+
+fn client(base: str, server: httpd.Server, body: fn(str)) {
+    defer server.stop(0.0)
+    body(base)
+}
+
+/// Runs `body(base_url)` against a local test server and stops it afterwards.
+fn with_server(body: fn(str)) {
+    let router = httpd.Router()
+    router.get("/page", fn(req) => ok(httpd.html(200, PAGE)))
+    router.get("/redir", fn(req) => ok(httpd.redirect(302, "/page")))
+    router.get("/text", fn(req) => ok(httpd.text(200, "plain body")))
+    router.get(
+        "/json",
+        fn(req) => ok(httpd.bytes(200, r#"{"ok":true}"#.to_bytes(), "application/json")),
+    )
+    router.get("/missing", fn(req) => ok(httpd.text(404, "nothing here")))
+    router.get("/big", fn(req) => ok(httpd.text(200, "z".repeat(300000))))
+    router.get(
+        "/png",
+        fn(req) => ok(httpd.bytes(200, Bytes([137, 80, 78, 71]), "image/png")),
+    )
+    router.get(
+        "/slow",
+        fn(req) {
+            wait(10.0)
+            return ok(httpd.text(200, "late"))
+        },
+    )
+    let server = httpd.listen("127.0.0.1:0").expect("listen")
+    let group = CoGroup()
+    group.go(guard(server, 60.0))
+    group.go(client("http://{server.addr()}", server, body))
+    server.serve(router.handler()).expect("serve")
+    group.cancel()
+}
+
+fn call_tool(args: str, ab: abort.Abort) -> tool.ToolResult {
+    let ctx = tool.ToolContext { cwd: ".", abort: ab }
+    return web_fetch.WebFetchTool {}.run(json.parse(args).expect("json"), ctx).expect("runs")
+}
+
+fn url_args(u: str) -> str => "\{\"url\":\"{u}\"\}"
+
+test "the tool fetches html, follows redirects and passes text and json through" {
+    with_server(
+        fn(base) {
+            let page = call_tool(url_args("{base}/page"), abort.Abort.new())
+            assert(!page.is_error)
+            assert(page.content.contains("Title: Docs & More"))
+            assert(page.content.contains("# Welcome"))
+            let redirected = call_tool(url_args("{base}/redir"), abort.Abort.new())
+            assert(!redirected.is_error)
+            assert(redirected.content.contains("# Welcome"))
+            let text = call_tool(url_args("{base}/text"), abort.Abort.new())
+            assert(text.content.ends_with("plain body"))
+            let js = call_tool(url_args("{base}/json"), abort.Abort.new())
+            assert(js.content.ends_with(r#"{"ok":true}"#))
+        },
+    )
+}
+
+test "the tool reports errors and honours max_chars" {
+    with_server(
+        fn(base) {
+            let missing = call_tool(url_args("{base}/missing"), abort.Abort.new())
+            assert(missing.is_error)
+            assert(missing.content.contains("HTTP 404"))
+            assert(missing.content.contains("nothing here"))
+            let png = call_tool(url_args("{base}/png"), abort.Abort.new())
+            assert(png.is_error)
+            assert(png.content.contains("image/png"))
+            let big = call_tool(
+                "\{\"url\":\"{base}/big\",\"max_chars\":150\}",
+                abort.Abort.new(),
+            )
+            assert(!big.is_error)
+            assert(big.content.contains("[truncated: 299850 more characters"))
+            let bad = call_tool(url_args("ftp://x/y"), abort.Abort.new())
+            assert(bad.is_error)
+            assert(bad.content.contains("only http and https"))
+            let nothing = call_tool("\{\}", abort.Abort.new())
+            assert(nothing.is_error)
+            let refused = call_tool(url_args("http://127.0.0.1:1/"), abort.Abort.new())
+            assert(refused.is_error)
+            assert(refused.content.contains("failed"))
+        },
+    )
+}
+
+test "the body is capped at max_bytes and a slow server times out" {
+    with_server(
+        fn(base) {
+            let f = web_fetch.fetch("{base}/big", 10.0, 70000).expect("fetches")
+            assert(f.cut)
+            assert(f.body.len() >= 70000)
+            assert(f.body.len() < 300000)
+            let all = web_fetch.fetch("{base}/text", 10.0, 70000).expect("fetches")
+            assert(!all.cut)
+            assert_eq(all.body.len(), 10)
+            let slow = web_fetch.fetch("{base}/slow", 0.3, 1000)
+            assert(slow.is_err())
+        },
+    )
+}
+
+fn abort_soon(ab: abort.Abort, secs: float) {
+    wait(secs)
+    ab.abort()
+}
+
+test "abort cancels a request that is waiting for the server" {
+    with_server(
+        fn(base) {
+            let ab = abort.Abort.new()
+            let killer = go abort_soon(ab, 0.1)
+            let t0 = time.now()
+            let r = call_tool(url_args("{base}/slow"), ab)
+            killer.cancel()
+            assert(r.is_error)
+            assert(r.content.contains("[aborted]"))
+            assert(time.now() - t0 < 2.0)
+        },
+    )
+}

@@ -1,0 +1,167 @@
+/// Fakes shared by the agent tests: a scripted model backend and small tools.
+import json
+import ai.errors
+import ai.request
+import ai.types
+import agent.compaction
+import agent.events
+import agent.hooks
+import agent.loop
+import agent.provider
+import agent.store
+import agent.tool
+import util.abort
+import util.jsonx
+
+/// One scripted model response.
+pub enum Step {
+    Reply(msg: types.AssistantMessage)
+    Fail(error: errors.ApiError)
+}
+
+/// Plays back a script and records every request it receives.
+pub class Scripted {
+    pub steps: List[Step]
+    pub requests: List[request.Request] = []
+}
+
+impl provider.ModelBackend for Scripted {
+    fn stream(
+        self,
+        req: request.Request,
+        abort: abort.Abort,
+        on_event: fn(types.StreamEvent),
+    ) -> Result[types.AssistantMessage] {
+        self.requests.push(req)
+        let step = if self.steps.is_empty() {
+            Step.Reply(msg: reply("(script exhausted)"))
+        } else {
+            self.steps.remove(0)
+        }
+        return match step {
+            Reply(m) => {
+                on_event(types.StreamEvent.Done(msg: m))
+                ok(m)
+            }
+            Fail(e) => err(e)
+        }
+    }
+}
+
+/// A plain assistant text reply with a little usage.
+pub fn reply(text: str) -> types.AssistantMessage {
+    return types.AssistantMessage {
+        text: text,
+        stop: types.StopReason.Stop,
+        usage: types.Usage { input: 10, output: 5 },
+    }
+}
+
+/// An assistant message with usage `input` tokens, for context-size tests.
+pub fn reply_with_input(text: str, input: int) -> types.AssistantMessage {
+    return types.AssistantMessage {
+        text: text,
+        stop: types.StopReason.Stop,
+        usage: types.Usage { input: input, output: 5 },
+    }
+}
+
+/// An assistant message asking for tool calls.
+pub fn call_msg(calls: List[types.ToolCall]) -> types.AssistantMessage {
+    return types.AssistantMessage {
+        tool_calls: calls,
+        stop: types.StopReason.ToolUse,
+        usage: types.Usage { input: 10, output: 5 },
+    }
+}
+
+/// A tool call with raw JSON arguments.
+pub fn call(id: str, name: str, args: str) -> types.ToolCall {
+    return types.ToolCall { id: id, name: name, arguments: args }
+}
+
+/// A context-overflow error as providers report it.
+pub fn overflow() -> errors.ApiError {
+    return errors.from_http(400, r#"{"error":{"message":"prompt is too long: 300000 tokens"}}"#)
+}
+
+/// A model reference `p/m`.
+pub fn model(spec: str) -> types.ModelRef => types.ModelRef.parse(spec).expect("model")
+
+/// A user message entry with the given id.
+pub fn user_entry(id: str, text: str) -> store.Entry {
+    return store.Entry { id: id, message: types.Message.user(text) }
+}
+
+/// An agent with sensible test defaults (no retry delay).
+pub fn make_agent(
+    backend: provider.ModelBackend,
+    st: store.SessionStore,
+    tools: List[tool.Tool],
+    evs: List[events.Event] = [],
+    h: hooks.Hooks = hooks.NoHooks {},
+    settings: compaction.Settings = compaction.Settings {},
+) -> loop.Agent {
+    return loop.Agent.new(
+        loop.AgentConfig {
+            system: "sys",
+            models: [model("p/m")],
+            backend: backend,
+            store: st,
+            tools: tools,
+            hooks: h,
+            on_event: fn(e) { evs.push(e) },
+            retry_base_delay: 0.0,
+            compaction: settings,
+        },
+    )
+}
+
+/// Short names of events, for order assertions.
+pub fn event_names(evs: List[events.Event]) -> List[str] {
+    return evs.map(
+        fn(e) => match e {
+            AgentStart         => "start"
+            TurnStart(n)       => "turn{n}"
+            TextDelta(_)       => "text"
+            ThinkingDelta(_)   => "think"
+            ToolCallStart(_)   => "callstart"
+            ToolStart(c)       => "+{c.id}"
+            ToolEnd(c, _)      => "-{c.id}"
+            TurnEnd(_, _)      => "turnend"
+            Retry(_, _, _, _)  => "retry"
+            CompactionStart(r) => "cstart:{r}"
+            Compaction(r, _, _, _, problem) => if problem.is_some() {
+                "cfail:{r}"
+            } else {
+                "compaction:{r}"
+            }
+            TodoUpdate(_) => "todo"
+            AgentEnd(_)   => "end"
+        },
+    )
+}
+
+/// The contents of the tool results in the agent's history.
+pub fn tool_results(a: loop.Agent) -> List[str] {
+    let out: List[str] = []
+    for m in a.messages() {
+        if let ToolResult(_, _, c, _) = m {
+            out.push(c)
+        }
+    }
+    return out
+}
+
+/// A tool that does nothing but needs an object schema.
+pub fn empty_schema() -> json.Value => jsonx.empty_obj()
+
+/// A non-retryable API error.
+pub fn errors_fatal() -> errors.ApiError {
+    return errors.ApiError {
+        status: 401,
+        message: "bad key",
+        retryable: false,
+        context_overflow: false,
+    }
+}

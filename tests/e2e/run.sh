@@ -58,7 +58,7 @@ contains "$(cat "$WORK/err1")" "[read] hello.txt" && ok "tool activity on stderr
 [ "$(req_query 'len(posts)')" = 2 ] && ok "two model calls" || bad "two model calls"
 [ "$(req_query 'posts[0]["headers"]["authorization"]')" = "Bearer secret-key" ] && ok "bearer auth" || bad "bearer auth"
 [ "$(req_query 'posts[0]["body"]["stream_options"]')" = "{'include_usage': True}" ] && ok "stream_options.include_usage" || bad "stream_options"
-[ "$(req_query '[t["function"]["name"] for t in posts[0]["body"]["tools"]]')" = "['bash', 'edit', 'find', 'grep', 'ls', 'read', 'write']" ] && ok "tools sent sorted by name" || bad "tools sorted"
+[ "$(req_query '[t["function"]["name"] for t in posts[0]["body"]["tools"]]')" = "['bash', 'edit', 'find', 'grep', 'ls', 'read', 'todo', 'web_fetch', 'write']" ] && ok "tools sent sorted by name" || bad "tools sorted"
 [ "$(req_query 'posts[1]["body"]["messages"][-1]["role"]')" = "tool" ] && ok "tool result sent back" || bad "tool result sent back"
 [ "$(req_query 'posts[1]["body"]["messages"][-2].get("reasoning_content")')" = "I should read the file." ] && ok "reasoning replayed" || bad "reasoning replayed"
 contains "$(req_query 'posts[0]["body"]["messages"][0]["content"]')" "You are mora" && ok "system prompt present" || bad "system prompt"

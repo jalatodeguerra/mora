@@ -1,0 +1,123 @@
+import json
+import agent.events
+import agent.store
+import agent.testkit
+import agent.todo
+import agent.tool
+import tools.todo as todotool
+import util.abort
+
+fn run_args(
+    t: todo.TodoList,
+    changes: List[int],
+    args: str,
+) -> tool.ToolResult {
+    let ctx = tool.ToolContext {
+        cwd: ".",
+        abort: abort.Abort.new(),
+        todos: t,
+        on_todos: fn() { changes.push(1) },
+    }
+    return todotool.TodoTool {}.run(json.parse(args).expect("json"), ctx).expect("runs")
+}
+
+test "set replaces the list, update changes an item, list shows it" {
+    let l = todo.TodoList.new()
+    let changes: List[int] = []
+    let r = run_args(
+        l,
+        changes,
+        r#"{"op":"set","items":[{"content":"plan"},{"id":"b","content":"build","status":"in_progress"}]}"#,
+    )
+    assert(!r.is_error)
+    assert_eq(r.content, "[ ] 1. plan\n[~] b. build")
+    assert_eq(changes.len(), 1)
+    let r2 = run_args(l, changes, r#"{"op":"update","id":"b","status":"done"}"#)
+    assert_eq(r2.content, "[ ] 1. plan\n[x] b. build")
+    let r3 = run_args(l, changes, r#"{"op":"update","id":"1","content":"plan more"}"#)
+    assert_eq(r3.content, "[ ] 1. plan more\n[x] b. build")
+    assert_eq(changes.len(), 3)
+    // list does not signal a change
+    assert_eq(run_args(l, changes, r#"{"op":"list"}"#).content, "[ ] 1. plan more\n[x] b. build")
+    assert_eq(changes.len(), 3)
+    // set again replaces everything
+    let r4 = run_args(l, changes, r#"{"op":"set","items":[]}"#)
+    assert_eq(r4.content, "(todo list is empty)")
+}
+
+test "bad input gives error results the model can fix, and does not signal a change" {
+    let l = todo.TodoList.new()
+    let changes: List[int] = []
+    for bad in [
+        r#"{"op":"set"}"#,
+        r#"{"op":"set","items":"x"}"#,
+        r#"{"op":"set","items":[{"id":"a"}]}"#,
+        r#"{"op":"set","items":[{"id":"a","content":"x"},{"id":"a","content":"y"}]}"#,
+        r#"{"op":"set","items":[{"content":"x","status":"later"}]}"#,
+        r#"{"op":"update","id":"zz","status":"done"}"#,
+        r#"{"op":"update","id":"1"}"#,
+        r#"{"op":"update"}"#,
+        r#"{"op":"frobnicate"}"#,
+        r#"{}"#,
+    ] {
+        let r = run_args(l, changes, bad)
+        assert(r.is_error)
+    }
+    assert_eq(changes.len(), 0)
+    assert(l.items.is_empty())
+}
+
+test "the todo tool is sequential and has an object schema" {
+    let t = todotool.TodoTool {}
+    assert(t.sequential())
+    assert_eq(t.name(), "todo")
+    let props = t.schema().get("properties").expect("properties")
+    for k in ["op", "items", "id", "status", "content"] {
+        assert(props.get(k).is_some())
+    }
+}
+
+test "through the agent: events, session entries and --continue restore" {
+    let st = store.MemoryStore.new()
+    let b = testkit.Scripted {
+        steps: [
+            testkit.Step.Reply(
+                msg: testkit.call_msg(
+                    [
+                        testkit.call(
+                            "1",
+                            "todo",
+                            r#"{"op":"set","items":[{"content":"a"},{"content":"b"}]}"#,
+                        ),
+                        testkit.call("2", "todo", r#"{"op":"update","id":"1","status":"done"}"#),
+                    ],
+                ),
+            ),
+            testkit.Step.Reply(msg: testkit.reply("planned")),
+        ],
+    }
+    let evs: List[events.Event] = []
+    let a = testkit.make_agent(b, st, [todotool.TodoTool {}], evs: evs)
+    let out = a.run("plan it")
+    assert_eq(out.text, "planned")
+    assert_eq(testkit.tool_results(a), ["[ ] 1. a\n[ ] 2. b", "[x] 1. a\n[ ] 2. b"])
+    // the two calls ran in order (the tool is sequential), each emitting an update
+    let updates = evs.filter(
+        fn(e) => match e {
+            TodoUpdate(_) => true
+            _             => false
+        },
+    )
+    assert_eq(updates.len(), 2)
+    if let TodoUpdate(items) = updates[1] {
+        assert_eq(items.map(fn(i) => i.status), [todo.Status.Done, todo.Status.Pending])
+    }
+    // persisted as custom entries; they are not messages
+    let entries = st.load().expect("load")
+    assert_eq(entries.filter(fn(e) => e.kind == store.KIND_CUSTOM).len(), 2)
+    assert_eq(entries.filter(fn(e) => e.kind == store.KIND_MESSAGE).len(), 5)
+    // a new agent on the same session gets the list back
+    let a2 = testkit.make_agent(b, st, [todotool.TodoTool {}])
+    assert_eq(a2.resume().expect("resume"), 5)
+    assert_eq(a2.todos.render(), "[x] 1. a\n[ ] 2. b")
+}

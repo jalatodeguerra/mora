@@ -1,0 +1,246 @@
+import json
+import time
+import agent.events
+import agent.hooks
+import agent.loop
+import agent.store
+import agent.testkit
+import agent.tool
+import ai.types
+import util.jsonx
+
+/// A tool that sleeps `delay` seconds and logs when it starts and ends (`+name:arg`, `-name:arg`).
+class Slow {
+    id: str
+    delay: float
+    serial: bool = false
+    log: List[str]
+    /// Waits in small steps and returns early on abort.
+    watch_abort: bool = true
+}
+
+impl tool.Tool for Slow {
+    fn name(self) -> str => self.id
+
+    fn description(self) -> str => "sleeps"
+
+    fn schema(self) -> json.Value => testkit.empty_schema()
+
+    fn sequential(self) -> bool => self.serial
+
+    fn run(self, args: json.Value, ctx: tool.ToolContext) -> Result[tool.ToolResult] {
+        let tag = jsonx.get_str(args, "tag") or "?"
+        self.log.push("+{self.id}:{tag}")
+        let mut left = self.delay
+        while left > 0.0 {
+            if self.watch_abort && ctx.abort.is_aborted() {
+                self.log.push("!{self.id}:{tag}")
+                return ok(tool.ToolResult.error("[aborted] {tag}"))
+            }
+            wait(0.01)
+            left -= 0.01
+        }
+        self.log.push("-{self.id}:{tag}")
+        return ok(tool.ToolResult.text("{self.id} done {tag}"))
+    }
+}
+
+fn args_for(tag: str) -> str => "\{\"tag\":\"{tag}\"\}"
+
+fn run_calls(
+    tools: List[tool.Tool],
+    calls: List[types.ToolCall],
+    h: hooks.Hooks = hooks.NoHooks {},
+    evs: List[events.Event] = [],
+) -> (loop.Agent, events.Outcome, float) {
+    let b = testkit.Scripted {
+        steps: [
+            testkit.Step.Reply(msg: testkit.call_msg(calls)),
+            testkit.Step.Reply(msg: testkit.reply("ok")),
+        ],
+    }
+    let a = testkit.make_agent(b, store.MemoryStore.new(), tools, h: h, evs: evs)
+    let t0 = time.now()
+    let out = a.run("go")
+    return (a, out, time.now() - t0)
+}
+
+test "two slow tools run concurrently and finish in less than the sum of their times" {
+    let log: List[str] = []
+    let slow = Slow { id: "slow", delay: 0.3, log: log }
+    let calls = [
+        testkit.call("a", "slow", args_for("1")),
+        testkit.call("b", "slow", args_for("2")),
+    ]
+    let (a, out, took) = run_calls([slow], calls)
+    assert_eq(out.text, "ok")
+    assert(took < 0.5)
+    assert(took >= 0.3)
+    // both started before either ended
+    assert_eq(log[0..2], ["+slow:1", "+slow:2"])
+    assert_eq(testkit.tool_results(a), ["slow done 1", "slow done 2"])
+}
+
+test "results are recorded in call order even when a later call finishes first" {
+    let log: List[str] = []
+    let slow = Slow { id: "slow", delay: 0.2, log: log }
+    let fast = Slow { id: "fast", delay: 0.0, log: log }
+    let evs: List[events.Event] = []
+    let calls = [
+        testkit.call("a", "slow", args_for("1")),
+        testkit.call("b", "fast", args_for("2")),
+        testkit.call("c", "fast", args_for("3")),
+    ]
+    let (a, out, _) = run_calls([slow, fast], calls, evs: evs)
+    assert_eq(out.stop, types.StopReason.Stop)
+    // the fast ones really finished before the slow one ...
+    assert(
+        log.index_of("-fast:2").expect("fast ended") < log.index_of("-slow:1").expect("slow ended"),
+    )
+    // ... but the history and the events keep the model's order
+    assert_eq(testkit.tool_results(a), ["slow done 1", "fast done 2", "fast done 3"])
+    let ids = a.messages().filter(fn(m) => m.role() == "tool_result").map(
+        fn(m) => match m {
+            ToolResult(id, _, _, _) => id
+            _                       => ""
+        },
+    )
+    assert_eq(ids, ["a", "b", "c"])
+    assert_eq(
+        testkit.event_names(evs),
+        [
+            "start", "turn1", "turnend", "+a", "+b", "+c", "-a", "-b", "-c", "turn2", "turnend",
+            "end",
+        ],
+    )
+}
+
+test "a sequential tool runs alone and in order, between concurrent batches" {
+    let log: List[str] = []
+    let par = Slow { id: "par", delay: 0.15, log: log }
+    let seq = Slow { id: "seq", delay: 0.1, serial: true, log: log }
+    let calls = [
+        testkit.call("1", "par", args_for("a")),
+        testkit.call("2", "par", args_for("b")),
+        testkit.call("3", "seq", args_for("c")),
+        testkit.call("4", "seq", args_for("d")),
+        testkit.call("5", "par", args_for("e")),
+    ]
+    let (a, _, took) = run_calls([par, seq], calls)
+    assert_eq(
+        log,
+        [
+            "+par:a", "+par:b", "-par:a", "-par:b", "+seq:c", "-seq:c", "+seq:d", "-seq:d",
+            "+par:e", "-par:e",
+        ],
+    )
+    assert(took >= 0.15 + 0.1 + 0.1 + 0.15 - 0.01)
+    assert_eq(testkit.tool_results(a).len(), 5)
+}
+
+/// Records the order of before_tool calls and how many tools had started by then.
+class Recorder {
+    log: List[str]
+    deny: str = ""
+}
+
+impl hooks.Hooks for Recorder {
+    fn before_tool(self, call: types.ToolCall) -> hooks.ToolDecision {
+        self.log.push("before:{call.id}")
+        if call.id == self.deny {
+            return hooks.ToolDecision.Deny(reason: "no")
+        }
+        return hooks.ToolDecision.Allow
+    }
+
+    fn after_tool(self, call: types.ToolCall, result: tool.ToolResult) -> hooks.AfterTool {
+        self.log.push("after:{call.id}")
+        return hooks.AfterTool.Keep
+    }
+}
+
+test "before_tool hooks run first and in order, then tools run concurrently" {
+    let log: List[str] = []
+    let slow = Slow { id: "slow", delay: 0.1, log: log }
+    let rec = Recorder { log: log, deny: "b" }
+    let calls = [
+        testkit.call("a", "slow", args_for("1")),
+        testkit.call("b", "slow", args_for("2")),
+        testkit.call("c", "slow", args_for("3")),
+    ]
+    let (a, _, took) = run_calls([slow], calls, h: rec)
+    assert_eq(log[0..3], ["before:a", "before:b", "before:c"])
+    assert(!log.contains("+slow:2"))
+    assert(took < 0.18)
+    assert_eq(testkit.tool_results(a), ["slow done 1", "Tool call denied: no", "slow done 3"])
+    // after_tool ran for the two executed calls, in call order, once the batch was done
+    let afters = log.filter(fn(l) => l.starts_with("after:"))
+    assert_eq(afters, ["after:a", "after:c"])
+}
+
+/// Aborts the agent shortly after the run starts.
+fn abort_soon(a: loop.Agent, secs: float) {
+    wait(secs)
+    a.abort()
+}
+
+test "abort cancels every running tool" {
+    let log: List[str] = []
+    let slow = Slow { id: "slow", delay: 5.0, log: log }
+    let calls = [
+        testkit.call("a", "slow", args_for("1")),
+        testkit.call("b", "slow", args_for("2")),
+        testkit.call("c", "slow", args_for("3")),
+    ]
+    let b = testkit.Scripted {
+        steps: [
+            testkit.Step.Reply(msg: testkit.call_msg(calls)),
+            testkit.Step.Reply(msg: testkit.reply("never")),
+        ],
+    }
+    let a = testkit.make_agent(b, store.MemoryStore.new(), [slow])
+    let killer = go abort_soon(a, 0.1)
+    let t0 = time.now()
+    let out = a.run("go")
+    killer.cancel()
+    assert(time.now() - t0 < 1.0)
+    assert_eq(out.stop, types.StopReason.Aborted)
+    assert_eq(b.requests.len(), 1)
+    assert_eq(testkit.tool_results(a).len(), 3)
+    assert(!log.contains("-slow:1"))
+    assert(testkit.tool_results(a).all(fn(r) => r.contains("[aborted]")))
+}
+
+test "abort also stops tools that never look at the abort handle" {
+    let log: List[str] = []
+    let stubborn = Slow { id: "stubborn", delay: 5.0, log: log, watch_abort: false }
+    let calls = [
+        testkit.call("a", "stubborn", args_for("1")),
+        testkit.call("b", "stubborn", args_for("2")),
+    ]
+    let b = testkit.Scripted {
+        steps: [
+            testkit.Step.Reply(msg: testkit.call_msg(calls)),
+            testkit.Step.Reply(msg: testkit.reply("never")),
+        ],
+    }
+    let a = testkit.make_agent(b, store.MemoryStore.new(), [stubborn])
+    let killer = go abort_soon(a, 0.1)
+    let t0 = time.now()
+    let out = a.run("go")
+    killer.cancel()
+    assert(time.now() - t0 < 1.0)
+    assert_eq(out.stop, types.StopReason.Aborted)
+    assert(!log.contains("-stubborn:1"))
+    let results = testkit.tool_results(a)
+    assert_eq(results.len(), 2)
+    assert(results[0].contains("[aborted]"))
+}
+
+test "a single tool call runs without a coroutine and still works" {
+    let log: List[str] = []
+    let slow = Slow { id: "slow", delay: 0.01, log: log }
+    let (a, out, _) = run_calls([slow], [testkit.call("a", "slow", args_for("only"))])
+    assert_eq(out.text, "ok")
+    assert_eq(testkit.tool_results(a), ["slow done only"])
+}
