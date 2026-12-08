@@ -370,6 +370,17 @@ echo "$ACPOUT" | grep -E '^(==|  ok|  FAIL)'
 PASS=$((PASS + $(grep -c '^  ok ' <<<"$ACPOUT")))
 FAIL=$((FAIL + $(grep -c '^  FAIL ' <<<"$ACPOUT")))
 
+echo "== interactive UI (pty)"
+if [ "$(uname -s 2>/dev/null)" = Linux ]; then
+  TUIOUT="$("${PY[@]}" "$ROOT/tests/e2e/pty_tui.py" "$COLIBRI" "$ROOT" "$BASE" "$PROJ" 2>&1)"
+  echo "$TUIOUT" | grep -E '^  (ok|FAIL)'
+  PASS=$((PASS + $(grep -c '^  ok ' <<<"$TUIOUT")))
+  FAIL=$((FAIL + $(grep -c '^  FAIL ' <<<"$TUIOUT")))
+  if ! grep -q '^  ok ' <<<"$TUIOUT"; then bad "pty UI test produced no result: $TUIOUT"; fi
+else
+  echo "  skip interactive UI: the pty test needs Linux"
+fi
+
 echo
 echo "e2e: $PASS passed, $FAIL failed"
 [ "$FAIL" = 0 ]

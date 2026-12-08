@@ -1,0 +1,204 @@
+/// Where the menus get their rows from: files of the project (`@file`), the sessions of the
+/// current directory (`/resume`), the models of the registry (`/model`), the git branch.
+import fs
+import json
+import process
+import ai.providers
+import resources.skills
+import resources.templates
+import session.jsonl
+import tools.support
+import tui.commands
+import util.jsonx
+
+/// Most files offered by `@` completion.
+pub const MAX_FILES = 8000
+
+/// Project files relative to `cwd`: `git ls-files` (tracked and untracked, `.gitignore`
+/// respected) in a repository, else a directory walk that skips `.git` and `node_modules`.
+pub fn project_files(cwd: str) -> List[str] {
+    let mut opts = process.options()
+    opts.cwd = some(cwd)
+    if let ok(o) = process.run_with(
+        "git",
+        ["ls-files", "--cached", "--others", "--exclude-standard"],
+        opts,
+    ) {
+        if o.status == 0 {
+            let out: List[str] = []
+            for l in o.stdout.lines() {
+                let t = l.trim()
+                if !t.is_empty() && fs.exists("{cwd}/{t}") && !fs.is_dir("{cwd}/{t}") {
+                    out.push(t)
+                    if out.len() >= MAX_FILES {
+                        break
+                    }
+                }
+            }
+            return out
+        }
+    }
+    let out: List[str] = []
+    let all = fs.walk(cwd) or return out
+    for rel in all {
+        if support.is_ignored(rel) || fs.is_dir("{cwd}/{rel}") {
+            continue
+        }
+        out.push(rel)
+        if out.len() >= MAX_FILES {
+            break
+        }
+    }
+    return out
+}
+
+/// `@file` menu rows.
+pub fn file_items(files: List[str]) -> List[commands.MenuItem] {
+    return files.map(fn(f) => commands.MenuItem { value: f, label: f })
+}
+
+/// The current git branch of `cwd`, empty outside a repository.
+pub fn git_branch(cwd: str) -> str {
+    let mut opts = process.options()
+    opts.cwd = some(cwd)
+    let o = process.run_with("git", ["rev-parse", "--abbrev-ref", "HEAD"], opts) or return ""
+    if o.status != 0 {
+        return ""
+    }
+    return o.stdout.trim()
+}
+
+/// Rows of the `/` menu: built-in commands, prompt templates, skills (`/skill:name`).
+pub fn slash_items(
+    tpls: List[templates.Template],
+    sks: List[skills.Skill],
+) -> List[commands.MenuItem] {
+    let out: List[commands.MenuItem] = []
+    for c in commands.builtin_commands() {
+        out.push(commands.MenuItem { value: "/{c.name}", label: "/{c.name}", desc: c.desc })
+    }
+    for t in tpls {
+        out.push(commands.MenuItem { value: "/{t.name}", label: "/{t.name}", desc: t.description })
+    }
+    for s in sks {
+        out.push(
+            commands.MenuItem {
+                value: "/skill:{s.name}",
+                label: "/skill:{s.name}",
+                desc: s.description,
+            },
+        )
+    }
+    return out
+}
+
+/// `20261208T153045_ab12cd34.jsonl` as `2026-12-08 15:30`; the file name when it does not look so.
+pub fn session_time(file_name: str) -> str {
+    let base = file_name.split("_")[0]
+    if base.len() < 13 || !base.contains("T") {
+        return file_name
+    }
+    let d = base.get(0..8) or return file_name
+    let t = base.get(9..13) or return file_name
+    return "{d.get(0..4) or ""}-{d.get(4..6) or ""}-{d.get(6..8) or ""} {t.get(0..2) or ""}:{t.get(2..4) or ""}"
+}
+
+/// The text of the first real user message of a session file's contents (the memory reminder
+/// `<system-reminder>` message is skipped), whitespace folded; empty when there is none.
+pub fn first_user_text(contents: str) -> str {
+    for line in contents.lines() {
+        let v = json.parse(line) or continue
+        if (jsonx.get_str(v, "type") or "") != "message" {
+            continue
+        }
+        let m = v.get("message") or continue
+        if (jsonx.get_str(m, "role") or "") != "user" {
+            continue
+        }
+        let t = jsonx.get_str(m, "content") or (jsonx.get_str(m, "text") or "")
+        if t.trim().is_empty() || t.trim().starts_with("<system-reminder>") {
+            continue
+        }
+        return t.replace("\n", " ").trim()
+    }
+    return ""
+}
+
+/// Sessions of `cwd` newest first as `/resume` rows (`value` is the file path). The session that
+/// is open now (`current_path`) and empty sessions are left out.
+pub fn session_items(
+    home: str,
+    cwd: str,
+    current_path: str,
+    limit: int,
+) -> List[commands.MenuItem] {
+    let dir = "{home}/sessions/{jsonl.cwd_slug(cwd)}"
+    let out: List[commands.MenuItem] = []
+    let names = fs.list(dir) or return out
+    let files = names.filter(fn(n) => n.ends_with(".jsonl")).sorted()
+    let mut i = files.len() - 1
+    while i >= 0 && out.len() < limit {
+        let n = files[i]
+        i -= 1
+        let p = "{dir}/{n}"
+        if p == current_path {
+            continue
+        }
+        let first = first_user_text(fs.read(p) or "")
+        if first.is_empty() {
+            continue
+        }
+        out.push(commands.MenuItem { value: p, label: first, desc: session_time(n) })
+    }
+    return out
+}
+
+/// Model rows from the registry catalogs: `provider/id`, with the context window as the
+/// description and in `windows`. Providers that fail to list are skipped.
+pub fn model_items(reg: providers.Registry, windows: Map[str, int]) -> List[commands.MenuItem] {
+    let out: List[commands.MenuItem] = []
+    for id in reg.ids() {
+        let spec = reg.get(id) or continue
+        let cat = reg.catalog(spec) or continue
+        for m in cat {
+            if m.id.to_lower().contains("embedding") {
+                continue
+            }
+            let v = "{id}/{m.id}"
+            if m.context_length > 0 {
+                windows[v] = m.context_length
+            }
+            out.push(
+                commands.MenuItem {
+                    value: v,
+                    label: v,
+                    desc: if m.context_length > 0 { "ctx {m.context_length / 1000}k" } else { "" },
+                },
+            )
+        }
+    }
+    return out
+}
+
+test "session_time reads the file name" {
+    assert_eq(session_time("20261208T153045_ab12cd34.jsonl"), "2026-12-08 15:30")
+    assert_eq(session_time("weird.jsonl"), "weird.jsonl")
+}
+
+test "first_user_text skips the memory reminder and folds white space" {
+    let a = r#"{"type":"session","version":1}"#
+    let b = r#"{"type":"message","id":"1","message":{"role":"user","content":"<system-reminder>notes</system-reminder>"}}"#
+    let c = r#"{"type":"message","id":"2","message":{"role":"user","content":"fix the\nparser"}}"#
+    assert_eq(first_user_text("{a}\n{b}\n{c}\n"), "fix the parser")
+    assert_eq(first_user_text("{a}\n"), "")
+}
+
+test "slash items list commands, templates and skills" {
+    let t = templates.Template { name: "review", description: "Review code", body: "b", path: "p" }
+    let s = skills.Skill { name: "demo", description: "Demo", path: "p", source: "s" }
+    let items = slash_items([t], [s])
+    let labels = items.map(fn(i) => i.label)
+    assert(labels.contains("/model"))
+    assert(labels.contains("/review"))
+    assert(labels.contains("/skill:demo"))
+}

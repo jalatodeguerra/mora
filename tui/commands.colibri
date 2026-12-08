@@ -1,0 +1,602 @@
+/// The pure logic of the interactive UI: input parsing (`/command`, `!shell`), menus with fuzzy
+/// filtering, the queue of steering / follow-up messages and the footer. Nothing here touches the
+/// terminal or the agent, so it is all unit tested.
+import tui.viewkit
+
+// ---- slash commands -------------------------------------------------------------------------
+
+/// A built-in `/command`.
+pub struct Command {
+    /// Name without the slash.
+    pub name: str
+    pub desc: str
+}
+
+/// The v1 commands, in menu order.
+pub fn builtin_commands() -> List[Command] {
+    return [
+        Command { name: "model", desc: "switch the model" },
+        Command { name: "new", desc: "start a new session" },
+        Command { name: "resume", desc: "resume a session of this directory" },
+        Command { name: "compact", desc: "summarize the conversation [focus]" },
+        Command { name: "todo", desc: "show the todo list" },
+        Command { name: "copy", desc: "copy the last answer to the clipboard" },
+        Command { name: "hotkeys", desc: "list the keys" },
+        Command { name: "quit", desc: "leave mora" },
+        Command { name: "exit", desc: "leave mora" },
+    ]
+}
+
+/// What the user typed, classified.
+pub enum Input {
+    Empty
+    /// Plain text for the agent (also a `/path/to/file` that is not a command).
+    Text(text: str)
+    /// `/name args`.
+    Slash(name: str, args: str)
+    /// `!cmd` (`send`: the output also goes to the model as context) or `!!cmd` (display only).
+    Shell(cmd: str, send: bool)
+}
+
+/// Classifies a submitted message. A leading `/` word that contains another `/` is a path, not a
+/// command.
+pub fn parse_input(raw: str) -> Input {
+    let t = raw.trim()
+    if t.is_empty() {
+        return Input.Empty
+    }
+    if t.starts_with("!!") {
+        let c = t.get(2..t.len()) or ""
+        return if c.trim().is_empty() {
+            Input.Empty
+        } else {
+            Input.Shell(cmd: c.trim(), send: false)
+        }
+    }
+    if t.starts_with("!") {
+        let c = t.get(1..t.len()) or ""
+        return if c.trim().is_empty() {
+            Input.Empty
+        } else {
+            Input.Shell(cmd: c.trim(), send: true)
+        }
+    }
+    if t.starts_with("/") {
+        let body = t.get(1..t.len()) or ""
+        let mut name = body
+        let mut rest = ""
+        if let some((a, b)) = body.split_once(" ") {
+            name = a
+            rest = b.trim()
+        } else if let some((a, b)) = body.split_once("\n") {
+            name = a
+            rest = b.trim()
+        }
+        if name.is_empty() || name.contains("/") {
+            return Input.Text(text: t)
+        }
+        return Input.Slash(name: name, args: rest)
+    }
+    return Input.Text(text: t)
+}
+
+// ---- fuzzy matching and menus ----------------------------------------------------------------
+
+/// A subsequence match of `query` in `text` (case-insensitive): a lower score is better, `none`
+/// when the letters do not all occur in order. Prefixes beat substrings beat scattered letters.
+pub fn fuzzy_score(query: str, text: str) -> int? {
+    if query.is_empty() {
+        return some(0)
+    }
+    let q = query.to_lower()
+    let t = text.to_lower()
+    if t.starts_with(q) {
+        return some(t.len() - q.len())
+    }
+    if let some(i) = t.find(q) {
+        return some(1000 + i)
+    }
+    let qs = q.chars().to_list()
+    let mut k = 0
+    let mut score = 2000
+    let mut last = -1
+    let mut pos = 0
+    for c in t.chars() {
+        if k < qs.len() && c == qs[k] {
+            if last >= 0 {
+                score += pos - last - 1
+            }
+            last = pos
+            k += 1
+        }
+        pos += 1
+    }
+    return if k == qs.len() { some(score) } else { none }
+}
+
+/// One row of a menu.
+pub struct MenuItem {
+    /// What is inserted or acted on (`/model`, `src/a.colibri`, a model id, a session path).
+    pub value: str
+    /// What the row shows first.
+    pub label: str
+    pub desc: str = ""
+}
+
+/// Items matching `query` (against label then value), best first, at most `cap` of them.
+pub fn filter_items(items: List[MenuItem], query: str, cap: int) -> List[MenuItem] {
+    let scored: List[(int, int)] = []
+    let mut i = 0
+    for it in items {
+        let s = fuzzy_score(query, it.label) or fuzzy_score(query, it.value)
+        if let some(v) = s {
+            scored.push((v, i))
+        }
+        i += 1
+    }
+    if !query.is_empty() {
+        scored.sort_by(fn(a, b) => if a.0 != b.0 { a.0 - b.0 } else { a.1 - b.1 })
+    }
+    let out: List[MenuItem] = []
+    for (_, idx) in scored {
+        if out.len() >= cap {
+            break
+        }
+        out.push(items[idx])
+    }
+    return out
+}
+
+/// What a menu is for.
+pub enum MenuKind {
+    Slash
+    File
+    Model
+    Session
+}
+
+/// An open menu above the editor: all items, the filter, the selection.
+pub class Menu {
+    pub kind: MenuKind
+    pub title: str
+    all: List[MenuItem]
+    pub query: str = ""
+    pub shown: List[MenuItem] = []
+    pub sel: int = 0
+}
+
+/// Rows shown at once.
+pub const MENU_ROWS = 8
+
+impl Menu {
+    /// A menu over `items` with nothing typed yet.
+    pub fn new(kind: MenuKind, title: str, items: List[MenuItem]) -> Menu {
+        let m = Menu { kind: kind, title: title, all: items }
+        m.set_query("")
+        return m
+    }
+
+    /// Re-filters; the selection returns to the best match.
+    pub fn set_query(self, q: str) {
+        if q == self.query && !self.shown.is_empty() {
+            return
+        }
+        self.query = q
+        self.shown = filter_items(self.all, q, 200)
+        self.sel = 0
+    }
+
+    /// Whether any row matches.
+    pub fn has_rows(self) -> bool => !self.shown.is_empty()
+
+    /// Moves the selection down, wrapping.
+    pub fn down(self) {
+        if !self.shown.is_empty() {
+            self.sel = (self.sel + 1) % self.shown.len()
+        }
+    }
+
+    /// Moves the selection up, wrapping.
+    pub fn up(self) {
+        if !self.shown.is_empty() {
+            self.sel = (self.sel + self.shown.len() - 1) % self.shown.len()
+        }
+    }
+
+    /// The selected row.
+    pub fn selected(self) -> MenuItem? {
+        if self.sel >= 0 && self.sel < self.shown.len() {
+            return some(self.shown[self.sel])
+        }
+        return none
+    }
+
+    /// The rows, each at most `w` columns: an optional title row, a window of `MENU_ROWS` items
+    /// around the selection with a `›` mark, and a dim "no match" row when nothing matches.
+    pub fn render(self, w: int, st: viewkit.Style) -> List[str] {
+        let out: List[str] = []
+        if !self.title.is_empty() {
+            out.push(viewkit.fit(viewkit.paint(st, viewkit.Tone.Dim, "  {self.title}"), w))
+        }
+        if self.shown.is_empty() {
+            out.push(viewkit.paint(st, viewkit.Tone.Dim, "  no match"))
+            return out
+        }
+        let n = self.shown.len()
+        let mut from = 0
+        if n > MENU_ROWS {
+            from = (self.sel - MENU_ROWS / 2).max(0).min(n - MENU_ROWS)
+        }
+        let to = (from + MENU_ROWS).min(n)
+        let mut label_w = 0
+        for i in from..to {
+            label_w = label_w.max(viewkit.width(self.shown[i].label))
+        }
+        label_w = label_w.min((w / 2).max(8))
+        for i in from..to {
+            let it = self.shown[i]
+            let label = viewkit.pad_to(viewkit.fit(it.label, label_w), label_w)
+            let desc = if it.desc.is_empty() {
+                ""
+            } else {
+                "  {viewkit.paint(st, viewkit.Tone.Dim, it.desc.replace("\n", " "))}"
+            }
+            if i == self.sel {
+                out.push(
+                    viewkit.fit(
+                        "{viewkit.paint(st, viewkit.Tone.Accent, "› ")}{viewkit.paint(st, viewkit.Tone.AccentBold, label)}{desc}",
+                        w,
+                    ),
+                )
+            } else {
+                out.push(viewkit.fit("  {label}{desc}", w))
+            }
+        }
+        if n > MENU_ROWS {
+            out.push(viewkit.paint(st, viewkit.Tone.Dim, "  {self.sel + 1}/{n}"))
+        }
+        return out
+    }
+}
+
+/// The slash-menu query for the editor text: the text after `/` when the whole text is one
+/// `/word` (no space, no newline), else `none`.
+pub fn slash_query(text: str) -> str? {
+    if !text.starts_with("/") || text.contains(" ") || text.contains("\n") {
+        return none
+    }
+    return some(text.get(1..text.len()) or "")
+}
+
+/// The `@file` query: the token before the cursor without its `@`, when it starts with `@`.
+pub fn file_query(token: str) -> str? {
+    if token.starts_with("@") {
+        return some(token.get(1..token.len()) or "")
+    }
+    return none
+}
+
+/// `text` with the `@query` token before the cursor (the last `n` bytes of `before_cursor`, the
+/// part of the line before the cursor) replaced by `@path `. Returns the new text for that line
+/// prefix.
+pub fn complete_token(before_cursor: str, token: str, replacement: str) -> str {
+    let keep = before_cursor.get(0..(before_cursor.len() - token.len())) or ""
+    return "{keep}{replacement}"
+}
+
+// ---- queued messages --------------------------------------------------------------------------
+
+/// Messages typed while a run is going: steering (delivered after the current tool) and
+/// follow-ups (sent when the run ends).
+pub class Queue {
+    pub steer: List[str] = []
+    pub follow: List[str] = []
+}
+
+impl Queue {
+    pub fn new() -> Queue => Queue {}
+
+    pub fn is_empty(self) -> bool => self.steer.is_empty() && self.follow.is_empty()
+
+    pub fn add_steer(self, text: str) {
+        self.steer.push(text)
+    }
+
+    pub fn add_follow(self, text: str) {
+        self.follow.push(text)
+    }
+
+    /// A turn started: the agent has taken all steering messages. Returns them.
+    pub fn delivered(self) -> List[str] {
+        let out = self.steer.clone()
+        self.steer = []
+        return out
+    }
+
+    /// Everything queued as one text (steering first), separated by blank lines; empties the
+    /// queue. For Esc and Alt+Up: the messages go back to the editor.
+    pub fn take_all(self) -> str {
+        let all: List[str] = []
+        for t in self.steer {
+            all.push(t)
+        }
+        for t in self.follow {
+            all.push(t)
+        }
+        self.steer = []
+        self.follow = []
+        return all.join("\n\n")
+    }
+
+    /// The next follow-up to run, removed from the queue.
+    pub fn pop_follow(self) -> str? {
+        if self.follow.is_empty() {
+            return none
+        }
+        return some(self.follow.remove(0))
+    }
+
+    /// The queue as live lines (orange `↳`), at most `w` columns each.
+    pub fn render(self, w: int, st: viewkit.Style) -> List[str] {
+        let out: List[str] = []
+        for t in self.steer {
+            let one = t.replace("\n", " ⏎ ")
+            out.push(
+                viewkit.fit(
+                    viewkit.paint(st, viewkit.Tone.Warn, "↳ steer (after this tool): {one}"),
+                    w,
+                ),
+            )
+        }
+        for t in self.follow {
+            let one = t.replace("\n", " ⏎ ")
+            out.push(
+                viewkit.fit(
+                    viewkit.paint(st, viewkit.Tone.Warn, "↳ follow-up (after this run): {one}"),
+                    w,
+                ),
+            )
+        }
+        return out
+    }
+}
+
+// ---- footer -------------------------------------------------------------------------------------
+
+/// What the footer shows.
+pub struct Footer {
+    pub cwd: str = ""
+    pub branch: str = ""
+    pub model: str = ""
+    pub working: bool = false
+    pub frame: int = 0
+    /// Context tokens in use and the model's window (0: unknown).
+    pub ctx_tokens: int = 0
+    pub ctx_window: int = 0
+    pub tok_in: int = 0
+    pub tok_out: int = 0
+    pub cache_read: int = 0
+    pub todo_done: int = 0
+    pub todo_total: int = 0
+    pub subagents: int = 0
+    /// A transient message replacing the model (Ctrl+C hint, errors).
+    pub hint: str = ""
+}
+
+/// `cwd` with the home directory shown as `~`.
+pub fn short_cwd(cwd: str, home: str) -> str {
+    if home.is_empty() {
+        return cwd
+    }
+    let h = home.trim_end_matches("/")
+    if cwd == h {
+        return "~"
+    }
+    if cwd.starts_with("{h}/") {
+        return "~{cwd.get(h.len()..cwd.len()) or ""}"
+    }
+    return cwd
+}
+
+/// Cache hit percentage of the tokens read, `none` when nothing was read.
+pub fn cache_percent(input: int, cache_read: int) -> int? {
+    let total = input + cache_read
+    if total <= 0 || cache_read <= 0 {
+        return none
+    }
+    return some(cache_read * 100 / total)
+}
+
+/// The right part of the footer: `ctx 38% · 12.4k↑ 1.1k↓ · cache 97% · todo 3/7 · 2 subagents`,
+/// without the parts that have nothing to say.
+pub fn footer_right(f: Footer) -> str {
+    let parts: List[str] = []
+    if f.ctx_window > 0 && f.ctx_tokens > 0 {
+        parts.push("ctx {(f.ctx_tokens * 100 / f.ctx_window).min(999)}%")
+    }
+    if f.tok_in > 0 || f.tok_out > 0 {
+        parts.push("{viewkit.tokens(f.tok_in)}↑ {viewkit.tokens(f.tok_out)}↓")
+    }
+    if let some(p) = cache_percent(f.tok_in, f.cache_read) {
+        parts.push("cache {p}%")
+    }
+    if f.todo_total > 0 {
+        parts.push("todo {f.todo_done}/{f.todo_total}")
+    }
+    if f.subagents > 0 {
+        parts.push("{f.subagents} subagent{if f.subagents == 1 { "" } else { "s" }}")
+    }
+    return parts.join(" · ")
+}
+
+/// The footer line, exactly `w` columns wide at most: left part (cwd, branch, model) cut to make
+/// room for the right part.
+pub fn footer_line(f: Footer, w: int, st: viewkit.Style) -> str {
+    let right = footer_right(f)
+    let left_parts: List[str] = []
+    if f.working {
+        left_parts.push("{viewkit.spinner(f.frame)} working")
+    }
+    left_parts.push(f.cwd)
+    if !f.branch.is_empty() {
+        left_parts.push(f.branch)
+    }
+    left_parts.push(if f.hint.is_empty() { f.model } else { f.hint })
+    let left = left_parts.filter(fn(p) => !p.is_empty()).join(" · ")
+    let rw = viewkit.width(right)
+    let room = if rw == 0 { w } else { w - rw - 2 }
+    let left_cut = viewkit.fit(left, room.max(0))
+    let gap = (w - viewkit.width(left_cut) - rw).max(1)
+    let line = "{viewkit.paint(st, viewkit.Tone.Dim, left_cut)}{viewkit.spaces(gap)}{viewkit.paint(st, viewkit.Tone.Dim, right)}"
+    return viewkit.fit(line, w)
+}
+
+/// The key reference printed by `/hotkeys`.
+pub fn hotkeys_text() -> List[str] {
+    return [
+        "Enter            send (while running: steer after the current tool)",
+        "Alt+Enter        queue a follow-up while running",
+        "Ctrl+J           newline (also Shift+Enter in terminals with Kitty keys)",
+        "Esc              abort the run (queued messages return to the editor) / close a menu",
+        "Ctrl+C           clear the editor; twice on an empty editor: exit; while running: abort",
+        "Ctrl+D           exit when the editor is empty",
+        "Up / Down        move in the editor; on the first/last line browse history",
+        "Alt+Up           pull queued messages back into the editor",
+        "Tab              complete /command or @file",
+        "Ctrl+T           show/hide thinking",
+        "Ctrl+O           print the last tool group expanded",
+        "Ctrl+A/E, Alt+B/F, Ctrl+W, Ctrl+U, Ctrl+K   editing",
+        "!cmd             run a shell command and give its output to the model; !!cmd only shows it",
+    ]
+}
+
+// ---- tests ------------------------------------------------------------------------------------
+
+test "parse_input classifies messages" {
+    assert_eq(parse_input("  "), Input.Empty)
+    assert_eq(parse_input("hello"), Input.Text(text: "hello"))
+    assert_eq(parse_input("/model"), Input.Slash(name: "model", args: ""))
+    assert_eq(
+        parse_input("/compact focus on tests"),
+        Input.Slash(name: "compact", args: "focus on tests"),
+    )
+    assert_eq(parse_input("/tmp/x.log what"), Input.Text(text: "/tmp/x.log what"))
+    assert_eq(parse_input("!ls -la"), Input.Shell(cmd: "ls -la", send: true))
+    assert_eq(parse_input("!!ls"), Input.Shell(cmd: "ls", send: false))
+    assert_eq(parse_input("!"), Input.Empty)
+}
+
+test "fuzzy scoring: prefix beats substring beats scattered" {
+    let p = fuzzy_score("mod", "model").expect("prefix")
+    let s = fuzzy_score("del", "model").expect("substring")
+    let f = fuzzy_score("mdl", "model").expect("scattered")
+    assert(p < s)
+    assert(s < f)
+    assert(fuzzy_score("xyz", "model").is_none())
+    assert(fuzzy_score("MOD", "model").is_some())
+}
+
+fn items(names: List[str]) -> List[MenuItem] {
+    return names.map(fn(n) => MenuItem { value: "/{n}", label: n, desc: "d" })
+}
+
+test "menu filters, selects and wraps" {
+    let m = Menu.new(MenuKind.Slash, "", items(["model", "new", "resume", "compact"]))
+    assert_eq(m.shown.len(), 4)
+    m.set_query("e")
+    assert_eq(m.shown[0].label, "new")
+    m.set_query("co")
+    assert_eq(m.selected().expect("sel").label, "compact")
+    m.set_query("")
+    m.up()
+    assert_eq(m.selected().expect("sel").label, "compact")
+    m.down()
+    assert_eq(m.selected().expect("sel").label, "model")
+    m.set_query("zzz")
+    assert(m.selected().is_none())
+    assert(m.render(40, viewkit.Style {}).len() == 1)
+}
+
+test "menu rows fit the width and scroll around the selection" {
+    let names = (0..30).to_list().map(fn(i) => "item-{i}-with-a-rather-long-label")
+    let m = Menu.new(MenuKind.File, "files", items(names))
+    for _ in 0..12 {
+        m.down()
+    }
+    let ls = m.render(24, viewkit.Style {})
+    assert_eq(ls.len(), MENU_ROWS + 2)
+    for l in ls {
+        assert(viewkit.width(l) <= 24)
+    }
+}
+
+test "slash and file queries" {
+    assert_eq(slash_query("/mo"), some("mo"))
+    assert(slash_query("/mo del").is_none())
+    assert(slash_query("hi").is_none())
+    assert_eq(file_query("@src/a"), some("src/a"))
+    assert(file_query("src").is_none())
+    assert_eq(complete_token("look at @sr", "@sr", "@src/a.txt "), "look at @src/a.txt ")
+}
+
+test "queue: steering is delivered at the next turn, follow-ups run in order, Esc takes all" {
+    let q = Queue.new()
+    assert(q.is_empty())
+    q.add_steer("s1")
+    q.add_follow("f1")
+    q.add_follow("f2")
+    assert_eq(q.delivered(), ["s1"])
+    assert(q.delivered().is_empty())
+    assert_eq(q.pop_follow(), some("f1"))
+    q.add_steer("s2")
+    assert_eq(q.take_all(), "s2\n\nf2")
+    assert(q.is_empty())
+    assert(q.pop_follow().is_none())
+}
+
+test "queue lines are orange arrows within the width" {
+    let q = Queue.new()
+    q.add_steer("also check the lexer")
+    q.add_follow("then update the docs, and a lot more words so that it has to be cut")
+    let ls = q.render(40, viewkit.Style { color: false })
+    assert_eq(ls.len(), 2)
+    assert(ls[0].strip_ansi().starts_with("↳ steer (after this tool): also"))
+    for l in ls {
+        assert(viewkit.width(l) <= 40)
+    }
+}
+
+test "footer: pieces, percentages and width" {
+    let f = Footer {
+        cwd: "~/mora",
+        branch: "main",
+        model: "deepseek-v4.1-flash",
+        ctx_tokens: 38000,
+        ctx_window: 100000,
+        tok_in: 3000,
+        tok_out: 1100,
+        cache_read: 97000,
+        todo_done: 3,
+        todo_total: 7,
+    }
+    assert_eq(footer_right(f), "ctx 38% · 3.0k↑ 1.1k↓ · cache 97% · todo 3/7")
+    let line = footer_line(f, 100, viewkit.Style { color: false })
+    assert(viewkit.width(line) <= 100)
+    assert(line.strip_ansi().contains("~/mora · main · deepseek-v4.1-flash"))
+    assert(line.strip_ansi().ends_with("todo 3/7"))
+    let narrow = footer_line(f, 40, viewkit.Style { color: false })
+    assert(viewkit.width(narrow) <= 40)
+    let busy = Footer { working: true, cwd: "/x", subagents: 2 }
+    assert(footer_line(busy, 60, viewkit.Style { color: false }).strip_ansi().contains("working"))
+    assert_eq(footer_right(busy), "2 subagents")
+    assert_eq(footer_right(Footer {}), "")
+}
+
+test "short_cwd replaces the home directory" {
+    assert_eq(short_cwd("/home/u/mora", "/home/u"), "~/mora")
+    assert_eq(short_cwd("/home/u", "/home/u"), "~")
+    assert_eq(short_cwd("/home/user2/x", "/home/u"), "/home/user2/x")
+    assert_eq(short_cwd("/opt/x", ""), "/opt/x")
+    assert(cache_percent(0, 0).is_none())
+    assert_eq(cache_percent(100, 300), some(75))
+}

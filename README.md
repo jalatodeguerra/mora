@@ -5,8 +5,8 @@ A minimal coding-agent harness in pure Colibri, inspired by
 asks for (read, write, edit, bash, grep, find, ls, todo, web_fetch, plus MCP tools and subagents), feeds the results back, and repeats until the
 model is done.
 
-**Status: early (0.1.0).** Print mode only: one prompt in, the assistant's text on stdout. No
-interactive UI yet. Tested against a local mock provider and with scripted fake providers; it has
+**Status: early (0.1.0).** Print mode (one prompt in, the assistant's text on stdout) and an
+interactive terminal UI (below). Tested against a local mock provider and with scripted fake providers; it has
 **not** been run against the real OpenCode Go or Command Code APIs (no keys were available while
 building it).
 
@@ -200,6 +200,48 @@ Sessions are JSONL files at `$MORA_HOME/sessions/<cwd-slug>/<timestamp>_<id>.jso
 (`type`, `version`, `id`, `cwd`, `created`) and one line per message with `id` and `parent_id`
 (a linear chain for now; the ids make a tree possible later). Besides messages a file can hold
 `compaction` entries and `custom` entries (see below); both carry a `data` object.
+
+## Interactive mode
+
+`mora` with no prompt on a terminal opens the chat UI (`mora -c` resumes the latest session of the
+directory in it). With a prompt (`-p`, positional words), or when stdin or stdout is not a
+terminal, mora runs in print mode as before; `mora acp` is unchanged.
+
+The UI is **inline**: it does not take over the screen. Finished output (your messages, answers,
+one line per tool group, notices) is written once into the terminal's normal scrollback, so you
+can scroll, select and copy as usual; only a small live area at the bottom (the running
+tools and streaming answer, queued messages, menus, the input box and a footer with directory,
+git branch, model, context %, tokens, cache hit %, todo progress) is redrawn. Tool calls are
+collapsed and grouped: every run of consecutive tool calls is one line such as
+`▸ 3 tools  read ×2 · bash   ✓ 3 ok`; press Ctrl+O to print the last group expanded.
+
+| Key | Action |
+| --- | --- |
+| Enter | send; while a run is going, queue as steering (delivered after the current tool) |
+| Alt+Enter | while running: queue a follow-up (sent when the run ends) |
+| Ctrl+J, Shift+Enter | newline (Shift+Enter needs a terminal with Kitty keys) |
+| Esc | abort the run (queued messages go back to the editor); close a menu |
+| Ctrl+C | clear the editor; on an empty one press twice to exit; while running: abort |
+| Ctrl+D | exit when the editor is empty |
+| Up / Down | move in the editor; on the first/last line browse prompt history (`$MORA_HOME/history.jsonl`) |
+| Alt+Up | pull queued messages back into the editor |
+| Tab | complete `/command` or `@file` |
+| Ctrl+T | show/hide thinking (committed in full for later turns) |
+| Ctrl+O | print the last tool group expanded |
+| Ctrl+A/E, Alt+B/F, Ctrl+W, Ctrl+U/K, Alt+Backspace | editing |
+
+Large pastes (more than 10 lines or 1000 characters) show as `[paste #1 +42 lines]` and are
+expanded when sent.
+
+Commands (type `/` for the menu): `/model` (picker; or `/model provider/id`), `/new`,
+`/resume` (sessions of this directory, newest first), `/compact [focus]`, `/todo`, `/copy` (last
+answer to the clipboard through OSC 52), `/hotkeys`, `/quit` (`/exit`). Prompt templates appear as
+`/name` and skills as `/skill:name`. `@path` completes files of the project (`.gitignore`
+respected). `!cmd` runs a shell command with the bash tool, shows the output and adds it to the
+conversation (it is sent with your next message); `!!cmd` only shows it.
+
+`NO_COLOR` is respected. On Windows (Windows Terminal or any console with virtual-terminal input)
+Shift+Enter is usually not distinguishable from Enter: use **Ctrl+J** for a newline.
 
 ## Features
 
@@ -462,6 +504,7 @@ context overflow is detected, everything else is final.
 ```
 main.colibri            entry point
 cli/                    app.colibri (flags, wiring), config.colibri, prompt.colibri, render.colibri
+tui/                    interactive UI: app (event loop), commands (slash/menus/queue/footer), sources, transcript (events to items), markdown, editor, screen (inline renderer), ansi, text, history
 ai/                     provider layer (imports only util): types, request, sse, wire_openai,
                         wire_anthropic, parser (interface), providers (specs/registry/keys/wire choice),
                         errors, stream (the entry point: prepare + stream)
@@ -518,8 +561,7 @@ $ tests/e2e/run.sh       # end-to-end against the mock provider (needs python3)
 
 ## Not done yet
 
-Interactive mode (blocked on Colibri issues #209/#210; so there is no `/compact` command, only
-`Agent.compact()`), a session tree UI (entries carry `parent_id` but only one linear branch is
+In the interactive UI: live output of a running `bash` command (events carry none; the live area shows a timer only), linking a `task` call to its subagent, Ctrl+Z and an external editor (Colibri #224/#225). A session tree UI (entries carry `parent_id` but only one linear branch is
 written), image input, extended-thinking signatures on the Anthropic wire (thinking is not requested,
 so none are needed), model-catalog lookup of context windows (windows come from flags and
 `config.json`), splitting a single huge turn when compacting, token streaming to stdout (line-granular because Colibri cannot flush partial lines, see
