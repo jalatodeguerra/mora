@@ -1283,6 +1283,12 @@ impl Ui {
                 let full = ref.to_str()
                 self.ctx_window = self.windows.get(full)
                     or config.context_window_for(self.b.cfg, full)
+                // compaction measures against the window of the model now in use
+                if self.ctx_window > 0 {
+                    let mut cs = self.agent.compaction_settings()
+                    cs.context_window = self.ctx_window
+                    self.b.set_compaction(cs)
+                }
                 self.refresh_ctx()
                 self.notice(transcript.Level.Dim, "model: {full}")
                 return some(full)
@@ -1484,7 +1490,15 @@ impl Ui {
                     self.b.cfg = c
                     let primary = self.model_ref or self.b.models[0]
                     match cli_app.compaction_settings(self.b.parsed, c, primary) {
-                        ok(s) => {
+                        ok(computed) => {
+                            // like `apply_model`: the catalog window of the model in use stands,
+                            // unless the window itself was just set or a flag gives one
+                            let mut s = computed
+                            if key != "context_window"
+                                && self.b.parsed.option("context-window").is_none() {
+                                s.context_window = self.windows.get(primary.to_str())
+                                    or computed.context_window
+                            }
                             self.b.set_compaction(s)
                             self.ctx_window = s.context_window
                             self.refresh_ctx()
