@@ -487,7 +487,7 @@ other flags go before `acp` (`mora --model p/m --no-session acp`); logs go to st
 | `session/cancel` | aborts the stream and running tools, releases pending permission requests, the turn ends `cancelled` |
 | `session/set_mode` | `ask` (default) and `auto` (no permission requests) |
 | `session/request_permission` | sent before `write`, `edit`, `hashline_edit` and `bash` (options allow once / always, reject once / always; *always* is remembered per group, edit or execute, for the session); a reject or a cancelled outcome denies the call and the model is told. Also applies to subagents' calls |
-| `ask_user` questions | see below: `_mora/ask_user` (opt-in), ACP `elicitation/create`, or `session/request_permission` |
+| `ask_user` questions | see below: `_mora/ask_user` (opt-in), ACP `elicitation/create`, or `session/request_permission` (opt-in) |
 | `fs/read_text_file`, `fs/write_text_file` | used for `read` and `write` when the client advertises them (editor buffers win over disk); on a client error mora falls back to the local file |
 
 #### Questions of the model (`ask_user`)
@@ -505,10 +505,13 @@ The `ask_user` tool (see above) asks the client, by the first of these that appl
    question (prefixed by the header), `requestedSchema` has the property `answer` (`single`: a string with `oneOf`
    `{const, title, description}`; `multi`: an array of `anyOf` items; `text`: a string) and, with `allow_other`, an
    optional string `other` (which wins when filled). `action` other than `accept` is a dismissal.
-3. **`session/request_permission`** (single choice only). Options have `optionId` = the index ("0", "1", ...), `name` =
+3. **`session/request_permission`** (single choice only, opt-in). Every option is `allow_once`, so a client that
+   auto-approves permission requests would answer for the user; mora therefore uses this way only when the client opts in
+   with `"mora.askUserViaPermission": true` in the `_meta` of `initialize` (or of `clientCapabilities`). Options have `optionId` = the index ("0", "1", ...), `name` =
    the label, `kind` `allow_once`; the tool call update's title is the question, and its id is the id of the `ask_user`
    tool call. A cancelled outcome is a dismissal. Multi-choice and text questions cannot be asked this way: the tool
-   result tells the model to ask in its reply text instead. (Descriptions and "Other" are not shown.)
+   result tells the model to ask in its reply text instead, as it does for single choice without the opt-in.
+   (Descriptions and "Other" are not shown.)
 
 `session/cancel` releases a pending question. Sessions that never call the tool see no new protocol traffic.
 

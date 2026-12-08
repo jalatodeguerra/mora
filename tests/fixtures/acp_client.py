@@ -481,7 +481,7 @@ def scenario_fs(env):
 
 
 def scenario_ask(env):
-    print("== acp: ask_user (request_permission, elicitation, _mora/ask_user)")
+    print("== acp: ask_user (request_permission opt-in, elicitation, _mora/ask_user)")
     seen = []
 
     def handler(method, params):
@@ -511,9 +511,16 @@ def scenario_ask(env):
 
     c, sid, resp = run("mock/ask-single", {})
     try:
-        check("plain ACP single choice: turn ends", resp.get("result") == {"stopReason": "end_turn"}, resp)
+        check("plain ACP single choice without opt-in is not asked as a permission",
+              not seen and "Ask the user in your reply text" in text_of(c, "agent_message_chunk"), (seen, text_of(c, "agent_message_chunk")))
+    finally:
+        c.close()
+
+    c, sid, resp = run("mock/ask-single", {}, meta={"mora.askUserViaPermission": True})
+    try:
+        check("opted-in single choice: turn ends", resp.get("result") == {"stopReason": "end_turn"}, resp)
         req = [p for m, p in seen if m == "session/request_permission"]
-        check("single choice goes through request_permission with index ids",
+        check("opted-in single choice goes through request_permission with index ids",
               len(req) == 1 and req[0]["toolCall"]["title"] == "Which database?"
               and [(o["optionId"], o["name"]) for o in req[0]["options"]] == [("0", "Postgres"), ("1", "SQLite"), ("2", "Redis")], req)
         check("the model got the chosen label", "ask said: SQLite" in text_of(c, "agent_message_chunk"), text_of(c, "agent_message_chunk"))

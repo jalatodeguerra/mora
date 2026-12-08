@@ -272,6 +272,10 @@ pub class Server {
     client_elicit: bool = false
     /// The client opted in to mora's `_mora/ask_user` extension (`mora.askUser` in `_meta`).
     client_ask_ext: bool = false
+    /// The client opted in to answering single-choice questions as permission requests
+    /// (`mora.askUserViaPermission` in `_meta`); every option is `allow_once`, so a client that
+    /// auto-approves would answer for the user.
+    client_ask_perm: bool = false
     clock: int = 0
 }
 
@@ -456,6 +460,8 @@ impl Server {
         let caps_meta = caps.get("_meta") or jsonx.empty_obj()
         self.client_ask_ext = (jsonx.get_bool(meta, "mora.askUser") or false)
             || (jsonx.get_bool(caps_meta, "mora.askUser") or false)
+        self.client_ask_perm = (jsonx.get_bool(meta, "mora.askUserViaPermission") or false)
+            || (jsonx.get_bool(caps_meta, "mora.askUserViaPermission") or false)
         if let some(el) = caps.get("elicitation") {
             if let some(f) = el.get("form") {
                 self.client_elicit = !f.is_null()
@@ -952,7 +958,7 @@ impl Server {
                 return ask.Answer.Dismissed
             }
         }
-        if q.kind != ask.Kind.Single {
+        if q.kind != ask.Kind.Single || !self.client_ask_perm {
             return ask.Answer.Unavailable(
                 reason: "This client cannot show {q.kind.name()} questions. Ask the user in your reply text instead and wait for their next message.",
             )
