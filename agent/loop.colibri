@@ -5,11 +5,13 @@ import ai.history
 import ai.request
 import ai.types
 import agent.advisor
+import agent.checkpoint
 import agent.compaction
 import agent.events
 import agent.hooks
 import agent.orchestrator
 import agent.provider
+import agent.rewind
 import agent.rules
 import agent.store
 import agent.todo
@@ -54,6 +56,11 @@ pub struct AgentConfig {
     /// The session's memory notes (`memory.store.notes_block`), a `<system-reminder>` user message
     /// recorded before the first prompt of a new session. Never part of `system`.
     pub memories: str = ""
+    /// Keep file checkpoints (see `agent.checkpoint`) in the store's checkpoint directory, if it
+    /// has one. A subagent turns this off and reports its file changes to `before_write` instead.
+    pub checkpoints: bool = true
+    /// Called with a file's path before a tool changes it, in addition to the checkpoints.
+    pub before_write: fn(str) = fn(p) {}
 }
 
 /// Mutable bookkeeping of one `run`.
@@ -136,15 +143,21 @@ pub class Agent {
     rule_hit: rules.Rule? = none
     /// Whether the last tool batch had a real tool failure (orchestrator error escalation).
     batch_failed: bool = false
+    /// File checkpoints of the turn in progress.
+    cp: checkpoint.Checkpoints = checkpoint.Checkpoints.new("")
 }
 
 impl Agent {
     /// A fresh agent with an empty history.
-    pub fn new(cfg: AgentConfig) -> Agent => Agent { cfg: cfg }
+    pub fn new(cfg: AgentConfig) -> Agent {
+        let dir = if cfg.checkpoints { cfg.store.checkpoint_dir() } else { "" }
+        return Agent { cfg: cfg, cp: checkpoint.Checkpoints.new(dir) }
+    }
 
-    /// Loads the history from the store (for `--continue`). Returns the number of messages.
+    /// Loads the history from the store (for `--continue`): the active branch of the session
+    /// tree. Returns the number of messages.
     pub fn resume(self) -> Result[int] {
-        let entries = self.cfg.store.load()?
+        let entries = store.active_branch(self.cfg.store.load()?)
         let r = compaction.rebuild(entries)
         self.history = r.messages
         self.history_ids = r.ids
@@ -152,11 +165,88 @@ impl Agent {
         self.usage_from = r.usage_from
         self.files_read = r.read_files
         self.files_modified = r.modified_files
-        if let some(t) = r.todos {
-            self.todos.load(t)
+        match r.todos {
+            some(t) => self.todos.load(t)
+            none    => self.todos.load(json.Value.list([]))
         }
         self.fired_rules = r.rules
         return ok(self.history.len())
+    }
+
+    /// The user messages of the active branch, newest first: the points `rewind` can return to.
+    pub fn turns(self) -> Result[List[rewind.Turn]] {
+        let ts = rewind.turns(store.active_branch(self.cfg.store.load()?))
+        let out: List[rewind.Turn] = []
+        let mut k = ts.len()
+        while k > 0 {
+            k -= 1
+            out.push(ts[k])
+        }
+        return ok(out)
+    }
+
+    /// Goes back to just before the user message `entry_id` (an id from `turns`). `mode` picks
+    /// what is put back: the conversation (the active leaf moves to the entry before the message,
+    /// so what you type next starts a new branch; nothing is deleted), the files (restored from
+    /// the checkpoints of that message and every later one; a file whose content is not what mora
+    /// last wrote is skipped and listed), or both. Files changed by `bash` are not tracked. Do not
+    /// call it while a run is going. The report carries the message's text.
+    pub fn rewind(self, entry_id: str, mode: rewind.Mode) -> Result[rewind.Report] {
+        let branch = store.active_branch(self.cfg.store.load()?)
+        let all = rewind.turns(branch)
+        let mut at = -1
+        for (i, t) in all.iter().enumerate() {
+            if t.id == entry_id {
+                at = i
+            }
+        }
+        if at < 0 {
+            return err("`{entry_id}` is not a user message of this branch")
+        }
+        let report = rewind.Report { text: all[at].text, mode: mode }
+        if mode.code() {
+            report.tracked = !self.cp.dir.is_empty()
+            if report.tracked {
+                self.cp.finish()
+                let ids = all[at..all.len()].map(fn(t) => t.id)
+                let r = checkpoint.restore(self.cp.dir, ids, false)
+                report.restored = r.restored
+                report.removed = r.removed
+                report.conflicts = r.conflicts
+            }
+        }
+        if mode.conversation() {
+            let mut parent: str? = none
+            for e in branch {
+                if e.id == entry_id {
+                    parent = e.parent_id
+                }
+            }
+            self.cfg.store.append(
+                store.Entry {
+                    id: "",
+                    parent_id: parent,
+                    kind: store.KIND_CUSTOM,
+                    data: store.leaf_data(parent),
+                },
+            )?
+            self.resume()?
+        }
+        return ok(report)
+    }
+
+    /// Undoes the last user message: its conversation and the files changed since (see
+    /// `rewind`). The report's `text` is the message, for the UI to put back in the editor.
+    pub fn undo(self) -> Result[rewind.Report] {
+        let ts = self.turns()?
+        let last = ts.first() or return err("nothing to undo")
+        return self.rewind(last.id, rewind.Mode.Both)
+    }
+
+    /// `undo`, then sends the same message again.
+    pub fn retry(self) -> Result[events.Outcome] {
+        let r = self.undo()?
+        return ok(self.run(r.text))
     }
 
     /// Size of the context in tokens: the last reported usage plus an estimate of newer messages
@@ -263,6 +353,7 @@ impl Agent {
         let st = RunState { task: prompt }
         self.emit(events.Event.AgentStart)
         let outcome = self.drive(prompt, st)
+        self.cp.finish()
         self.emit(events.Event.AgentEnd(outcome: outcome))
         return outcome
     }
@@ -276,6 +367,9 @@ impl Agent {
         self.history.push(m)
         self.history_ids.push(id)
         self.last_id = some(id)
+        if rewind.is_prompt(m) {
+            self.cp.begin_turn(id)
+        }
         return ok(())
     }
 
@@ -1199,6 +1293,10 @@ impl Agent {
             todos: self.todos,
             on_todos: fn() { self.todos_changed() },
             add_usage: fn(u) { self.child_usage = self.child_usage + u },
+            before_write: fn(p) {
+                self.cp.snapshot(p)
+                self.cfg.before_write(p)
+            },
         }
         return t.run(args, ctx) or |e| => tool.ToolResult.error("Tool `{call.name}` failed: {e}")
     }

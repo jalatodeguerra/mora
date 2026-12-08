@@ -3,10 +3,17 @@
 /// Line 1 is a header `{"type":"session","version":1,"id":..,"cwd":..,"created":..}`; every
 /// further line is `{"type":"message","id":..,"parent_id":..,"ts":..,"message":{..}}`, or, for
 /// `compaction` and `custom` entries, `{"type":"compaction"|"custom",..,"data":{..}}`.
+///
+/// Entries form a tree through `parent_id`. A rewind appends a `custom` entry with `custom_type`
+/// `leaf` (see `agent.store`) and the next entries hang off the rewind point: a new branch in the
+/// same file. `load` returns every entry; callers follow the active branch with
+/// `store.active_branch`. A fork copies that branch into a new file whose header carries
+/// `parent_session` and `parent_entry`.
 import datetime
 import fs
 import json
 import os
+import path
 import rand
 import agent.store
 import ai.types
@@ -74,7 +81,17 @@ impl JsonlStore {
     /// appended: a run that fails on its first request leaves no session behind for `--continue`
     /// to pick up.
     pub fn create_lazy(home: str, cwd: str) -> Result[JsonlStore] {
-        let dir = "{home}/sessions/{cwd_slug(cwd)}"
+        return JsonlStore.create_in("{home}/sessions/{cwd_slug(cwd)}", cwd, none, none)
+    }
+
+    /// A lazy session file in `dir`; `parent_session` and `parent_entry` go into the header of a
+    /// fork.
+    fn create_in(
+        dir: str,
+        cwd: str,
+        parent_session: str?,
+        parent_entry: str?,
+    ) -> Result[JsonlStore] {
         fs.create_dir(dir)?
         let id = random_id()
         let now = datetime.now()
@@ -85,6 +102,8 @@ impl JsonlStore {
         h.str("id", id)
         h.str("cwd", cwd)
         h.str("created", now.to_iso())
+        h.str_opt("parent_session", parent_session)
+        h.str_opt("parent_entry", parent_entry)
         return ok(
             JsonlStore {
                 path: file,
@@ -105,6 +124,28 @@ impl JsonlStore {
         self.started = true
         self.pending = []
         return ok(0)
+    }
+
+    /// Copies the active branch of this session into a NEW session file in the same directory and
+    /// returns it. The header names this session and the entry the fork continues from; the
+    /// checkpoints of the copied turns come along, so `undo` works in the fork.
+    pub fn fork(self) -> Result[JsonlStore] {
+        let entries = store.active_branch(self.load()?)
+        let dir = path.parent(self.path) or "."
+        let child = JsonlStore.create_in(dir, self.cwd, some(self.id), store.active_leaf(entries))?
+        for e in entries {
+            child.append(e)?
+        }
+        child.flush()?
+        let from = self.checkpoint_dir()
+        if fs.is_dir(from) {
+            for e in entries {
+                if fs.is_dir("{from}/{e.id}") {
+                    fs.copy_tree("{from}/{e.id}", "{child.checkpoint_dir()}/{e.id}")?
+                }
+            }
+        }
+        return ok(child)
     }
 
     /// Opens an existing session file, reading its id and cwd from the header.
@@ -137,6 +178,10 @@ impl JsonlStore {
 }
 
 impl store.SessionStore for JsonlStore {
+    fn checkpoint_dir(self) -> str {
+        return "{path.parent(self.path) or "."}/{self.id}.d/checkpoints"
+    }
+
     fn append(self, entry: store.Entry) -> Result[str] {
         let id = if entry.id.is_empty() { random_id() } else { entry.id }
         let o = jsonx.obj()

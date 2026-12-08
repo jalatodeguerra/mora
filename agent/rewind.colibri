@@ -1,0 +1,166 @@
+/// Rewinding a session: which messages can be returned to, what a rewind changes, and how it is
+/// reported. The operations themselves are `Agent.undo`, `Agent.retry`, `Agent.rewind` and
+/// `JsonlStore.fork`.
+import ai.types
+import agent.compaction
+import agent.store
+
+/// What a rewind puts back.
+pub enum Mode {
+    /// The conversation and the files changed since the message.
+    Both
+    /// Only the conversation: the files stay as they are.
+    Conversation
+    /// Only the files: the conversation stays as it is.
+    Code
+}
+
+impl Mode {
+    /// `both`, `conversation` or `code`.
+    pub fn name(self) -> str {
+        return match self {
+            Both         => "both"
+            Conversation => "conversation"
+            Code         => "code"
+        }
+    }
+
+    /// The mode called `s` (`both`, `conversation`/`chat`, `code`/`files`).
+    pub fn parse(s: str) -> Mode? {
+        let n = s.trim().to_lower()
+        if n == "both" {
+            return some(Mode.Both)
+        }
+        if n == "conversation" || n == "chat" {
+            return some(Mode.Conversation)
+        }
+        if n == "code" || n == "files" {
+            return some(Mode.Code)
+        }
+        return none
+    }
+
+    /// Whether the conversation moves back.
+    pub fn conversation(self) -> bool {
+        return match self {
+            Code => false
+            _    => true
+        }
+    }
+
+    /// Whether the files are restored.
+    pub fn code(self) -> bool {
+        return match self {
+            Conversation => false
+            _            => true
+        }
+    }
+}
+
+/// A message of the user that a rewind can return to.
+pub class Turn {
+    /// Session entry id.
+    pub id: str
+    pub text: str
+    /// 1 for the first message of the branch.
+    pub number: int
+}
+
+/// Whether `m` is something the user typed: not a `<system-reminder>` injected by mora and not a
+/// compaction summary.
+pub fn is_prompt(m: types.Message) -> bool {
+    return match m {
+        User(t) => !t.trim().is_empty()
+            && !t.trim().starts_with("<system-reminder>")
+            && !t.starts_with(compaction.SUMMARY_HEADER)
+        _       => false
+    }
+}
+
+/// The user messages of `entries` (a branch), oldest first.
+pub fn turns(entries: List[store.Entry]) -> List[Turn] {
+    let out: List[Turn] = []
+    for e in entries {
+        if e.kind != store.KIND_MESSAGE || !is_prompt(e.message) {
+            continue
+        }
+        if let User(t) = e.message {
+            out.push(Turn { id: e.id, text: t, number: out.len() + 1 })
+        }
+    }
+    return out
+}
+
+/// What a rewind did.
+pub class Report {
+    /// The text of the message rewound to, to put back into the editor.
+    pub text: str
+    pub mode: Mode = Mode.Both
+    /// Files put back, files removed (they did not exist before), and files skipped because
+    /// someone else changed them after mora's last write.
+    pub restored: List[str] = []
+    pub removed: List[str] = []
+    pub conflicts: List[str] = []
+    /// Whether the session keeps file checkpoints at all.
+    pub tracked: bool = true
+}
+
+impl Report {
+    /// A one-paragraph account for the user, ending with what is not tracked.
+    pub fn message(self) -> str {
+        let sb = StrBuilder()
+        match self.mode {
+            Both         => sb.push("Rewound the conversation and the files.")
+            Conversation => sb.push("Rewound the conversation; files were left as they are.")
+            Code         => sb.push("Restored the files; the conversation was left as it is.")
+        }
+        if self.mode.code() {
+            if !self.tracked {
+                sb.push(" This session keeps no file checkpoints.")
+            } else {
+                sb.push(
+                    " {self.restored.len()} file(s) restored, {self.removed.len()} removed.",
+                )
+            }
+            if !self.conflicts.is_empty() {
+                sb.push(
+                    " Skipped {self.conflicts.len()} file(s) changed since mora wrote them (edited by someone else): {self.conflicts.join(", ")}.",
+                )
+            }
+        }
+        sb.push(" Files changed by bash are not tracked and were not restored.")
+        return sb.to_str()
+    }
+}
+
+test "prompts are the user's own messages" {
+    assert(is_prompt(types.Message.user("fix it")))
+    assert(!is_prompt(types.Message.user("<system-reminder>Rule \"x\"</system-reminder>")))
+    assert(!is_prompt(compaction.summary_message("s")))
+    assert(!is_prompt(types.Message.user("  ")))
+    let entries = [
+        store.Entry {
+            id: "1",
+            message: types.Message.user("<system-reminder>notes</system-reminder>"),
+        },
+        store.Entry { id: "2", message: types.Message.user("first") },
+        store.Entry { id: "3", parent_id: some("2"), kind: store.KIND_CUSTOM },
+        store.Entry { id: "4", parent_id: some("3"), message: types.Message.user("second") },
+    ]
+    let ts = turns(entries)
+    assert_eq(ts.len(), 2)
+    assert_eq(ts[1].id, "4")
+    assert_eq(ts[1].number, 2)
+    assert_eq(ts[0].text, "first")
+}
+
+test "modes parse and the report mentions bash" {
+    assert_eq(Mode.parse("Code").expect("mode").name(), "code")
+    assert(Mode.parse("nope").is_none())
+    assert(Mode.Both.conversation() && Mode.Both.code())
+    assert(!Mode.Code.conversation() && !Mode.Conversation.code())
+    let r = Report { text: "t", conflicts: ["/a"], restored: ["/b"] }
+    assert(r.message().contains("1 file(s) restored"))
+    assert(r.message().contains("edited by someone else): /a"))
+    assert(r.message().contains("bash are not tracked"))
+}
