@@ -302,7 +302,7 @@ pub fn run(front: fn(Wiring) -> int) -> int {
         if orch.is_some() && advisor_cfg.is_some() {
             io.eprintln("mora: warning: the advisor is ignored in orchestrator mode")
         }
-        let settings = match compaction_settings(parsed, cfg, models[0]) {
+        let settings = match compaction_settings(parsed, cfg, window_model(cfg, models, orch)) {
             ok(x)  => x
             err(e) => return fail("{e}")
         }
@@ -520,7 +520,7 @@ pub fn build(
         js
     }
 
-    let settings = compaction_settings(parsed, cfg, models[0])?
+    let settings = compaction_settings(parsed, cfg, window_model(cfg, models, orch))?
     let lsp_setup = setup.install(tool_list, cfg.lsp, cwd, parsed.flag("no-lsp"), hooks.NoHooks {})?
     let mcp_clients = add_ecosystem_tools(
         tool_list,
@@ -666,6 +666,24 @@ fn int_flag(parsed: args.Parsed, name: str) -> Result[int?] {
         return err("--{name} must not be negative")
     }
     return ok(some(n))
+}
+
+/// The model whose context window bounds the conversation: the main model, or in orchestrator
+/// mode the one of the planner's and the executor's primaries with the smaller window.
+pub fn window_model(
+    cfg: config.Config,
+    models: List[types.ModelRef],
+    orch: orchestrator.Settings?,
+) -> types.ModelRef {
+    let o = orch or return models[0]
+    let p = o.planner[0]
+    let e = o.executor[0]
+    return if config.context_window_for(cfg, p.to_str()) <
+        config.context_window_for(cfg, e.to_str()) {
+        p
+    } else {
+        e
+    }
 }
 
 /// Compaction settings from the flags, then config.json, then the defaults.
@@ -869,4 +887,23 @@ test "orchestrator settings: flags and config, defaults to the main models" {
     let b = orchestrator_settings(plain, cfg, main).expect("ok").expect("some")
     a.state.phase = orchestrator.Phase.Execute
     assert_eq(b.state.phase, orchestrator.Phase.Plan)
+}
+
+test "orchestrator compaction uses the smaller of the planner and executor windows" {
+    let main = parse_models("m/main").expect("parses")
+    let cfg = config.parse(r#"{"context_windows":{"a/big":900000,"x/small":50000}}"#)
+        .expect("parses")
+    let p = make_parser()
+    let plain = p.parse(["mora"]).expect("parses")
+    assert_eq(window_model(cfg, main, none).to_str(), "m/main")
+    let o1 = p.parse(["mora", "--planner", "a/big", "--executor", "x/small"]).expect("parses")
+    let s1 = orchestrator_settings(o1, cfg, main).expect("ok")
+    assert_eq(window_model(cfg, main, s1).to_str(), "x/small")
+    assert_eq(
+        compaction_settings(plain, cfg, window_model(cfg, main, s1)).expect("ok").context_window,
+        50000,
+    )
+    let o2 = p.parse(["mora", "--planner", "x/small", "--executor", "a/big"]).expect("parses")
+    let s2 = orchestrator_settings(o2, cfg, main).expect("ok")
+    assert_eq(window_model(cfg, main, s2).to_str(), "x/small")
 }

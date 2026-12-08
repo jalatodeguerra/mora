@@ -1,5 +1,6 @@
 import json
 import agent.advisor
+import agent.compaction
 import agent.events
 import agent.hooks
 import agent.loop
@@ -363,4 +364,156 @@ test "the advisor is not used in orchestrator mode" {
 
 fn agent_advisor() -> advisor.Settings {
     return advisor.Settings { model: testkit.model("p/adv") }
+}
+
+/// Denies `build`, and turns the result of `handoff` into an error when `break_handoff`.
+class Gate {
+    break_handoff: bool = false
+}
+
+impl hooks.Hooks for Gate {
+    fn before_tool(self, call: types.ToolCall) -> hooks.ToolDecision {
+        if call.name == "build" {
+            return hooks.ToolDecision.Deny(reason: "no builds")
+        }
+        return hooks.ToolDecision.Allow
+    }
+
+    fn after_tool(self, call: types.ToolCall, result: tool.ToolResult) -> hooks.AfterTool {
+        if self.break_handoff && call.name == "handoff" {
+            return hooks.AfterTool.Replace(result: tool.ToolResult.error("blocked by hook"))
+        }
+        return hooks.AfterTool.Keep
+    }
+}
+
+fn long_usage_msg(calls: List[types.ToolCall]) -> testkit.Step {
+    let mut m = testkit.call_msg(calls)
+    m.usage = types.Usage { input: 950, output: 5 }
+    return testkit.Step.Reply(msg: m)
+}
+
+test "the plan survives compaction in the execute phase" {
+    let plan = r#"{"plan":"1. edit a\n2. run the tests"}"#
+    let (b, _p, e) = routes(
+        [long_usage_msg([testkit.call("h", "handoff", plan)])],
+        [testkit.Step.Reply(msg: testkit.reply("SUMMARY")), say("finished")],
+    )
+    let evs: List[events.Event] = []
+    let mut s = settings()
+    s.review = false
+    let a = testkit.make_agent(
+        b,
+        store.MemoryStore.new(),
+        [Fake { id: "read" }],
+        evs: evs,
+        orch: some(s),
+        settings: compaction.Settings {
+            context_window: 1000,
+            reserve_tokens: 100,
+            keep_recent_tokens: 10,
+        },
+    )
+    let out = a.run("do {"x".repeat(200)}")
+    assert_eq(out.text, "finished")
+    assert(testkit.event_names(evs).contains("compaction:threshold"))
+    // the executor summarized (the planner has no script left to answer it)
+    assert_eq(e.requests.len(), 2)
+    assert_eq(e.requests[0].system, compaction.SUMMARY_SYSTEM)
+    // and the plan is in what the executor model receives afterwards
+    let want = types.Message.user(orchestrator.plan_reminder("1. edit a\n2. run the tests"))
+    let seen = e.requests[1].messages.filter(fn(m) => m == want)
+    assert_eq(seen.len(), 1)
+    assert(compaction.is_summary(e.requests[1].messages[0]))
+}
+
+test "set_models replaces the executor chain in orchestrator mode" {
+    let (b, _p, e) = routes([handoff()], [say("never")])
+    let e2 = testkit.Scripted { steps: [say("from exec2")] }
+    b.routes["exec2"] = e2
+    let evs: List[events.Event] = []
+    let mut s = settings()
+    s.review = false
+    let a = agent_for(b, s, evs)
+    a.set_models([testkit.model("p/exec2")])
+    let out = a.run("x")
+    assert_eq(out.text, "from exec2")
+    assert_eq(e.requests.len(), 0)
+    assert_eq(e2.requests.len(), 1)
+}
+
+test "denied calls and wrong switches do not count as executor failures" {
+    let (b, _p, e) = routes(
+        [handoff(), say("never")],
+        [
+            step_call("d1", "build"),
+            step_call("d2", "build"),
+            handoff("w1"),
+            handoff("w2"),
+            say("fin"),
+        ],
+    )
+    let evs: List[events.Event] = []
+    let mut s = settings()
+    s.review = false
+    let a = agent_for(b, s, evs, tools: [Fake { id: "build", fails: true }], h: Gate {})
+    let out = a.run("x")
+    assert_eq(out.text, "fin")
+    assert_eq(e.requests.len(), 5)
+    assert(!model_names(evs).contains("plan:errors:p/plan"))
+}
+
+test "calls after a switch in the same batch are skipped" {
+    let (b, p, e) = routes(
+        [
+            testkit.Step.Reply(
+                msg: testkit.call_msg(
+                    [
+                        testkit.call("r0", "read", "{{}}"),
+                        testkit.call("h", "handoff", r#"{"plan":"p"}"#),
+                        testkit.call("w0", "grep", "{{}}"),
+                    ],
+                ),
+            ),
+        ],
+        [say("fin")],
+    )
+    let evs: List[events.Event] = []
+    let mut s = settings()
+    s.review = false
+    let a = agent_for(b, s, evs, tools: [Fake { id: "grep" }])
+    let out = a.run("x")
+    assert_eq(out.text, "fin")
+    let results = testkit.tool_results(a)
+    assert_eq(results[0], "read ok")
+    assert(results[2].starts_with("skipped: control passed to the executor"))
+    assert_eq(p.requests.len(), 1)
+    assert_eq(e.requests.len(), 1)
+}
+
+test "a hook that turns a handoff into an error cancels the switch" {
+    let (b, p, e) = routes([handoff(), say("still planning")], [])
+    let evs: List[events.Event] = []
+    let a = agent_for(b, settings(), evs, h: Gate { break_handoff: true })
+    let out = a.run("x")
+    assert_eq(out.text, "still planning")
+    assert_eq(p.requests.len(), 2)
+    assert_eq(e.requests.len(), 0)
+    assert(!model_names(evs).contains("execute:handoff:p/exec"))
+}
+
+test "a handoff tells the executor about the review only when it is on" {
+    let (b, _p, _e) = routes([handoff(), say("ok")], [say("fin")])
+    let evs: List[events.Event] = []
+    let mut s = settings()
+    s.review = true
+    let a = agent_for(b, s, evs)
+    let _ = a.run("x")
+    assert(testkit.tool_results(a)[0].contains("will review your work"))
+    let (b2, _p2, _e2) = routes([handoff()], [say("fin")])
+    let mut s2 = settings()
+    s2.review = false
+    let a2 = agent_for(b2, s2, evs)
+    let _ = a2.run("x")
+    assert(!testkit.tool_results(a2)[0].contains("review"))
 }

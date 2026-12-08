@@ -98,6 +98,9 @@ fn cancel_after(c: Coroutine[tool.ToolResult], secs: float) {
     }
 }
 
+/// Whether `name` is one of the orchestrator's switch tools.
+fn is_switch(name: str) -> bool => name == "handoff" || name == "ask_planner"
+
 /// One tool call of a model message on its way to a recorded result.
 class Slot {
     call: types.ToolCall
@@ -105,6 +108,8 @@ class Slot {
     /// Skipped before its ToolStart (aborted while announcing): recorded, but no ToolEnd event.
     quiet: bool = false
     recorded: bool = false
+    /// Its error (if any) is not a tool failure: refused by the plan gate or a hook, or skipped.
+    refused: bool = false
 }
 
 /// A conversation with tools. Create with `Agent.new`, optionally `resume`, then `run` prompts.
@@ -129,6 +134,8 @@ pub class Agent {
     fired_rules: List[str] = []
     /// Set by the stream callback when a rule matched the model call in flight.
     rule_hit: rules.Rule? = none
+    /// Whether the last tool batch had a real tool failure (orchestrator error escalation).
+    batch_failed: bool = false
 }
 
 impl Agent {
@@ -210,9 +217,14 @@ impl Agent {
     /// The conversation so far.
     pub fn messages(self) -> List[types.Message] => self.history
 
-    /// Replaces the model chain (first is primary) for the calls that follow.
+    /// Replaces the model chain (first is primary) for the calls that follow. In orchestrator
+    /// mode this replaces the executor's chain (the planner's comes from the configuration), so
+    /// switching the model in the TUI or over ACP changes the executor.
     pub fn set_models(self, models: List[types.ModelRef]) {
         self.cfg.models = models
+        if let some(o) = self.cfg.orchestrator {
+            self.cfg.orchestrator = some(orchestrator.Settings { executor: models, ..o })
+        }
     }
 
     /// Queues a user message that is injected before the next model call, even while a run is
@@ -306,17 +318,28 @@ impl Agent {
         let idx = cut or return err("nothing to compact")
         let before = self.context_tokens()
         self.emit(events.Event.CompactionStart(reason: reason))
+        // In orchestrator mode the executor chain summarizes and the summary keeps the plan.
+        let mut focus = instructions
+        let mut summary_models = self.cfg.models
+        if let some(o) = self.cfg.orchestrator {
+            summary_models = o.executor
+            focus = if instructions.trim().is_empty() {
+                orchestrator.SUMMARY_FOCUS
+            } else {
+                "{instructions.trim()} {orchestrator.SUMMARY_FOCUS}"
+            }
+        }
         let summarizer = compaction.Summarizer {
             prev_read: self.files_read,
             prev_modified: self.files_modified,
             backend: self.cfg.backend,
-            models: self.cfg.models,
+            models: summary_models,
             abort: self.current,
             max_tokens: self.cfg.max_tokens,
             session_id: self.routing(),
             retry_delay: self.cfg.retry_base_delay,
         }
-        let done = match compaction.summarize(summarizer, self.history[0..idx], instructions) {
+        let done = match compaction.summarize(summarizer, self.history[0..idx], focus) {
             ok(t) => t
             err(e) => {
                 self.emit(
@@ -374,14 +397,32 @@ impl Agent {
                 rebuilt_ids.push(self.history_ids[k])
             }
         }
-        for m in kept {
-            rebuilt.push(m)
+        // The orchestrator's plan outlives the compaction too: one fresh copy (the latest plan,
+        // or the newest one already in the history) goes after the kept messages, older copies go.
+        let mut plan_msg: types.Message? = none
+        if let some(o) = self.cfg.orchestrator {
+            if !o.state.plan.trim().is_empty() {
+                plan_msg = some(types.Message.user(orchestrator.plan_reminder(o.state.plan)))
+            } else {
+                for m in self.history {
+                    if orchestrator.is_plan_reminder(m) {
+                        plan_msg = some(m)
+                    }
+                }
+            }
+        }
+        for (k, m) in kept.iter().enumerate() {
+            if !orchestrator.is_plan_reminder(m) {
+                rebuilt.push(m)
+                rebuilt_ids.push(kept_ids[k])
+            }
         }
         self.history = rebuilt
-        for k in kept_ids {
-            rebuilt_ids.push(k)
-        }
         self.history_ids = rebuilt_ids
+        if let some(pm) = plan_msg {
+            // recorded after the compaction entry, so a resumed session rebuilds the same context
+            let _ = self.record(pm)
+        }
         self.usage_from = self.history.len()
         self.files_read = done.read
         self.files_modified = done.modified
@@ -472,6 +513,10 @@ impl Agent {
                                 some("cannot save message: {e}"),
                             )
                         }
+                        // a new turn of the planner: it counts against max_steps, and a rule
+                        // retry of the executor's turn does not carry over
+                        redo = false
+                        st.rule_retries = 0
                     }
                 }
             }
@@ -673,16 +718,7 @@ impl Agent {
             return ok(())
         }
         st.exec_steps += 1
-        let mut failed = false
-        let n = msg.tool_calls.len()
-        for i in (self.history.len() - n)..self.history.len() {
-            if let ToolResult(_, _, _, is_error) = self.history[i] {
-                if is_error {
-                    failed = true
-                }
-            }
-        }
-        st.fail_streak = if failed { st.fail_streak + 1 } else { 0 }
+        st.fail_streak = if self.batch_failed { st.fail_streak + 1 } else { 0 }
         if o.escalate_after > 0 && st.fail_streak >= o.escalate_after {
             self.hand_to_planner(st, o, "errors", orchestrator.errors_text(st.fail_streak))?
         } else if o.check_every > 0 && st.exec_steps >= o.check_every {
@@ -946,6 +982,7 @@ impl Agent {
         for slot in slots {
             if self.current.is_aborted() {
                 slot.result = some(tool.ToolResult.error("skipped: aborted"))
+                slot.refused = true
                 slot.quiet = true
                 continue
             }
@@ -954,6 +991,7 @@ impl Agent {
                 if o.state.phase == orchestrator.Phase.Plan {
                     if let some(why) = orchestrator.plan_denial(o, slot.call) {
                         slot.result = some(tool.ToolResult.error(why))
+                        slot.refused = true
                         continue
                     }
                 }
@@ -961,6 +999,7 @@ impl Agent {
             match self.cfg.hooks.before_tool(slot.call) {
                 Deny(reason) => {
                     slot.result = some(tool.ToolResult.error("Tool call denied: {reason}"))
+                    slot.refused = true
                 }
                 Allow => {}
             }
@@ -981,10 +1020,34 @@ impl Agent {
                     // These calls were announced with ToolStart, so they get a ToolEnd as well.
                     if slots[i].result.is_none() {
                         slots[i].result = some(tool.ToolResult.error(why))
+                        slots[i].refused = true
                     }
                     i += 1
                 }
                 break
+            }
+            // A handoff / ask_planner already passed control: the calls after it in this batch
+            // were meant for the other model and do not run (the tools are sequential, so only
+            // calls that had not started are affected).
+            if let some(o) = self.cfg.orchestrator {
+                if let some(sw) = o.state.pending {
+                    let who = match sw {
+                        ToExecute => "executor"
+                        ToPlan    => "planner"
+                    }
+                    while i < n {
+                        if slots[i].result.is_none() {
+                            slots[i].result = some(
+                                tool.ToolResult.error(
+                                    "skipped: control passed to the {who}; call it again if still needed",
+                                ),
+                            )
+                            slots[i].refused = true
+                        }
+                        i += 1
+                    }
+                    break
+                }
             }
             // The unit to run: this call if sequential, else every following open call up to the
             // next sequential one.
@@ -1008,22 +1071,35 @@ impl Agent {
                 let r = results[k]
                 // Every call that ran goes through after_tool, even after an earlier Stop in this
                 // unit, so a redacting hook cannot be bypassed by a batch-mate. The first Stop wins.
-                slot.result = some(
-                    match self.cfg.hooks.after_tool(slot.call, r) {
-                        Keep        => r
-                        Replace(nr) => nr
-                        Stop(reason) => {
-                            if stop.is_none() {
-                                stop = some(reason)
-                            }
-                            r
+                let fin = match self.cfg.hooks.after_tool(slot.call, r) {
+                    Keep        => r
+                    Replace(nr) => nr
+                    Stop(reason) => {
+                        if stop.is_none() {
+                            stop = some(reason)
                         }
-                    },
-                )
+                        r
+                    }
+                }
+                slot.result = some(fin)
+                // A hook that turned the result of a switch into an error cancels the switch.
+                if fin.is_error && is_switch(slot.call.name) {
+                    if let some(o) = self.cfg.orchestrator {
+                        o.state.pending = none
+                    }
+                }
             }
             next = self.flush(slots, next)?
         }
         next = self.flush(slots, next)?
+        // Hook and gate refusals, skipped calls and the switch tools' own errors (wrong phase,
+        // missing argument) are not tool failures.
+        self.batch_failed = slots.any(
+            fn(sl) => !sl.refused && !is_switch(sl.call.name) && match sl.result {
+                some(r) => r.is_error
+                none    => false
+            },
+        )
         return ok(stop)
     }
 
