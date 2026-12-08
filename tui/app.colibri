@@ -49,6 +49,8 @@ pub enum Msg {
     CompactDone(error: str?)
     /// A `!cmd` finished.
     ShellDone(cmd: str, send: bool, output: str, failed: bool)
+    /// The `@` file list is ready.
+    Files(files: List[str])
     /// A warning from a background job that must not write to the terminal itself.
     Warn(text: str)
 }
@@ -98,7 +100,9 @@ class Ui {
     branch: str = ""
     home_dir: str = ""
     files: List[str] = []
+    /// `@` file list: loading it runs in a coroutine, the menu opens when it is ready.
     files_loaded: bool = false
+    files_loading: bool = false
     slash_rows: List[commands.MenuItem] = []
     model_rows: List[commands.MenuItem] = []
     windows: Map[str, int] = Map[str, int]()
@@ -154,6 +158,10 @@ fn load_models(reg: providers.Registry, ch: Channel[Msg]) {
     let windows = Map[str, int]()
     let items = sources.model_items(reg, windows)
     ch.send(Msg.Models(items: items.clone(), windows: windows.clone()))
+}
+
+fn files_job(cwd: str, ch: Channel[Msg]) {
+    ch.send(Msg.Files(files: sources.project_files(cwd).clone()))
 }
 
 fn shell_job(cwd: str, cmd: str, send: bool, ab: abort.Abort, ch: Channel[Msg]) {
@@ -292,6 +300,11 @@ impl Ui {
             Signal(terminate) => {
                 self.quit = true
                 self.exit_code = if terminate { 143 } else { 130 }
+            }
+            Files(files) => {
+                self.files = files
+                self.files_loaded = true
+                self.update_menu()
             }
             Warn(text) => self.notice(transcript.Level.Warn, text)
             Models(items, windows) => {
@@ -647,8 +660,11 @@ impl Ui {
         if self.ed.line_count() == 1 || true {
             if let some(q) = commands.file_query(self.ed.token_before_cursor()) {
                 if !self.files_loaded {
-                    self.files = sources.project_files(self.b.cwd)
-                    self.files_loaded = true
+                    if !self.files_loading {
+                        self.files_loading = true
+                        let _ = go files_job(self.b.cwd, self.ch)
+                    }
+                    return
                 }
                 let keep = if let some(m) = self.menu {
                     m.kind == commands.MenuKind.File

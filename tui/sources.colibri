@@ -3,11 +3,11 @@
 import fs
 import json
 import process
+import time
 import ai.providers
 import resources.skills
 import resources.templates
 import session.jsonl
-import tools.support
 import tui.commands
 import util.jsonx
 
@@ -38,14 +38,42 @@ pub fn project_files(cwd: str) -> List[str] {
             return out
         }
     }
+    return walk_limited(cwd, WALK_MAX_FILES, WALK_MAX_SECS)
+}
+
+/// Most files the fallback walk collects, and the longest it runs.
+pub const WALK_MAX_FILES = 5000
+pub const WALK_MAX_SECS = 0.3
+
+/// Directories the fallback walk never enters.
+const HEAVY_DIRS = [".git", "node_modules", "target", "dist", ".venv", "__pycache__"]
+
+/// Files below `cwd` (relative paths, breadth first) outside the heavy directories, at most
+/// `max_files` and for at most `max_secs` seconds. Meant for a coroutine: every directory read
+/// lets the others run.
+pub fn walk_limited(cwd: str, max_files: int, max_secs: float) -> List[str] {
     let out: List[str] = []
-    let all = fs.walk(cwd) or return out
-    for rel in all {
-        if support.is_ignored(rel) || fs.is_dir("{cwd}/{rel}") {
-            continue
+    let started = time.now()
+    let dirs: List[str] = [""]
+    let mut next = 0
+    while next < dirs.len() {
+        let rel = dirs[next]
+        next += 1
+        let names = fs.list(if rel.is_empty() { cwd } else { "{cwd}/{rel}" }) or continue
+        for n in names.sorted() {
+            let path = if rel.is_empty() { n } else { "{rel}/{n}" }
+            if fs.is_dir("{cwd}/{path}") {
+                if !HEAVY_DIRS.contains(n) {
+                    dirs.push(path)
+                }
+            } else {
+                out.push(path)
+                if out.len() >= max_files {
+                    return out
+                }
+            }
         }
-        out.push(rel)
-        if out.len() >= MAX_FILES {
+        if time.now() - started > max_secs {
             break
         }
     }
@@ -201,4 +229,18 @@ test "slash items list commands, templates and skills" {
     assert(labels.contains("/model"))
     assert(labels.contains("/review"))
     assert(labels.contains("/skill:demo"))
+}
+
+test "walk_limited skips heavy directories and honours the file cap" {
+    let d = fs.make_temp_dir("mora-walk") or panic("tmp")
+    let _ = fs.create_dir("{d}/src")
+    let _ = fs.create_dir("{d}/node_modules")
+    let _ = fs.create_dir("{d}/target")
+    let _ = fs.write("{d}/src/a.txt", "a")
+    let _ = fs.write("{d}/b.txt", "b")
+    let _ = fs.write("{d}/node_modules/x.js", "x")
+    let _ = fs.write("{d}/target/y.o", "y")
+    assert_eq(walk_limited(d, 100, 5.0), ["b.txt", "src/a.txt"])
+    assert_eq(walk_limited(d, 1, 5.0).len(), 1)
+    let _ = fs.remove_tree(d)
 }

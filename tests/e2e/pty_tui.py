@@ -229,4 +229,15 @@ check("SIGTERM exits 143", code == 143, str(code))
 k = t.buf.rfind(b"aborted")
 check("the partly streamed answer reaches the scrollback on exit", k > 0 and b"partial" in t.buf[max(0, k - 120):k], repr(t.buf[-300:]))
 
+# --- scenario 9: @ completion loads the file list off the hot path --------------------------
+pid, fd = start(["--model", "mock/default", "--no-session"])
+t = Term(pid, fd)
+t.wait_for("for commands")
+t.send("@hel")
+check("@ menu lists project files once loaded", t.wait_for("hello.txt", 10))
+t.send("\x1b")
+time.sleep(0.3)
+t.send("\x15\x04")
+t.finish()
+
 sys.exit(0 if all(RESULTS) else 1)
