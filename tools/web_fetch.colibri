@@ -1,0 +1,277 @@
+/// `web_fetch`: GET an http(s) URL and return readable text (HTML is converted to markdown).
+import http
+import json
+import time
+import url
+import agent.tool
+import tools.html
+import tools.support
+
+/// Default and maximum size of the returned text, in characters.
+pub const DEFAULT_MAX_CHARS = 20000
+pub const MAX_MAX_CHARS = 200000
+/// Default and maximum request time in seconds.
+pub const DEFAULT_TIMEOUT = 30
+pub const MAX_TIMEOUT = 120
+/// The body is read up to this many bytes; the rest is dropped.
+pub const MAX_BODY_BYTES = 5000000
+
+/// Fetches a web page or text resource.
+pub class WebFetchTool {}
+
+/// What came back from the network.
+pub struct Fetched {
+    pub status: int
+    pub content_type: str
+    pub location: str = ""
+    pub body: Bytes
+    /// The body was longer than `MAX_BODY_BYTES` and was cut.
+    pub cut: bool = false
+}
+
+/// Checks that `u` is an absolute http or https URL with a host.
+pub fn check_url(u: str) -> Result[str] {
+    let parsed = url.parse(u.trim()) or |e| {
+        return err("not a valid URL: {e.message()}")
+    }
+    if parsed.scheme != "http" && parsed.scheme != "https" {
+        return err("only http and https URLs are supported, got `{parsed.scheme}`")
+    }
+    if (parsed.host or "").is_empty() {
+        return err("the URL has no host")
+    }
+    return ok(u.trim())
+}
+
+/// GETs `u` following redirects and reads at most `max_bytes` of the body, giving up after
+/// `timeout` seconds in total. Meant to run in a coroutine so it can be cancelled.
+pub fn fetch(u: str, timeout: float, max_bytes: int) -> Result[Fetched] {
+    let client = http.client()
+    client.set_timeout(timeout)
+    client.set_max_redirects(10)
+    let opts = http.options()
+    opts.headers["User-Agent"] = "mora-web-fetch/0.1"
+    opts.headers["Accept"] = "text/html,text/markdown,text/plain,application/json;q=0.9,*/*;q=0.5"
+    let started = time.now()
+    let resp = client.request_stream("GET", u, opts)?
+    defer resp.body.close()
+    let buf = BytesBuilder()
+    let mut cut = false
+    while true {
+        let left = timeout - (time.now() - started)
+        if left <= 0.0 {
+            return err("timed out after {timeout}s")
+        }
+        resp.body.set_timeout(left)
+        let chunk = resp.body.read(65536)?
+        if chunk.is_empty() {
+            break
+        }
+        buf.push_bytes(chunk)
+        if buf.len() >= max_bytes {
+            cut = true
+            break
+        }
+    }
+    return ok(
+        Fetched {
+            status: resp.status,
+            content_type: resp.headers.get("content-type") or "",
+            location: resp.headers.get("location") or "",
+            body: buf.to_bytes(),
+            cut: cut,
+        },
+    )
+}
+
+/// What kind of text a content type is.
+pub enum Kind {
+    Html
+    Text
+    Unsupported
+}
+
+/// Classifies a `Content-Type` header value; `sniff` is the start of the body, used when the
+/// header is missing.
+pub fn classify(content_type: str, sniff: str) -> Kind {
+    let mime = content_type.split(";")[0].trim().to_lower()
+    if mime == "text/html" || mime == "application/xhtml+xml" {
+        return Kind.Html
+    }
+    if mime.is_empty() || mime == "application/octet-stream" {
+        let head = sniff.trim_start().to_lower()
+        if head.starts_with("<!doctype html") || head.starts_with("<html") {
+            return Kind.Html
+        }
+        if mime.is_empty() {
+            return Kind.Text
+        }
+        return Kind.Unsupported
+    }
+    if mime.starts_with("text/")
+        || mime.ends_with("json")
+        || mime.ends_with("xml")
+        || mime.ends_with("javascript")
+        || mime.ends_with("markdown")
+        || mime.ends_with("yaml")
+        || mime.ends_with("toml") {
+        return Kind.Text
+    }
+    return Kind.Unsupported
+}
+
+/// Keeps the first `max_chars` characters of `s`; the second value is how many were dropped.
+pub fn truncate(s: str, max_chars: int) -> (str, int) {
+    if s.len() <= max_chars {
+        return (s, 0)
+    }
+    let total = s.char_count()
+    if total <= max_chars {
+        return (s, 0)
+    }
+    let mut idx = 0
+    let mut count = 0
+    for c in s.chars() {
+        if count == max_chars {
+            break
+        }
+        idx += c.to_str().len()
+        count += 1
+    }
+    return (s[0..idx], total - max_chars)
+}
+
+/// Turns a finished fetch into the tool result: error for HTTP errors and binary content,
+/// markdown for HTML, the text itself otherwise, truncated to `max_chars`.
+pub fn render(u: str, f: Fetched, max_chars: int) -> tool.ToolResult {
+    let text = f.body.to_str_lossy()
+    if f.status >= 400 {
+        let snippet = support.keep_head(collapse_lines(text), 300)
+        return tool.ToolResult.error(
+            "HTTP {f.status} fetching {u}{if snippet.is_empty() { "" } else { ": {snippet}" }}",
+        )
+    }
+    if f.status >= 300 {
+        let to = if f.location.is_empty() { "" } else { " to {f.location}" }
+        return tool.ToolResult.error(
+            "HTTP {f.status}: redirect{to} was not followed (too many redirects or no Location).",
+        )
+    }
+    let sniff = text[0..support_boundary(text, 512)]
+    let kind = classify(f.content_type, sniff)
+    let mut heading = ""
+    let mut content = text
+    match kind {
+        Html => {
+            if let some(t) = html.title(text) {
+                heading = "Title: {t}\n"
+            }
+            content = html.to_markdown(text)
+        }
+        Text => {}
+        Unsupported => {
+            return tool.ToolResult.error(
+                "Cannot show content of type `{f.content_type}` ({f.body.len()} bytes) from {u}; web_fetch returns text, HTML, JSON and markdown only.",
+            )
+        }
+    }
+    let (shown, dropped) = truncate(content, max_chars)
+    let sb = StrBuilder()
+    sb.push("URL: {u}\n{heading}\n{shown}")
+    if dropped > 0 {
+        sb.push(
+            "\n\n[truncated: {dropped} more characters; call again with a larger max_chars to see more]",
+        )
+    }
+    if f.cut {
+        sb.push("\n\n[the response was larger than {MAX_BODY_BYTES} bytes and was cut]")
+    }
+    return tool.ToolResult.text(sb.to_str())
+}
+
+fn support_boundary(s: str, max: int) -> int {
+    let mut to = if s.len() < max { s.len() } else { max }
+    while to > 0 && !s.is_char_boundary(to) {
+        to -= 1
+    }
+    return to
+}
+
+fn collapse_lines(s: str) -> str {
+    return s
+        .replace("\n", " ")
+        .replace("\r", " ")
+        .split(" ")
+        .filter(fn(w) => !w.is_empty())
+        .join(" ")
+}
+
+impl tool.Tool for WebFetchTool {
+    fn name(self) -> str => "web_fetch"
+
+    fn description(self) -> str {
+        return "Fetch an http(s) URL with GET and return its content as text: HTML pages are converted to markdown (scripts, styles and navigation removed), JSON, markdown and plain text are returned as they are. Follows redirects. Output is cut to max_chars (default 20000)."
+    }
+
+    fn schema(self) -> json.Value {
+        return support.object_schema(
+            [
+                support.req("url", "string", "The http:// or https:// URL to fetch"),
+                support.opt(
+                    "max_chars",
+                    "integer",
+                    "Most characters to return (default {DEFAULT_MAX_CHARS}, at most {MAX_MAX_CHARS})",
+                ),
+                support.opt(
+                    "timeout",
+                    "integer",
+                    "Seconds to wait for the whole response (default {DEFAULT_TIMEOUT}, at most {MAX_TIMEOUT})",
+                ),
+            ],
+        )
+    }
+
+    fn run(self, args: json.Value, ctx: tool.ToolContext) -> Result[tool.ToolResult] {
+        let raw = support.arg_str(args, "url") or |r| {
+            return ok(r)
+        }
+        let u = check_url(raw) or |e| {
+            return ok(tool.ToolResult.error("Cannot fetch `{raw}`: {e.message()}"))
+        }
+        let mut max_chars = support.arg_int(args, "max_chars") or DEFAULT_MAX_CHARS
+        if max_chars < 100 {
+            max_chars = 100
+        }
+        if max_chars > MAX_MAX_CHARS {
+            max_chars = MAX_MAX_CHARS
+        }
+        let mut timeout = support.arg_int(args, "timeout") or DEFAULT_TIMEOUT
+        if timeout < 1 {
+            timeout = 1
+        }
+        if timeout > MAX_TIMEOUT {
+            timeout = MAX_TIMEOUT
+        }
+        if ctx.abort.is_aborted() {
+            return ok(tool.ToolResult.error("[aborted]"))
+        }
+        let job = go fetch(u, float(timeout), MAX_BODY_BYTES)
+        let token = ctx.abort.on_abort(fn() { job.cancel() })
+        defer ctx.abort.remove(token)
+        let joined = job.join_result()
+        if ctx.abort.is_aborted() {
+            return ok(tool.ToolResult.error("[aborted]"))
+        }
+        let res = match joined {
+            ok(r)  => r
+            err(e) => return ok(tool.ToolResult.error("Fetch of {u} failed: {e.message()}"))
+        }
+        let fetched = match res {
+            ok(f) => f
+            err(e) => {
+                return ok(tool.ToolResult.error("Fetch of {u} failed: {e.message()}"))
+            }
+        }
+        return ok(render(u, fetched, max_chars))
+    }
+}

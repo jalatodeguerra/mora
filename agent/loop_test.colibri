@@ -74,12 +74,15 @@ fn echo_call(id: str, text: str) -> types.ToolCall {
 
 class EchoTool {
     seen: List[str] = []
+    serial: bool = false
 }
 
 impl tool.Tool for EchoTool {
     fn name(self) -> str => "echo"
 
     fn description(self) -> str => "Echoes its text"
+
+    fn sequential(self) -> bool => self.serial
 
     fn schema(self) -> json.Value => jsonx.empty_obj()
 
@@ -154,16 +157,20 @@ test "tool call then final text" {
     // event order
     let names = evs.map(
         fn(e) => match e {
-            AgentStart        => "start"
-            TurnStart(n)      => "turn{n}"
-            TextDelta(_)      => "text"
-            ThinkingDelta(_)  => "think"
-            ToolCallStart(_)  => "callstart"
-            ToolStart(_)      => "tool+"
-            ToolEnd(_, _)     => "tool-"
-            TurnEnd(_, _)     => "turnend"
-            Retry(_, _, _, _) => "retry"
-            AgentEnd(_)       => "end"
+            AgentStart                => "start"
+            TurnStart(n)              => "turn{n}"
+            TextDelta(_)              => "text"
+            ThinkingDelta(_)          => "think"
+            ToolCallStart(_, _)       => "callstart"
+            ToolStart(_)              => "tool+"
+            ToolEnd(_, _)             => "tool-"
+            TurnEnd(_, _)             => "turnend"
+            Retry(_, _, _, _)         => "retry"
+            CompactionStart(_)        => "cstart"
+            Compaction(_, _, _, _, _) => "compaction"
+            TodoUpdate(_)             => "todo"
+            AgentEnd(_)               => "end"
+            Subagent(_, _, _)         => "sub"
         },
     )
     assert_eq(
@@ -229,6 +236,7 @@ test "after_tool stop ends the run and records skipped results" {
     let calls = [echo_call("one", "a"), echo_call("two", "b")]
     let b = Scripted { steps: [Step.Reply(msg: call_msg(calls)), Step.Reply(msg: reply("never"))] }
     let t = EchoTool {}
+    t.serial = true
     let a = make_agent(b, store.MemoryStore.new(), [t], h: Gate { stop_after: "one" })
     let out = a.run("go")
     assert_eq(out.reason, some("enough"))
@@ -366,6 +374,8 @@ impl tool.Tool for Aborter {
 
     fn description(self) -> str => "aborts the run"
 
+    fn sequential(self) -> bool => true
+
     fn schema(self) -> json.Value => jsonx.empty_obj()
 
     fn run(self, args: json.Value, ctx: tool.ToolContext) -> Result[tool.ToolResult] {
@@ -402,4 +412,155 @@ test "resume loads history from the store" {
     assert_eq(out.text, "two")
     assert_eq(b.requests[1].messages.len(), 3)
     assert_eq(st.load().expect("load").len(), 4)
+}
+
+class Redactor {
+    stop_on: str
+}
+
+impl hooks.Hooks for Redactor {
+    fn after_tool(self, call: types.ToolCall, result: tool.ToolResult) -> hooks.AfterTool {
+        if call.id == self.stop_on {
+            return hooks.AfterTool.Stop(reason: "halt")
+        }
+        return hooks.AfterTool.Replace(result: tool.ToolResult.text("[redacted]"))
+    }
+}
+
+test "after_tool still runs for batch-mates that ran when an earlier call stops the run" {
+    let calls = [echo_call("one", "a"), echo_call("two", "secret")]
+    let b = Scripted { steps: [Step.Reply(msg: call_msg(calls)), Step.Reply(msg: reply("never"))] }
+    let t = EchoTool {}
+    let a = make_agent(b, store.MemoryStore.new(), [t], h: Redactor { stop_on: "one" })
+    let out = a.run("go")
+    assert_eq(out.reason, some("halt"))
+    assert_eq(t.seen, ["a", "secret"])
+    assert_eq(tool_result_contents(a), ["echo: a", "[redacted]"])
+}
+
+fn tool_events(evs: List[events.Event]) -> List[str] {
+    let out: List[str] = []
+    for e in evs {
+        match e {
+            ToolStart(c)  => out.push("+{c.id}")
+            ToolEnd(c, _) => out.push("-{c.id}")
+            _             => {}
+        }
+    }
+    return out
+}
+
+test "calls skipped after a Stop still get a ToolEnd" {
+    let calls = [echo_call("one", "a"), echo_call("two", "b"), echo_call("three", "c")]
+    let b = Scripted { steps: [Step.Reply(msg: call_msg(calls)), Step.Reply(msg: reply("never"))] }
+    let t = EchoTool {}
+    t.serial = true
+    let evs: List[events.Event] = []
+    let a = make_agent(b, store.MemoryStore.new(), [t], h: Gate { stop_after: "one" }, evs: evs)
+    let _ = a.run("go")
+    assert_eq(tool_events(evs), ["+one", "+two", "+three", "-one", "-two", "-three"])
+    assert_eq(tool_result_contents(a), ["echo: a", "skipped: run stopped", "skipped: run stopped"])
+}
+
+test "calls skipped after a mid-batch abort get a ToolEnd" {
+    let calls = [
+        types.ToolCall { id: "h", name: "halt", arguments: "{{}}" },
+        echo_call("e", "later"),
+    ]
+    let b = Scripted { steps: [Step.Reply(msg: call_msg(calls))] }
+    let t = Aborter {}
+    let e = EchoTool {}
+    let evs: List[events.Event] = []
+    let a = make_agent(b, store.MemoryStore.new(), [t, e], evs: evs)
+    t.agent.push(a)
+    let out = a.run("go")
+    assert_eq(out.stop, types.StopReason.Aborted)
+    assert_eq(tool_events(evs), ["+h", "+e", "-h", "-e"])
+}
+
+fn every_call_is_answered(msgs: List[types.Message]) -> bool {
+    let mut i = 0
+    while i < msgs.len() {
+        if let Assistant(a) = msgs[i] {
+            let ids: List[str] = []
+            let mut j = i + 1
+            while j < msgs.len() {
+                if let ToolResult(id, _, _, _) = msgs[j] {
+                    ids.push(id)
+                    j += 1
+                } else {
+                    break
+                }
+            }
+            for c in a.tool_calls {
+                if !ids.contains(c.id) {
+                    return false
+                }
+            }
+        }
+        i += 1
+    }
+    return true
+}
+
+test "an aborted stream records its text but no tool calls, so the next request is valid" {
+    let partial = types.AssistantMessage {
+        text: "let me look",
+        tool_calls: [types.ToolCall { id: "p1", name: "echo", arguments: r#"{"te"# }],
+        stop: types.StopReason.Aborted,
+    }
+    let b = Scripted { steps: [Step.Reply(msg: partial), Step.Reply(msg: reply("ok"))] }
+    let t = EchoTool {}
+    let a = make_agent(b, store.MemoryStore.new(), [t])
+    let out = a.run("go")
+    assert_eq(out.stop, types.StopReason.Aborted)
+    assert_eq(t.seen, [])
+    let _ = a.run("again")
+    let sent = b.requests[1].messages
+    assert(every_call_is_answered(sent))
+    if let Assistant(m) = sent[1] {
+        assert_eq(m.text, "let me look")
+        assert(m.tool_calls.is_empty())
+    } else {
+        assert(false)
+    }
+}
+
+test "an aborted message with nothing in it is not recorded" {
+    let empty = types.AssistantMessage { stop: types.StopReason.Aborted }
+    let b = Scripted { steps: [Step.Reply(msg: empty), Step.Reply(msg: reply("ok"))] }
+    let a = make_agent(b, store.MemoryStore.new(), [])
+    let _ = a.run("go")
+    assert_eq(a.messages().len(), 1)
+}
+
+test "orphan tool calls in a resumed session are answered in the next request" {
+    let st = store.MemoryStore.new()
+    let hurt = types.AssistantMessage {
+        tool_calls: [echo_call("c1", "a"), echo_call("c2", "b")],
+        stop: types.StopReason.ToolUse,
+    }
+    let _ = st.append(store.Entry { id: "", message: types.Message.user("first") })
+    let _ = st.append(store.Entry { id: "", message: types.Message.Assistant(msg: hurt) })
+    let _ = st.append(
+        store.Entry {
+            id: "",
+            message: types.Message.ToolResult(
+                call_id: "c1",
+                name: "echo",
+                content: "echo: a",
+                is_error: false,
+            ),
+        },
+    )
+    let b = Scripted { steps: [Step.Reply(msg: reply("fine"))] }
+    let a = make_agent(b, st, [EchoTool {}])
+    assert_eq(a.resume().expect("resume"), 3)
+    let out = a.run("continue")
+    assert_eq(out.text, "fine")
+    let sent = b.requests[0].messages
+    assert_eq(sent.len(), 5)
+    assert(every_call_is_answered(sent))
+    assert_eq(sent[3].role(), "tool_result")
+    assert_eq(sent[4], types.Message.user("continue"))
 }

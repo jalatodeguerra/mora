@@ -2,16 +2,30 @@
 import args
 import io
 import os
+import rand
+import str
+import agent.compaction
 import agent.loop
 import agent.provider
+import agent.tool
 import agent.store
 import ai.providers
 import ai.types
 import cli.config
+import cli.listing
 import cli.prompt
 import cli.render
+import resources.context
+import resources.skills
+import resources.templates
+import mcp.client as mcp_client
+import mcp.config as mcp_config
+import mcp.tools as mcp_tools
 import session.jsonl
+import subagent.agents
+import subagent.task_tool
 import tools.all
+import util.platform
 
 /// Model run in print mode when nothing else is configured: see `config.DEFAULT_MODEL`.
 pub const MAX_STEPS_DEFAULT = 50
@@ -42,10 +56,36 @@ pub fn make_parser() -> args.Parser {
     )
     p.option("cwd", help: "Working directory (default: current directory)")
     p.int_option("max-steps", default: MAX_STEPS_DEFAULT, help: "Stop after this many model calls")
+    p.option(
+        "context-window",
+        help: "Model context window in tokens (default: config.json, then {compaction.DEFAULT_CONTEXT_WINDOW})",
+    )
+    p.option(
+        "reserve-tokens",
+        help: "Compact when the context passes window minus this (default 16384)",
+    )
+    p.option(
+        "keep-recent-tokens",
+        help: "Recent tokens kept verbatim by compaction (default 20000)",
+    )
+    p.flag("no-compact", help: "Never compact the conversation")
     p.flag("continue", short: "c", help: "Resume the latest session of this directory")
     p.flag("no-session", help: "Do not write a session file")
     p.flag("json", help: "Print events as JSON lines")
     p.flag("verbose", short: "v", help: "Show thinking, usage and session details on stderr")
+    p.option(
+        "edit-mode",
+        help: "hashline (read shows LINE:HASH anchors, hashline_edit edits by them; default) or replace (string-replace edit)",
+    )
+    p.flag("no-skills", help: "Do not discover or list skills")
+    p.flag("list-resources", help: "List context files, skills and prompt templates, then exit")
+    p.flag("no-mcp", help: "Do not connect to MCP servers (mcp.json / .mcp.json)")
+    p.int_option(
+        "subagent-depth",
+        default: 1,
+        help: "Levels of subagents the `task` tool allows (0 disables the tool)",
+    )
+    p.flag("all", help: "With `models`: also list embedding models")
     p.flag("version", help: "Print the version")
     return p
 }
@@ -69,21 +109,59 @@ pub fn parse_models(spec: str) -> Result[List[types.ModelRef]] {
     return ok(out)
 }
 
-fn list_models(reg: providers.Registry, name: str) -> int {
+fn list_models(reg: providers.Registry, name: str, show_all: bool, verbose: bool) -> int {
     let spec = match reg.get(name) {
         some(s) => s
         none    => return fail("unknown provider `{name}` (known: {reg.ids().join(", ")})")
     }
-    let models = match providers.fetch_models(spec) {
+    let models = match reg.catalog(spec) {
         ok(m)  => m
         err(e) => return fail("cannot list models of `{name}`: {e}")
     }
+    io.write(format_models(name, models, show_all, verbose))
+    return 0
+}
+
+/// Ids of embedding models: not usable for chat, hidden unless `--all`.
+fn is_embedding(m: providers.ModelInfo) -> bool => m.id.to_lower().contains("embedding")
+
+/// The `models` listing. Embedding models are left out unless `show_all` (a note says how many);
+/// `verbose` adds each model's display name when it differs from the id.
+pub fn format_models(
+    name: str,
+    models: List[providers.ModelInfo],
+    show_all: bool,
+    verbose: bool,
+) -> str {
+    let sb = StrBuilder()
+    let mut hidden = 0
     for m in models {
+        if !show_all && is_embedding(m) {
+            hidden += 1
+            continue
+        }
         let eps = if m.endpoints.is_empty() { "" } else { "  [{m.endpoints.join(", ")}]" }
         let ctx = if m.context_length > 0 { "  ctx={m.context_length}" } else { "" }
-        io.write("{name}/{m.id}{ctx}{eps}\n")
+        sb.push("{name}/{m.id}{ctx}{eps}\n")
+        if verbose && !m.name.is_empty() && m.name != m.id {
+            sb.push("    {m.name}\n")
+        }
     }
-    return 0
+    if hidden > 0 {
+        sb.push("({hidden} embedding models hidden; use --all to show them)\n")
+    }
+    return sb.to_str()
+}
+
+test "models listing hides embeddings unless --all and shows names with -v" {
+    let ms = [
+        providers.ModelInfo { id: "glm-5.4", name: "GLM 5.4", context_length: 200000 },
+        providers.ModelInfo { id: "text-embedding-3-small", name: "x" },
+    ]
+    let plain = format_models("p", ms, false, false)
+    assert_eq(plain, "p/glm-5.4  ctx=200000\n(1 embedding models hidden; use --all to show them)\n")
+    assert(format_models("p", ms, true, false).contains("p/text-embedding-3-small"))
+    assert(format_models("p", ms, false, true).contains("    GLM 5.4\n"))
 }
 
 /// Runs the CLI and returns the process exit code.
@@ -109,6 +187,11 @@ pub fn run() -> int {
     let cfg = match config.load(home) {
         ok(c)  => c
         err(e) => return fail("{e}")
+    }
+    if let some(sh) = cfg.shell {
+        if os.env("MORA_SHELL") == none && !sh.is_empty() {
+            os.set_env("MORA_SHELL", sh)
+        }
     }
     let reg = providers.Registry.new()
     for s in cfg.providers {
@@ -136,9 +219,24 @@ pub fn run() -> int {
     }
 
     let positional = parsed.positionals()
+    let edit_mode = parsed.option("edit-mode")
+        or (os.env("MORA_EDIT_MODE") or (cfg.edit_mode or "hashline"))
+    let tool_list = match all.tools_for(edit_mode) {
+        ok(t)  => t
+        err(e) => return fail("{e}")
+    }
+    if (positional.first() == some("config") && parsed.option("prompt") == none)
+        || parsed.flag("list-resources") {
+        let dir = match parsed.option("cwd") {
+            some(c) => c
+            none    => os.cwd() or "."
+        }
+        io.write(listing.render(home, dir, edit_mode))
+        return 0
+    }
     if positional.first() == some("models") {
         let name = positional.get(1) or models[0].provider
-        return list_models(reg, name)
+        return list_models(reg, name, parsed.flag("all"), parsed.flag("verbose"))
     }
 
     let prompt_text = match parsed.option("prompt") {
@@ -155,11 +253,29 @@ pub fn run() -> int {
         some(c) => c
         none    => os.cwd() or "."
     }
-    let tool_list = all.default_tools()
-    let files = prompt.load_context_files(home, cwd)
     let verbose = parsed.flag("verbose")
+    let files = prompt.load_context_files(home, cwd)
+    let found_skills: List[skills.Skill] = if parsed.flag("no-skills") {
+        []
+    } else {
+        let d = skills.discover(home, context.user_home(), cwd)
+        if verbose {
+            for w in d.warnings {
+                io.eprintln("[skills] {w}")
+            }
+            let dup = skills.duplicates_line(d)
+            if !dup.is_empty() {
+                io.eprintln(dup)
+            }
+        }
+        d.skills
+    }
+    let templates_found = templates.discover(home, context.user_home(), cwd)
+    let final_prompt = templates.expand_prompt(prompt_text, templates_found) or prompt_text
 
-    let mut session_id = ""
+    // Providers such as OpenCode Go reject requests without a session id, so a run without a
+    // session file still gets one random id, used for the whole run (subagents derive from it).
+    let mut session_id = ephemeral_session_id()
     let st: store.SessionStore = if parsed.flag("no-session") {
         store.MemoryStore.new()
     } else {
@@ -174,10 +290,27 @@ pub fn run() -> int {
         js
     }
 
+    let settings = match compaction_settings(parsed, cfg, models[0]) {
+        ok(x)  => x
+        err(e) => return fail("{e}")
+    }
     let renderer = render.Renderer.new(render.Style { json: parsed.flag("json"), verbose: verbose })
+    let mcp_clients = add_ecosystem_tools(
+        tool_list,
+        parsed,
+        home,
+        cwd,
+        models,
+        provider.RegistryBackend { registry: reg },
+        files,
+        found_skills,
+        settings,
+        renderer,
+        verbose,
+    )
     let agent = loop.Agent.new(
         loop.AgentConfig {
-            system: prompt.build(tool_list, cwd, files),
+            system: prompt.build_with(tool_list, cwd, files, found_skills),
             models: models,
             backend: provider.RegistryBackend { registry: reg },
             store: st,
@@ -186,12 +319,16 @@ pub fn run() -> int {
             on_event: fn(e) { renderer.show(e) },
             cwd: cwd,
             session_id: session_id,
+            compaction: settings,
         },
     )
     if parsed.flag("continue") {
         let n = match agent.resume() {
-            ok(n)  => n
-            err(e) => return fail("cannot load session: {e}")
+            ok(n) => n
+            err(e) => {
+                mcp_tools.close_all(mcp_clients)
+                return fail("cannot load session: {e}")
+            }
         }
         if verbose {
             io.eprintln("[session] resumed {n} message(s)")
@@ -201,8 +338,9 @@ pub fn run() -> int {
     // Ctrl-C aborts the run (kills the stream and any running command) instead of the process.
     let interrupts = os.interrupted()
     let watcher = go watch_interrupts(interrupts, agent)
-    let outcome = agent.run(prompt_text)
+    let outcome = agent.run(final_prompt)
     watcher.cancel()
+    mcp_tools.close_all(mcp_clients)
 
     return match outcome.stop {
         Aborted => 130
@@ -219,10 +357,120 @@ pub fn run() -> int {
     }
 }
 
+fn int_flag(parsed: args.Parsed, name: str) -> Result[int?] {
+    let raw = parsed.option(name) or return ok(none)
+    let n = str.parse_int(raw.trim()) or {
+        return err("--{name} needs a whole number, got `{raw}`")
+    }
+    if n < 0 {
+        return err("--{name} must not be negative")
+    }
+    return ok(some(n))
+}
+
+/// Compaction settings from the flags, then config.json, then the defaults.
+pub fn compaction_settings(
+    parsed: args.Parsed,
+    cfg: config.Config,
+    primary: types.ModelRef,
+) -> Result[compaction.Settings] {
+    let base = compaction.Settings {}
+    let window = int_flag(parsed, "context-window")?
+        or config.context_window_for(cfg, primary.to_str())
+    if window < 1 {
+        return err("--context-window must be positive")
+    }
+    return ok(
+        compaction.Settings {
+            enabled: cfg.compaction_enabled && !parsed.flag("no-compact"),
+            context_window: window,
+            reserve_tokens: int_flag(parsed, "reserve-tokens")?
+                or (cfg.reserve_tokens or base.reserve_tokens),
+            keep_recent_tokens: int_flag(parsed, "keep-recent-tokens")?
+                or (cfg.keep_recent_tokens or base.keep_recent_tokens),
+        },
+    )
+}
+
+/// Appends MCP tools (unless `--no-mcp`) and the `task` tool (unless `--subagent-depth 0`) to
+/// `tool_list`. Returns the MCP clients to close at exit.
+fn add_ecosystem_tools(
+    tool_list: List[tool.Tool],
+    parsed: args.Parsed,
+    home: str,
+    cwd: str,
+    models: List[types.ModelRef],
+    backend: provider.ModelBackend,
+    files: List[context.ContextFile],
+    found_skills: List[skills.Skill],
+    settings: compaction.Settings,
+    renderer: render.Renderer,
+    verbose: bool,
+) -> List[mcp_client.Client] {
+    let clients: List[mcp_client.Client] = []
+    if !parsed.flag("no-mcp") {
+        let loaded = mcp_config.load(home, cwd)
+        for w in loaded.warnings {
+            io.eprintln("mora: warning: {w}")
+        }
+        if !loaded.servers.is_empty() {
+            let conn = mcp_tools.connect_all(loaded.servers)
+            for w in conn.warnings {
+                io.eprintln("mora: warning: {w}")
+            }
+            for t in conn.tools {
+                tool_list.push(t)
+            }
+            for c in conn.clients {
+                clients.push(c)
+            }
+            if verbose {
+                io.eprintln(
+                    "[mcp] {conn.clients.len()} server(s), {conn.tools.len()} tool(s)",
+                )
+            }
+        }
+    }
+    let depth = parsed.int_option("subagent-depth") or 1
+    if depth > 0 {
+        let found = agents.discover(home, platform.user_home(), cwd)
+        for w in found.warnings {
+            io.eprintln("mora: warning: {w}")
+        }
+        let base = tool_list.clone()
+        tool_list.push(
+            task_tool.TaskTool.new(
+                task_tool.TaskConfig {
+                    backend: backend,
+                    models: models,
+                    tools: base,
+                    base_system: fn(ts) => prompt.build_with(ts, cwd, files, found_skills),
+                    agents: found.agents,
+                    on_event: fn(e) { renderer.show(e) },
+                    home: if parsed.flag("no-session") { none } else { some(home) },
+                    max_depth: depth,
+                    max_steps: parsed.int_option("max-steps") or MAX_STEPS_DEFAULT,
+                    compaction: settings,
+                },
+            ),
+        )
+    }
+    return clients
+}
+
 fn watch_interrupts(ch: Channel[str], agent: loop.Agent) {
     for _ in ch {
         agent.abort()
     }
+}
+
+/// A random id for runs that keep no session file: 128 bits, hex.
+pub fn ephemeral_session_id() -> str {
+    let sb = StrBuilder()
+    for _ in 0..4 {
+        sb.push("{rand.int(0, 4294967295):08x}")
+    }
+    return sb.to_str()
 }
 
 fn open_session(home: str, cwd: str, resume: bool) -> Result[jsonl.JsonlStore] {
@@ -231,7 +479,7 @@ fn open_session(home: str, cwd: str, resume: bool) -> Result[jsonl.JsonlStore] {
             return ok(s)
         }
     }
-    return jsonl.JsonlStore.create(home, cwd)
+    return jsonl.JsonlStore.create_lazy(home, cwd)
 }
 
 test "model lists split on commas" {
@@ -240,4 +488,12 @@ test "model lists split on commas" {
     assert_eq(ms[1].model, "y/z")
     assert(parse_models(" ").is_err())
     assert(parse_models("nomodel").is_err())
+}
+
+test "runs without a session file still get a session id for the provider header" {
+    let a = ephemeral_session_id()
+    assert_eq(a.len(), 32)
+    assert(a != ephemeral_session_id())
+    let h = providers.build_headers(providers.opencode_go(), providers.Wire.OpenAi, some("k"), a)
+    assert_eq(h["x-opencode-session"], a)
 }

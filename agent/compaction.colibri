@@ -1,0 +1,761 @@
+/// Context compaction, Pi style: when the conversation nears the model's context window, the older
+/// part is summarized by the model and replaced by that summary; the recent part is kept verbatim.
+///
+/// This module holds the pure parts (token estimates, where to cut, the summarization prompt,
+/// rebuilding the context from stored entries) and the summarization call. `agent.loop` decides when
+/// to compact and records the result.
+import json
+import agent.provider
+import agent.store
+import ai.errors
+import ai.request
+import ai.types
+import util.abort
+import util.jsonx
+import util.text
+
+/// Window assumed when nothing says otherwise.
+pub const DEFAULT_CONTEXT_WINDOW = 128000
+
+/// Compaction knobs.
+pub struct Settings {
+    pub enabled: bool = true
+    /// The model's context window in tokens.
+    pub context_window: int = DEFAULT_CONTEXT_WINDOW
+    /// Compact when the context exceeds `context_window - reserve_tokens`.
+    pub reserve_tokens: int = 16384
+    /// Roughly this many tokens of the most recent messages are kept verbatim.
+    pub keep_recent_tokens: int = 20000
+}
+
+/// A summary message starts with this line, which is also how `is_summary` recognizes it.
+pub const SUMMARY_HEADER = "[Summary of the earlier conversation, which was compacted to save context]"
+
+/// What a finished compaction produced.
+pub struct Info {
+    pub summary: str
+    pub tokens_before: int
+    pub tokens_after: int
+    /// Id of the first session entry that stayed verbatim.
+    pub first_kept_entry_id: str
+    /// Tokens the summarization call used.
+    pub usage: types.Usage = types.Usage {}
+}
+
+/// Rough token count of text: one token per four bytes, rounded up.
+pub fn estimate_text(s: str) -> int => (s.len() + 3) / 4
+
+/// Rough token count of one message.
+pub fn estimate_message(m: types.Message) -> int {
+    return match m {
+        User(text) => estimate_text(text)
+        Assistant(a) => {
+            let mut n = estimate_text(a.text) + estimate_text(a.thinking)
+            for c in a.tool_calls {
+                n += estimate_text(c.name) + estimate_text(c.arguments)
+            }
+            n
+        }
+        ToolResult(_, name, content, _) => estimate_text(name) + estimate_text(content)
+    }
+}
+
+/// Rough token count of a list of messages.
+pub fn estimate_messages(ms: List[types.Message]) -> int {
+    let mut n = 0
+    for m in ms {
+        n += estimate_message(m)
+    }
+    return n
+}
+
+/// The context size in tokens: the usage reported with the last assistant message at or after
+/// `usage_from` plus an estimate of what came after it; with no such message, an estimate of
+/// everything plus `fixed` (system prompt and tool definitions). Older assistant messages carry
+/// usage of a context that has since been compacted, so `usage_from` skips them.
+pub fn context_tokens(history: List[types.Message], usage_from: int, fixed: int) -> int {
+    let mut i = history.len() - 1
+    while i >= usage_from && i >= 0 {
+        if let Assistant(a) = history[i] {
+            if a.usage.total() > 0
+                && a.stop != types.StopReason.Error
+                && a.stop != types.StopReason.Aborted {
+                return a.usage.total() + estimate_messages(history[i + 1..history.len()])
+            }
+        }
+        i -= 1
+    }
+    return fixed + estimate_messages(history)
+}
+
+/// Whether `tokens` leaves less than `reserve_tokens` of the window.
+pub fn should_compact(tokens: int, s: Settings) -> bool {
+    return s.enabled && tokens > s.context_window - s.reserve_tokens
+}
+
+fn is_tool_result(m: types.Message) -> bool {
+    return match m {
+        ToolResult(_, _, _, _) => true
+        _                      => false
+    }
+}
+
+/// Whether `m` is the summary message left by a previous compaction.
+pub fn is_summary(m: types.Message) -> bool {
+    return match m {
+        User(t) => t.starts_with(SUMMARY_HEADER)
+        _       => false
+    }
+}
+
+/// The user message that stands in for the compacted part.
+pub fn summary_message(summary: str) -> types.Message {
+    return types.Message.user("{SUMMARY_HEADER}\n\n{summary}")
+}
+
+/// Index of the first message to keep verbatim, or `none` when there is nothing worth summarizing.
+/// Walks back from the end until about `keep_tokens` are covered, then moves to a message that may
+/// start the kept part: never a tool result, so a tool call and its results stay together.
+pub fn find_cut(messages: List[types.Message], keep_tokens: int) -> int? {
+    let n = messages.len()
+    if n < 2 {
+        return none
+    }
+    let mut acc = 0
+    let mut cand = 0
+    let mut reached = false
+    let mut i = n - 1
+    while i >= 0 {
+        acc += estimate_message(messages[i])
+        if acc >= keep_tokens {
+            cand = i
+            reached = true
+            break
+        }
+        i -= 1
+    }
+    if !reached {
+        return none
+    }
+    let mut cut = cand
+    while cut > 0 && is_tool_result(messages[cut]) {
+        cut -= 1
+    }
+    if cut < 1 {
+        // Everything before the candidate belongs to one tool batch: cut after it instead.
+        cut = cand + 1
+        while cut < n && is_tool_result(messages[cut]) {
+            cut += 1
+        }
+        if cut >= n {
+            return none
+        }
+    }
+    // A lone summary in front of the cut has nothing new to summarize.
+    if cut == 1 && is_summary(messages[0]) {
+        return none
+    }
+    return some(cut)
+}
+
+fn clip(s: str, max: int) -> str {
+    if s.len() <= max {
+        return s
+    }
+    let head = text.truncate_bytes(s, max)
+    return "{head}... [{s.len() - head.len()} more bytes]"
+}
+
+/// The conversation as plain text for the summarizer. Tool results and long texts are clipped.
+pub fn serialize(messages: List[types.Message]) -> str {
+    let sb = StrBuilder()
+    for m in messages {
+        match m {
+            User(t) => sb.push("[User]\n{clip(t, 6000)}\n\n")
+            Assistant(a) => {
+                if !a.text.is_empty() {
+                    sb.push("[Assistant]\n{clip(a.text, 6000)}\n\n")
+                }
+                for c in a.tool_calls {
+                    sb.push("[Assistant called {c.name}]\n{clip(c.arguments, 1500)}\n\n")
+                }
+            }
+            ToolResult(_, name, content, is_error) => {
+                let tag = if is_error { "Tool error" } else { "Tool result" }
+                sb.push("[{tag}: {name}]\n{clip(content, 2000)}\n\n")
+            }
+        }
+    }
+    return sb.to_str()
+}
+
+/// Paths the model read and paths it changed, from the `path` argument of read/write/edit/
+/// hashline_edit calls in `messages`, merged with the lists of earlier compactions (`prev_read`,
+/// `prev_modified`). Each list is sorted and without duplicates; a path that was modified is not
+/// also listed as read.
+pub fn file_ops(
+    messages: List[types.Message],
+    prev_read: List[str] = [],
+    prev_modified: List[str] = [],
+) -> (List[str], List[str]) {
+    let read = Set[str]()
+    let modified = Set[str]()
+    for p in prev_read {
+        read.add(p)
+    }
+    for p in prev_modified {
+        modified.add(p)
+    }
+    for m in messages {
+        if let Assistant(a) = m {
+            for c in a.tool_calls {
+                let args = json.parse(c.arguments) or continue
+                let p = jsonx.get_str(args, "path") or continue
+                if c.name == "read" {
+                    read.add(p)
+                } else if c.name == "write" || c.name == "edit" || c.name == "hashline_edit" {
+                    modified.add(p)
+                }
+            }
+        }
+    }
+    let r = read.iter().filter(fn(p) => !modified.contains(p)).to_list()
+    let w: List[str] = modified.iter().to_list()
+    r.sort()
+    w.sort()
+    return (r, w)
+}
+
+/// The "Files touched" section appended to the summary, or `""` with no files.
+pub fn files_section(read: List[str], modified: List[str]) -> str {
+    if read.is_empty() && modified.is_empty() {
+        return ""
+    }
+    let sb = StrBuilder()
+    sb.push("\n\n## Files touched\n")
+    if !modified.is_empty() {
+        sb.push("\nModified:\n")
+        for p in modified {
+            sb.push("- {p}\n")
+        }
+    }
+    if !read.is_empty() {
+        sb.push("\nRead:\n")
+        for p in read {
+            sb.push("- {p}\n")
+        }
+    }
+    return sb.to_str().trim_end()
+}
+
+/// Marks where `files_section` starts inside a summary.
+const FILES_HEADER = "\n\n## Files touched\n"
+
+/// Splits a stored summary into the model-written part and the file lists of its "Files touched"
+/// section (for summaries written before the lists were stored in the compaction entry).
+pub fn split_files(summary: str) -> (str, List[str], List[str]) {
+    let at = summary.find(FILES_HEADER) or {
+        return (summary, [], [])
+    }
+    let read: List[str] = []
+    let modified: List[str] = []
+    let mut into = modified
+    for line in summary[(at + FILES_HEADER.len())..summary.len()].lines() {
+        let t = line.trim()
+        if t == "Modified:" {
+            into = modified
+        } else if t == "Read:" {
+            into = read
+        } else if t.starts_with("- ") {
+            into.push(t[2..t.len()])
+        }
+    }
+    return (summary[0..at], read, modified)
+}
+
+/// System prompt of the summarization call.
+pub const SUMMARY_SYSTEM = "You compress the transcript of a coding-agent session into a summary that lets the agent continue the work without the transcript. Do not continue the conversation and do not call tools; output only the summary."
+
+/// The user message of the summarization call.
+pub fn summary_prompt(conversation: str, previous: str?, instructions: str) -> str {
+    let sb = StrBuilder()
+    sb.push("<conversation>\n{conversation}</conversation>\n\n")
+    if let some(p) = previous {
+        sb.push("<previous-summary>\n{p}\n</previous-summary>\n\n")
+        sb.push(
+            "The conversation above continues from the previous summary. Update it: keep what is still relevant, add the new progress, drop what no longer matters.\n\n",
+        )
+    }
+    sb.push("Write the summary in exactly this markdown structure, keeping every heading:\n\n")
+    sb.push("## Goal\nWhat the user is trying to achieve.\n\n")
+    sb.push("## Constraints\nRequirements, preferences and rules the user stated.\n\n")
+    sb.push("## Progress\nWhat is done, what is in progress, what is blocked.\n\n")
+    sb.push("## Key decisions\nDecisions made and why.\n\n")
+    sb.push("## Next steps\nWhat should happen next, in order.\n\n")
+    sb.push(
+        "## Critical context\nExact names, paths, commands, error messages and values needed to continue.\n\n",
+    )
+    sb.push("Be concise but keep exact identifiers. Do not add a Files touched section.")
+    if !instructions.trim().is_empty() {
+        sb.push("\n\nAdditional focus: {instructions.trim()}")
+    }
+    return sb.to_str()
+}
+
+/// What `summarize` needs besides the messages.
+pub struct Summarizer {
+    pub backend: provider.ModelBackend
+    /// Tried in order; the first that answers wins.
+    pub models: List[types.ModelRef]
+    pub abort: abort.Abort
+    pub max_tokens: int? = none
+    pub session_id: str = ""
+    /// Delay before retrying a retryable failure of one model (0 for tests).
+    pub retry_delay: float = 1.0
+    /// Files read and modified before the previous compaction (they are carried forward).
+    pub prev_read: List[str] = []
+    pub prev_modified: List[str] = []
+}
+
+/// A finished summarization.
+pub struct Summary {
+    /// The summary text including the "Files touched" section.
+    pub text: str
+    /// All files read / modified so far, including earlier compactions.
+    pub read: List[str]
+    pub modified: List[str]
+    /// Tokens the summarization call used.
+    pub usage: types.Usage
+}
+
+/// Asks the model for a summary of `messages` (a leading summary message counts as the previous
+/// summary) and appends the files section.
+pub fn summarize(
+    s: Summarizer,
+    messages: List[types.Message],
+    instructions: str,
+) -> Result[Summary] {
+    let mut previous: str? = none
+    let mut prev_read = s.prev_read
+    let mut prev_modified = s.prev_modified
+    let mut body = messages
+    if !messages.is_empty() && is_summary(messages[0]) {
+        if let User(t) = messages[0] {
+            let (text, r, m) = split_files(t[SUMMARY_HEADER.len()..t.len()].trim())
+            previous = some(text.trim())
+            if prev_read.is_empty() && prev_modified.is_empty() {
+                prev_read = r
+                prev_modified = m
+            }
+        }
+        body = messages[1..messages.len()]
+    }
+    let prompt = summary_prompt(serialize(body), previous, instructions)
+    let mut last: Error = error("no model configured")
+    for model in s.models {
+        let mut attempt = 0
+        while true {
+            let req = request.Request {
+                model: model,
+                system: SUMMARY_SYSTEM,
+                messages: [types.Message.user(prompt)],
+                tools: [],
+                max_tokens: s.max_tokens or some(4096),
+                session_id: s.session_id,
+            }
+            match s.backend.stream(req, s.abort, fn(ev) {}) {
+                ok(m) => {
+                    if m.stop == types.StopReason.Aborted || s.abort.is_aborted() {
+                        return err("aborted")
+                    }
+                    if m.stop == types.StopReason.Error {
+                        last = error(m.error or "model error")
+                        break
+                    }
+                    if m.text.trim().is_empty() {
+                        last = error("the model returned an empty summary")
+                        break
+                    }
+                    let (read, modified) = file_ops(body, prev_read, prev_modified)
+                    return ok(
+                        Summary {
+                            text: "{m.text.trim()}{files_section(read, modified)}",
+                            read: read,
+                            modified: modified,
+                            usage: m.usage,
+                        },
+                    )
+                }
+                err(e) => {
+                    if s.abort.is_aborted() {
+                        return err("aborted")
+                    }
+                    last = e
+                    let retryable = match e.as[errors.ApiError]() {
+                        some(api) => api.retryable
+                        none      => false
+                    }
+                    if !retryable || attempt >= 1 {
+                        break
+                    }
+                    attempt += 1
+                    wait(s.retry_delay)
+                }
+            }
+        }
+    }
+    return err(last)
+}
+
+/// A conversation rebuilt from stored entries.
+pub struct Rebuilt {
+    /// What the model sees: the summary message (if compacted) then the kept messages.
+    pub messages: List[types.Message]
+    /// Entry id per message (the compaction entry's id for the summary message).
+    pub ids: List[str]
+    /// Whether a compaction entry was applied.
+    pub compacted: bool
+    /// The latest stored todo list (JSON array), if any.
+    pub todos: json.Value? = none
+    /// Index of the first message recorded after the last compaction: assistant usage before it
+    /// describes a context that no longer exists.
+    pub usage_from: int = 0
+    /// Files read / modified before the last compaction (from its entry, or its summary text).
+    pub read_files: List[str] = []
+    pub modified_files: List[str] = []
+}
+
+/// `custom_type` of the entry that records a `trim_results` cap.
+pub const TRIM_CUSTOM = "trim_results"
+
+/// Longest tool result kept whole by the first trim step, in bytes.
+pub const TRIM_STEPS = [32000, 16000, 8000, 4000, 2000, 1000]
+
+/// `content` cut to about `cap` bytes: the first and last half with a note in between.
+pub fn trim_text(content: str, cap: int) -> str {
+    let note_room = 160
+    if content.len() <= cap + note_room {
+        return content
+    }
+    let half = cap / 2
+    let head = text.truncate_bytes(content, half)
+    let tail = text.tail_bytes(content, half)
+    let dropped = content.len() - head.len() - tail.len()
+    return "{head}\n[... {dropped} bytes of this tool result were removed to fit the context window ...]\n{tail}"
+}
+
+/// `messages` with every tool result longer than `cap` bytes trimmed (see `trim_text`).
+pub fn trim_results(messages: List[types.Message], cap: int) -> List[types.Message] {
+    return messages.map(
+        fn(m) => match m {
+            ToolResult(id, name, content, is_error) => types.Message.ToolResult(
+                call_id: id,
+                name: name,
+                content: trim_text(content, cap),
+                is_error: is_error,
+            )
+            _ => m
+        },
+    )
+}
+
+/// The largest cap of `TRIM_STEPS` with which `messages` fit in `budget` tokens (the smallest
+/// step when none does). `none` when nothing would be trimmed, whatever the cap.
+pub fn trim_cap_for(messages: List[types.Message], fixed: int, budget: int) -> int? {
+    if fixed + estimate_messages(messages) <= budget {
+        return none
+    }
+    let mut chosen: int? = none
+    for cap in TRIM_STEPS {
+        let trimmed = trim_results(messages, cap)
+        if trimmed == messages {
+            continue
+        }
+        chosen = some(cap)
+        if fixed + estimate_messages(trimmed) <= budget {
+            break
+        }
+    }
+    return chosen
+}
+
+/// Applies the last compaction entry: `[summary] + messages from first_kept_entry_id on`. Earlier
+/// entries stay in the file (non-destructive) but are not part of the context.
+pub fn rebuild(entries: List[store.Entry]) -> Rebuilt {
+    let mut last_c = -1
+    let mut todos: json.Value? = none
+    // Entry index and cap of every trim: it applies to the tool results recorded before it.
+    let trims: List[(int, int)] = []
+    for (i, e) in entries.iter().enumerate() {
+        if e.kind == store.KIND_COMPACTION {
+            last_c = i
+        } else if e.kind == store.KIND_CUSTOM {
+            let kind = jsonx.get_str(e.data, "custom_type") or ""
+            if kind == "todo" {
+                todos = e.data.get("value")
+            } else if kind == TRIM_CUSTOM {
+                if let some(cap) = jsonx.get_int(e.data, "value") {
+                    trims.push((i, cap))
+                }
+            }
+        }
+    }
+    let messages: List[types.Message] = []
+    let ids: List[str] = []
+    let mut start = 0
+    let mut read_files: List[str] = []
+    let mut modified_files: List[str] = []
+    if last_c >= 0 {
+        let c = entries[last_c]
+        let kept = jsonx.get_str(c.data, "first_kept_entry_id") or ""
+        start = last_c
+        for (i, e) in entries.iter().enumerate() {
+            if i < last_c && e.id == kept {
+                start = i
+                break
+            }
+        }
+        let summary = jsonx.get_str(c.data, "summary") or ""
+        messages.push(summary_message(summary))
+        ids.push(c.id)
+        let stored_read = strings(c.data, "read_files")
+        let stored_modified = strings(c.data, "modified_files")
+        if stored_read.is_empty() && stored_modified.is_empty() {
+            let (_, r, m) = split_files(summary)
+            read_files = r
+            modified_files = m
+        } else {
+            read_files = stored_read
+            modified_files = stored_modified
+        }
+    }
+    let mut usage_from = 0
+    for (i, e) in entries.iter().enumerate() {
+        if i == last_c {
+            usage_from = messages.len()
+        }
+        if i >= start && e.kind == store.KIND_MESSAGE {
+            let mut m = e.message
+            for (at, cap) in trims {
+                if at > i {
+                    m = trim_results([m], cap)[0]
+                }
+            }
+            messages.push(m)
+            ids.push(e.id)
+        }
+    }
+    return Rebuilt {
+        messages: messages,
+        ids: ids,
+        compacted: last_c >= 0,
+        todos: todos,
+        usage_from: usage_from,
+        read_files: read_files,
+        modified_files: modified_files,
+    }
+}
+
+fn strings(v: json.Value, key: str) -> List[str] {
+    let out: List[str] = []
+    for item in jsonx.get_list(v, key) or [] {
+        if let some(s) = item.as_str() {
+            out.push(s)
+        }
+    }
+    return out
+}
+
+/// The `data` of a `trim_results` custom entry.
+pub fn trim_entry_data(cap: int) -> json.Value {
+    let o = jsonx.obj()
+    o.str("custom_type", TRIM_CUSTOM)
+    o.int("value", cap)
+    return o.build()
+}
+
+/// The `data` of a compaction entry.
+pub fn entry_data(
+    summary: str,
+    first_kept: str,
+    tokens_before: int,
+    read_files: List[str] = [],
+    modified_files: List[str] = [],
+) -> json.Value {
+    let o = jsonx.obj()
+    o.str("summary", summary)
+    o.str("first_kept_entry_id", first_kept)
+    o.int("tokens_before", tokens_before)
+    o.list("read_files", read_files.map(fn(p) => json.Value.str(p)))
+    o.list("modified_files", modified_files.map(fn(p) => json.Value.str(p)))
+    return o.build()
+}
+
+fn msgs(n: int, size: int) -> List[types.Message] {
+    let out: List[types.Message] = []
+    for i in 0..n {
+        out.push(types.Message.user("x".repeat(size)))
+    }
+    return out
+}
+
+test "estimates are bytes over four, rounded up" {
+    assert_eq(estimate_text("abcd"), 1)
+    assert_eq(estimate_text("abcde"), 2)
+    assert_eq(estimate_text(""), 0)
+    assert_eq(estimate_message(types.Message.user("x".repeat(40))), 10)
+}
+
+test "context tokens use the last usage and estimate what follows it" {
+    let a = types.Message.Assistant(
+        msg: types.AssistantMessage {
+            text: "ok",
+            usage: types.Usage { input: 900, output: 100 },
+        },
+    )
+    let h = [types.Message.user("hi"), a, types.Message.user("x".repeat(400))]
+    assert_eq(context_tokens(h, 0, 50), 1000 + 100)
+    // usage before `usage_from` is ignored: estimate everything
+    assert_eq(context_tokens(h, 2, 50), 50 + 1 + 1 + 100)
+    assert_eq(context_tokens([], 0, 7), 7)
+}
+
+test "should_compact compares against window minus reserve" {
+    let s = Settings { context_window: 1000, reserve_tokens: 200 }
+    assert(!should_compact(800, s))
+    assert(should_compact(801, s))
+    assert(!should_compact(5000, Settings { enabled: false }))
+}
+
+test "the cut keeps about keep_tokens and never starts at a tool result" {
+    let ms = msgs(10, 400)
+    // 100 tokens each: keep 300 -> keep the last three
+    assert_eq(find_cut(ms, 300), some(7))
+    assert_eq(find_cut(ms, 301), some(6))
+    // not enough history to cut anything
+    assert_eq(find_cut(msgs(2, 40), 100000), none)
+    assert_eq(find_cut(msgs(1, 400), 0), none)
+    // keep nothing: only the last message stays
+    assert_eq(find_cut(ms, 0), some(9))
+}
+
+fn call_assistant(id: str) -> types.Message {
+    return types.Message.Assistant(
+        msg: types.AssistantMessage {
+            tool_calls: [types.ToolCall { id: id, name: "read", arguments: r#"{"path":"a.txt"}"# }],
+            stop: types.StopReason.ToolUse,
+        },
+    )
+}
+
+fn result(id: str, size: int) -> types.Message {
+    return types.Message.ToolResult(
+        call_id: id,
+        name: "read",
+        content: "y".repeat(size),
+        is_error: false,
+    )
+}
+
+test "a cut inside a tool batch moves back to the call, keeping call and results together" {
+    // 0 user, 1 assistant(call), 2 result, 3 result, 4 user
+    let ms = [
+        types.Message.user("x".repeat(400)),
+        call_assistant("c"),
+        result("c", 400),
+        result("d", 400),
+        types.Message.user("x".repeat(40)),
+    ]
+    // keep ~110 tokens: 40/4=10 + 100 (result) -> candidate is index 3 (a result) -> back to 1
+    assert_eq(find_cut(ms, 110), some(1))
+    // if moving back would reach 0, cut after the batch instead
+    let ms2 = [call_assistant("c"), result("c", 400), result("d", 400), types.Message.user("hi")]
+    assert_eq(find_cut(ms2, 150), some(3))
+    // and with nothing after the batch there is no valid cut
+    assert_eq(find_cut([call_assistant("c"), result("c", 400), result("d", 400)], 150), none)
+}
+
+test "an existing summary alone is not summarized again" {
+    let ms = [summary_message("old"), types.Message.user("x".repeat(400))]
+    assert_eq(find_cut(ms, 0), none)
+    assert(is_summary(ms[0]))
+    assert(!is_summary(ms[1]))
+}
+
+test "file operations are collected from tool calls" {
+    let w = types.Message.Assistant(
+        msg: types.AssistantMessage {
+            tool_calls: [
+                types.ToolCall { id: "1", name: "read", arguments: r#"{"path":"b.txt"}"# },
+                types.ToolCall { id: "2", name: "read", arguments: r#"{"path":"a.txt"}"# },
+                types.ToolCall { id: "3", name: "edit", arguments: r#"{"path":"a.txt"}"# },
+                types.ToolCall { id: "4", name: "bash", arguments: r#"{"command":"ls"}"# },
+            ],
+        },
+    )
+    let (read, modified) = file_ops([w])
+    assert_eq(read, ["b.txt"])
+    assert_eq(modified, ["a.txt"])
+    assert(files_section(read, modified).contains("Modified:\n- a.txt"))
+    assert_eq(files_section([], []), "")
+}
+
+test "the prompt carries the conversation, the previous summary and the structure" {
+    let p = summary_prompt("[User]\nhi\n\n", some("old stuff"), "focus on tests")
+    assert(p.contains("<previous-summary>\nold stuff"))
+    for h in ["## Goal", "## Constraints", "## Progress", "## Key decisions", "## Next steps"] {
+        assert(p.contains(h))
+    }
+    assert(p.contains("Additional focus: focus on tests"))
+    assert(!summary_prompt("x", none, "").contains("previous-summary"))
+}
+
+test "rebuild applies the last compaction and keeps earlier entries out" {
+    let e1 = store.Entry { id: "a", message: types.Message.user("one") }
+    let e2 = store.Entry { id: "b", message: types.Message.user("two") }
+    let e3 = store.Entry { id: "c", message: types.Message.user("three") }
+    let comp = store.Entry {
+        id: "k",
+        kind: store.KIND_COMPACTION,
+        data: entry_data("S", "b", 123),
+    }
+    let e4 = store.Entry { id: "d", message: types.Message.user("four") }
+    let r = rebuild([e1, e2, e3, comp, e4])
+    assert(r.compacted)
+    assert_eq(r.ids, ["k", "b", "c", "d"])
+    assert_eq(r.messages[0], summary_message("S"))
+    assert_eq(r.messages.len(), 4)
+    let plain = rebuild([e1, e2])
+    assert(!plain.compacted)
+    assert_eq(plain.ids, ["a", "b"])
+    // an unknown first_kept id keeps only what came after the compaction
+    let lost = store.Entry { id: "k", kind: store.KIND_COMPACTION, data: entry_data("S", "zz", 1) }
+    assert_eq(rebuild([e1, lost, e4]).ids, ["k", "d"])
+}
+
+test "rebuild picks the newest todo state" {
+    let t1 = store.Entry {
+        id: "t1",
+        kind: store.KIND_CUSTOM,
+        data: json.parse(r#"{"custom_type":"todo","value":[{"id":"1"}]}"#).expect("json"),
+    }
+    let t2 = store.Entry {
+        id: "t2",
+        kind: store.KIND_CUSTOM,
+        data: json.parse(r#"{"custom_type":"todo","value":[{"id":"2"}]}"#).expect("json"),
+    }
+    let other = store.Entry {
+        id: "o",
+        kind: store.KIND_CUSTOM,
+        data: json.parse(r#"{"custom_type":"zzz","value":[]}"#).expect("json"),
+    }
+    let r = rebuild([t1, t2, other])
+    assert_eq(jsonx.get_str(r.todos.expect("todos").as_list().expect("list")[0], "id"), some("2"))
+}
+
+test "clip never splits a multibyte character" {
+    let c = clip("é".repeat(10), 5)
+    assert(c.starts_with("éé..."))
+    assert(c.contains("[16 more bytes]"))
+    assert_eq(clip("abc", 5), "abc")
+}

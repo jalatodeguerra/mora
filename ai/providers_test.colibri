@@ -1,4 +1,5 @@
 import fs
+import os
 import ai.providers
 
 test "model ids parse into catalog entries with endpoints" {
@@ -73,4 +74,149 @@ test "auth file keys" {
     assert_eq(providers.read_auth_file("{dir}/b.json"), some("k2"))
     assert_eq(providers.read_auth_file("{dir}/c.json"), none)
     assert_eq(providers.read_auth_file("{dir}/missing.json"), none)
+}
+
+test "opencode auth store: ids in order, api entries only" {
+    let dir = fs.make_temp_dir("mora-ocauth-").expect("tmp")
+    defer fs.remove_tree(dir)
+    let ids = ["opencode-go", "opencode"]
+    let zen_first = ["opencode", "opencode-go"]
+    fs.write(
+        "{dir}/both.json",
+        r#"{"opencode":{"type":"api","key":"zen"},"opencode-go":{"type":"api","key":" go "}}"#,
+    )
+        .expect("w")
+    fs.write(
+        "{dir}/zen.json",
+        r#"{"anthropic":{"type":"api","key":"a"},"opencode":{"type":"api","key":"zen"}}"#,
+    )
+        .expect("w")
+    fs.write(
+        "{dir}/oauth.json",
+        r#"{"opencode-go":{"type":"oauth","access":"x"},"opencode":{"type":"api","key":"zen"}}"#,
+    )
+        .expect("w")
+    fs.write("{dir}/none.json", r#"{"opencode":{"type":"oauth","refresh":"r"}}"#).expect("w")
+    assert_eq(providers.read_opencode_key("{dir}/both.json", ids), some("go"))
+    assert_eq(providers.read_opencode_keys("{dir}/both.json", ids), ["go", "zen"])
+    assert_eq(providers.read_opencode_key("{dir}/both.json", zen_first), some("zen"))
+    assert_eq(providers.read_opencode_key("{dir}/zen.json", ids), some("zen"))
+    assert_eq(providers.read_opencode_key("{dir}/oauth.json", ids), some("zen"))
+    assert_eq(providers.read_opencode_key("{dir}/none.json", ids), none)
+    assert_eq(providers.read_opencode_key("{dir}/missing.json", ids), none)
+    let paths = providers.opencode_auth_paths(
+        fn(n) => if n == "XDG_DATA_HOME" { some("/x") } else { none },
+        "/h",
+    )
+    assert_eq(paths, ["/x/opencode/auth.json", "/h/.local/share/opencode/auth.json"])
+}
+
+test "resolve_api_key: env first, then the opencode auth store under HOME" {
+    let dir = fs.make_temp_dir("mora-ochome-").expect("tmp")
+    defer fs.remove_tree(dir)
+    fs.create_dir("{dir}/.local/share/opencode").expect("mk")
+    fs.write(
+        "{dir}/.local/share/opencode/auth.json",
+        r#"{"opencode":{"type":"api","key":"from-file"}}"#,
+    )
+        .expect("w")
+    let old_home = os.env("HOME")
+    let old_key = os.env("OPENCODE_API_KEY")
+    let old_xdg = os.env("XDG_DATA_HOME")
+    os.set_env("HOME", dir)
+    os.unset_env("OPENCODE_API_KEY")
+    os.unset_env("XDG_DATA_HOME")
+    let spec = providers.opencode_go()
+    assert_eq(providers.resolve_api_key(spec), some("from-file"))
+    os.set_env("OPENCODE_API_KEY", "from-env")
+    assert_eq(providers.resolve_api_key(spec), some("from-env"))
+    os.unset_env("OPENCODE_API_KEY")
+    fs.write(
+        "{dir}/.local/share/opencode/auth.json",
+        r#"{"opencode-go":{"type":"api","key":"expired"},"opencode":{"type":"api","key":"fresh"}}"#,
+    )
+        .expect("w")
+    assert_eq(providers.resolve_api_keys(spec), ["fresh", "expired"])
+    let reg = providers.Registry.new()
+    assert_eq(reg.keys_for(spec), ["fresh", "expired"])
+    reg.remember_key("opencode-go", "expired")
+    assert_eq(reg.keys_for(spec), ["expired", "fresh"])
+    os.set_env("OPENCODE_API_KEY", "from-env")
+    assert_eq(providers.resolve_api_keys(spec), ["from-env", "fresh", "expired"])
+    os.unset_env("OPENCODE_API_KEY")
+    if let some(h) = old_home { os.set_env("HOME", h) }
+    if let some(k) = old_key { os.set_env("OPENCODE_API_KEY", k) }
+    if let some(x) = old_xdg { os.set_env("XDG_DATA_HOME", x) }
+}
+
+test "model listing retries without the key when it is rejected" {
+    let spec = providers.opencode_go()
+    let calls: List[str] = []
+    let warnings: List[str] = []
+    let r = providers.fetch_models_with(
+        spec,
+        ["expired"],
+        fn(url, h) {
+            calls.push(h.get("authorization") or "-")
+            if h.contains_key("authorization") {
+                return ok(
+                    providers.Reply { status: 401, body: r#"{"error":{"message":"key expired"}}"# },
+                )
+            }
+            return ok(providers.Reply { status: 200, body: r#"{"data":[{"id":"glm-5.4"}]}"# })
+        },
+        fn(m) { warnings.push(m) },
+    )
+        .expect("listed")
+    assert_eq(r.len(), 1)
+    assert_eq(calls, ["Bearer expired", "-"])
+    assert_eq(warnings.len(), 1)
+    assert(warnings[0].contains("rejected"))
+    assert(warnings[0].contains("key expired"))
+    // Several rejected keys still warn once; a later key that works needs no warning.
+    warnings.clear()
+    let tried: List[str] = []
+    let second = providers.fetch_models_with(
+        spec,
+        ["old", "new"],
+        fn(url, h) {
+            let a = h.get("authorization") or "-"
+            tried.push(a)
+            if a == "Bearer new" || a == "-" {
+                return ok(providers.Reply { status: 200, body: r#"{"data":[{"id":"m"}]}"# })
+            }
+            return ok(providers.Reply { status: 401, body: "x" })
+        },
+        fn(m) { warnings.push(m) },
+    )
+        .expect("listed")
+    assert_eq(second.len(), 1)
+    assert_eq(tried, ["Bearer old", "Bearer new"])
+    assert_eq(warnings.len(), 0)
+    warnings.clear()
+    let all_bad = providers.fetch_models_with(
+        spec,
+        ["a", "b"],
+        fn(url, h) {
+            if h.contains_key("authorization") {
+                return ok(providers.Reply { status: 401, body: "x" })
+            }
+            return ok(providers.Reply { status: 200, body: r#"{"data":[]}"# })
+        },
+        fn(m) { warnings.push(m) },
+    )
+        .expect("listed")
+    assert_eq(warnings.len(), 1)
+    assert_eq(all_bad.len(), 0)
+    warnings.clear()
+    warnings.push("keep")
+    // Without a key a 401 is final.
+    let none_key = providers.fetch_models_with(
+        spec,
+        [],
+        fn(url, h) => ok(providers.Reply { status: 401, body: "no" }),
+        fn(m) { warnings.push(m) },
+    )
+    assert(none_key.is_err())
+    assert_eq(warnings.len(), 1)
 }

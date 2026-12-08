@@ -1,15 +1,18 @@
 /// Events the agent loop reports, and the final outcome.
 import ai.types
+import agent.todo
 import agent.tool
 
 /// What a run produced.
 pub struct Outcome {
-    /// Text of the last assistant message.
+    /// Text of the final assistant message only (earlier turns' text is not repeated here).
     pub text: str
     /// `Stop` normal; `ToolUse` never; `Length` output limit or `max_steps`; `Aborted`; `Error`.
     pub stop: types.StopReason
-    /// Tokens summed over every model call of the run.
+    /// Tokens summed over every model call of the run, including those of subagents.
     pub usage: types.Usage
+    /// The part of `usage` spent by subagents started through the `task` tool.
+    pub children: types.Usage = types.Usage {}
     /// Model calls made.
     pub steps: int
     /// Why the run ended abnormally (error text, `max_steps`, a hook's stop reason).
@@ -23,11 +26,20 @@ pub enum Event {
     TextDelta(text: str)
     ThinkingDelta(text: str)
     /// The model started to write a tool call (arguments still streaming).
-    ToolCallStart(name: str)
+    ToolCallStart(id: str, name: str)
     ToolStart(call: types.ToolCall)
     ToolEnd(call: types.ToolCall, result: tool.ToolResult)
     TurnEnd(msg: types.AssistantMessage, usage: types.Usage)
     /// A model call failed with a retryable error and will be tried again, possibly on the next model.
     Retry(model: str, attempt: int, delay: float, reason: str)
+    /// Compaction is about to summarize older messages. `reason`: `threshold`, `overflow` or `manual`.
+    CompactionStart(reason: str)
+    /// Compaction finished (`error` is none and `summary` set) or failed (`error` set).
+    Compaction(reason: str, tokens_before: int, tokens_after: int, summary: str, error: str?)
+    /// The todo list changed.
+    TodoUpdate(items: List[todo.Item])
     AgentEnd(outcome: Outcome)
+    /// An event of a subagent started by the `task` tool, wrapped with the task id and agent type.
+    /// Nested subagents wrap again.
+    Subagent(task_id: str, agent: str, event: Event)
 }

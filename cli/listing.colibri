@@ -1,0 +1,34 @@
+/// `mora config` / `--list-resources`: what mora discovered for the working directory.
+import resources.context
+import resources.skills
+import resources.templates
+
+/// A human-readable report of context files, skills and prompt templates.
+pub fn render(mora_home: str, cwd: str, edit_mode: str) -> str {
+    let user_home = context.user_home()
+    let sb = StrBuilder()
+    sb.push("cwd:       {cwd}\nmora home: {mora_home}\nedit mode: {edit_mode}\n\n")
+    let files = context.load(mora_home, user_home, cwd)
+    sb.push("Context files ({files.len()}):\n")
+    for f in files {
+        sb.push("  {f.path}\n")
+    }
+    let found = skills.discover(mora_home, user_home, cwd)
+    sb.push("\nSkills ({found.skills.len()}):\n")
+    for s in found.skills {
+        sb.push("  {s.name}  {s.path}\n      {s.description}\n")
+    }
+    for w in found.warnings {
+        sb.push("  warning: {w}\n")
+    }
+    let dup = skills.duplicates_line(found)
+    if !dup.is_empty() {
+        sb.push("  {dup}\n")
+    }
+    let tpls = templates.discover(mora_home, user_home, cwd)
+    sb.push("\nPrompt templates ({tpls.len()}), use as -p \"/name args\":\n")
+    for t in tpls {
+        sb.push("  /{t.name}  {t.path}\n      {t.description}\n")
+    }
+    return sb.to_str()
+}

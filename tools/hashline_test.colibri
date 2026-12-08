@@ -1,0 +1,297 @@
+import fs
+import json
+import agent.tool
+import tools.all
+import tools.hashline
+import tools.read
+import util.abort
+import util.jsonx
+
+fn a(n: int, line: str) -> str => hashline.anchor_of(n, line)
+
+fn rep(start: str, end: str?, text: str) -> hashline.Edit {
+    return hashline.Edit { op: "replace", start: start, end: end, text: text }
+}
+
+fn del(start: str, end: str?) -> hashline.Edit {
+    return hashline.Edit { op: "delete", start: start, end: end }
+}
+
+fn after(anchor: str, text: str) -> hashline.Edit {
+    return hashline.Edit { op: "insert_after", start: anchor, text: text }
+}
+
+fn before(anchor: str, text: str) -> hashline.Edit {
+    return hashline.Edit { op: "insert_before", start: anchor, text: text }
+}
+
+fn run(text: str, edits: List[hashline.Edit]) -> Result[str, str] {
+    let (out, _) = hashline.apply_text(text, edits)?
+    return ok(out)
+}
+
+fn ctx(cwd: str) -> tool.ToolContext {
+    return tool.ToolContext { cwd: cwd, abort: abort.Abort.new() }
+}
+
+test "anchors are line numbers plus a short stable hash" {
+    let h = hashline.line_hash("fn main() \{")
+    assert_eq(h.len(), hashline.HASH_LEN)
+    assert_eq(h, hashline.line_hash("fn main() \{"))
+    assert(h != hashline.line_hash("fn main()  \{"))
+    assert_eq(a(7, "x"), "7:{hashline.line_hash("x")}")
+}
+
+test "format_lines shows anchors and a continuation hint" {
+    let out = hashline.format_lines("one\ntwo\nthree\n", 2, 1, 2000)
+    assert(out.starts_with("2:{hashline.line_hash("two")}|two\n"))
+    assert(out.contains("use offset=3"))
+    assert(hashline.format_lines("a\n", 5, 10, 2000).contains("past the end"))
+}
+
+test "parse_anchor accepts pasted anchors and rejects junk" {
+    let x = hashline.parse_anchor(" 12:A3F|let x = 1").expect("ok")
+    assert_eq(x.line, 12)
+    assert_eq(x.hash, "a3f")
+    assert_eq(hashline.parse_anchor("start").expect("ok").kind, "start")
+    assert_eq(hashline.parse_anchor("END").expect("ok").kind, "end")
+    assert(hashline.parse_anchor("12").is_err())
+    assert(hashline.parse_anchor("x:abc").is_err())
+    assert(hashline.parse_anchor("3:").is_err())
+}
+
+test "replace one line, a range, and delete" {
+    let t = "a\nb\nc\nd\n"
+    assert_eq(run(t, [rep(a(2, "b"), none, "B")]), ok("a\nB\nc\nd\n"))
+    assert_eq(run(t, [rep(a(2, "b"), some(a(3, "c")), "X\nY\nZ")]), ok("a\nX\nY\nZ\nd\n"))
+    assert_eq(run(t, [rep(a(2, "b"), some(a(3, "c")), "only")]), ok("a\nonly\nd\n"))
+    assert_eq(run(t, [del(a(2, "b"), some(a(3, "c")))]), ok("a\nd\n"))
+    assert_eq(run(t, [del(a(1, "a"), none)]), ok("b\nc\nd\n"))
+    assert_eq(run(t, [del(a(4, "d"), none)]), ok("a\nb\nc\n"))
+    // replacement text with a trailing newline is the same as without
+    assert_eq(run(t, [rep(a(1, "a"), none, "A\n")]), ok("A\nb\nc\nd\n"))
+    // an empty replacement text is one empty line
+    assert_eq(run(t, [rep(a(1, "a"), none, "")]), ok("\nb\nc\nd\n"))
+}
+
+test "insert after, before, at the start and at the end" {
+    let t = "a\nb\n"
+    assert_eq(run(t, [after(a(1, "a"), "x")]), ok("a\nx\nb\n"))
+    assert_eq(run(t, [before(a(2, "b"), "x\ny")]), ok("a\nx\ny\nb\n"))
+    assert_eq(run(t, [after("start", "top")]), ok("top\na\nb\n"))
+    assert_eq(run(t, [before("start", "top")]), ok("top\na\nb\n"))
+    assert_eq(run(t, [after("end", "bottom")]), ok("a\nb\nbottom\n"))
+    assert_eq(run(t, [before("end", "bottom")]), ok("a\nb\nbottom\n"))
+    assert_eq(run(t, [after(a(2, "b"), "tail")]), ok("a\nb\ntail\n"))
+}
+
+test "multiple edits use the original anchors and apply bottom-up" {
+    let t = "1\n2\n3\n4\n5\n"
+    let out = run(
+        t,
+        [
+            rep(a(4, "4"), none, "four\nfour-b"),
+            del(a(2, "2"), none),
+            after(a(5, "5"), "six"),
+            before(a(1, "1"), "zero"),
+        ],
+    )
+    assert_eq(out, ok("zero\n1\n3\nfour\nfour-b\n5\nsix\n"))
+}
+
+test "inserts at one position keep the order given and sit before a replacement" {
+    let t = "a\nb\nc\n"
+    assert_eq(run(t, [after(a(1, "a"), "x"), after(a(1, "a"), "y")]), ok("a\nx\ny\nb\nc\n"))
+    assert_eq(run(t, [rep(a(2, "b"), none, "B"), after(a(1, "a"), "x")]), ok("a\nx\nB\nc\n"))
+    assert_eq(run(t, [rep(a(2, "b"), none, "B"), after(a(2, "b"), "x")]), ok("a\nB\nx\nc\n"))
+}
+
+test "stale anchor: hash mismatch rejects everything and shows current lines" {
+    let t = "alpha\nbeta\ngamma\ndelta\n"
+    let e = run(t, [rep(a(1, "alpha"), none, "ALPHA"), rep("2:zzz", none, "BETA")])
+        .err()
+        .expect("rejected")
+    assert(e.contains("anchor 2:zzz is stale"))
+    assert(e.contains("line 2 is now 2:{hashline.line_hash("beta")}"))
+    assert(e.contains("> 2:{hashline.line_hash("beta")}|beta"))
+    assert(e.contains("  1:{hashline.line_hash("alpha")}|alpha"))
+    assert(e.contains("No edits were applied"))
+}
+
+test "stale anchor: line past the end, and every problem is listed" {
+    let e = run("a\nb\n", [rep("9:abc", none, "x"), del("1:000", none)]).err().expect("rejected")
+    assert(e.contains("there is no line 9"))
+    assert(e.contains("anchor 1:000 is stale"))
+}
+
+test "a file that changed since it was read rejects the patch" {
+    let before_text = "x\ny\nz\n"
+    let anchor = a(3, "z")
+    // someone inserts a line on top: line 3 is now `y`
+    let e = run("x\nnew\ny\nz\n", [rep(anchor, none, "Z")]).err().expect("rejected")
+    assert(e.contains("is stale"))
+    assert(before_text != "x\nnew\ny\nz\n")
+}
+
+test "duplicate lines are told apart by line number and checked by hash" {
+    let t = "x\nx\nx\n"
+    assert_eq(run(t, [rep(a(2, "x"), none, "Y")]), ok("x\nY\nx\n"))
+    // the right hash on the wrong line (line 2 is not `y`) is rejected
+    assert(run(t, [rep(a(2, "y"), none, "Y")]).is_err())
+}
+
+test "bad edits: overlap, reversed range, anchors of the wrong kind" {
+    let t = "a\nb\nc\nd\n"
+    assert(
+        run(t, [rep(a(1, "a"), some(a(3, "c")), "x"), del(a(3, "c"), none)])
+            .err()
+            .expect("e")
+            .contains("overlap"),
+    )
+    assert(
+        run(t, [rep(a(1, "a"), some(a(3, "c")), "x"), after(a(2, "b"), "y")])
+            .err()
+            .expect("e")
+            .contains("inserts inside"),
+    )
+    assert(
+        run(t, [rep(a(3, "c"), some(a(2, "b")), "x")]).err().expect("e").contains("before `start`"),
+    )
+    assert(run(t, [rep("start", none, "x")]).err().expect("e").contains("LINE:HASH"))
+    assert(
+        run(
+            t,
+            [
+                hashline.Edit {
+                    op: "insert_after",
+                    start: a(1, "a"),
+                    end: some(a(2, "b")),
+                    text: "x",
+                },
+            ],
+        ).is_err(),
+    )
+    // inserting right after the end of a replaced range, or before its start, is fine
+    assert_eq(
+        run(
+            t,
+            [rep(a(2, "b"), some(a(3, "c")), "M"), before(a(2, "b"), "p"), after(a(3, "c"), "q")],
+        ),
+        ok("a\np\nM\nq\nd\n"),
+    )
+}
+
+test "trailing newline is preserved, present or absent" {
+    assert_eq(run("a\nb", [rep(a(2, "b"), none, "B")]), ok("a\nB"))
+    assert_eq(run("a\nb\n", [rep(a(2, "b"), none, "B")]), ok("a\nB\n"))
+    assert_eq(run("a\nb", [after(a(2, "b"), "c")]), ok("a\nb\nc"))
+    assert_eq(run("a\n\n", [rep(a(2, ""), none, "x")]), ok("a\nx\n"))
+    assert_eq(run("only", [del(a(1, "only"), none)]), ok(""))
+}
+
+test "empty file: insert at start or end" {
+    assert_eq(run("", [after("start", "hello")]), ok("hello\n"))
+    assert_eq(run("", [after("end", "a\nb")]), ok("a\nb\n"))
+    assert(run("", [rep(a(1, ""), none, "x")]).is_err())
+}
+
+test "CRLF files stay CRLF; hashes ignore the carriage return" {
+    let t = "a\r\nb\r\nc\r\n"
+    assert_eq(hashline.split_doc(t).lines, ["a", "b", "c"])
+    assert_eq(run(t, [rep(a(2, "b"), none, "B1\nB2")]), ok("a\r\nB1\r\nB2\r\nc\r\n"))
+    assert_eq(run(t, [after("end", "d")]), ok("a\r\nb\r\nc\r\nd\r\n"))
+    assert_eq(run("a\r\nb", [rep(a(2, "b"), none, "B")]), ok("a\r\nB"))
+    // CRLF in the model's text is normalized
+    assert_eq(run("a\nb\n", [rep(a(1, "a"), none, "x\r\ny")]), ok("x\ny\nb\n"))
+    let shown = hashline.format_lines(t, 1, 10, 2000)
+    assert(!shown.contains("\r"))
+}
+
+test "a blank-line-only edit and unicode lines" {
+    assert_eq(run("é\nb\n", [rep(a(1, "é"), none, "ü")]), ok("ü\nb\n"))
+}
+
+test "parse_edits validates the argument" {
+    let v = json.parse(
+        r#"[{"op":"replace","start":"1:abc","end":"2:def","text":"x"},{"op":"delete","start":"3:aaa"}]"#,
+    )
+        .expect("json")
+    let es = hashline.parse_edits(v).expect("edits")
+    assert_eq(es.len(), 2)
+    assert_eq(es[0].end, some("2:def"))
+    assert_eq(es[1].op, "delete")
+    assert(hashline.parse_edits(json.parse(r#"[{"op":"zap","start":"1:a"}]"#).expect("j")).is_err())
+    assert(
+        hashline.parse_edits(json.parse(r#"[{"op":"replace","start":"1:a"}]"#).expect("j"))
+            .is_err(),
+    )
+    assert(hashline.parse_edits(json.parse(r#"[{"op":"delete"}]"#).expect("j")).is_err())
+    assert(hashline.parse_edits(json.parse("[]").expect("j")).is_err())
+    assert(hashline.parse_edits(json.parse("3").expect("j")).is_err())
+    // `anchor` is accepted for inserts
+    let ins = hashline.parse_edits(
+        json.parse(r#"[{"op":"insert_after","anchor":"end","text":"x"}]"#).expect("j"),
+    )
+        .expect("ok")
+    assert_eq(ins[0].start, "end")
+}
+
+test "read in hashline mode, then hashline_edit end to end" {
+    let dir = fs.make_temp_dir("mora-hl-").expect("tmp")
+    defer fs.remove_tree(dir)
+    fs.write("{dir}/f.txt", "one\ntwo\nthree\n").expect("w")
+    let rd = read.ReadTool { hashline: true }
+    let args = jsonx.obj()
+    args.str("path", "f.txt")
+    let shown = rd.run(args.build(), ctx(dir)).expect("read")
+    assert(shown.content.contains("2:{hashline.line_hash("two")}|two"))
+
+    let ed = hashline.HashlineEditTool {}
+    let call = json.parse(
+        "\{\"path\":\"f.txt\",\"edits\":[\{\"op\":\"replace\",\"start\":\"{a(2, "two")}\",\"text\":\"TWO\"\},\{\"op\":\"insert_after\",\"anchor\":\"end\",\"text\":\"four\"\}]\}",
+    )
+        .expect("json")
+    let res = ed.run(call, ctx(dir)).expect("edit")
+    assert(!res.is_error)
+    assert(res.content.contains("Edited f.txt (2 edit(s))"))
+    assert_eq(fs.read("{dir}/f.txt").expect("r"), "one\nTWO\nthree\nfour\n")
+
+    // the same call again is stale now
+    let again = ed.run(call, ctx(dir)).expect("edit")
+    assert(again.is_error)
+    assert(again.content.contains("is stale"))
+    assert_eq(fs.read("{dir}/f.txt").expect("r"), "one\nTWO\nthree\nfour\n")
+
+    let missing = ed.run(
+        json.parse(r#"{"path":"nope.txt","edits":[{"op":"delete","start":"1:abc"}]}"#).expect("j"),
+        ctx(dir),
+    )
+        .expect("edit")
+    assert(missing.is_error)
+    let bad = ed.run(json.parse(r#"{"path":"f.txt"}"#).expect("j"), ctx(dir)).expect("edit")
+    assert(bad.is_error)
+}
+
+test "edit modes select the tool set" {
+    let hl = all.tools_for("hashline").expect("hashline").map(fn(t) => t.name())
+    assert(hl.contains("hashline_edit"))
+    assert(!hl.contains("edit"))
+    // both modes carry the same extras
+    for n in ["todo", "web_fetch", "read", "write", "bash", "grep", "find", "ls"] {
+        assert(hl.contains(n), "hashline mode lacks {n}")
+    }
+    let rp = all.tools_for("replace").expect("replace").map(fn(t) => t.name())
+    assert(rp.contains("edit"))
+    assert(!rp.contains("hashline_edit"))
+    assert(all.tools_for("nope").is_err())
+}
+
+test "every file-changing tool runs alone in its turn" {
+    for mode in ["hashline", "replace"] {
+        for t in all.tools_for(mode).expect("mode") {
+            if t.name() == "hashline_edit" || t.name() == "edit" || t.name() == "write" {
+                assert(t.sequential(), "{t.name()} must be sequential")
+            }
+        }
+    }
+}

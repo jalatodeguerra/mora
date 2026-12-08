@@ -2,6 +2,7 @@ import json
 import ai.request
 import ai.sse
 import ai.types
+import ai.history
 import ai.wire_anthropic
 import util.jsonx
 
@@ -144,4 +145,33 @@ test "anthropic stream: max_tokens and error events" {
         "event: error\ndata: \{\"type\":\"error\",\"error\":\{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"\}\}\n\n",
     )
     assert(bad.is_err())
+}
+
+test "anthropic request: orphan tool calls in a stored history are answered after repair" {
+    let stored = [
+        types.Message.user("go"),
+        types.Message.Assistant(
+            msg: types.AssistantMessage {
+                tool_calls: [
+                    types.ToolCall { id: "c1", name: "ls", arguments: r#"{"path":"."}"# },
+                    types.ToolCall { id: "c2", name: "ls", arguments: r#"{"pa"# },
+                ],
+            },
+        ),
+        types.Message.ToolResult(call_id: "c1", name: "ls", content: "a", is_error: false),
+        types.Message.user("again"),
+    ]
+    let req = request.Request {
+        model: types.ModelRef { provider: "p", model: "claude-x" },
+        system: "",
+        messages: history.repair(stored),
+    }
+    let body = json.parse(wire_anthropic.build_request(req)).expect("json")
+    let msgs = jsonx.get_list(body, "messages").expect("messages")
+    // user, assistant(2 tool_use), user(2 tool_result blocks, then the next prompt's text)
+    assert_eq(msgs.len(), 3)
+    let results = jsonx.get_list(msgs[2], "content").expect("blocks")
+    assert_eq(results.len(), 3)
+    assert_eq(results.map(fn(b) => jsonx.get_str(b, "tool_use_id") or "")[0..2], ["c1", "c2"])
+    assert_eq(jsonx.get_bool(results[1], "is_error"), some(true))
 }

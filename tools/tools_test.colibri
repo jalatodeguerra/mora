@@ -1,4 +1,5 @@
 import fs
+import time
 import json
 import agent.tool
 import tools.all
@@ -8,9 +9,11 @@ import tools.find
 import tools.grep
 import tools.ls
 import tools.read
+import tools.support
 import tools.write
 import util.abort
 import util.jsonx
+import util.platform
 
 fn args(pairs: List[(str, json.Value)]) -> json.Value {
     let o = jsonx.obj()
@@ -135,10 +138,15 @@ test "bash: output, merged stderr, exit status, cwd" {
     let dir = sandbox()
     defer fs.remove_tree(dir)
     let b = bash.BashTool {}
-    let r = b.run(args([("command", s("echo out; echo err >&2; pwd"))]), ctx(dir)).expect("run")
+    let r = b.run(
+        args([("command", s("echo out; echo err >&2; echo here > marker.txt; pwd"))]),
+        ctx(dir),
+    )
+        .expect("run")
     assert(!r.is_error)
     assert(r.content.starts_with("out\nerr\n"))
-    assert(r.content.contains(dir))
+    // `pwd` prints /c/... under Git Bash, so check where the shell really ran instead
+    assert(fs.exists("{dir}/marker.txt"))
     let bad = b.run(args([("command", s("echo boom; exit 3"))]), ctx(dir)).expect("run")
     assert(bad.is_error)
     assert_eq(bad.content, "boom\n[exit code 3]")
@@ -150,14 +158,20 @@ test "bash: timeout kills the whole process group" {
     let dir = sandbox()
     defer fs.remove_tree(dir)
     let b = bash.BashTool {}
+    // bash itself can take seconds to start on Windows, so the timeout must outlast that
+    let limit = if platform.is_windows() { 8 } else { 1 }
+    let started = time.now()
     let r = b.run(
-        args([("command", s("echo start; sleep 30 & sleep 30")), ("timeout", n(1))]),
+        args([("command", s("echo start; sleep 60 & sleep 60")), ("timeout", n(limit))]),
         ctx(dir),
     )
         .expect("run")
+    let took = time.now() - started
     assert(r.is_error)
-    assert(r.content.contains("timed out after 1s"))
+    assert(r.content.contains("timed out after {limit}s"))
     assert(r.content.contains("start"))
+    // the background sleep did not keep the call alive: it ended long before the sleeps would
+    assert(took < 40.0, "took {took}s")
 }
 
 test "bash: abort kills a running command" {
@@ -194,11 +208,32 @@ test "bash output keeps the tail when huge" {
     assert(r.content.len() < 30200)
 }
 
-test "default tool set has the seven tools with object schemas" {
+test "default tool set has the built-in tools with object schemas" {
     let names = all.default_tools().map(fn(t) => t.name())
-    assert_eq(names, ["read", "write", "edit", "bash", "grep", "find", "ls"])
+    assert_eq(
+        names,
+        ["read", "write", "edit", "bash", "grep", "find", "ls", "todo", "web_fetch"],
+    )
     for t in all.default_tools() {
         assert_eq(jsonx.get_str(t.schema(), "type"), some("object"))
         assert(!t.description().is_empty())
     }
+}
+
+test "model_path: backslash paths become forward-slash paths on Windows only" {
+    assert_eq(support.model_path("E:\\a\\b", true), "E:/a/b")
+    assert_eq(support.model_path("E:/a", true), "E:/a")
+    assert_eq(support.model_path("\\\\host\\share\\x", true), "//host/share/x")
+    assert_eq(support.model_path("sub\\file.txt", true), "sub/file.txt")
+    assert_eq(support.model_path("~\\notes.md", true), "~/notes.md")
+    assert_eq(support.model_path("e:notes.txt", true), "e:/notes.txt")
+    assert_eq(support.model_path("E:", true), "E:/")
+    assert_eq(support.model_path("a/b/c.txt", true), "a/b/c.txt")
+    // elsewhere a backslash is part of a file name
+    assert_eq(support.model_path("E:\\a\\b", false), "E:\\a\\b")
+    assert_eq(support.model_path("/usr/x", false), "/usr/x")
+    assert_eq(support.resolve_for("/w", "a/b.txt", false), "/w/a/b.txt")
+    assert_eq(support.resolve_for("/w", "/etc/x", false), "/etc/x")
+    // on Windows a relative backslash path joins onto cwd with forward slashes
+    assert_eq(support.resolve_for("/w", "sub\\file.txt", true), "/w/sub/file.txt")
 }

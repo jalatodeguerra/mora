@@ -1,0 +1,93 @@
+/// Text helpers that are safe on multi-byte (UTF-8) text. Byte slices such as `s[0..n]` panic when
+/// `n` falls inside a character, so anything cutting text of unknown content goes through here.
+
+/// The largest character boundary of `s` that is `<= i` (clamped to `0..=s.len()`).
+pub fn floor_boundary(s: str, i: int) -> int {
+    let mut j = if i > s.len() { s.len() } else { i }
+    if j < 0 {
+        j = 0
+    }
+    while j > 0 && !s.is_char_boundary(j) {
+        j -= 1
+    }
+    return j
+}
+
+/// The first `max` bytes of `s`, stepping back to a character boundary; no marker is added.
+pub fn truncate_bytes(s: str, max: int) -> str {
+    if s.len() <= max {
+        return s
+    }
+    return s[0..floor_boundary(s, max)]
+}
+
+/// The last `max` bytes of `s`, starting on a character boundary; no marker is added.
+pub fn tail_bytes(s: str, max: int) -> str {
+    if s.len() <= max {
+        return s
+    }
+    let mut from = s.len() - max
+    while from < s.len() && !s.is_char_boundary(from) {
+        from += 1
+    }
+    return s[from..s.len()]
+}
+
+/// Like `s.find_from(needle, from)` but it looks at growing windows, so a hit close to `from` costs
+/// little however large `s` is (the built-in is charged for the whole text on every call, which
+/// makes a scan loop over a megabyte document quadratic in the test budget and in practice).
+pub fn find_near(s: str, needle: str, from: int) -> int? {
+    let n = s.len()
+    let mut start = floor_boundary(s, from)
+    let mut win = 256
+    while start < n {
+        let end = floor_boundary(s, start + win + needle.len())
+        if end <= start {
+            win = win * 2
+            continue
+        }
+        if let some(k) = s[start..end].find(needle) {
+            return some(start + k)
+        }
+        if end >= n {
+            return none
+        }
+        // Step back so a needle straddling the window edge is still seen.
+        let back = floor_boundary(s, end - needle.len() + 1)
+        start = if back > start { back } else { end }
+        win = win * 2
+    }
+    return none
+}
+
+test "truncate_bytes keeps whole characters" {
+    assert_eq(truncate_bytes("hello", 10), "hello")
+    assert_eq(truncate_bytes("hello", 3), "hel")
+    assert_eq(truncate_bytes("éé", 3), "é")
+    assert_eq(truncate_bytes("éé", 1), "")
+    assert_eq(truncate_bytes("日本語", 4), "日")
+    assert_eq(truncate_bytes("😀x", 3), "")
+    assert_eq(truncate_bytes("abc", 0), "")
+}
+
+test "tail_bytes keeps whole characters" {
+    assert_eq(tail_bytes("hello", 3), "llo")
+    assert_eq(tail_bytes("éé", 3), "é")
+    assert_eq(tail_bytes("ab", 5), "ab")
+}
+
+test "floor_boundary clamps" {
+    assert_eq(floor_boundary("é", 1), 0)
+    assert_eq(floor_boundary("é", 2), 2)
+    assert_eq(floor_boundary("é", 99), 2)
+    assert_eq(floor_boundary("abc", -3), 0)
+}
+
+test "find_near agrees with find_from" {
+    let hay = "ab".repeat(500) + "é<!--x-->é" + "cd".repeat(300)
+    for needle in ["<!--", "-->", "x", "é", "dd", "cdc", "zz"] {
+        for from in [0, 1, 255, 256, 257, 999, 1000, 1002, 1005, 1100, 1700] {
+            assert_eq(find_near(hay, needle, from), hay.find_from(needle, from))
+        }
+    }
+}

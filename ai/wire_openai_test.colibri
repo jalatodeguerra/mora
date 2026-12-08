@@ -2,6 +2,7 @@ import json
 import ai.request
 import ai.sse
 import ai.types
+import ai.history
 import ai.wire_openai
 import util.jsonx
 
@@ -162,4 +163,30 @@ test "openai stream: length finish and error chunk" {
         "data: \{\"error\":\{\"message\":\"Overloaded\",\"type\":\"overloaded_error\"\}\}\n\n",
     )
     assert(res.is_err())
+}
+
+test "openai request: orphan tool calls in a stored history are answered after repair" {
+    let stored = [
+        types.Message.user("go"),
+        types.Message.Assistant(
+            msg: types.AssistantMessage {
+                tool_calls: [
+                    types.ToolCall { id: "c1", name: "ls", arguments: r#"{"path":"."}"# },
+                    types.ToolCall { id: "c2", name: "ls", arguments: r#"{"path":"x"}"# },
+                ],
+            },
+        ),
+        types.Message.ToolResult(call_id: "c1", name: "ls", content: "a", is_error: false),
+        types.Message.user("again"),
+    ]
+    let req = request.Request {
+        model: types.ModelRef { provider: "p", model: "m" },
+        system: "",
+        messages: history.repair(stored),
+    }
+    let body = json.parse(wire_openai.build_request(req)).expect("json")
+    let msgs = jsonx.get_list(body, "messages").expect("messages")
+    let roles = msgs.map(fn(m) => jsonx.get_str(m, "role") or "")
+    assert_eq(roles, ["user", "assistant", "tool", "tool", "user"])
+    assert_eq(jsonx.get_str(msgs[3], "tool_call_id"), some("c2"))
 }

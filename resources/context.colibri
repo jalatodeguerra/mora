@@ -1,0 +1,133 @@
+/// Project context files: AGENTS.md with CLAUDE.md as a fallback.
+///
+/// Order (stable, most general first): `$MORA_HOME/AGENTS.md`, `~/.claude/CLAUDE.md`, then for each
+/// directory from the outermost ancestor down to the working directory: `AGENTS.md`, or, when the
+/// directory has none, `CLAUDE.md`. The walk upwards stops at the git root (the first directory
+/// with a `.git`) or at the filesystem root. A file whose path or text was already included is
+/// dropped (a CLAUDE.md symlinked or copied to AGENTS.md appears once).
+import fs
+import path
+import util.platform
+
+/// A context file included in the prompt.
+pub struct ContextFile {
+    pub path: str
+    pub content: str
+}
+
+/// The user's home directory (`$HOME`, empty when unset).
+pub fn user_home() -> str => platform.user_home()
+
+/// `cwd` and its ancestors up to the git root (inclusive) or the filesystem root, innermost first.
+pub fn ancestors(cwd: str) -> List[str] {
+    let out: List[str] = []
+    let mut dir = path.normalize(cwd)
+    while true {
+        out.push(dir)
+        if fs.exists("{dir}/.git") {
+            break
+        }
+        let up = match path.parent(dir) {
+            some(p) => p
+            none    => break
+        }
+        if up == dir || up.is_empty() {
+            break
+        }
+        dir = up
+    }
+    return out
+}
+
+/// The candidate files in load order (before reading and de-duplication).
+pub fn candidates(mora_home: str, user_home: str, cwd: str) -> List[str] {
+    let out = ["{mora_home}/AGENTS.md", "{user_home}/.claude/CLAUDE.md"]
+    let dirs = ancestors(cwd)
+    let mut i = dirs.len() - 1
+    while i >= 0 {
+        let agents = "{dirs[i]}/AGENTS.md"
+        out.push(if fs.is_file(agents) { agents } else { "{dirs[i]}/CLAUDE.md" })
+        i -= 1
+    }
+    return out
+}
+
+/// Loads the context files, skipping missing, empty and duplicate ones.
+pub fn load(mora_home: str, user_home: str, cwd: str) -> List[ContextFile] {
+    let out: List[ContextFile] = []
+    let seen_paths = Set[str]()
+    let seen_text = Set[str]()
+    for p0 in candidates(mora_home, user_home, cwd) {
+        let p = path.normalize(p0)
+        if seen_paths.contains(p) {
+            continue
+        }
+        seen_paths.add(p)
+        let text = match fs.read(p) {
+            ok(t)  => t.trim_end()
+            err(_) => continue
+        }
+        if text.trim().is_empty() || seen_text.contains(text.trim()) {
+            continue
+        }
+        seen_text.add(text.trim())
+        out.push(ContextFile { path: p, content: text })
+    }
+    return out
+}
+
+fn put(file: str, text: str) {
+    fs.write(file, text).expect("write")
+}
+
+test "context: AGENTS.md wins over CLAUDE.md per directory; parents up to the git root" {
+    let root = fs.make_temp_dir("mora-ctx-").expect("tmp")
+    defer fs.remove_tree(root)
+    fs.create_dir("{root}/outside").expect("d")
+    fs.create_dir("{root}/outside/repo").expect("d")
+    fs.create_dir("{root}/outside/repo/.git").expect("d")
+    fs.create_dir("{root}/outside/repo/pkg").expect("d")
+    fs.create_dir("{root}/outside/repo/pkg/sub").expect("d")
+    fs.create_dir("{root}/mora").expect("d")
+    fs.create_dir("{root}/user").expect("d")
+    fs.create_dir("{root}/user/.claude").expect("d")
+    put("{root}/outside/AGENTS.md", "above the git root: never loaded")
+    put("{root}/outside/repo/CLAUDE.md", "repo claude")
+    put("{root}/outside/repo/pkg/AGENTS.md", "pkg agents")
+    put("{root}/outside/repo/pkg/CLAUDE.md", "pkg claude: shadowed")
+    put("{root}/mora/AGENTS.md", "global mora")
+    put("{root}/user/.claude/CLAUDE.md", "global claude")
+    let cwd = "{root}/outside/repo/pkg/sub"
+    let files = load("{root}/mora", "{root}/user", cwd)
+    assert_eq(
+        files.map(fn(f) => f.content),
+        ["global mora", "global claude", "repo claude", "pkg agents"],
+    )
+    assert_eq(files[2].path, "{root}/outside/repo/CLAUDE.md")
+    assert_eq(ancestors(cwd).len(), 3)
+}
+
+test "context: duplicates (same path or same text) and empty files are dropped" {
+    let root = fs.make_temp_dir("mora-ctx-").expect("tmp")
+    defer fs.remove_tree(root)
+    fs.create_dir("{root}/p").expect("d")
+    fs.create_dir("{root}/p/.git").expect("d")
+    fs.create_dir("{root}/m").expect("d")
+    put("{root}/m/AGENTS.md", "same rules\n")
+    put("{root}/p/AGENTS.md", "same rules")
+    let files = load("{root}/m", "{root}/nouser", "{root}/p")
+    assert_eq(files.len(), 1)
+    assert_eq(files[0].path, "{root}/m/AGENTS.md")
+    put("{root}/m/AGENTS.md", "  \n")
+    put("{root}/p/AGENTS.md", "mine\n\n")
+    let again = load("{root}/m", "{root}/nouser", "{root}/p")
+    assert_eq(again.map(fn(f) => f.content), ["mine"])
+}
+
+test "context: nothing found gives an empty list" {
+    let root = fs.make_temp_dir("mora-ctx-").expect("tmp")
+    defer fs.remove_tree(root)
+    fs.create_dir("{root}/p").expect("d")
+    fs.create_dir("{root}/p/.git").expect("d")
+    assert(load("{root}/m", "{root}/u", "{root}/p").is_empty())
+}

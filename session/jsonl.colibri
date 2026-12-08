@@ -1,7 +1,8 @@
 /// JSONL session files: `<mora home>/sessions/<cwd-slug>/<timestamp>_<id>.jsonl`.
 ///
 /// Line 1 is a header `{"type":"session","version":1,"id":..,"cwd":..,"created":..}`; every
-/// further line is `{"type":"message","id":..,"parent_id":..,"ts":..,"message":{..}}`.
+/// further line is `{"type":"message","id":..,"parent_id":..,"ts":..,"message":{..}}`, or, for
+/// `compaction` and `custom` entries, `{"type":"compaction"|"custom",..,"data":{..}}`.
 import datetime
 import fs
 import json
@@ -10,18 +11,28 @@ import rand
 import agent.store
 import ai.types
 import util.jsonx
+import util.platform
 
 /// Format version written into the header.
 pub const VERSION = 1
 
 /// The mora data directory: `$MORA_HOME` or `~/.mora`.
-pub fn mora_home() -> str {
-    if let some(h) = os.env("MORA_HOME") {
+pub fn mora_home() -> str => mora_home_for(
+    os.env("MORA_HOME"),
+    platform.user_home(),
+    platform.is_windows(),
+)
+
+/// `mora_home` from its inputs: the `$MORA_HOME` override, the user home, and the platform.
+/// Always joins with `/`, even for a Windows home with backslashes.
+pub fn mora_home_for(override: str?, home: str, windows: bool) -> str {
+    if let some(h) = override {
         if !h.is_empty() {
-            return h
+            return platform.normalize_for(h, windows)
         }
     }
-    return "{os.env("HOME") or "."}/.mora"
+    let base = platform.normalize_for(home, windows)
+    return "{if base.is_empty() { "." } else { base }}/.mora"
 }
 
 /// A filesystem-safe directory name for a working directory (`/a/b` becomes `a-b`).
@@ -45,11 +56,24 @@ pub class JsonlStore {
     pub path: str
     pub id: str
     pub cwd: str
+    /// False for a lazily created session whose file does not exist yet: lines wait in `pending`
+    /// until the first assistant message is recorded.
+    pub started: bool = true
+    pub pending: List[str] = []
 }
 
 impl JsonlStore {
     /// Creates a new session file for `cwd` under `home` and writes its header.
     pub fn create(home: str, cwd: str) -> Result[JsonlStore] {
+        let st = JsonlStore.create_lazy(home, cwd)?
+        st.flush()?
+        return ok(st)
+    }
+
+    /// Like `create`, but nothing touches the disk until the first assistant message is
+    /// appended: a run that fails on its first request leaves no session behind for `--continue`
+    /// to pick up.
+    pub fn create_lazy(home: str, cwd: str) -> Result[JsonlStore] {
         let dir = "{home}/sessions/{cwd_slug(cwd)}"
         fs.create_dir(dir)?
         let id = random_id()
@@ -61,8 +85,26 @@ impl JsonlStore {
         h.str("id", id)
         h.str("cwd", cwd)
         h.str("created", now.to_iso())
-        fs.write(file, "{jsonx.stable_encode(h.build())}\n")?
-        return ok(JsonlStore { path: file, id: id, cwd: cwd })
+        return ok(
+            JsonlStore {
+                path: file,
+                id: id,
+                cwd: cwd,
+                started: false,
+                pending: ["{jsonx.stable_encode(h.build())}\n"],
+            },
+        )
+    }
+
+    /// Writes the header and everything held back so far.
+    fn flush(self) -> Result[int] {
+        if self.started {
+            return ok(0)
+        }
+        fs.write(self.path, self.pending.join(""))?
+        self.started = true
+        self.pending = []
+        return ok(0)
     }
 
     /// Opens an existing session file, reading its id and cwd from the header.
@@ -98,17 +140,33 @@ impl store.SessionStore for JsonlStore {
     fn append(self, entry: store.Entry) -> Result[str] {
         let id = if entry.id.is_empty() { random_id() } else { entry.id }
         let o = jsonx.obj()
-        o.str("type", "message")
+        o.str("type", entry.kind)
         o.str("id", id)
         o.str_opt("parent_id", entry.parent_id)
         o.str("ts", datetime.now().to_iso())
-        o.val("message", entry.message.to_value())
-        fs.append(self.path, "{jsonx.stable_encode(o.build())}\n")?
+        if entry.kind == store.KIND_MESSAGE {
+            o.val("message", entry.message.to_value())
+        } else {
+            o.val("data", entry.data)
+        }
+        let line = "{jsonx.stable_encode(o.build())}\n"
+        if self.started {
+            fs.append(self.path, line)?
+            return ok(id)
+        }
+        self.pending.push(line)
+        let is_assistant = match entry.message {
+            Assistant(msg) => entry.kind == store.KIND_MESSAGE
+            _              => false
+        }
+        if is_assistant {
+            self.flush()?
+        }
         return ok(id)
     }
 
     fn load(self) -> Result[List[store.Entry]] {
-        let text = fs.read(self.path)?
+        let text = if self.started { fs.read(self.path)? } else { self.pending.join("") }
         let lines = text.lines()
         let out: List[store.Entry] = []
         for (i, line) in lines.iter().enumerate() {
@@ -125,17 +183,22 @@ impl store.SessionStore for JsonlStore {
                     return err("{self.path}:{i + 1}: {e}")
                 }
             }
-            if (jsonx.get_str(v, "type") or "") != "message" {
-                continue
+            let kind = jsonx.get_str(v, "type") or ""
+            let id = jsonx.get_str(v, "id") or ""
+            let parent = jsonx.get_str(v, "parent_id")
+            if kind == store.KIND_MESSAGE {
+                let m = types.Message.from_value(v.get("message") or jsonx.empty_obj())?
+                out.push(store.Entry { id: id, parent_id: parent, message: m })
+            } else if kind == store.KIND_COMPACTION || kind == store.KIND_CUSTOM {
+                out.push(
+                    store.Entry {
+                        id: id,
+                        parent_id: parent,
+                        kind: kind,
+                        data: v.get("data") or jsonx.empty_obj(),
+                    },
+                )
             }
-            let m = types.Message.from_value(v.get("message") or jsonx.empty_obj())?
-            out.push(
-                store.Entry {
-                    id: jsonx.get_str(v, "id") or "",
-                    parent_id: jsonx.get_str(v, "parent_id"),
-                    message: m,
-                },
-            )
         }
         return ok(out)
     }

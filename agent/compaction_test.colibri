@@ -1,0 +1,560 @@
+import json
+import agent.compaction
+import agent.events
+import agent.loop
+import agent.provider
+import agent.store
+import agent.testkit
+import ai.request
+import ai.types
+import util.abort
+import util.jsonx
+
+/// A store holding six user/assistant exchanges of ~100 tokens per message.
+fn long_store() -> store.MemoryStore {
+    let st = store.MemoryStore.new()
+    let mut parent: str? = none
+    for i in 0..6 {
+        let u = st.append(
+            store.Entry {
+                id: "u{i}",
+                parent_id: parent,
+                message: types.Message.user("question {i} {"q".repeat(400)}"),
+            },
+        )
+            .expect("append")
+        let a = st.append(
+            store.Entry {
+                id: "a{i}",
+                parent_id: some(u),
+                message: types.Message.Assistant(
+                    msg: types.AssistantMessage { text: "answer {i} {"a".repeat(400)}" },
+                ),
+            },
+        )
+            .expect("append")
+        parent = some(a)
+    }
+    return st
+}
+
+fn small() -> compaction.Settings {
+    // 1200 tokens of history against 1000 - 100: compaction triggers; keep ~250 tokens
+    return compaction.Settings {
+        context_window: 1000,
+        reserve_tokens: 100,
+        keep_recent_tokens: 250,
+    }
+}
+
+test "crossing the threshold summarizes older messages and keeps the recent ones" {
+    let st = long_store()
+    let b = testkit.Scripted {
+        steps: [
+            testkit.Step.Reply(msg: testkit.reply("## Goal\nThe goal\n\n## Next steps\nGo on")),
+            testkit.Step.Reply(msg: testkit.reply("final")),
+        ],
+    }
+    let evs: List[events.Event] = []
+    let a = testkit.make_agent(b, st, [], evs: evs, settings: small())
+    assert_eq(a.resume().expect("resume"), 12)
+    let out = a.run("next question")
+    assert_eq(out.text, "final")
+    assert_eq(out.steps, 1)
+    // request 0 is the summarization call: its own system prompt, no tools, the old transcript
+    let sreq = b.requests[0]
+    assert_eq(sreq.system, compaction.SUMMARY_SYSTEM)
+    assert_eq(sreq.tools.len(), 0)
+    if let User(t) = sreq.messages[0] {
+        assert(t.contains("<conversation>"))
+        assert(t.contains("question 0"))
+        assert(!t.contains("question 5"))
+        assert(t.contains("## Next steps"))
+    } else {
+        assert(false)
+    }
+    // request 1: summary message first, then the kept tail, then the new prompt
+    let msgs = b.requests[1].messages
+    assert(compaction.is_summary(msgs[0]))
+    if let User(t) = msgs[0] {
+        assert(t.contains("The goal"))
+    }
+    assert_eq(msgs[msgs.len() - 1], types.Message.user("next question"))
+    assert(msgs.len() < 14)
+    if let Assistant(m) = msgs[msgs.len() - 2] {
+        assert(m.text.starts_with("answer 5"))
+    } else {
+        assert(false)
+    }
+    // the compaction entry points at the first kept entry; old entries remain in the store
+    let entries = st.load().expect("load")
+    let comp = entries.filter(fn(e) => e.kind == store.KIND_COMPACTION)
+    assert_eq(comp.len(), 1)
+    let first_kept = comp[0].data
+        .get("first_kept_entry_id")
+        .expect("first kept")
+        .as_str()
+        .expect("str")
+    assert_eq(first_kept, "a4")
+    assert_eq(entries.len(), 12 + 1 + 1 + 1)
+    assert_eq(
+        testkit.event_names(evs),
+        ["start", "cstart:threshold", "compaction:threshold", "turn1", "turnend", "end"],
+    )
+}
+
+test "a compacted session rebuilds as summary plus kept messages on resume" {
+    let st = long_store()
+    let b = testkit.Scripted {
+        steps: [
+            testkit.Step.Reply(msg: testkit.reply("SUMMARY")),
+            testkit.Step.Reply(msg: testkit.reply("final")),
+            testkit.Step.Reply(msg: testkit.reply("second run")),
+        ],
+    }
+    let a = testkit.make_agent(b, st, [], settings: small())
+    let _ = a.resume()
+    let _ = a.run("next question")
+    let before = a.messages()
+    // a fresh agent over the same store sees the same context
+    let a2 = testkit.make_agent(b, st, [], settings: small())
+    assert_eq(a2.resume().expect("resume"), before.len())
+    assert_eq(a2.messages(), before)
+    assert(compaction.is_summary(a2.messages()[0]))
+    // and keeps working: the next request starts with the summary
+    let out = a2.run("again")
+    assert_eq(out.text, "second run")
+    assert(compaction.is_summary(b.requests[2].messages[0]))
+}
+
+test "a context overflow error compacts once and retries" {
+    let st = long_store()
+    let b = testkit.Scripted {
+        steps: [
+            testkit.Step.Fail(error: testkit.overflow()),
+            testkit.Step.Reply(msg: testkit.reply("SUMMARY")),
+            testkit.Step.Reply(msg: testkit.reply("recovered")),
+        ],
+    }
+    let evs: List[events.Event] = []
+    // a huge window so only the overflow path can trigger compaction
+    let big = compaction.Settings { keep_recent_tokens: 250 }
+    let a = testkit.make_agent(b, st, [], evs: evs, settings: big)
+    let _ = a.resume()
+    let out = a.run("go")
+    assert_eq(out.text, "recovered")
+    assert_eq(out.stop, types.StopReason.Stop)
+    assert_eq(b.requests.len(), 3)
+    // the failed request had the whole history, the retried one the summary
+    assert_eq(b.requests[0].messages.len(), 13)
+    assert(compaction.is_summary(b.requests[2].messages[0]))
+    assert(b.requests[2].messages.len() < 13)
+    assert_eq(out.steps, 1)
+    assert_eq(
+        testkit.event_names(evs),
+        ["start", "turn1", "cstart:overflow", "compaction:overflow", "turn1", "turnend", "end"],
+    )
+}
+
+test "a second overflow in a row ends the run with the error" {
+    let st = long_store()
+    let b = testkit.Scripted {
+        steps: [
+            testkit.Step.Fail(error: testkit.overflow()),
+            testkit.Step.Reply(msg: testkit.reply("SUMMARY")),
+            testkit.Step.Fail(error: testkit.overflow()),
+        ],
+    }
+    let a = testkit.make_agent(b, st, [], settings: compaction.Settings { keep_recent_tokens: 250 })
+    let _ = a.resume()
+    let out = a.run("go")
+    assert_eq(out.stop, types.StopReason.Error)
+    assert(out.reason.expect("reason").contains("too long"))
+    assert_eq(b.requests.len(), 3)
+}
+
+test "a failing summarization is reported and the run goes on uncompacted" {
+    let st = long_store()
+    let fatal = testkit.errors_fatal()
+    let b = testkit.Scripted {
+        steps: [
+            testkit.Step.Fail(error: fatal),
+            testkit.Step.Reply(msg: testkit.reply("still answers")),
+            testkit.Step.Reply(msg: testkit.reply("never asked again")),
+        ],
+    }
+    let evs: List[events.Event] = []
+    let a = testkit.make_agent(b, st, [], evs: evs, settings: small())
+    let _ = a.resume()
+    let out = a.run("go")
+    assert_eq(out.text, "still answers")
+    assert_eq(b.requests.len(), 2)
+    assert_eq(b.requests[1].messages.len(), 13)
+    assert_eq(
+        testkit.event_names(evs),
+        ["start", "cstart:threshold", "cfail:threshold", "turn1", "turnend", "end"],
+    )
+}
+
+test "manual compact summarizes, shrinks the context and reports sizes" {
+    let st = long_store()
+    let b = testkit.Scripted { steps: [testkit.Step.Reply(msg: testkit.reply("MANUAL SUMMARY"))] }
+    let a = testkit.make_agent(b, st, [], settings: small())
+    let _ = a.resume()
+    let before = a.context_tokens()
+    let info = a.compact("focus on tests").expect("compacts")
+    assert_eq(info.first_kept_entry_id, "a4")
+    assert(info.summary.contains("MANUAL SUMMARY"))
+    assert_eq(info.tokens_before, before)
+    assert(info.tokens_after < info.tokens_before)
+    assert_eq(a.messages().len(), 4)
+    if let User(t) = b.requests[0].messages[0] {
+        assert(t.contains("Additional focus: focus on tests"))
+    }
+}
+
+test "manual compact with almost no history reports there is nothing to compact" {
+    let b = testkit.Scripted { steps: [] }
+    let a = testkit.make_agent(b, store.MemoryStore.new(), [])
+    assert(a.compact().is_err())
+    let _ = a.run("hi")
+    // user + assistant: only the last message could be kept, nothing sensible to cut except 1
+    assert_eq(b.requests.len(), 1)
+}
+
+test "a second compaction folds the previous summary into the new one" {
+    let st = long_store()
+    let b = testkit.Scripted {
+        steps: [
+            testkit.Step.Reply(msg: testkit.reply("FIRST")),
+            testkit.Step.Reply(msg: testkit.reply("SECOND")),
+        ],
+    }
+    let a = testkit.make_agent(b, st, [], settings: small())
+    let _ = a.resume()
+    let _ = a.compact().expect("first")
+    // grow the context again
+    for i in 0..4 {
+        let _ = a.steer("more {i} {"m".repeat(400)}")
+    }
+    let _ = a.compact().expect("second")
+    if let User(t) = b.requests[1].messages[0] {
+        assert(t.contains("<previous-summary>\nFIRST"))
+    } else {
+        assert(false)
+    }
+    assert(compaction.is_summary(a.messages()[0]))
+    let st_entries = st.load().expect("load")
+    assert_eq(st_entries.filter(fn(e) => e.kind == store.KIND_COMPACTION).len(), 2)
+}
+
+test "usage reported by the model drives the trigger, not the estimate" {
+    // tiny messages, but the provider says the context is 950 tokens: over 1000 - 100
+    let st = store.MemoryStore.new()
+    let b = testkit.Scripted {
+        steps: [
+            testkit.Step.Reply(msg: testkit.reply_with_input("one", 950)),
+            testkit.Step.Reply(msg: testkit.reply("SUMMARY")),
+            testkit.Step.Reply(msg: testkit.reply("two")),
+        ],
+    }
+    let evs: List[events.Event] = []
+    let a = testkit.make_agent(
+        b,
+        st,
+        [],
+        evs: evs,
+        settings: compaction.Settings {
+            context_window: 1000,
+            reserve_tokens: 100,
+            keep_recent_tokens: 1,
+        },
+    )
+    let _ = a.run("first")
+    assert_eq(b.requests.len(), 1)
+    let out = a.run("second")
+    assert_eq(out.text, "two")
+    assert_eq(b.requests.len(), 3)
+    assert(testkit.event_names(evs).contains("compaction:threshold"))
+}
+
+test "disabled compaction never summarizes" {
+    let st = long_store()
+    let b = testkit.Scripted { steps: [testkit.Step.Reply(msg: testkit.reply("plain"))] }
+    let a = testkit.make_agent(
+        b,
+        st,
+        [],
+        settings: compaction.Settings { enabled: false, context_window: 1000, reserve_tokens: 100 },
+    )
+    let _ = a.resume()
+    assert_eq(a.run("go").text, "plain")
+    assert_eq(b.requests.len(), 1)
+}
+
+/// An exchange whose assistant message reads `path`, followed by a plain one, ~100 tokens a message.
+fn add_file_exchange(st: store.MemoryStore, tag: str, tool: str, path: str) {
+    let _ = st.append(
+        store.Entry {
+            id: "{tag}u",
+            message: types.Message.user("question {tag} {"q".repeat(400)}"),
+        },
+    )
+    let _ = st.append(
+        store.Entry {
+            id: "{tag}a",
+            message: types.Message.Assistant(
+                msg: types.AssistantMessage {
+                    tool_calls: [
+                        testkit.call("{tag}c", tool, "\{\"path\":\"{path}\"\}"),
+                    ],
+                    stop: types.StopReason.ToolUse,
+                },
+            ),
+        },
+    )
+    let _ = st.append(
+        store.Entry {
+            id: "{tag}r",
+            message: types.Message.ToolResult(
+                call_id: "{tag}c",
+                name: tool,
+                content: "r".repeat(400),
+                is_error: false,
+            ),
+        },
+    )
+    let _ = st.append(
+        store.Entry {
+            id: "{tag}f",
+            message: types.Message.Assistant(
+                msg: types.AssistantMessage { text: "done {tag} {"a".repeat(400)}" },
+            ),
+        },
+    )
+}
+
+fn compaction_entry_of(st: store.MemoryStore, n: int) -> store.Entry {
+    let all = st.load().expect("load").filter(fn(e) => e.kind == store.KIND_COMPACTION)
+    return all[n]
+}
+
+test "file lists include hashline_edit and survive several compactions and a resume" {
+    let st = store.MemoryStore.new()
+    add_file_exchange(st, "x", "read", "a.txt")
+    add_file_exchange(st, "y", "hashline_edit", "b.txt")
+    add_file_exchange(st, "z", "read", "z.txt")
+    let b = testkit.Scripted {
+        steps: [
+            testkit.Step.Reply(msg: testkit.reply("FIRST")),
+            testkit.Step.Reply(msg: testkit.reply("SECOND")),
+        ],
+    }
+    let a = testkit.make_agent(b, st, [], settings: small())
+    let _ = a.resume()
+    let first = a.compact().expect("first")
+    assert(first.summary.contains("Modified:\n- b.txt"))
+    assert(first.summary.contains("- a.txt"))
+    // more work, then a second compaction by a fresh agent that only has the stored entry
+    add_file_exchange(st, "p", "write", "c.txt")
+    add_file_exchange(st, "q", "read", "d.txt")
+    add_file_exchange(st, "s", "read", "e.txt")
+    let a2 = testkit.make_agent(b, st, [], settings: small())
+    let _ = a2.resume()
+    let second = a2.compact().expect("second")
+    assert(second.summary.starts_with("SECOND"))
+    assert_eq(second.summary.split("## Files touched").len(), 2)
+    // earlier files are still listed; the first compaction's summary is not reused as text
+    for p in ["a.txt", "b.txt", "c.txt"] {
+        assert(second.summary.contains("- {p}"))
+    }
+    let data = compaction_entry_of(st, 1).data
+    let modified = jsonx_strings(data, "modified_files")
+    assert_eq(modified, ["b.txt", "c.txt"])
+    assert(jsonx_strings(data, "read_files").contains("a.txt"))
+    // the previous summary sent to the model had no files section
+    if let User(t) = b.requests[1].messages[0] {
+        assert(t.contains("<previous-summary>\nFIRST"))
+        assert(!t.contains("<previous-summary>\nFIRST\n\n## Files"))
+    }
+}
+
+fn jsonx_strings(v: json.Value, key: str) -> List[str] {
+    let out: List[str] = []
+    for item in jsonx.get_list(v, key) or [] {
+        out.push(item.as_str() or "")
+    }
+    return out
+}
+
+test "old summaries without stored lists fall back to their files section" {
+    let (text, read, modified) = compaction.split_files(
+        "BODY\n\n## Files touched\n\nModified:\n- m.txt\n\nRead:\n- r.txt",
+    )
+    assert_eq(text, "BODY")
+    assert_eq(read, ["r.txt"])
+    assert_eq(modified, ["m.txt"])
+    let (plain, r2, m2) = compaction.split_files("no files")
+    assert_eq(plain, "no files")
+    assert(r2.is_empty() && m2.is_empty())
+}
+
+test "after resume, usage reported after a compaction counts again" {
+    let st = long_store()
+    let _ = st.append(
+        store.Entry {
+            id: "k",
+            kind: store.KIND_COMPACTION,
+            data: compaction.entry_data("S", "a4", 1),
+        },
+    )
+    let _ = st.append(store.Entry { id: "n1", message: types.Message.user("next") })
+    let _ = st.append(
+        store.Entry {
+            id: "n2",
+            message: types.Message.Assistant(msg: testkit.reply_with_input("ok", 950)),
+        },
+    )
+    let b = testkit.Scripted { steps: [] }
+    let a = testkit.make_agent(b, st, [], settings: small())
+    let _ = a.resume()
+    assert_eq(a.context_tokens(), 955)
+}
+
+/// A backend that aborts the agent while the summarization call is in flight.
+class AbortingBackend {
+    agent: List[loop.Agent] = []
+    calls: int = 0
+}
+
+impl provider.ModelBackend for AbortingBackend {
+    fn stream(
+        self,
+        req: request.Request,
+        abort: abort.Abort,
+        on_event: fn(types.StreamEvent),
+    ) -> Result[types.AssistantMessage] {
+        self.calls += 1
+        self.agent[0].abort()
+        return ok(types.AssistantMessage { stop: types.StopReason.Aborted })
+    }
+}
+
+test "aborting during an automatic compaction ends the run without calling the model" {
+    let st = long_store()
+    let b = AbortingBackend {}
+    let a = testkit.make_agent(b, st, [], settings: small())
+    b.agent.push(a)
+    let _ = a.resume()
+    let out = a.run("go")
+    assert_eq(out.stop, types.StopReason.Aborted)
+    assert_eq(b.calls, 1)
+}
+
+test "the summarization call's usage is part of the outcome" {
+    let st = long_store()
+    let b = testkit.Scripted {
+        steps: [
+            testkit.Step.Reply(msg: testkit.reply("SUMMARY")),
+            testkit.Step.Reply(msg: testkit.reply("final")),
+        ],
+    }
+    let a = testkit.make_agent(b, st, [], settings: small())
+    let _ = a.resume()
+    let out = a.run("go")
+    // reply() reports 10 in / 5 out per call: one summary call plus one answer
+    assert_eq(out.usage, types.Usage { input: 20, output: 10 })
+}
+
+fn huge_turn_store(size: int) -> store.MemoryStore {
+    let st = store.MemoryStore.new()
+    let _ = st.append(store.Entry { id: "u", message: types.Message.user("read the log") })
+    let _ = st.append(
+        store.Entry {
+            id: "a",
+            message: types.Message.Assistant(
+                msg: types.AssistantMessage {
+                    tool_calls: [testkit.call("c", "read", r#"{"path":"big.log"}"#)],
+                    stop: types.StopReason.ToolUse,
+                },
+            ),
+        },
+    )
+    let _ = st.append(
+        store.Entry {
+            id: "r",
+            message: types.Message.ToolResult(
+                call_id: "c",
+                name: "read",
+                content: "HEAD{"z".repeat(size)}TAIL",
+                is_error: false,
+            ),
+        },
+    )
+    return st
+}
+
+fn tool_result_text(msgs: List[types.Message]) -> str {
+    for m in msgs {
+        if let ToolResult(_, _, c, _) = m {
+            return c
+        }
+    }
+    return ""
+}
+
+test "an oversized latest turn is compacted by trimming its tool result, and resume agrees" {
+    let st = huge_turn_store(80000)
+    let b = testkit.Scripted {
+        steps: [
+            testkit.Step.Reply(msg: testkit.reply("SUMMARY")),
+            testkit.Step.Reply(msg: testkit.reply("fits now")),
+        ],
+    }
+    let settings = compaction.Settings {
+        context_window: 4000,
+        reserve_tokens: 400,
+        keep_recent_tokens: 250,
+    }
+    let a = testkit.make_agent(b, st, [], settings: settings)
+    let _ = a.resume()
+    let out = a.run("continue")
+    assert_eq(out.text, "fits now")
+    assert_eq(out.stop, types.StopReason.Stop)
+    let sent = tool_result_text(b.requests[1].messages)
+    assert(sent.len() < 6000)
+    assert(sent.starts_with("HEAD"))
+    assert(sent.ends_with("TAIL"))
+    assert(sent.contains("bytes of this tool result were removed"))
+    // the stored session is non-destructive, and resuming rebuilds the same trimmed context
+    let entries = st.load().expect("load")
+    assert_eq(tool_result_text(entries.map(fn(e) => e.message)).len(), 80008)
+    let a2 = testkit.make_agent(b, st, [], settings: settings)
+    let _ = a2.resume()
+    assert_eq(a2.messages(), a.messages())
+}
+
+test "an overflow with nothing to summarize trims big tool results and retries" {
+    let st = huge_turn_store(80000)
+    let b = testkit.Scripted {
+        steps: [
+            testkit.Step.Fail(error: testkit.overflow()),
+            testkit.Step.Fail(error: testkit.errors_fatal()),
+            testkit.Step.Reply(msg: testkit.reply("recovered")),
+        ],
+    }
+    let a = testkit.make_agent(b, st, [], settings: compaction.Settings {})
+    let _ = a.resume()
+    let out = a.run("continue")
+    assert_eq(out.text, "recovered")
+    assert_eq(b.requests.len(), 3)
+    assert(tool_result_text(b.requests[0].messages).len() > 80000)
+    assert(tool_result_text(b.requests[2].messages).len() < 40000)
+}
+
+test "trim_text keeps head and tail on character boundaries" {
+    let t = compaction.trim_text("é".repeat(5000), 1000)
+    assert(t.len() < 1300)
+    assert(t.contains("bytes of this tool result were removed"))
+    assert_eq(compaction.trim_text("short", 1000), "short")
+}

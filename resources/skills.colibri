@@ -1,0 +1,183 @@
+/// Agent Skills: directories holding a `SKILL.md` with `name` and `description` frontmatter.
+///
+/// Only name, description and path go into the system prompt (progressive disclosure); the model
+/// reads the file with `read` when a skill applies.
+import fs
+import path
+import resources.frontmatter
+
+/// A discovered skill.
+pub struct Skill {
+    pub name: str
+    pub description: str
+    /// Path of the `SKILL.md` file.
+    pub path: str
+    /// The skills directory it was found in.
+    pub source: str
+}
+
+/// The skills directories, highest priority first: project dirs (`.mora`, then the compat dirs
+/// `.claude`, `.agents`, `.opencode`), then the user's (`$MORA_HOME`, then the same compat dirs
+/// in the user's home). When two skills share a name the first one wins.
+pub fn skill_dirs(mora_home: str, user_home: str, cwd: str) -> List[str] {
+    let out = ["{cwd}/.mora/skills"]
+    for d in [".claude/skills", ".agents/skills", ".opencode/skills", ".opencode/skill"] {
+        out.push("{cwd}/{d}")
+    }
+    out.push("{mora_home}/skills")
+    for d in [".claude/skills", ".agents/skills", ".opencode/skills", ".opencode/skill"] {
+        out.push("{user_home}/{d}")
+    }
+    return out
+}
+
+/// Result of a discovery: the skills and a note for every skill that was skipped.
+pub struct Discovery {
+    pub skills: List[Skill]
+    pub warnings: List[str]
+    /// Files skipped because a skill of the same name was found earlier. Normal when the same
+    /// skills live in several compat folders, so these are not warnings.
+    pub duplicates: List[str] = []
+}
+
+/// Finds skills in `dirs` (in priority order). A skill without a description is skipped (with a
+/// warning); a missing `name` falls back to the directory name; duplicate names keep the first.
+pub fn discover_in(dirs: List[str]) -> Discovery {
+    let skills: List[Skill] = []
+    let warnings: List[str] = []
+    let duplicates: List[str] = []
+    let seen = Set[str]()
+    let seen_paths = Set[str]()
+    for dir in dirs {
+        let names = fs.list(dir) or continue
+        for entry in names {
+            let file = path.normalize("{dir}/{entry}/SKILL.md")
+            if !fs.is_file(file) || seen_paths.contains(file) {
+                continue
+            }
+            seen_paths.add(file)
+            let text = match fs.read(file) {
+                ok(t) => t
+                err(e) => {
+                    warnings.push("{file}: cannot read ({e.message()})")
+                    continue
+                }
+            }
+            let fm = frontmatter.parse(text)
+            let name = fm.fields.get("name") or entry
+            let desc = fm.fields.get("description") or ""
+            if desc.trim().is_empty() {
+                warnings.push("{file}: skipped, no `description` in the frontmatter")
+                continue
+            }
+            if seen.contains(name) {
+                duplicates.push(file)
+                continue
+            }
+            seen.add(name)
+            skills.push(Skill { name: name, description: desc, path: file, source: dir })
+        }
+    }
+    return Discovery { skills: skills, warnings: warnings, duplicates: duplicates }
+}
+
+/// A one-line summary of skipped same-name skills, or "" when there were none.
+pub fn duplicates_line(d: Discovery) -> str {
+    let n = d.duplicates.len()
+    if n == 0 {
+        return ""
+    }
+    return "[skills] {n} duplicate{if n == 1 { "" } else { "s" }} skipped (same name in several folders)"
+}
+
+/// Discovers skills for a run (see `skill_dirs`).
+pub fn discover(mora_home: str, user_home: str, cwd: str) -> Discovery {
+    return discover_in(skill_dirs(mora_home, user_home, cwd))
+}
+
+/// The system-prompt section for `skills` (empty when there are none).
+pub fn prompt_section(skills: List[Skill]) -> str {
+    if skills.is_empty() {
+        return ""
+    }
+    let sb = StrBuilder()
+    sb.push("\n# Skills\n\n")
+    sb.push("Skills are specialised instructions kept in files. When a task matches a skill's ")
+    sb.push("description, read its SKILL.md with the read tool and follow it. Paths inside a ")
+    sb.push("skill are relative to the skill's directory.\n\n<available_skills>\n")
+    for s in skills {
+        sb.push("<skill>\n<name>{s.name}</name>\n<description>{s.description}</description>\n")
+        sb.push("<location>{s.path}</location>\n</skill>\n")
+    }
+    sb.push("</available_skills>\n")
+    return sb.to_str()
+}
+
+fn write_skill(root: str, dir: str, content: str) {
+    fs.create_dir("{root}/{dir}").expect("mkdir")
+    fs.write("{root}/{dir}/SKILL.md", content).expect("write")
+}
+
+test "skills: discovery, fallbacks, duplicates and prompt section" {
+    let root = fs.make_temp_dir("mora-skills-").expect("tmp")
+    defer fs.remove_tree(root)
+    let proj = "{root}/proj/.mora/skills"
+    let compat = "{root}/proj/.claude/skills"
+    fs.create_dir("{root}/proj").expect("d")
+    fs.create_dir("{root}/proj/.mora").expect("d")
+    fs.create_dir("{root}/proj/.claude").expect("d")
+    fs.create_dir(proj).expect("d")
+    fs.create_dir(compat).expect("d")
+    write_skill(proj, "pdf", "---\nname: pdf\ndescription: Work with PDFs\n---\n# PDF\n")
+    write_skill(proj, "nofm-name", "---\ndescription: Name comes from the directory\n---\nx")
+    write_skill(proj, "nodesc", "---\nname: nodesc\n---\nx")
+    write_skill(proj, "plain", "no frontmatter at all")
+    write_skill(
+        compat,
+        "pdf-dup",
+        "---\nname: pdf\ndescription: Shadowed by the project one\n---\n",
+    )
+    write_skill(compat, "other", "---\nname: other\ndescription: \"Quoted: yes\"\n---\n")
+    fs.write("{proj}/stray.md", "not a skill dir").expect("w")
+
+    let d = discover_in(skill_dirs("{root}/nohome", "{root}/nouser", "{root}/proj"))
+    let names = d.skills.map(fn(s) => s.name)
+    assert_eq(names, ["nofm-name", "pdf", "other"])
+    assert_eq(d.skills[1].description, "Work with PDFs")
+    assert_eq(d.skills[1].path, "{proj}/pdf/SKILL.md")
+    assert_eq(d.skills[2].description, "Quoted: yes")
+    assert_eq(d.warnings.len(), 2)
+    assert(d.warnings.join("\n").contains("nodesc"))
+    assert_eq(d.duplicates, ["{compat}/pdf-dup/SKILL.md"])
+    assert_eq(duplicates_line(d), "[skills] 1 duplicate skipped (same name in several folders)")
+    assert_eq(duplicates_line(Discovery { skills: [], warnings: [] }), "")
+
+    let sec = prompt_section(d.skills)
+    assert(sec.contains("<name>pdf</name>"))
+    assert(sec.contains("<location>{proj}/pdf/SKILL.md</location>"))
+    assert(sec.contains("<description>Work with PDFs</description>"))
+    assert_eq(prompt_section([]), "")
+}
+
+test "skills: user skills come after project skills; compat dirs of the home are read" {
+    let root = fs.make_temp_dir("mora-skills-").expect("tmp")
+    defer fs.remove_tree(root)
+    fs.create_dir("{root}/h").expect("d")
+    fs.create_dir("{root}/h/.agents").expect("d")
+    fs.create_dir("{root}/h/.agents/skills").expect("d")
+    fs.create_dir("{root}/h/.opencode").expect("d")
+    fs.create_dir("{root}/h/.opencode/skill").expect("d")
+    fs.create_dir("{root}/m").expect("d")
+    fs.create_dir("{root}/m/skills").expect("d")
+    fs.create_dir("{root}/p").expect("d")
+    write_skill(
+        "{root}/h/.agents/skills",
+        "a",
+        "---\nname: shared\ndescription: from agents\n---\n",
+    )
+    write_skill("{root}/h/.opencode/skill", "b", "---\nname: oc\ndescription: from opencode\n---\n")
+    write_skill("{root}/m/skills", "c", "---\nname: shared\ndescription: from mora home\n---\n")
+    let d = discover("{root}/m", "{root}/h", "{root}/p")
+    assert_eq(d.skills.map(fn(s) => s.name), ["shared", "oc"])
+    assert_eq(d.skills[0].description, "from mora home")
+}

@@ -1,0 +1,271 @@
+/// Agent types for the `task` tool: markdown files with frontmatter.
+///
+/// ```markdown
+/// ---
+/// name: reviewer
+/// description: Reviews a diff for bugs. Use after finishing a change.
+/// tools: read, grep, find, ls
+/// model: opencode-go/deepseek-v4.1-flash
+/// ---
+/// You are a careful code reviewer. ...
+/// ```
+///
+/// Files are discovered in `~/.claude/agents`, `~/.mora/agents`, `<cwd>/.claude/agents` and
+/// `<cwd>/.mora/agents` (later wins). `general` is built in and can be overridden by name.
+import fs
+import path
+
+/// One agent type.
+pub struct AgentDef {
+    pub name: str
+    pub description: str
+    /// Allowed tool names (`prefix*` globs allowed); empty means every tool the parent could
+    /// give a child.
+    pub tools: List[str] = []
+    /// `provider/model[,fallback...]`, or a bare model id on the parent's provider.
+    pub model: str? = none
+    /// The system prompt; empty means the default mora prompt.
+    pub prompt: str = ""
+    /// Where it was loaded from (`built-in` for `general`).
+    pub source: str = "built-in"
+}
+
+/// The built-in type.
+pub fn general() -> AgentDef {
+    return AgentDef {
+        name: "general",
+        description: "General-purpose agent for self-contained work: researching a question across the code, running a multi-step change, or anything that would flood your own context.",
+    }
+}
+
+fn unquote(s: str) -> str {
+    let t = s.trim()
+    if t.len() >= 2 {
+        if (t.starts_with("\"") && t.ends_with("\"")) || (t.starts_with("'") && t.ends_with("'")) {
+            return t[1..t.len() - 1]
+        }
+    }
+    return t
+}
+
+/// A list written as `a, b`, `[a, b]` or (handled by the caller) `- a` lines.
+fn parse_list(v: str) -> List[str] {
+    let t = v.trim()
+    let inner = if t.starts_with("[") && t.ends_with("]") { t[1..t.len() - 1] } else { t }
+    let out: List[str] = []
+    for part in inner.split(",") {
+        let p = unquote(part)
+        if !p.is_empty() {
+            out.push(p)
+        }
+    }
+    return out
+}
+
+/// Maps the tool names of Claude Code agent files to mora's.
+pub fn canonical_tool(name: str) -> str {
+    return match name.to_lower() {
+        "bash"      => "bash"
+        "glob"      => "find"
+        "ls"        => "ls"
+        "multiedit" => "edit"
+        "todowrite" => "todo"
+        "webfetch"  => "web_fetch"
+        other       => other
+    }
+}
+
+/// Parses an agent file. `fallback_name` (the file stem) is used when there is no `name:`.
+pub fn parse(text: str, fallback_name: str, source: str) -> Result[AgentDef] {
+    let lines = text.lines()
+    let mut def = AgentDef { name: fallback_name, description: "", source: source }
+    let mut body_start = 0
+    if lines.len() > 0 && lines[0].trim() == "---" {
+        let mut end = -1
+        for i in 1..lines.len() {
+            if lines[i].trim() == "---" {
+                end = i
+                break
+            }
+        }
+        if end < 0 {
+            return err("frontmatter is not closed with `---`")
+        }
+        let mut list_key = ""
+        for i in 1..end {
+            let raw = lines[i]
+            let l = raw.trim()
+            if l.is_empty() || l.starts_with("#") {
+                continue
+            }
+            if l.starts_with("- ") && list_key == "tools" {
+                def.tools.push(canonical_tool(unquote(l[2..l.len()])))
+                continue
+            }
+            list_key = ""
+            let (k, v) = l.split_once(":") or continue
+            let key = k.trim().to_lower()
+            let val = v.trim()
+            if key == "name" {
+                def.name = unquote(val)
+            } else if key == "description" {
+                def.description = unquote(val)
+            } else if key == "model" {
+                if !val.is_empty() && val != "inherit" {
+                    def.model = some(unquote(val))
+                }
+            } else if key == "tools" {
+                list_key = "tools"
+                for t in parse_list(val) {
+                    def.tools.push(canonical_tool(t))
+                }
+            }
+        }
+        body_start = end + 1
+    }
+    let body = lines[body_start..lines.len()].join("\n").trim()
+    def.prompt = body
+    if def.name.is_empty() {
+        return err("agent has no name")
+    }
+    if def.description.is_empty() {
+        def.description = "Custom agent `{def.name}`"
+    }
+    return ok(def)
+}
+
+/// The directories searched, lowest priority first.
+pub fn search_dirs(home: str, user_home: str, cwd: str) -> List[str] {
+    return [
+        "{user_home}/.claude/agents",
+        "{home}/agents",
+        "{cwd}/.claude/agents",
+        "{cwd}/.mora/agents",
+    ]
+}
+
+/// What `discover` found.
+pub struct Found {
+    pub agents: List[AgentDef] = []
+    pub warnings: List[str] = []
+}
+
+/// Loads `general` plus every `*.md` agent in the search directories. A later definition of a
+/// name replaces an earlier one. The result is sorted by name.
+pub fn discover(home: str, user_home: str, cwd: str) -> Found {
+    let out = Found {}
+    let by_name = Map[str, AgentDef]()
+    by_name["general"] = general()
+    for dir in search_dirs(home, user_home, cwd) {
+        if !fs.is_dir(dir) {
+            continue
+        }
+        let names = fs.list(dir) or []
+        names.sort()
+        for n in names {
+            if !n.ends_with(".md") {
+                continue
+            }
+            let file = "{dir}/{n}"
+            let text = match fs.read(file) {
+                ok(t) => t
+                err(e) => {
+                    out.warnings.push("{file}: {e.message()}")
+                    continue
+                }
+            }
+            match parse(text, path.stem(n) or n, file) {
+                ok(d)  => by_name[d.name] = d
+                err(e) => out.warnings.push("{file}: {e.message()}")
+            }
+        }
+    }
+    let ks = by_name.keys()
+    ks.sort()
+    for k in ks {
+        if let some(d) = by_name.get(k) {
+            out.agents.push(d)
+        }
+    }
+    return out
+}
+
+/// Whether `name` matches one entry of an allow-list (exact, case-insensitive, or `prefix*`).
+pub fn allows(allowed: List[str], name: str) -> bool {
+    for a in allowed {
+        let p = a.to_lower()
+        if p.ends_with("*") {
+            if name.to_lower().starts_with(p[0..p.len() - 1]) {
+                return true
+            }
+        } else if p == name.to_lower() {
+            return true
+        } else if p == "edit" && name == "hashline_edit" {
+            // `edit` in an agent file means "the file editor", whichever edit mode is active
+            return true
+        }
+    }
+    return false
+}
+
+test "edit allows hashline_edit and the Claude Code names map to mora's" {
+    assert(allows(["edit"], "hashline_edit"))
+    assert(!allows(["read"], "hashline_edit"))
+    assert_eq(canonical_tool("TodoWrite"), "todo")
+    assert_eq(canonical_tool("WebFetch"), "web_fetch")
+    assert(allows(["todo", "web_fetch"], "todo"))
+}
+
+test "frontmatter parses with a comma list" {
+    let d = parse(
+        "---\nname: reviewer\ndescription: \"Reviews code\"\ntools: Read, Grep, Glob, mcp__fx__*\nmodel: p/m\n---\nBe careful.\n\nSecond para.\n",
+        "file",
+        "x.md",
+    ).expect("parses")
+    assert_eq(d.name, "reviewer")
+    assert_eq(d.description, "Reviews code")
+    assert_eq(d.tools, ["read", "grep", "find", "mcp__fx__*"])
+    assert_eq(d.model, some("p/m"))
+    assert_eq(d.prompt, "Be careful.\n\nSecond para.")
+}
+
+test "frontmatter parses yaml lists, defaults and inherit" {
+    let d = parse(
+        "---\ndescription: d\ntools:\n  - Bash\n  - ls\nmodel: inherit\n---\nbody",
+        "stem",
+        "x",
+    ).expect("parses")
+    assert_eq(d.name, "stem")
+    assert_eq(d.tools, ["bash", "ls"])
+    assert_eq(d.model, none)
+    let plain = parse("just a prompt", "p", "x").expect("parses")
+    assert_eq(plain.prompt, "just a prompt")
+    assert_eq(plain.description, "Custom agent `p`")
+    assert(parse("---\nname: x\nbody", "p", "x").is_err())
+}
+
+test "allow lists match exact names, case and prefixes" {
+    assert(allows(["read", "mcp__fx__*"], "READ"))
+    assert(allows(["read", "mcp__fx__*"], "mcp__fx__echo"))
+    assert(!allows(["read"], "bash"))
+    assert(!allows([], "read"))
+}
+
+test "discovery layers directories and overrides by name" {
+    let dir = fs.make_temp_dir("mora-agents-").expect("tmp")
+    defer fs.remove_tree(dir)
+    for d in ["home/agents", "proj/.claude/agents", "proj/.mora/agents"] {
+        fs.create_dir("{dir}/{d}").expect("mk")
+    }
+    fs.write("{dir}/home/agents/a.md", "---\ndescription: from home\n---\nhome").expect("w")
+    fs.write("{dir}/proj/.claude/agents/a.md", "---\ndescription: from claude\n---\nclaude")
+        .expect("w")
+    fs.write("{dir}/proj/.mora/agents/a.md", "---\ndescription: from mora\n---\nmora").expect("w")
+    fs.write("{dir}/proj/.claude/agents/b.md", "---\nname: bee\n---\nb").expect("w")
+    fs.write("{dir}/proj/.claude/agents/bad.md", "---\nnever closed").expect("w")
+    fs.write("{dir}/proj/.claude/agents/notes.txt", "ignored").expect("w")
+    let f = discover("{dir}/home", "{dir}/uhome", "{dir}/proj")
+    assert_eq(f.agents.map(fn(a) => a.name), ["a", "bee", "general"])
+    assert_eq(f.agents[0].description, "from mora")
+    assert_eq(f.warnings.len(), 1)
+}

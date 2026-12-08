@@ -19,6 +19,17 @@ pub struct Prepared {
     pub url: str
     pub headers: Map[str, str]
     pub body: str
+    pub provider: str = ""
+    /// The key in `headers`, if any.
+    pub key: str = ""
+    /// Other candidate keys with their headers, tried in order after a 401.
+    pub alts: List[Alt] = []
+}
+
+/// A fallback credential: the key and the full request headers that carry it.
+pub struct Alt {
+    pub key: str
+    pub headers: Map[str, str]
 }
 
 /// Resolves provider, wire, credentials and builds the HTTP request (no I/O except the catalog
@@ -30,7 +41,8 @@ pub fn prepare(reg: providers.Registry, req: request.Request) -> Result[Prepared
         )
     }
     let wire = reg.wire_for(spec, req.model.model)
-    let key = providers.resolve_api_key(spec)
+    let keys = reg.keys_for(spec)
+    let key = keys.first()
     if key.is_none() && spec.requires_key {
         let hint = if spec.key_envs.is_empty() { "" } else { ": set {spec.key_envs[0]}" }
         return err(
@@ -47,12 +59,26 @@ pub fn prepare(reg: providers.Registry, req: request.Request) -> Result[Prepared
         OpenAi    => wire_openai.build_request(r)
         Anthropic => wire_anthropic.build_request(r)
     }
+    let alts: List[Alt] = []
+    for (i, k) in keys.enumerate() {
+        if i > 0 {
+            alts.push(
+                Alt {
+                    key: k,
+                    headers: providers.build_headers(spec, wire, some(k), req.session_id),
+                },
+            )
+        }
+    }
     return ok(
         Prepared {
             wire: wire,
             url: providers.endpoint_url(spec, wire),
             headers: providers.build_headers(spec, wire, key, req.session_id),
             body: body,
+            provider: spec.id,
+            key: key or "",
+            alts: alts,
         },
     )
 }
@@ -100,7 +126,41 @@ pub fn stream(
 ) -> Result[types.AssistantMessage] {
     let model = req.model.to_str()
     let p = prepare(reg, req)?
-    return stream_prepared(p, model, abort, on_event)
+    return stream_with_fallback(reg, p, model, abort, on_event)
+}
+
+/// Streams `p`; when the key is rejected (401) and other candidate keys exist (an expired entry
+/// next to a fresh one in an auth file), tries them in turn and remembers the one that works.
+pub fn stream_with_fallback(
+    reg: providers.Registry,
+    p: Prepared,
+    model: str,
+    abort: abort.Abort,
+    on_event: fn(types.StreamEvent),
+) -> Result[types.AssistantMessage] {
+    let mut r = stream_prepared(p, model, abort, on_event)
+    for alt in p.alts {
+        let rejected = match r {
+            err(e) => match e.as[errors.ApiError]() {
+                some(a) => a.status == 401
+                none    => false
+            }
+            ok(_) => false
+        }
+        if !rejected {
+            break
+        }
+        r = stream_prepared(
+            Prepared { headers: alt.headers, key: alt.key, ..p },
+            model,
+            abort,
+            on_event,
+        )
+        if r.is_ok() {
+            reg.remember_key(p.provider, alt.key)
+        }
+    }
+    return r
 }
 
 /// Like `stream`, for an already `prepare`d request.

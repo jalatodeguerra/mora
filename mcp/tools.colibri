@@ -1,0 +1,143 @@
+/// Exposes MCP server tools to the agent as `mcp__<server>__<tool>` and connects every
+/// configured server at startup.
+import json
+import agent.tool
+import mcp.client
+import mcp.config
+import tools.support
+import util.jsonx
+import util.text
+
+/// Longest tool result passed to the model.
+pub const MAX_RESULT = 30000
+
+/// Tool names must match `[A-Za-z0-9_-]{1,64}` on the provider APIs.
+pub fn sanitize(s: str) -> str {
+    let sb = StrBuilder()
+    for c in s.chars() {
+        if (c.is_alphanumeric() && c.to_str().len() == 1) || c == '_' || c == '-' {
+            sb.push_char(c)
+        } else {
+            sb.push_char('_')
+        }
+    }
+    return sb.to_str()
+}
+
+/// The model-facing name of `tool` on `server`: `mcp__server__tool`, at most 64 characters.
+pub fn exposed_name(server: str, tool_name: str) -> str {
+    let full = "mcp__{sanitize(server)}__{sanitize(tool_name)}"
+    return text.truncate_bytes(full, 64)
+}
+
+/// One MCP tool as a mora `Tool`.
+pub class McpTool {
+    client: client.Client
+    remote: str
+    exposed: str
+    desc: str
+    input_schema: json.Value
+}
+
+impl tool.Tool for McpTool {
+    fn name(self) -> str => self.exposed
+
+    fn description(self) -> str {
+        let d = if self.desc.is_empty() { "MCP tool `{self.remote}`" } else { self.desc }
+        return "[MCP: {self.client.name}] {d}"
+    }
+
+    fn schema(self) -> json.Value {
+        if self.input_schema.kind() == "map" {
+            return self.input_schema
+        }
+        return jsonx.empty_obj()
+    }
+
+    fn run(self, args: json.Value, ctx: tool.ToolContext) -> Result[tool.ToolResult] {
+        let a = if args.kind() == "map" { args } else { jsonx.empty_obj() }
+        return match self.client.call_tool(self.remote, a, some(ctx.abort)) {
+            ok((text, is_error)) => {
+                let body = support.keep_head(text, MAX_RESULT)
+                ok(if is_error { tool.ToolResult.error(body) } else { tool.ToolResult.text(body) })
+            }
+            err(e) => ok(tool.ToolResult.error("MCP `{self.client.name}`: {e.message()}"))
+        }
+    }
+}
+
+/// Wraps the listed tools of `c`.
+pub fn wrap(c: client.Client, infos: List[client.ToolInfo]) -> List[tool.Tool] {
+    let out: List[tool.Tool] = []
+    for t in infos {
+        out.push(
+            McpTool {
+                client: c,
+                remote: t.name,
+                exposed: exposed_name(c.name, t.name),
+                desc: t.description,
+                input_schema: t.schema,
+            },
+        )
+    }
+    return out
+}
+
+/// The result of connecting every configured server.
+pub struct Connected {
+    pub clients: List[client.Client] = []
+    pub tools: List[tool.Tool] = []
+    pub warnings: List[str] = []
+}
+
+fn connect_one(cfg: config.ServerConfig) -> Result[(client.Client, List[tool.Tool])] {
+    let c = client.Client.connect(cfg)?
+    let infos = match c.list_tools() {
+        ok(i) => i
+        err(e) => {
+            c.close()
+            return err("tools/list failed: {e.message()}")
+        }
+    }
+    return ok((c, wrap(c, infos)))
+}
+
+/// Connects all servers in parallel coroutines. A server that fails is skipped and reported in
+/// `warnings`; the others stay usable. Tools are sorted by name so the tool list (and so the
+/// provider prompt cache) is stable, and a name collision keeps the first tool.
+pub fn connect_all(servers: List[config.ServerConfig]) -> Connected {
+    let out = Connected {}
+    let handles = servers.map(fn(s) => go connect_one(s))
+    let all: List[tool.Tool] = []
+    for (i, h) in handles.iter().enumerate() {
+        match h.join_result() {
+            ok(ok((c, ts))) => {
+                out.clients.push(c)
+                for t in ts {
+                    all.push(t)
+                }
+            }
+            ok(err(e)) => out.warnings.push("MCP server `{servers[i].name}` skipped: {e.message()}")
+            err(e)     => out.warnings.push("MCP server `{servers[i].name}` skipped: {e.message()}")
+        }
+    }
+    all.sort_by(fn(a, b) => a.name().cmp(b.name()))
+    let seen = Set[str]()
+    for t in all {
+        if seen.contains(t.name()) {
+            out.warnings.push("MCP tool name `{t.name()}` is defined twice; keeping the first")
+            continue
+        }
+        seen.add(t.name())
+        out.tools.push(t)
+    }
+    return out
+}
+
+/// Closes every client in parallel.
+pub fn close_all(clients: List[client.Client]) {
+    let hs = clients.map(fn(c) => go c.close())
+    for h in hs {
+        h.join()
+    }
+}

@@ -4,9 +4,23 @@
 #   tests/e2e/run.sh            (needs python3 and the colibri binary)
 #   COLIBRI=/path/to/colibri tests/e2e/run.sh
 set -u
-ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+
+# Native Windows (Git Bash / MSYS2): programs started from here are native, so paths handed to
+# them must be in Windows form, and MSYS must not rewrite arguments such as "/greet bob".
+case "$(uname -s 2>/dev/null)" in MINGW*|MSYS*|CYGWIN*) WINDOWS=1 ;; *) WINDOWS=0 ;; esac
+export MSYS2_ARG_CONV_EXCL='*' MSYS_NO_PATHCONV=1
+np() { if command -v cygpath >/dev/null 2>&1; then cygpath -m "$1"; else printf '%s\n' "$1"; fi; }
+
+ROOT="$(np "$(cd "$(dirname "$0")/../.." && pwd)")"
 COLIBRI="${COLIBRI:-/home/claude/colibri/target/release/colibri}"
-WORK="$(mktemp -d)"
+WORK="$(np "$(mktemp -d)")"
+# `-I` ignores PYTHONUTF8 / PYTHONIOENCODING, so UTF-8 is forced with `-X utf8`.
+if command -v python3 >/dev/null 2>&1; then PYCMD=python3; else PYCMD=python; fi
+PY=("$PYCMD" -I -X utf8)
+# Never read the real home: compat skills/commands/auth files come from an empty one.
+mkdir -p "$WORK/userhome"
+export HOME="$WORK/userhome" USERPROFILE="$WORK/userhome"
+unset XDG_DATA_HOME OPENCODE_API_KEY MORA_SHELL
 PASS=0
 FAIL=0
 SERVER_PID=""
@@ -25,7 +39,7 @@ check() { # check "name" <command...>
 }
 contains() { grep -qF -- "$2" <<<"$1"; }
 
-python3 -I "$ROOT/tests/e2e/mock_server.py" "$WORK/port" "$WORK/requests.jsonl" &
+"${PY[@]}" "$ROOT/tests/e2e/mock_server.py" "$WORK/port" "$WORK/requests.jsonl" &
 SERVER_PID=$!
 for _ in $(seq 1 50); do [ -s "$WORK/port" ] && break; sleep 0.1; done
 PORT="$(cat "$WORK/port")"
@@ -38,12 +52,12 @@ echo "hello from mora" > "$PROJ/hello.txt"
 export MORA_HOME="$WORK/home"
 export MOCK_KEY="secret-key"
 
-mora() { "$COLIBRI" run "$ROOT" -- --cwd "$PROJ" --base-url "$BASE" --api-key-env MOCK_KEY "$@"; }
-requests() { python3 -I -c '
+mora() { "$COLIBRI" run "$ROOT" -- --cwd "$PROJ" --base-url "$BASE" --api-key-env MOCK_KEY --edit-mode "${EDIT_MODE:-replace}" "$@"; }
+requests() { "${PY[@]}" -c '
 import json,sys
 for l in open(sys.argv[1]):
     print(json.dumps(json.loads(l)))' "$WORK/requests.jsonl"; }
-req_query() { python3 -I -c '
+req_query() { "${PY[@]}" -c '
 import json,sys
 reqs=[json.loads(l) for l in open(sys.argv[1])]
 posts=[r for r in reqs if r["method"]=="POST"]
@@ -53,12 +67,12 @@ echo "== openai wire: tool call round trip"
 OUT="$(mora -p "Read hello.txt and tell me what it says" --model mock/default --no-session 2>"$WORK/err1")"
 RC=$?
 [ "$RC" = 0 ] && ok "exit code 0" || bad "exit code 0 (got $RC)"
-[ "$OUT" = "Let me look. The file says: hello from mora. Done." ] && ok "streamed text on stdout" || { bad "stdout: $OUT"; }
+[ "$OUT" = "$(printf 'Let me look. \n\nThe file says: hello from mora. Done.')" ] && ok "streamed text on stdout" || { bad "stdout: $OUT"; }
 contains "$(cat "$WORK/err1")" "[read] hello.txt" && ok "tool activity on stderr" || bad "tool activity on stderr"
 [ "$(req_query 'len(posts)')" = 2 ] && ok "two model calls" || bad "two model calls"
 [ "$(req_query 'posts[0]["headers"]["authorization"]')" = "Bearer secret-key" ] && ok "bearer auth" || bad "bearer auth"
 [ "$(req_query 'posts[0]["body"]["stream_options"]')" = "{'include_usage': True}" ] && ok "stream_options.include_usage" || bad "stream_options"
-[ "$(req_query '[t["function"]["name"] for t in posts[0]["body"]["tools"]]')" = "['bash', 'edit', 'find', 'grep', 'ls', 'read', 'write']" ] && ok "tools sent sorted by name" || bad "tools sorted"
+[ "$(req_query '[t["function"]["name"] for t in posts[0]["body"]["tools"]]')" = "['bash', 'edit', 'find', 'grep', 'ls', 'read', 'task', 'todo', 'web_fetch', 'write']" ] && ok "tools sent sorted by name" || bad "tools sorted"
 [ "$(req_query 'posts[1]["body"]["messages"][-1]["role"]')" = "tool" ] && ok "tool result sent back" || bad "tool result sent back"
 [ "$(req_query 'posts[1]["body"]["messages"][-2].get("reasoning_content")')" = "I should read the file." ] && ok "reasoning replayed" || bad "reasoning replayed"
 contains "$(req_query 'posts[0]["body"]["messages"][0]["content"]')" "You are mora" && ok "system prompt present" || bad "system prompt"
@@ -66,7 +80,7 @@ contains "$(req_query 'posts[0]["body"]["messages"][0]["content"]')" "You are mo
 echo "== anthropic wire: tool call round trip"
 : > "$WORK/requests.jsonl"
 OUT="$(mora -p "Read hello.txt" --model mock/default --wire anthropic --no-session 2>/dev/null)"
-[ "$OUT" = "Let me look. The file says: hello from mora. Done." ] && ok "streamed text on stdout" || bad "anthropic stdout: $OUT"
+[ "$OUT" = "$(printf 'Let me look. \n\nThe file says: hello from mora. Done.')" ] && ok "streamed text on stdout" || bad "anthropic stdout: $OUT"
 [ "$(req_query 'posts[0]["path"]')" = "/v1/messages" ] && ok "posted to /v1/messages" || bad "path /v1/messages"
 [ "$(req_query 'posts[0]["headers"]["anthropic-version"]')" = "2023-06-01" ] && ok "anthropic-version header" || bad "anthropic-version"
 [ "$(req_query 'posts[0]["headers"]["x-api-key"]')" = "secret-key" ] && ok "x-api-key auth for generic anthropic provider" || bad "x-api-key"
@@ -75,7 +89,7 @@ OUT="$(mora -p "Read hello.txt" --model mock/default --wire anthropic --no-sessi
 
 echo "== --json output"
 JSON="$(mora -p "Read hello.txt" --model mock/default --no-session --json 2>/dev/null)"
-echo "$JSON" | python3 -I -c '
+echo "$JSON" | "${PY[@]}" -c '
 import json,sys
 evs=[json.loads(l) for l in sys.stdin if l.strip()]
 types=[e["type"] for e in evs]
@@ -91,7 +105,7 @@ echo "== sessions and --continue"
 mora -p "Read hello.txt" --model mock/default >/dev/null 2>&1
 SESSION="$(ls "$MORA_HOME"/sessions/*/*.jsonl | head -1)"
 [ "$(wc -l < "$SESSION")" = 5 ] && ok "session file: header + 4 messages" || bad "session lines: $(wc -l < "$SESSION")"
-head -1 "$SESSION" | python3 -I -c 'import json,sys; h=json.loads(sys.stdin.read()); assert h["type"]=="session" and h["version"]==1 and h["cwd"]' \
+head -1 "$SESSION" | "${PY[@]}" -c 'import json,sys; h=json.loads(sys.stdin.read()); assert h["type"]=="session" and h["version"]==1 and h["cwd"]' \
   && ok "session header" || bad "session header"
 sleep 1.1
 : > "$WORK/requests.jsonl"
@@ -99,15 +113,43 @@ OUT="$(mora -p "and again" --model mock/default --continue 2>/dev/null)"
 [ "$(req_query 'len(posts[0]["body"]["messages"])')" = 6 ] && ok "--continue replays 4 stored messages + system + new prompt" || bad "--continue message count: $(req_query 'len(posts[0]["body"]["messages"])')"
 [ "$(ls "$MORA_HOME"/sessions/*/*.jsonl | wc -l)" = 1 ] && ok "--continue reuses the session file" || bad "--continue reuses file"
 
+echo "== compaction"
+: > "$WORK/requests.jsonl"
+OUT="$(mora -p "and once more" --model mock/default --continue --context-window 200 --reserve-tokens 50 --keep-recent-tokens 10 2>"$WORK/err_c1")"
+[ "$OUT" = "$(printf 'Let me look. \n\nThe file says: hello from mora. Done.')" ] && ok "run after compaction answers normally" || bad "compaction stdout: $OUT"
+contains "$(cat "$WORK/err_c1")" "[compaction]" && ok "compaction reported on stderr" || bad "compaction reported"
+[ "$(req_query 'len(posts)')" = 3 ] && ok "summary call + two model calls" || bad "request count after compaction: $(req_query 'len(posts)')"
+contains "$(req_query 'posts[0]["body"]["messages"][0]["content"]')" "You compress the transcript" && ok "summarizer has its own system prompt" || bad "summarizer system prompt"
+contains "$(req_query 'json.dumps(posts[1]["body"]["messages"][1])')" "E2E SUMMARY" && ok "next request starts with the summary" || bad "summary in next request"
+SESSION="$(ls "$MORA_HOME"/sessions/*/*.jsonl | head -1)"
+[ "$(grep -c '"type":"compaction"' "$SESSION")" = 1 ] && ok "compaction entry stored in the session" || bad "compaction entry stored"
+grep '"type":"compaction"' "$SESSION" | "${PY[@]}" -c 'import json,sys; e=json.loads(sys.stdin.read()); d=e["data"]; assert d["summary"].startswith("E2E SUMMARY") and d["first_kept_entry_id"] and e["parent_id"]' \
+  && ok "compaction entry has summary and first_kept_entry_id" || bad "compaction entry fields"
+sleep 1.1
+: > "$WORK/requests.jsonl"
+mora -p "after resume" --model mock/default --continue >/dev/null 2>&1
+contains "$(req_query 'json.dumps(posts[0]["body"]["messages"][1])')" "E2E SUMMARY" && ok "resume rebuilds summary + kept messages" || bad "resume after compaction"
+: > "$WORK/requests.jsonl"
+mora -p "overflow please" --model mock/overflowy --continue >/dev/null 2>"$WORK/err_c2"; RC=$?
+[ "$RC" = 0 ] && ok "context overflow compacted and retried" || bad "overflow retry exit code $RC"
+contains "$(cat "$WORK/err_c2")" "(overflow)" && ok "overflow compaction reported" || bad "overflow compaction reported"
+
 echo "== retry on 503"
 OUT="$(mora -p "Read hello.txt" --model mock/flaky --no-session 2>"$WORK/err2")"
-[ "$OUT" = "Let me look. The file says: hello from mora. Done." ] && ok "recovered after retry" || bad "retry stdout: $OUT"
+[ "$OUT" = "$(printf 'Let me look. \n\nThe file says: hello from mora. Done.')" ] && ok "recovered after retry" || bad "retry stdout: $OUT"
 contains "$(cat "$WORK/err2")" "[retry]" && ok "retry reported" || bad "retry reported"
 
 echo "== fatal error"
 mora -p "hi" --model mock/badkey --no-session >"$WORK/out3" 2>"$WORK/err3"; RC=$?
 [ "$RC" = 1 ] && ok "exit code 1" || bad "exit code 1 (got $RC)"
 contains "$(cat "$WORK/err3")" "invalid api key" && ok "provider message shown" || bad "provider message shown"
+
+echo "== failed first request: -v shows an error line, no session file is left"
+FAILPROJ="$WORK/failproj"; mkdir -p "$FAILPROJ"
+"$COLIBRI" run "$ROOT" -- --cwd "$FAILPROJ" --base-url "$BASE" --api-key-env MOCK_KEY -v -p hi --model mock/badkey >"$WORK/out3b" 2>"$WORK/err3b"
+contains "$(cat "$WORK/err3b")" "[error] after 1 step(s)" && ok "-v prints an error summary" || bad "-v error summary"
+contains "$(cat "$WORK/err3b")" "[done]" && bad "no [done] line after a failure" || ok "no [done] line after a failure"
+[ -z "$(ls "$MORA_HOME"/sessions/*failproj*/*.jsonl 2>/dev/null)" ] && ok "no session file after a failed first request" || bad "session file left behind"
 
 echo "== missing key"
 env -u MOCK_KEY "$COLIBRI" run "$ROOT" -- --cwd "$PROJ" --base-url "$BASE" --api-key-env MOCK_KEY -p hi --model mock/default --no-session >/dev/null 2>"$WORK/err4"; RC=$?
@@ -117,7 +159,44 @@ echo "== models subcommand"
 OUT="$(mora models --model mock/x 2>&1)"
 contains "$OUT" "mock/mock-a  ctx=1000  [/chat/completions]" && contains "$OUT" "mock/mock-b  [/messages]" && ok "models lists the catalog" || bad "models: $OUT"
 
+echo "== hashline mode (default), skills, context files, prompt templates"
+mkdir -p "$PROJ/.mora/skills/demo" "$PROJ/.mora/prompts" "$PROJ/.claude/commands"
+printf -- '---\nname: demo\ndescription: Demo skill for tests\n---\n# Demo\n' > "$PROJ/.mora/skills/demo/SKILL.md"
+echo "Claude-only project rules" > "$PROJ/CLAUDE.md"
+printf 'Say hi to $1 about $ARGUMENTS\n' > "$PROJ/.mora/prompts/greet.md"
+printf -- '---\ndescription: Summarise\n---\nSummarise the repo.\n' > "$PROJ/.claude/commands/sum.md"
+: > "$WORK/requests.jsonl"
+OUT="$(EDIT_MODE=hashline mora -p "Read hello.txt" --model mock/default --no-session 2>/dev/null)"
+contains "$OUT" "1:cf9|hello from mora" && ok "read shows LINE:HASH anchors in hashline mode" || bad "hashline read: $OUT"
+[ "$(req_query '[t["function"]["name"] for t in posts[0]["body"]["tools"]]')" = "['bash', 'find', 'grep', 'hashline_edit', 'ls', 'read', 'task', 'todo', 'web_fetch', 'write']" ] && ok "hashline_edit replaces edit" || bad "hashline tool set"
+SYS="$(req_query 'posts[0]["body"]["messages"][0]["content"]')"
+contains "$SYS" "<name>demo</name>" && contains "$SYS" "Demo skill for tests" && contains "$SYS" ".mora/skills/demo/SKILL.md" && ok "skills listed in the system prompt" || bad "skills in system prompt"
+contains "$SYS" "Claude-only project rules" && ok "CLAUDE.md used when AGENTS.md is absent" || bad "CLAUDE.md fallback"
+: > "$WORK/requests.jsonl"
+mora -p "Read hello.txt" --model mock/default --no-session --no-skills >/dev/null 2>&1
+contains "$(req_query 'posts[0]["body"]["messages"][0]["content"]')" "available_skills" && bad "--no-skills hides skills" || ok "--no-skills hides skills"
+: > "$WORK/requests.jsonl"
+mora -p "/greet bob" --model mock/default --no-session >/dev/null 2>&1
+[ "$(req_query 'posts[0]["body"]["messages"][-1]["content"]')" = "Say hi to bob about bob" ] && ok "slash command expands \$1 and \$ARGUMENTS" || bad "template expansion: $(req_query 'posts[0]["body"]["messages"][-1]["content"]')"
+: > "$WORK/requests.jsonl"
+mora -p "/nosuch thing" --model mock/default --no-session >/dev/null 2>&1
+[ "$(req_query 'posts[0]["body"]["messages"][-1]["content"]')" = "/nosuch thing" ] && ok "unknown /command is sent as written" || bad "unknown slash command"
+: > "$WORK/requests.jsonl"
+mora -p "/tmp/josé.log what" --model mock/default --no-session >/dev/null 2>&1; RC=$?
+[ "$RC" = 0 ] && [ "$(req_query 'posts[0]["body"]["messages"][-1]["content"]')" = "/tmp/josé.log what" ] && ok "a path with a multibyte character in the prompt does not crash" || bad "multibyte prompt (rc $RC)"
+: > "$WORK/requests.jsonl"
+mora -p "/greet josé" --model mock/default --no-session >/dev/null 2>&1
+[ "$(req_query 'posts[0]["body"]["messages"][-1]["content"]')" = "Say hi to josé about josé" ] && ok "multibyte template arguments expand" || bad "multibyte template args"
+OUT="$(mora config 2>&1 | tr '\\' '/')"
+contains "$OUT" "/greet" && contains "$OUT" "/sum" && contains "$OUT" "demo" && contains "$OUT" "$PROJ/CLAUDE.md" && ok "mora config lists resources" || bad "mora config: $OUT"
+mora -p hi --edit-mode bogus >/dev/null 2>"$WORK/err6"; RC=$?
+[ "$RC" = 1 ] && contains "$(cat "$WORK/err6")" "unknown edit mode" && ok "bad --edit-mode is rejected" || bad "bad edit mode (rc $RC)"
+rm -rf "$PROJ/.mora" "$PROJ/.claude" "$PROJ/CLAUDE.md"
+
 echo "== Ctrl-C aborts a hanging stream"
+if [ "$WINDOWS" = 1 ]; then
+echo "  skip Ctrl-C scenario: skipped on Windows (signals cannot reach native executables from Git Bash)"
+else
 mora -p "go" --model mock/hang --no-session >"$WORK/out5" 2>"$WORK/err5" &
 MPID=$!
 sleep 4
@@ -128,6 +207,48 @@ if kill -0 "$MPID" 2>/dev/null; then kill -9 "$MPID" 2>/dev/null; bad "process e
   [ "$RC" = 130 ] && ok "exit code 130 after SIGINT" || bad "exit code after SIGINT: $RC"
 fi
 contains "$(cat "$WORK/out5")" "partial" && ok "partial output kept" || bad "partial output kept"
+fi
+
+echo "== MCP servers from .mcp.json (stdio) and --no-mcp"
+MCPPROJ="$WORK/mcpproj"
+mkdir -p "$MCPPROJ"
+cat > "$MCPPROJ/.mcp.json" <<JSON
+{"mcpServers": {
+  "fx": {"command": "$PYCMD", "args": ["-I", "-X", "utf8", "$ROOT/tests/fixtures/mcp_server.py", "stdio"]},
+  "ghost": {"command": "definitely-not-a-program-xyz"}
+}}
+JSON
+: > "$WORK/requests.jsonl"
+OUT="$("$COLIBRI" run "$ROOT" -- --cwd "$MCPPROJ" --base-url "$BASE" --api-key-env MOCK_KEY -p "use mcp" --model mock/mcp --no-session 2>"$WORK/err6")"
+[ "$OUT" = "mcp said: echo: via mcp" ] && ok "MCP tool called through the CLI" || bad "mcp stdout: $OUT"
+contains "$(cat "$WORK/err6")" "[mcp__fx__echo]" && ok "MCP tool activity shown" || bad "mcp tool activity"
+contains "$(cat "$WORK/err6")" "ghost" && ok "failing server skipped with a warning" || bad "ghost warning"
+[ "$(req_query 'sorted(t["function"]["name"] for t in posts[0]["body"]["tools"] if t["function"]["name"].startswith("mcp__"))')" = "['mcp__fx__add', 'mcp__fx__echo', 'mcp__fx__fail', 'mcp__fx__image', 'mcp__fx__needs_ping', 'mcp__fx__null_error', 'mcp__fx__slow']" ] && ok "all 7 MCP tools offered with the mcp__server__tool names" || bad "mcp tool list"
+: > "$WORK/requests.jsonl"
+"$COLIBRI" run "$ROOT" -- --cwd "$MCPPROJ" --base-url "$BASE" --api-key-env MOCK_KEY -p "hello" --model mock/default --no-session --no-mcp >/dev/null 2>"$WORK/err7"
+[ "$(req_query 'sum(1 for t in posts[0]["body"]["tools"] if t["function"]["name"].startswith("mcp__"))')" = 0 ] && ! contains "$(cat "$WORK/err7")" "ghost" && ok "--no-mcp skips MCP servers" || bad "--no-mcp"
+
+echo "== subagent task tool"
+: > "$WORK/requests.jsonl"
+OUT="$(mora -p "delegate please" --model mock/delegate 2>"$WORK/err8")"
+[ "$OUT" = "delegate finished: child report" ] && ok "task tool result reached the parent" || bad "task stdout: $OUT"
+contains "$(cat "$WORK/err8")" "[task]" && ok "task call shown" || bad "task call shown"
+[ "$(req_query 'len(posts)')" = 3 ] && ok "parent, child, parent: three model calls" || bad "task request count: $(req_query 'len(posts)')"
+[ "$(req_query '"task" in [t["function"]["name"] for t in posts[1]["body"]["tools"]]')" = "False" ] && ok "child has no task tool" || bad "child tools"
+SUBFILE="$(ls "$MORA_HOME"/sessions/*/subagents/*.jsonl 2>/dev/null | head -1)"
+[ -n "$SUBFILE" ] && contains "$(cat "$SUBFILE")" "child report" && ok "child session saved as its own file" || bad "child session file"
+JSON="$(mora -p "delegate please" --model mock/delegate --no-session --json 2>/dev/null)"
+echo "$JSON" | "${PY[@]}" -c '
+import json,sys
+evs=[json.loads(l) for l in sys.stdin if l.strip()]
+subs=[e for e in evs if e["type"]=="subagent"]
+assert subs and all(e["task_id"]=="t1" and e["agent"]=="general" for e in subs), subs
+inner=[e["event"]["type"] for e in subs]
+assert "agent_start" in inner and "agent_end" in inner and "text_delta" in inner, inner
+' && ok "--json carries wrapped subagent events" || bad "--json subagent events"
+: > "$WORK/requests.jsonl"
+mora -p "hello" --model mock/default --no-session --subagent-depth 0 >/dev/null 2>&1
+[ "$(req_query '"task" in [t["function"]["name"] for t in posts[0]["body"]["tools"]]')" = "False" ] && ok "--subagent-depth 0 removes the task tool" || bad "--subagent-depth 0"
 
 echo
 echo "e2e: $PASS passed, $FAIL failed"

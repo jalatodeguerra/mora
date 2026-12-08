@@ -1,5 +1,7 @@
 /// The tool interface and the context tools run in.
 import json
+import ai.types
+import agent.todo
 import util.abort
 
 /// What a tool returns to the model. `is_error` marks failures the model should react to.
@@ -23,6 +25,13 @@ pub class ToolContext {
     /// Abort handle of the current run; long-running tools register a callback on it.
     pub abort: abort.Abort
     pub session_id: str = ""
+    /// The run's todo list (shared with the agent). A tool that changes it calls `on_todos()`
+    /// afterwards so the agent persists it and emits an event.
+    pub todos: todo.TodoList = todo.TodoList.new()
+    pub on_todos: fn() = fn() {}
+    /// A tool that ran model calls on the agent's behalf (a subagent) reports the tokens here so
+    /// they are part of the run's usage.
+    pub add_usage: fn(types.Usage) = fn(u) {}
 }
 
 /// A capability the model can call. `run` returns `err` only for failures the tool cannot
@@ -39,4 +48,8 @@ pub interface Tool {
 
     /// Executes the tool with the model's arguments.
     fn run(self, args: json.Value, ctx: ToolContext) -> Result[ToolResult]
+
+    /// `true` makes the agent run this tool alone, in call order, instead of concurrently with
+    /// the other tool calls of the same model message. Use it for tools that mutate shared state.
+    fn sequential(self) -> bool => false
 }

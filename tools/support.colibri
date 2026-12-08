@@ -3,16 +3,39 @@
 import json
 import path
 import regex
-import os
 import str
 import agent.tool
 import util.jsonx
+import util.platform
+
+/// A model-supplied path in the form Colibri's `path` module understands. On Windows models send
+/// `E:\\dir\\f` or `\\\\host\\share\\f`, which `path.is_absolute` does not recognize (only `E:/`
+/// and `//host/share` count), so backslashes become `/`; a drive-relative `E:f` is taken as
+/// `E:/f`. Elsewhere `\` is an ordinary file name character and the path is unchanged.
+/// (Colibri bug: jalatodeguerra/Colibri#216, see NOTES-colibri-gaps.md.)
+pub fn model_path(p: str, windows: bool) -> str {
+    if !windows {
+        return p
+    }
+    let mut s = p.replace("\\", "/")
+    if s.len() >= 2
+        && s[1..2] == ":"
+        && s[0..1].is_ascii()
+        && s[0..1].to_upper() != s[0..1].to_lower()
+        && (s.len() == 2 || s[2..3] != "/") {
+        s = "{s[0..2]}/{s[2..s.len()]}"
+    }
+    return s
+}
 
 /// Resolves `p` against `cwd` (absolute paths and `~/` are honoured) and normalizes it.
-pub fn resolve(cwd: str, p: str) -> str {
-    let mut q = p
+pub fn resolve(cwd: str, p: str) -> str => resolve_for(cwd, p, platform.is_windows())
+
+/// `resolve` with the platform given, for tests.
+pub fn resolve_for(cwd: str, p: str, windows: bool) -> str {
+    let mut q = model_path(p, windows)
     if q == "~" || q.starts_with("~/") {
-        let home = os.env("HOME") or ""
+        let home = platform.user_home()
         q = "{home}{q[1..q.len()]}"
     }
     if path.is_absolute(q) {

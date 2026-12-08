@@ -1,3 +1,5 @@
+import httpd
+import fs
 import json
 import os
 import ai.errors
@@ -5,6 +7,7 @@ import ai.providers
 import ai.request
 import ai.stream
 import ai.types
+import util.abort
 import util.jsonx
 
 fn req(model: str) -> request.Request {
@@ -73,4 +76,67 @@ test "local providers need no key" {
     let p = stream.prepare(reg, req("local/m")).expect("prepared")
     assert(!p.headers.contains_key("authorization"))
     assert_eq(p.url, "http://127.0.0.1:1/v1/chat/completions")
+}
+
+fn guard(server: httpd.Server, seconds: float) {
+    wait(seconds)
+    server.stop(0.0)
+}
+
+fn run_stream(reg: providers.Registry, model: str, server: httpd.Server) -> str {
+    defer server.stop(0.0)
+    let events: List[types.StreamEvent] = []
+    let m = stream.stream(reg, req(model), abort.Abort.new(), fn(e) { events.push(e) })
+        .expect("streams")
+    return m.text
+}
+
+test "a rejected key falls back to the next candidate and is remembered" {
+    let seen: List[str] = []
+    let router = httpd.Router()
+    router.post(
+        "/chat/completions",
+        fn(r) {
+            let a = r.header("authorization") or "-"
+            seen.push(a)
+            if a != "Bearer fresh" {
+                return ok(httpd.text(401, r#"{"error":{"message":"expired"}}"#))
+            }
+            let body = "data: \{\"choices\":[\{\"delta\":\{\"content\":\"hi\"\}\}]\}\n\ndata: \{\"choices\":[\{\"delta\":\{\},\"finish_reason\":\"stop\"\}]\}\n\ndata: [DONE]\n\n"
+            return ok(httpd.bytes(200, body.to_bytes(), "text/event-stream"))
+        },
+    )
+    let server = httpd.listen("127.0.0.1:0").expect("listen")
+    let dir = fs.make_temp_dir("mora-fb-").expect("tmp")
+    defer fs.remove_tree(dir)
+    fs.create_dir("{dir}/.local/share/opencode").expect("mk")
+    fs.write(
+        "{dir}/.local/share/opencode/auth.json",
+        r#"{"opencode":{"type":"api","key":"stale"},"opencode-go":{"type":"api","key":"fresh"}}"#,
+    )
+        .expect("w")
+    let old_home = os.env("HOME")
+    let old_xdg = os.env("XDG_DATA_HOME")
+    os.set_env("HOME", dir)
+    os.unset_env("XDG_DATA_HOME")
+    os.unset_env("OPENCODE_API_KEY")
+    let reg = providers.Registry.new()
+    reg.add(
+        providers.ProviderSpec {
+            id: "ocfb",
+            openai_base: "http://{server.addr()}",
+            opencode_auth_ids: ["opencode", "opencode-go"],
+        },
+    )
+    let group = CoGroup()
+    group.go(guard(server, 30.0))
+    let out: List[str] = []
+    group.go((fn() { out.push(run_stream(reg, "ocfb/m", server)) })())
+    server.serve(router.handler()).expect("serve")
+    assert_eq(reg.keys_for(reg.get("ocfb").expect("spec"))[0], "fresh")
+    group.cancel()
+    if let some(h) = old_home { os.set_env("HOME", h) }
+    if let some(x) = old_xdg { os.set_env("XDG_DATA_HOME", x) }
+    assert_eq(out, ["hi"])
+    assert_eq(seen, ["Bearer stale", "Bearer fresh"])
 }

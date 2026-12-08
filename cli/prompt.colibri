@@ -2,31 +2,28 @@
 ///
 /// It contains nothing that changes between calls of one session (no clock), so provider
 /// prompt caches stay valid.
-import fs
 import agent.tool
+import resources.context
+import resources.skills
+import tools.all
 
-/// A context file included in the prompt.
-pub struct ContextFile {
-    pub path: str
-    pub content: str
-}
-
-/// Loads `~/.mora/AGENTS.md` (global) and `<cwd>/AGENTS.md` (project), in that order, skipping
-/// missing or empty files.
-pub fn load_context_files(home: str, cwd: str) -> List[ContextFile] {
-    let out: List[ContextFile] = []
-    for p in ["{home}/AGENTS.md", "{cwd}/AGENTS.md"] {
-        if let ok(text) = fs.read(p) {
-            if !text.trim().is_empty() {
-                out.push(ContextFile { path: p, content: text.trim_end() })
-            }
-        }
-    }
-    return out
+/// Loads the project context files (AGENTS.md with CLAUDE.md fallbacks, see `resources.context`).
+pub fn load_context_files(home: str, cwd: str) -> List[context.ContextFile] {
+    return context.load(home, context.user_home(), cwd)
 }
 
 /// Builds the system prompt.
-pub fn build(tools: List[tool.Tool], cwd: str, files: List[ContextFile]) -> str {
+pub fn build(tools: List[tool.Tool], cwd: str, files: List[context.ContextFile]) -> str {
+    return build_with(tools, cwd, files, [])
+}
+
+/// Like `build`, with a skills section.
+pub fn build_with(
+    tools: List[tool.Tool],
+    cwd: str,
+    files: List[context.ContextFile],
+    found_skills: List[skills.Skill],
+) -> str {
     let sb = StrBuilder()
     sb.push("You are mora, a minimal coding agent running in the user's terminal. ")
     sb.push("You help with software tasks by reading files, running commands, searching, ")
@@ -36,8 +33,13 @@ pub fn build(tools: List[tool.Tool], cwd: str, files: List[ContextFile]) -> str 
         sb.push("- {t.name()}: {t.description()}\n")
     }
     sb.push("\nGuidelines:\n")
+    let editor = if tools.any(fn(t) => t.name() == "hashline_edit") {
+        "hashline_edit"
+    } else {
+        "edit"
+    }
     sb.push(
-        "- Read a file before you edit it. Use edit for precise changes and write for new files.\n",
+        "- Read a file before you edit it. Use {editor} for precise changes and write for new files.\n",
     )
     sb.push("- Prefer grep, find and ls over bash for exploring the project.\n")
     sb.push(
@@ -46,8 +48,10 @@ pub fn build(tools: List[tool.Tool], cwd: str, files: List[ContextFile]) -> str 
     sb.push(
         "- Keep going until the task is done, but do not take actions the user did not ask for.\n",
     )
+    sb.push("- For multi-step work keep a plan with the todo tool and update it as you go.\n")
     sb.push("- Be concise. When you refer to files, show their paths.\n")
     sb.push("\nCurrent working directory: {cwd}\n")
+    sb.push(skills.prompt_section(found_skills))
     if !files.is_empty() {
         sb.push("\n# Project context\n")
         for f in files {
@@ -55,4 +59,18 @@ pub fn build(tools: List[tool.Tool], cwd: str, files: List[ContextFile]) -> str 
         }
     }
     return sb.to_str()
+}
+
+test "prompt lists skills and names the edit tool of the mode" {
+    let found = [
+        skills.Skill { name: "pdf", description: "PDFs", path: "/s/pdf/SKILL.md", source: "/s" },
+    ]
+    let hl = all.tools_for("hashline").expect("tools")
+    let text = build_with(hl, "/w", [], found)
+    assert(text.contains("Use hashline_edit for precise changes"))
+    assert(text.contains("<name>pdf</name>"))
+    assert(text.contains("<location>/s/pdf/SKILL.md</location>"))
+    let plain = build(all.tools_for("replace").expect("tools"), "/w", [])
+    assert(plain.contains("Use edit for precise changes"))
+    assert(!plain.contains("available_skills"))
 }

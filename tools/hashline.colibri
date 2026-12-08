@@ -1,0 +1,446 @@
+/// Hashline editing: `read` shows every line with a short content-hash anchor (`12:a3f|code`) and
+/// `hashline_edit` changes the file by pointing at those anchors instead of retyping old text.
+///
+/// An anchor is `LINE:HASH`, where HASH is the first three hex digits of the SHA-256 of the line
+/// (without its line ending). Before anything is written every anchor is checked against the file
+/// as it is now; one stale anchor rejects the whole patch and the error shows the current lines
+/// around it with fresh anchors. Edits of one call refer to the file as the model last read it
+/// and are applied atomically, bottom-up.
+///
+/// Line endings: a file whose line breaks are CRLF is edited as CRLF (a mixed file is normalized
+/// to CRLF when written); the presence or absence of a final newline is preserved.
+import fs
+import hash
+import json
+import str
+import agent.tool
+import tools.support
+import util.jsonx
+
+/// Hex digits of the line hash shown in an anchor.
+pub const HASH_LEN = 3
+
+/// Lines of context shown around a stale anchor and around each applied edit.
+pub const CONTEXT = 2
+
+/// Edits a file by line anchors.
+pub class HashlineEditTool {}
+
+/// A text file split into lines, remembering how to put it back together.
+pub struct Doc {
+    pub lines: List[str]
+    pub crlf: bool
+    pub final_newline: bool
+}
+
+/// Splits `text` into lines without their endings.
+pub fn split_doc(text: str) -> Doc {
+    if text.is_empty() {
+        return Doc { lines: [], crlf: false, final_newline: false }
+    }
+    let crlf = text.contains("\r\n")
+    let final_newline = text.ends_with("\n")
+    let lines: List[str] = []
+    let parts = text.split("\n")
+    let count = if final_newline { parts.len() - 1 } else { parts.len() }
+    for i in 0..count {
+        let p = parts[i]
+        lines.push(if crlf && p.ends_with("\r") { p[0..(p.len() - 1)] } else { p })
+    }
+    return Doc { lines: lines, crlf: crlf, final_newline: final_newline }
+}
+
+/// Joins a document back into text.
+pub fn join_doc(d: Doc) -> str {
+    if d.lines.is_empty() {
+        return ""
+    }
+    let eol = if d.crlf { "\r\n" } else { "\n" }
+    let body = d.lines.join(eol)
+    return if d.final_newline { "{body}{eol}" } else { body }
+}
+
+/// The short hash of one line.
+pub fn line_hash(line: str) -> str {
+    let hex = hash.sha256_hex(line.to_bytes())
+    return hex[0..HASH_LEN]
+}
+
+/// `N:HASH` for the 1-based line `n`.
+pub fn anchor_of(n: int, line: str) -> str => "{n}:{line_hash(line)}"
+
+/// Shows lines `from..to` (1-based, inclusive, clipped) as `N:HASH|text`; `mark` flags one line.
+pub fn show_range(lines: List[str], from: int, to: int, mark: int) -> str {
+    let sb = StrBuilder()
+    let lo = from.max(1)
+    let hi = to.min(lines.len())
+    for n in lo..(hi + 1) {
+        let flag = if n == mark { ">" } else { " " }
+        sb.push("{flag} {anchor_of(n, lines[n - 1])}|{support.keep_head(lines[n - 1], 200)}\n")
+    }
+    return sb.to_str()
+}
+
+/// Formats lines `offset..offset+limit` (1-based offset) of `text` for `read` in hashline mode.
+pub fn format_lines(text: str, offset: int, limit: int, max_line: int) -> str {
+    let lines = split_doc(text).lines
+    let total = lines.len()
+    let start = (offset - 1).max(0)
+    if start >= total && total > 0 {
+        return "[offset {offset} is past the end of the file ({total} lines)]"
+    }
+    let end = (start + limit).min(total)
+    let sb = StrBuilder()
+    for i in start..end {
+        sb.push("{anchor_of(i + 1, lines[i])}|{support.keep_head(lines[i], max_line)}\n")
+    }
+    if end < total {
+        sb.push("[showing lines {start + 1}-{end} of {total}; use offset={end + 1} to continue]\n")
+    }
+    return sb.to_str()
+}
+
+/// A parsed anchor. `kind` is `line`, `start` (before the first line) or `end` (after the last).
+pub struct Anchor {
+    pub kind: str
+    pub line: int = 0
+    pub hash: str = ""
+}
+
+/// Parses `12:a3f` (anything after a `|` is ignored, so a pasted `12:a3f|code` works),
+/// `start` or `end`.
+pub fn parse_anchor(raw: str) -> Result[Anchor, str] {
+    let mut s = raw.trim()
+    if let some(i) = s.find("|") {
+        s = s[0..i].trim()
+    }
+    let low = s.to_lower()
+    if low == "start" {
+        return ok(Anchor { kind: "start" })
+    }
+    if low == "end" {
+        return ok(Anchor { kind: "end" })
+    }
+    let at = s.find(":") or {
+        return err("bad anchor `{raw}`: expected LINE:HASH like `12:a3f` (or `start` / `end`)")
+    }
+    let n = str.parse_int(s[0..at].trim()).ok() or {
+        return err("bad anchor `{raw}`: `{s[0..at]}` is not a line number")
+    }
+    let h = s[(at + 1)..s.len()].trim().to_lower()
+    if h.is_empty() {
+        return err("bad anchor `{raw}`: missing hash after `:`")
+    }
+    return ok(Anchor { kind: "line", line: n, hash: h })
+}
+
+/// One edit as the model sent it.
+pub struct Edit {
+    /// `replace`, `delete`, `insert_after` or `insert_before`
+    pub op: str
+    pub start: str
+    pub end: str? = none
+    pub text: str = ""
+}
+
+/// Parses the `edits` argument.
+pub fn parse_edits(v: json.Value) -> Result[List[Edit], str] {
+    let items = v.as_list() or return err("`edits` must be an array")
+    if items.is_empty() {
+        return err("`edits` is empty")
+    }
+    let out: List[Edit] = []
+    let mut i = 0
+    for it in items {
+        i += 1
+        let op = jsonx.get_str(it, "op") or return err("edit {i}: missing `op`")
+        if op != "replace" && op != "delete" && op != "insert_after" && op != "insert_before" {
+            return err(
+                "edit {i}: unknown op `{op}` (use replace, delete, insert_after or insert_before)",
+            )
+        }
+        let start = jsonx.get_str(it, "start") or (
+            jsonx.get_str(it, "anchor") or {
+                return err("edit {i}: missing `start` (the anchor, like `12:a3f`)")
+            }
+        )
+        let text = jsonx.get_str(it, "text") or ""
+        if op != "delete" && jsonx.get_str(it, "text") == none {
+            return err("edit {i}: `{op}` needs `text`")
+        }
+        out.push(Edit { op: op, start: start, end: jsonx.get_str(it, "end"), text: text })
+    }
+    return ok(out)
+}
+
+/// The lines a `text` argument stands for: one trailing newline is a terminator, `\r` is dropped.
+pub fn text_lines(text: str) -> List[str] {
+    let t = text.replace("\r\n", "\n")
+    let body = if t.ends_with("\n") { t[0..(t.len() - 1)] } else { t }
+    return body.split("\n")
+}
+
+/// An edit resolved to a splice: remove `del` lines at 0-based index `pos`, put `lines` there.
+struct Splice {
+    pos: int
+    del: int
+    lines: List[str]
+    idx: int
+}
+
+fn stale_message(a: Anchor, lines: List[str]) -> str {
+    let n = lines.len()
+    if a.line < 1 || a.line > n {
+        return "anchor {a.line}:{a.hash}: the file has {n} line(s), there is no line {a.line}.\n{show_range(lines, n - CONTEXT * 2, n, 0)}"
+    }
+    let cur = line_hash(lines[a.line - 1])
+    return "anchor {a.line}:{a.hash} is stale: line {a.line} is now {a.line}:{cur}.\n{show_range(lines, a.line - CONTEXT, a.line + CONTEXT, a.line)}"
+}
+
+fn check_anchor(a: Anchor, lines: List[str], problems: List[str]) -> bool {
+    if a.kind != "line" {
+        return true
+    }
+    if a.line < 1 || a.line > lines.len() || line_hash(lines[a.line - 1]) != a.hash {
+        problems.push(stale_message(a, lines))
+        return false
+    }
+    return true
+}
+
+/// Applies `edits` to `doc`. All anchors are verified first; on any problem nothing is applied and
+/// the error lists every problem. Returns the new document and a description of each edit's
+/// result (with fresh anchors).
+pub fn apply(doc: Doc, edits: List[Edit]) -> Result[(Doc, str), str] {
+    let lines = doc.lines
+    let n = lines.len()
+    let problems: List[str] = []
+    let splices: List[Splice] = []
+    let mut idx = 0
+    for e in edits {
+        idx += 1
+        let a = match parse_anchor(e.start) {
+            ok(x) => x
+            err(m) => {
+                problems.push("edit {idx}: {m}")
+                continue
+            }
+        }
+        let is_range = e.op == "replace" || e.op == "delete"
+        if is_range {
+            if a.kind != "line" {
+                problems.push("edit {idx}: `{e.op}` needs a LINE:HASH anchor, not `{e.start}`")
+                continue
+            }
+            let mut last = a
+            if let some(es) = e.end {
+                last = match parse_anchor(es) {
+                    ok(x) => x
+                    err(m) => {
+                        problems.push("edit {idx}: {m}")
+                        continue
+                    }
+                }
+                if last.kind != "line" {
+                    problems.push("edit {idx}: `end` must be a LINE:HASH anchor")
+                    continue
+                }
+            }
+            let good_a = check_anchor(a, lines, problems)
+            let good_b = check_anchor(last, lines, problems)
+            if !good_a || !good_b {
+                continue
+            }
+            if last.line < a.line {
+                problems.push("edit {idx}: `end` ({last.line}) is before `start` ({a.line})")
+                continue
+            }
+            let repl = if e.op == "delete" { [] } else { text_lines(e.text) }
+            splices.push(
+                Splice { pos: a.line - 1, del: last.line - a.line + 1, lines: repl, idx: idx },
+            )
+        } else {
+            if e.end != none {
+                problems.push("edit {idx}: `end` is only for replace and delete")
+                continue
+            }
+            if !check_anchor(a, lines, problems) {
+                continue
+            }
+            let pos = if a.kind == "start" {
+                0
+            } else if a.kind == "end" {
+                n
+            } else if e.op == "insert_after" {
+                a.line
+            } else {
+                a.line - 1
+            }
+            splices.push(Splice { pos: pos, del: 0, lines: text_lines(e.text), idx: idx })
+        }
+    }
+    if !problems.is_empty() {
+        return err(
+            "{problems.join("\n")}\nNo edits were applied. Re-issue the edit with the current anchors shown above.",
+        )
+    }
+    // Overlaps: ranges may not intersect, and an insert may not land inside a range.
+    for a in splices {
+        for b in splices {
+            if a.idx == b.idx {
+                continue
+            }
+            if a.del > 0 && b.del > 0 && a.idx < b.idx {
+                if a.pos < b.pos + b.del && b.pos < a.pos + a.del {
+                    return err("edits {a.idx} and {b.idx} overlap; merge them into one edit")
+                }
+            }
+            if a.del > 0 && b.del == 0 && b.pos > a.pos && b.pos < a.pos + a.del {
+                return err(
+                    "edit {b.idx} inserts inside the range changed by edit {a.idx}; merge them into one edit",
+                )
+            }
+        }
+    }
+    // Bottom-up: highest position first. At one position ranges go before inserts (so an insert
+    // ends up in front of the replacement) and inserts are applied in reverse so that they end up
+    // in the order given.
+    let order = splices.sorted_by(
+        fn(x, y) {
+            if x.pos != y.pos {
+                return y.pos - x.pos
+            }
+            if (x.del > 0) != (y.del > 0) {
+                return if x.del > 0 { -1 } else { 1 }
+            }
+            return y.idx - x.idx
+        },
+    )
+    let mut cur: List[str] = lines
+    for s in order {
+        let next: List[str] = []
+        for i in 0..s.pos {
+            next.push(cur[i])
+        }
+        for l in s.lines {
+            next.push(l)
+        }
+        for i in (s.pos + s.del)..cur.len() {
+            next.push(cur[i])
+        }
+        cur = next
+    }
+    // Report with fresh anchors: walk the splices top-down tracking the line shift.
+    let asc = splices.sorted_by(
+        fn(x, y) => if x.pos != y.pos { x.pos - y.pos } else { x.idx - y.idx },
+    )
+    let report = StrBuilder()
+    let mut shift = 0
+    for s in asc {
+        let from = s.pos + shift + 1
+        let to = from + s.lines.len() - 1
+        if s.lines.is_empty() {
+            report.push("edit {s.idx}: removed {s.del} line(s) at line {from}\n")
+            report.push(show_range(cur, from - CONTEXT, from + CONTEXT - 1, 0))
+        } else {
+            report.push("edit {s.idx}: lines {from}-{to} now\n")
+            report.push(show_range(cur, from - CONTEXT, to + CONTEXT, 0))
+        }
+        shift += s.lines.len() - s.del
+    }
+    let final_newline = if doc.lines.is_empty() { true } else { doc.final_newline }
+    return ok((Doc { lines: cur, crlf: doc.crlf, final_newline: final_newline }, report.to_str()))
+}
+
+/// Applies `edits` to file `text`; the result is the new text and the report.
+pub fn apply_text(text: str, edits: List[Edit]) -> Result[(str, str), str] {
+    let (doc, report) = apply(split_doc(text), edits)?
+    return ok((join_doc(doc), report))
+}
+
+fn edits_schema() -> json.Value {
+    let anchor_desc = "Anchor LINE:HASH exactly as shown by read (e.g. 12:a3f)"
+    let props = jsonx.obj()
+    let op = jsonx.obj()
+    op.str("type", "string")
+    op.str(
+        "description",
+        "replace (lines start..end become text), delete (remove lines start..end), insert_after / insert_before (add text next to the anchor line; anchor may also be `start` or `end` of the file)",
+    )
+    props.val("op", op.build())
+    let start = jsonx.obj()
+    start.str("type", "string")
+    start.str("description", anchor_desc)
+    props.val("start", start.build())
+    let end = jsonx.obj()
+    end.str("type", "string")
+    end.str("description", "Last line of the range for replace/delete (default: same as start)")
+    props.val("end", end.build())
+    let text = jsonx.obj()
+    text.str("type", "string")
+    text.str(
+        "description",
+        "New text for replace and insert (without anchors; newline-separated lines)",
+    )
+    props.val("text", text.build())
+    let item = jsonx.obj()
+    item.str("type", "object")
+    item.val("properties", props.build())
+    item.list("required", [json.Value.str("op"), json.Value.str("start")])
+    let arr = jsonx.obj()
+    arr.str("type", "array")
+    arr.str("description", "Edits to apply atomically; all refer to the file as last read")
+    arr.val("items", item.build())
+    let root = jsonx.obj()
+    let properties = jsonx.obj()
+    let p = jsonx.obj()
+    p.str("type", "string")
+    p.str("description", "File to edit")
+    properties.val("path", p.build())
+    properties.val("edits", arr.build())
+    root.str("type", "object")
+    root.val("properties", properties.build())
+    root.list("required", [json.Value.str("path"), json.Value.str("edits")])
+    return root.build()
+}
+
+impl tool.Tool for HashlineEditTool {
+    fn name(self) -> str => "hashline_edit"
+
+    fn sequential(self) -> bool => true
+
+    fn description(self) -> str {
+        return "Edit a file by line anchors. `read` shows each line as LINE:HASH|text; refer to lines by that anchor instead of retyping old text. Ops: replace (start[,end] -> text), delete (start[,end]), insert_after / insert_before (anchor -> text; use anchor `start` or `end` for the file's ends). All anchors are checked first; if any is stale (file changed) nothing is applied and the current lines are shown. Several edits per call are applied together; they all refer to the file as you last read it."
+    }
+
+    fn schema(self) -> json.Value => edits_schema()
+
+    fn run(self, args: json.Value, ctx: tool.ToolContext) -> Result[tool.ToolResult] {
+        let p = support.arg_str(args, "path") or |r| {
+            return ok(r)
+        }
+        let raw = args.get("edits") or {
+            return ok(tool.ToolResult.error("Missing argument `edits`."))
+        }
+        let edits = match parse_edits(raw) {
+            ok(e)  => e
+            err(m) => return ok(tool.ToolResult.error("Invalid edits: {m}"))
+        }
+        let full = support.resolve(ctx.cwd, p)
+        let content = match fs.read(full) {
+            ok(t)  => t
+            err(e) => return ok(tool.ToolResult.error("Cannot read `{p}`: {e.message()}"))
+        }
+        let (updated, report) = match apply_text(content, edits) {
+            ok(r)  => r
+            err(m) => return ok(tool.ToolResult.error("Edit rejected for `{p}`: {m}"))
+        }
+        if updated == content {
+            return ok(tool.ToolResult.text("No changes: the edits leave `{p}` as it was."))
+        }
+        fs.write(full, updated) or |e| {
+            return ok(tool.ToolResult.error("Cannot write `{p}`: {e.message()}"))
+        }
+        return ok(tool.ToolResult.text("Edited {p} ({edits.len()} edit(s)).\n{report}"))
+    }
+}

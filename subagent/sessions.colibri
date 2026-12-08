@@ -1,0 +1,76 @@
+/// Session files of subagents: `<home>/sessions/<cwd-slug>/subagents/<timestamp>_<id>.jsonl`.
+///
+/// They are ordinary JSONL sessions (so `JsonlStore.open_file` reads them) whose header also
+/// names the parent session, the task id and the agent type. The parent's record links back:
+/// the `task` tool result carries the child's session path.
+import datetime
+import fs
+import rand
+import agent.store
+import session.jsonl
+import util.jsonx
+
+/// Creates the session file of one subagent run.
+pub fn create_child(
+    home: str,
+    cwd: str,
+    parent_session: str,
+    task_id: str,
+    agent_name: str,
+) -> Result[jsonl.JsonlStore] {
+    let dir = "{home}/sessions/{jsonl.cwd_slug(cwd)}/subagents"
+    fs.create_dir("{home}/sessions")?
+    fs.create_dir("{home}/sessions/{jsonl.cwd_slug(cwd)}")?
+    fs.create_dir(dir)?
+    let id = "{rand.int(0, 4294967295):08x}"
+    let now = datetime.now()
+    let file = "{dir}/{now.format("%Y%m%dT%H%M%S")}_{id}.jsonl"
+    let h = jsonx.obj()
+    h.str("type", "session")
+    h.int("version", jsonl.VERSION)
+    h.str("id", id)
+    h.str("cwd", cwd)
+    h.str("created", now.to_iso())
+    h.str("parent_session", parent_session)
+    h.str("task_id", task_id)
+    h.str("agent", agent_name)
+    fs.write(file, "{jsonx.stable_encode(h.build())}\n")?
+    return ok(jsonl.JsonlStore { path: file, id: id, cwd: cwd })
+}
+
+/// A child store: a linked JSONL file under `home`, or memory when `home` is `none`.
+/// Returns the store and a printable location (empty for memory).
+pub fn make_store(
+    home: str?,
+    cwd: str,
+    parent_session: str,
+    task_id: str,
+    agent_name: str,
+) -> (store.SessionStore, str) {
+    if let some(h) = home {
+        match create_child(h, cwd, parent_session, task_id, agent_name) {
+            ok(js) => return (js, js.path)
+            err(_) => {}
+        }
+    }
+    return (store.MemoryStore.new(), "")
+}
+
+test "child sessions are separate files linked to the parent" {
+    let dir = fs.make_temp_dir("mora-sub-sess-").expect("tmp")
+    defer fs.remove_tree(dir)
+    let (st, where_) = make_store(some(dir), "/w/p", "parent1", "t1", "general")
+    assert(where_.contains("/subagents/"))
+    assert(fs.is_file(where_))
+    let header = fs.read(where_).expect("read")
+    assert(header.contains("\"parent_session\":\"parent1\""))
+    assert(header.contains("\"task_id\":\"t1\""))
+    // it reopens as a normal session and does not count as the parent directory's latest
+    let again = jsonl.JsonlStore.open_file(where_).expect("open")
+    assert_eq(again.cwd, "/w/p")
+    assert_eq(jsonl.JsonlStore.latest(dir, "/w/p").expect("latest").is_none(), true)
+    let (mem, loc) = make_store(none, "/w/p", "p", "t", "g")
+    assert_eq(loc, "")
+    assert_eq(mem.load().expect("load").len(), 0)
+    let _ = st
+}

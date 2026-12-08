@@ -1,0 +1,183 @@
+/// Platform helpers: the user's home directory and the shell the `bash` tool runs commands in.
+import fs
+import os
+
+/// True when running on Windows.
+pub fn is_windows() -> bool => os.platform() == "windows"
+
+/// The home directory used for compat discovery (`~/.claude/...`, `~/.agents/skills`, auth
+/// files): `$HOME`, then `$USERPROFILE`, else empty. Tests point `$HOME` at a temp directory.
+pub fn home_with(lookup: fn(str) -> str?) -> str {
+    for name in ["HOME", "USERPROFILE"] {
+        if let some(v) = lookup(name) {
+            if !v.trim().is_empty() {
+                return v.trim()
+            }
+        }
+    }
+    return ""
+}
+
+/// Forward-slash form of a path when `windows`: Colibri's `path` module and the rest of mora join
+/// with `/`, so a `C:\\Users\\me` home would otherwise give `C:\\Users\\me/.mora/...`. Trailing
+/// separators are dropped (a bare `/` stays).
+pub fn normalize_for(p: str, windows: bool) -> str {
+    if !windows {
+        return p
+    }
+    let mut s = p.replace("\\", "/")
+    while s.len() > 1 && s.ends_with("/") && !s.ends_with(":/") {
+        s = s[0..s.len() - 1]
+    }
+    return s
+}
+
+/// `normalize_for` on the current platform.
+pub fn normalize(p: str) -> str => normalize_for(p, is_windows())
+
+/// `home_with` against the process environment, with forward slashes on Windows.
+pub fn user_home() -> str => normalize(home_with(fn(n) => os.env(n)))
+
+/// A shell that can run a command line.
+pub struct Shell {
+    /// Program to spawn.
+    pub program: str
+    /// Arguments placed before the command text (`-c`).
+    pub args: List[str]
+    /// Short name shown to the model (`sh`, `Git Bash`, `PowerShell`).
+    pub label: str
+    /// POSIX-style shell: the command may be prefixed with `exec 2>&1`.
+    pub posix: bool
+}
+
+fn base_name(p: str) -> str {
+    let norm = p.replace("\\", "/")
+    let name = match norm.rsplit_once("/") {
+        some(pair) => pair.1
+        none       => norm
+    }
+    let lower = name.to_lower()
+    return if lower.ends_with(".exe") { lower[0..lower.len() - 4] } else { lower }
+}
+
+/// A shell for an explicit program (`MORA_SHELL`): the flags follow from its name.
+pub fn shell_for(program: str) -> Shell {
+    let name = base_name(program)
+    if name == "powershell" || name == "pwsh" {
+        return Shell {
+            program: program,
+            args: ["-NoProfile", "-Command"],
+            label: "PowerShell",
+            posix: false,
+        }
+    }
+    if name == "cmd" {
+        return Shell { program: program, args: ["/d", "/s", "/c"], label: "cmd.exe", posix: false }
+    }
+    return Shell { program: program, args: ["-c"], label: name, posix: true }
+}
+
+/// Where Git for Windows keeps its shells, given the relevant environment variables.
+pub fn git_bash_candidates(lookup: fn(str) -> str?) -> List[str] {
+    let out: List[str] = []
+    for name in ["ProgramFiles", "ProgramW6432", "ProgramFiles(x86)"] {
+        if let some(root) = lookup(name) {
+            if !root.is_empty() {
+                out.push("{root}\\Git\\bin\\bash.exe")
+                out.push("{root}\\Git\\usr\\bin\\sh.exe")
+            }
+        }
+    }
+    if let some(local) = lookup("LOCALAPPDATA") {
+        if !local.is_empty() {
+            out.push("{local}\\Programs\\Git\\bin\\bash.exe")
+            out.push("{local}\\Programs\\Git\\usr\\bin\\sh.exe")
+        }
+    }
+    return out
+}
+
+/// Picks the shell. `MORA_SHELL` wins. On Windows: Git Bash (never WSL's `bash.exe` in
+/// System32), else PowerShell. Elsewhere: `sh`.
+pub fn resolve_shell_with(
+    windows: bool,
+    lookup: fn(str) -> str?,
+    exists: fn(str) -> bool,
+) -> Shell {
+    if let some(s) = lookup("MORA_SHELL") {
+        if !s.trim().is_empty() {
+            return shell_for(s.trim())
+        }
+    }
+    if !windows {
+        return Shell { program: "sh", args: ["-c"], label: "sh", posix: true }
+    }
+    for c in git_bash_candidates(lookup) {
+        if exists(c) {
+            return Shell { program: c, args: ["-c"], label: "Git Bash", posix: true }
+        }
+    }
+    return Shell {
+        program: "powershell",
+        args: ["-NoProfile", "-Command"],
+        label: "PowerShell",
+        posix: false,
+    }
+}
+
+/// `resolve_shell_with` against this process.
+pub fn resolve_shell() -> Shell {
+    return resolve_shell_with(is_windows(), fn(n) => os.env(n), fn(p) => fs.exists(p))
+}
+
+/// The command line to hand to the shell: POSIX shells merge stderr into stdout first.
+pub fn command_text(shell: Shell, command: str) -> str {
+    return if shell.posix { "exec 2>&1\n{command}" } else { command }
+}
+
+test "home prefers HOME, then USERPROFILE" {
+    let both = fn(n: str) -> str? => if n == "HOME" { some("/h") } else { some("C:\\u") }
+    assert_eq(home_with(both), "/h")
+    let only = fn(n: str) -> str? => if n == "USERPROFILE" { some("C:\\u") } else { none }
+    assert_eq(home_with(only), "C:\\u")
+    assert_eq(home_with(fn(n: str) -> str? => none), "")
+}
+
+test "unix resolves sh, MORA_SHELL overrides" {
+    let none_env = fn(n: str) -> str? => none
+    let s = resolve_shell_with(false, none_env, fn(p) => false)
+    assert_eq(s.program, "sh")
+    assert(s.posix)
+    let pick = fn(n: str) -> str? => if n == "MORA_SHELL" { some("/bin/zsh") } else { none }
+    assert_eq(resolve_shell_with(false, pick, fn(p) => false).program, "/bin/zsh")
+    let ps = fn(n: str) -> str? => if n == "MORA_SHELL" { some("C:\\x\\pwsh.exe") } else { none }
+    let p = resolve_shell_with(true, ps, fn(p) => false)
+    assert_eq(p.label, "PowerShell")
+    assert(!p.posix)
+}
+
+test "windows prefers Git Bash and never WSL bash" {
+    let env = fn(n: str) -> str? => match n {
+        "ProgramFiles" => some("C:\\Program Files")
+        "LOCALAPPDATA" => some("C:\\Users\\u\\AppData\\Local")
+        _              => none
+    }
+    let found = resolve_shell_with(true, env, fn(p) => p == "C:\\Program Files\\Git\\bin\\bash.exe")
+    assert_eq(found.program, "C:\\Program Files\\Git\\bin\\bash.exe")
+    assert_eq(found.label, "Git Bash")
+    let local = resolve_shell_with(
+        true,
+        env,
+        fn(p) => p == "C:\\Users\\u\\AppData\\Local\\Programs\\Git\\bin\\bash.exe",
+    )
+    assert_eq(local.label, "Git Bash")
+    // WSL's System32 bash.exe exists, but is not a candidate
+    let wsl = resolve_shell_with(true, env, fn(p) => p == "C:\\Windows\\System32\\bash.exe")
+    assert_eq(wsl.label, "PowerShell")
+    assert_eq(wsl.args, ["-NoProfile", "-Command"])
+}
+
+test "command text only gets the stderr merge for POSIX shells" {
+    assert_eq(command_text(shell_for("sh"), "ls"), "exec 2>&1\nls")
+    assert_eq(command_text(shell_for("powershell"), "ls"), "ls")
+}
