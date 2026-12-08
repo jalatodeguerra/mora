@@ -7,6 +7,7 @@
 import json
 import agent.provider
 import agent.rules
+import agent.orchestrator
 import agent.store
 import ai.errors
 import ai.request
@@ -538,6 +539,13 @@ pub fn rebuild(entries: List[store.Entry]) -> Rebuilt {
             modified_files = stored_modified
         }
     }
+    // Only the newest orchestrator plan reminder stays in the context.
+    let mut last_plan = -1
+    for (i, e) in entries.iter().enumerate() {
+        if e.kind == store.KIND_MESSAGE && orchestrator.is_plan_reminder(e.message) {
+            last_plan = i
+        }
+    }
     let mut usage_from = 0
     for (i, e) in entries.iter().enumerate() {
         if i == last_c {
@@ -552,7 +560,10 @@ pub fn rebuild(entries: List[store.Entry]) -> Rebuilt {
             messages.push(e.message)
             ids.push(e.id)
         }
-        if i >= start && e.kind == store.KIND_MESSAGE {
+        let stale_plan = e.kind == store.KIND_MESSAGE
+            && orchestrator.is_plan_reminder(e.message)
+            && i != last_plan
+        if i >= start && e.kind == store.KIND_MESSAGE && !stale_plan {
             let mut m = e.message
             for (at, cap) in trims {
                 if at > i {

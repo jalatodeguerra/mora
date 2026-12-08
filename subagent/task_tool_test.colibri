@@ -3,6 +3,7 @@ import json
 import time
 import agent.events
 import agent.loop
+import agent.orchestrator
 import agent.provider
 import agent.store
 import agent.tool
@@ -446,4 +447,65 @@ test "subagent tokens are part of the parent's outcome usage, shown separately a
     let again = parent_agent(tt, b, evs)
     let o2 = again.run("please delegate")
     assert_eq(o2.children.input, 10)
+}
+
+test "in orchestrator mode subagents run on the executor models and cannot hand off" {
+    let o = orchestrator.Settings {
+        planner: [model("p/plan")],
+        executor: [model("p/exec")],
+    }
+    let b = Brain {
+        answer: fn(req, ab) {
+            let last = req.messages[req.messages.len() - 1]
+            if req.model.model == "plan" {
+                if req.messages.len() == 2 {
+                    return types.AssistantMessage {
+                        tool_calls: [
+                            types.ToolCall {
+                                id: "h",
+                                name: "handoff",
+                                arguments: r#"{"plan":"p"}"#,
+                            },
+                        ],
+                        stop: types.StopReason.ToolUse,
+                    }
+                }
+                return say("final")
+            }
+            if req.system != "parent" {
+                return say("child done")
+            }
+            if let ToolResult(_, name, _, _) = last {
+                if name == "task" {
+                    return say("exec done")
+                }
+            }
+            return call_task("c1", r#"{"prompt":"do it","description":"d"}"#)
+        },
+    }
+    let evs: List[events.Event] = []
+    let cfg = config(b, evs)
+    let tt = task_tool.TaskTool.new(task_tool.TaskConfig { models: o.executor, ..cfg })
+    let tools: List[tool.Tool] = [Dummy { label: "read" }, tt]
+    for t in o.tools() {
+        tools.push(t)
+    }
+    let agent = loop.Agent.new(
+        loop.AgentConfig {
+            system: "parent",
+            models: [model("p/plan")],
+            backend: b,
+            store: store.MemoryStore.new(),
+            tools: tools,
+            orchestrator: some(o),
+            retry_base_delay: 0.0,
+        },
+    )
+    let out = agent.run("go")
+    assert_eq(out.text, "final")
+    let child = b.requests.filter(fn(r) => r.system != "parent")
+    assert_eq(child.len(), 1)
+    assert_eq(child[0].model.to_str(), "p/exec")
+    assert(!tool_names(child[0]).contains("handoff"))
+    assert(!tool_names(child[0]).contains("ask_planner"))
 }

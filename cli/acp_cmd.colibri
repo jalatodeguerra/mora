@@ -2,6 +2,7 @@
 import io
 import json
 import agent.advisor
+import agent.orchestrator
 import agent.compaction
 import agent.hooks
 import agent.rules
@@ -44,6 +45,8 @@ pub struct Options {
     /// The `lsp` section of config.json.
     pub lsp: json.Value?
     pub advisor: advisor.Settings?
+    /// Orchestrator mode; every session gets its own state.
+    pub orchestrator: orchestrator.Settings?
 }
 
 /// Token budget of the saved notes block of a session.
@@ -126,6 +129,10 @@ fn build_session(o: Options, a: server.BuildArgs) -> server.Built {
     } else {
         skills.discover(o.home, context.user_home(), a.cwd).skills
     }
+    // every session has its own phase
+    let orch = o.orchestrator.map(
+        fn(s) => orchestrator.Settings { state: orchestrator.State.new(), ..s },
+    )
     if o.subagent_depth > 0 {
         let found = agents.discover(o.home, platform.user_home(), a.cwd)
         for w in found.warnings {
@@ -136,7 +143,7 @@ fn build_session(o: Options, a: server.BuildArgs) -> server.Built {
             task_tool.TaskTool.new(
                 task_tool.TaskConfig {
                     backend: provider.RegistryBackend { registry: o.registry },
-                    models: o.models,
+                    models: if let some(os) = orch { os.executor } else { o.models },
                     tools: children,
                     base_system: fn(
                         ts,
@@ -155,6 +162,11 @@ fn build_session(o: Options, a: server.BuildArgs) -> server.Built {
     }
     // the client is asked through `Server.ask_client`; subagents (copied above) cannot ask
     tool_list.push(ask_user.AskUserTool { asker: a.asker })
+    if let some(os) = orch {
+        for t in os.tools() {
+            tool_list.push(t)
+        }
+    }
     return server.Built {
         tools: tool_list,
         system: "{prompt.build_with(tool_list, a.cwd, files, found_skills)}{memory_section}",
@@ -166,6 +178,7 @@ fn build_session(o: Options, a: server.BuildArgs) -> server.Built {
         hooks: lsp_setup.hooks,
         rules: found_rules,
         advisor: o.advisor,
+        orchestrator: orch,
         memories: memory_notes,
     }
 }

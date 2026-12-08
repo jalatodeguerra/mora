@@ -50,6 +50,7 @@ $ colibri build . -o mora && ./mora -p "..."                      # one executab
 | `--no-rules` | do not load stream rules (`.mora/rules`) |
 | `--no-memory` | no memory tools and no Memories section in the system prompt |
 | `--advisor P/M`, `--advisor-every turn\|tool_batch` | second model that reviews turns and injects guidance (also `advisor` in `config.json`) |
+| `--orchestrator`, `--planner P/M[,..]`, `--executor P/M[,..]`, `--no-orchestrator` | planner/executor mode: a strong model plans and reviews, a cheap one edits (also `orchestrator` in `config.json`; `--planner`/`--executor` imply `--orchestrator`; a missing one is `--model`) |
 | `--subagent-depth N` | levels of subagents the `task` tool allows (default 1; 0 removes the tool) |
 | `--base-url URL --wire openai\|anthropic --api-key-env VAR` | define the `--model` provider as any compatible endpoint (local servers, mocks) |
 
@@ -351,6 +352,48 @@ uses its own system prompt (replaceable with `prompt`), no tools and at most 400
 same backend (so its provider must be known to mora), and never blocks the run: a failure becomes an
 `AdvisorError(error)` event and the run goes on. Its tokens are part of `Outcome.usage` and also reported
 as `Outcome.advisor` (`--json` `agent_end.advisor_usage`, `-v` done line).
+
+### Orchestrator mode
+
+One conversation, two models, as in Antigravity's Orchestrator. The **planner** (a strong model) explores
+read-only, writes the plan and reviews; the **executor** (a cheaper model) edits, builds and tests. Turn it
+on with `--orchestrator` (uses `config.json`), `--planner P/M` and/or `--executor P/M` (either implies it;
+the one not given is the `--model` chain), or `"orchestrator": {"enabled": true, "planner": "p/strong",
+"executor": "p/cheap,p/fallback", "review": true, "max_reviews": 2, "check_every": 15,
+"escalate_after": 2, "planner_tools": [...]}`; `--no-orchestrator` turns it off. The advisor is ignored in
+this mode (mora warns).
+
+Every run starts with the planner (a reminder tells it its role). It explores with `planner_tools`
+(default `read`, `grep`, `find`, `ls`, `lsp` without `rename`, `web_fetch`, `todo`, `memory_search`,
+`handoff`, `ask_planner`; exact names or `prefix*`); any other call gets the error "planning phase is
+read-only: hand off to the executor for this" (`handoff` and `ask_planner` are always allowed to the planner,
+even when `planner_tools` leaves them out). It then calls `handoff(plan)` and the executor takes over, or,
+for a question that needs no changes, it just answers and the run ends. Control returns to the planner
+(a `<system-reminder>Orchestrator: ...</system-reminder>` message says why) when the executor calls
+`ask_planner(question)`; after `escalate_after` consecutive executor tool batches with an error result; every
+`check_every` executor tool batches (a progress check); when the executor gives its final answer (a review,
+at most `max_reviews` per run, then its answer ends the run; `review: false` disables it); and when the user
+steers during execution. `0` turns `check_every` / `escalate_after` off. `handoff` and `ask_planner` are in
+the tool list in both phases and the system prompt never changes, so each model's prompt cache stays valid;
+only the model differs between requests. `max_steps` counts the model calls of both phases. `task` subagents
+run on the executor models (an agent type's or a call's `model` still wins) and never orchestrate.
+
+The plan lives in the `handoff` call, so it is kept across compaction: after a compaction one
+`<system-reminder>Orchestrator: current plan (from the planner): ...</system-reminder>` message with the
+latest plan stays in the context (older copies are dropped), and the summary is asked to preserve the plan
+and the progress against it. Compaction uses the smaller context window of the planner's and the
+executor's primary models, and the executor chain writes the summary. Calls after a `handoff` /
+`ask_planner` in the same tool batch are skipped (error result "skipped: control passed to ..."), and a
+hook that turns the switch's result into an error cancels the switch. The error streak counts only real
+tool failures, not hook or permission denials and not wrong-phase switch calls. Switching the model at
+runtime (the TUI `/model`, ACP) changes the executor; the planner always comes from the configuration or
+the flags.
+
+Events: `Phase(phase, reason, model)` (`phase` `plan`/`execute`; `reason` `start`, `handoff`, `ask_planner`,
+`errors`, `check`, `review`, `steering`) is printed by print mode as `[planner] model (reason)` /
+`[executor] ...` on stderr, appears in `--json` as `{"type":"phase",...}`, and reaches ACP clients as a
+thought chunk. Planner tokens are part of `Outcome.usage` and reported as `Outcome.planner` (`--json`
+`agent_end.planner_usage`, `-v` done line).
 
 ### Memory
 
