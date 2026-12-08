@@ -21,6 +21,7 @@ import tui.ansi
 import tui.commands
 import tui.editor
 import tui.history
+import tui.provider
 import tui.screen
 import tui.sources
 import tui.transcript
@@ -47,6 +48,15 @@ pub enum Msg {
     Signal(terminate: bool)
     /// The model catalogs were fetched.
     Models(items: List[commands.MenuItem], windows: Map[str, int])
+    /// The catalog of provider `id` was fetched (`error` set when it failed); `added`: the
+    /// provider was just added with the form.
+    ProviderModels(
+        id: str,
+        items: List[commands.MenuItem],
+        windows: Map[str, int],
+        error: str?,
+        added: bool,
+    )
     /// A `/compact` finished (`error` set when it failed).
     CompactDone(error: str?)
     /// A `!cmd` finished.
@@ -109,6 +119,16 @@ class Ui {
     files_loading: bool = false
     slash_rows: List[commands.MenuItem] = []
     model_rows: List[commands.MenuItem] = []
+    /// `/provider`: the "add a custom provider" form in progress.
+    form: provider.Form? = none
+    /// Provider whose model picker is open (or loading), and its catalog rows.
+    prov_target: str = ""
+    prov_rows: List[commands.MenuItem] = []
+    prov_loading: bool = false
+    /// `provider/model` offered first in that picker (the form's model, or the current one).
+    prov_extra: str = ""
+    /// Provider a pending `/provider remove` confirmation is about.
+    confirm_id: str = ""
     windows: Map[str, int] = Map[str, int]()
     shell_abort: abort.Abort? = none
     compact_events: bool = false
@@ -182,6 +202,45 @@ fn load_models(reg: providers.Registry, ch: Channel[Msg]) {
     let windows = Map[str, int]()
     let items = sources.model_items(reg, windows)
     ch.send(Msg.Models(items: items.clone(), windows: windows.clone()))
+}
+
+fn load_provider_models(reg: providers.Registry, id: str, added: bool, ch: Channel[Msg]) {
+    let windows = Map[str, int]()
+    let spec = reg.get(id) or {
+        ch.send(
+            Msg.ProviderModels(
+                id: id,
+                items: [],
+                windows: windows.clone(),
+                error: some("unknown provider"),
+                added: added,
+            ),
+        )
+        return
+    }
+    match reg.catalog(spec) {
+        ok(cat) => {
+            let items = sources.catalog_items(id, cat, windows)
+            ch.send(
+                Msg.ProviderModels(
+                    id: id,
+                    items: items.clone(),
+                    windows: windows.clone(),
+                    error: none,
+                    added: added,
+                ),
+            )
+        }
+        err(e) => ch.send(
+            Msg.ProviderModels(
+                id: id,
+                items: [],
+                windows: windows.clone(),
+                error: some("{e}"),
+                added: added,
+            ),
+        )
+    }
 }
 
 fn files_job(cwd: str, ch: Channel[Msg]) {
@@ -333,7 +392,16 @@ impl Ui {
         } else {
             ansi.GREY_SGR
         }
-        let view = self.ed.render(self.w, self.theme, border, placeholder: "Message mora")
+        let mut ph = "Message mora"
+        if let some(f) = self.form {
+            ph = f.placeholder()
+            if self.menu.is_none() {
+                below.push(
+                    viewkit.fit(viewkit.paint(self.st, viewkit.Tone.Dim, "  {f.header()}"), self.w),
+                )
+            }
+        }
+        let view = self.ed.render(self.w, self.theme, border, placeholder: ph)
         let panel = self.expanded_panel(lines.len() + below.len() + view.lines.len() + 1)
         for l in panel {
             lines.push(l)
@@ -398,6 +466,9 @@ impl Ui {
                         self.open_model_menu(menu.query)
                     }
                 }
+            }
+            ProviderModels(id, items, windows, error, added) => {
+                self.on_provider_models(id, items, windows, error, added)
             }
             CompactDone(error) => {
                 self.busy = ""
@@ -504,6 +575,10 @@ impl Ui {
         if self.on_menu_key(k) {
             return
         }
+        if self.form.is_some() && k.code == .Esc {
+            self.cancel_form()
+            return
+        }
         if self.expanded && k.code == .Esc {
             self.expanded = false
             if !self.running && self.busy.is_empty() {
@@ -561,6 +636,10 @@ impl Ui {
     }
 
     fn ctrl_c(self) {
+        if self.form.is_some() {
+            self.cancel_form()
+            return
+        }
         let now = time.now()
         if !self.ed.is_empty() {
             self.ed.clear()
@@ -648,8 +727,13 @@ impl Ui {
         match k.code {
             .Esc => {
                 self.menu = none
-                if menu.kind == commands.MenuKind.Model || menu.kind == commands.MenuKind.Session {
+                if menu.kind.is_picker() {
                     self.ed.clear()
+                }
+                self.prov_target = ""
+                self.confirm_id = ""
+                if self.form.is_some() {
+                    self.cancel_form()
                 }
                 return true
             }
@@ -717,6 +801,36 @@ impl Ui {
                 self.ed.clear()
                 self.resume_session(it.value)
             }
+            Provider => {
+                let it = sel or return
+                self.menu = none
+                self.ed.clear()
+                if it.value == provider.ADD_ROW {
+                    self.start_form()
+                } else {
+                    self.pick_provider(it.value)
+                }
+            }
+            ProviderModel => {
+                let typed = self.ed.text().trim()
+                let value = if let some(it) = sel {
+                    it.value
+                } else if typed.is_empty() {
+                    return
+                } else {
+                    "{self.prov_target}/{typed}"
+                }
+                self.menu = none
+                self.prov_target = ""
+                self.ed.clear()
+                self.pick_model(value)
+            }
+            Choice => {
+                let it = sel or return
+                self.menu = none
+                self.ed.clear()
+                self.on_choice(it.value)
+            }
         }
     }
 
@@ -724,7 +838,7 @@ impl Ui {
     /// session) filter by the editor text instead.
     fn update_menu(self) {
         if let some(m) = self.menu {
-            if m.kind == commands.MenuKind.Model || m.kind == commands.MenuKind.Session {
+            if m.kind.is_picker() {
                 m.set_query(self.ed.text().trim())
                 return
             }
@@ -806,6 +920,10 @@ impl Ui {
     fn submit(self, alt: bool) {
         let text = self.ed.submit_text()
         self.menu = none
+        if self.form.is_some() {
+            self.form_submit(text)
+            return
+        }
         match commands.parse_input(text) {
             Empty => {}
             Shell(cmd, send) => {
@@ -921,6 +1039,7 @@ impl Ui {
                     self.switch_model(args)
                 }
             }
+            "provider" => self.provider_command(args)
             _ => {
                 if name.starts_with("skill:") {
                     let sk = name.get(6..name.len()) or ""
@@ -948,6 +1067,11 @@ impl Ui {
     }
 
     fn switch_model(self, spec: str) {
+        let _ = self.apply_model(spec)
+    }
+
+    /// Switches to `spec` (`provider/model`); the full name when it worked.
+    fn apply_model(self, spec: str) -> str? {
         match types.ModelRef.parse(spec) {
             ok(ref) => {
                 self.agent.set_models([ref])
@@ -958,8 +1082,302 @@ impl Ui {
                     or config.context_window_for(self.b.cfg, full)
                 self.refresh_ctx()
                 self.notice(transcript.Level.Dim, "model: {full}")
+                return some(full)
             }
-            err(e) => self.notice(transcript.Level.Error, "{e}")
+            err(e) => {
+                self.notice(transcript.Level.Error, "{e}")
+                return none
+            }
+        }
+    }
+
+    // ---- /provider ----
+
+    fn provider_command(self, args: str) {
+        let a = args.trim()
+        if a.is_empty() {
+            self.ed.clear()
+            self.menu = some(
+                commands.Menu.new(
+                    commands.MenuKind.Provider,
+                    "provider (type to filter)",
+                    provider.provider_rows(self.b.registry),
+                ),
+            )
+            return
+        }
+        let parts = a.split(" ").filter(fn(p) => !p.is_empty())
+        if parts[0] == "remove" && parts.len() == 2 {
+            self.ask_remove(parts[1])
+            return
+        }
+        self.notice(transcript.Level.Warn, "usage: /provider  |  /provider remove ID")
+    }
+
+    /// Opens the model picker of provider `id` and fetches its catalog in the background.
+    fn open_provider_models(self, id: str, extra: str, added: bool) {
+        self.prov_target = id
+        self.prov_rows = []
+        self.prov_loading = true
+        self.prov_extra = extra
+        let _ = go load_provider_models(self.b.registry, id, added, self.ch)
+        self.open_prov_model_menu("")
+    }
+
+    fn pick_provider(self, id: str) {
+        let mut extra = ""
+        if let some(cur) = self.model_ref {
+            if cur.provider == id {
+                extra = cur.to_str()
+            }
+        }
+        self.open_provider_models(id, extra, false)
+    }
+
+    fn open_prov_model_menu(self, query: str) {
+        let rows: List[commands.MenuItem] = []
+        if !self.prov_extra.is_empty() {
+            rows.push(
+                commands.MenuItem {
+                    value: self.prov_extra,
+                    label: self.prov_extra,
+                    desc: "chosen",
+                },
+            )
+        }
+        for r in self.prov_rows {
+            if r.value != self.prov_extra {
+                rows.push(r)
+            }
+        }
+        let state = if self.prov_loading { " - loading the model list…" } else { "" }
+        let m = commands.Menu.new(
+            commands.MenuKind.ProviderModel,
+            "models of {self.prov_target} (type to filter or enter a model id){state}",
+            rows,
+        )
+        m.set_query(query)
+        self.menu = some(m)
+    }
+
+    fn on_provider_models(
+        self,
+        id: str,
+        items: List[commands.MenuItem],
+        windows: Map[str, int],
+        error: str?,
+        added: bool,
+    ) {
+        for (k, v) in windows {
+            self.windows[k] = v
+        }
+        let current = self.prov_target == id
+        if current {
+            self.prov_loading = false
+            self.prov_rows = items
+        }
+        if let some(e) = error {
+            if added {
+                self.notice(
+                    transcript.Level.Warn,
+                    "could not list the models of {id} ({e}); the provider is saved anyway. Check the base URL, the wire and ${self.key_hint(id)}",
+                )
+            } else if current {
+                self.notice(
+                    transcript.Level.Warn,
+                    "could not list the models of {id}: {e} (you can still type a model id)",
+                )
+            }
+        }
+        if current {
+            if let some(menu) = self.menu {
+                if menu.kind == commands.MenuKind.ProviderModel {
+                    self.open_prov_model_menu(menu.query)
+                }
+            }
+        }
+    }
+
+    fn key_hint(self, id: str) -> str {
+        let spec = self.b.registry.get(id) or return "the key variable"
+        return spec.key_envs.first() or "the key variable"
+    }
+
+    /// Switches to `value` (`provider/model`) and saves it as `default_model`.
+    fn pick_model(self, value: str) {
+        let full = self.apply_model(value) or return
+        match config.update(self.b.home, fn(raw) => config.with_default_model(raw, full)) {
+            ok(_) => self.notice(
+                transcript.Level.Dim,
+                "saved default_model = {full} in {self.b.home}/config.json",
+            )
+            err(e) => self.notice(
+                transcript.Level.Error,
+                "switched to {full}, but config.json was not updated: {e}",
+            )
+        }
+    }
+
+    fn start_form(self) {
+        self.form = some(provider.Form.new())
+        self.ed.clear()
+    }
+
+    fn cancel_form(self) {
+        self.form = none
+        self.ed.clear()
+        self.notice(transcript.Level.Dim, "add provider: cancelled")
+    }
+
+    fn form_submit(self, text: str) {
+        let f = self.form or return
+        if let some(e) = f.accept(text, self.b.registry.ids()) {
+            self.notice(transcript.Level.Error, e)
+            return
+        }
+        self.ed.clear()
+        self.advance_form()
+    }
+
+    fn advance_form(self) {
+        let f = self.form or return
+        match f.step {
+            Wire => {
+                self.menu = some(
+                    commands.Menu.new(
+                        commands.MenuKind.Choice,
+                        f.header(),
+                        [
+                            commands.MenuItem {
+                                value: "openai",
+                                label: "openai",
+                                desc: "/chat/completions",
+                            },
+                            commands.MenuItem {
+                                value: "anthropic",
+                                label: "anthropic",
+                                desc: "/v1/messages",
+                            },
+                        ],
+                    ),
+                )
+            }
+            Done => self.finish_form(f)
+            _    => {}
+        }
+    }
+
+    /// Saves the provider in `config.json`, adds it to the registry and opens its model picker
+    /// (the catalog fetch doubles as the check that the server answers).
+    fn finish_form(self, f: provider.Form) {
+        self.form = none
+        let spec = f.spec()
+        let wire = f.wire.to_str()
+        match config.update(
+            self.b.home,
+            fn(raw) => config.with_provider(raw, f.id, wire, f.base_url, f.key_env),
+        ) {
+            ok(_) => {}
+            err(e) => {
+                self.notice(transcript.Level.Error, "provider not saved: {e}")
+                return
+            }
+        }
+        self.b.registry.add(spec)
+        self.model_rows = []
+        self.notice(
+            transcript.Level.Dim,
+            "added provider {f.id} ({wire}, {f.base_url}) to {self.b.home}/config.json",
+        )
+        let extra = if f.model.is_empty() { "" } else { "{f.id}/{f.model}" }
+        self.open_provider_models(f.id, extra, true)
+    }
+
+    fn on_choice(self, value: str) {
+        if self.form.is_some() {
+            let f = self.form or return
+            if let some(e) = f.accept(value, []) {
+                self.notice(transcript.Level.Error, e)
+                return
+            }
+            self.advance_form()
+            return
+        }
+        if value == "remove" && !self.confirm_id.is_empty() {
+            let id = self.confirm_id
+            self.confirm_id = ""
+            self.do_remove(id)
+        }
+    }
+
+    fn ask_remove(self, id: str) {
+        if providers.builtin().any(fn(s) => s.id == id) {
+            self.notice(
+                transcript.Level.Error,
+                "`{id}` is a built-in provider and cannot be removed",
+            )
+            return
+        }
+        match config.read_raw(self.b.home) {
+            ok(raw) => {
+                if !config.provider_ids(raw).contains(id) {
+                    self.notice(transcript.Level.Error, "`{id}` is not a provider of config.json")
+                    return
+                }
+            }
+            err(e) => {
+                self.notice(transcript.Level.Error, "{e}")
+                return
+            }
+        }
+        self.confirm_id = id
+        self.ed.clear()
+        self.menu = some(
+            commands.Menu.new(
+                commands.MenuKind.Choice,
+                "Enter removes `{id}` from config.json, Esc cancels",
+                [
+                    commands.MenuItem {
+                        value: "remove",
+                        label: "Remove {id}",
+                        desc: "from config.json",
+                    },
+                ],
+            ),
+        )
+    }
+
+    fn do_remove(self, id: str) {
+        let mut was_default = false
+        if let ok(raw) = config.read_raw(self.b.home) {
+            was_default = (jsonx.get_str(raw, "default_model") or "").starts_with("{id}/")
+        }
+        match config.update(
+            self.b.home,
+            fn(raw) {
+                let (w, _) = config.without_provider(raw, id)
+                return w
+            },
+        ) {
+            ok(_) => {}
+            err(e) => {
+                self.notice(transcript.Level.Error, "provider not removed: {e}")
+                return
+            }
+        }
+        self.b.registry.remove(id)
+        self.model_rows = []
+        self.notice(transcript.Level.Dim, "removed provider {id} from {self.b.home}/config.json")
+        if was_default {
+            self.notice(
+                transcript.Level.Warn,
+                "default_model in config.json still names {id}; pick another with /provider",
+            )
+        }
+        if let some(cur) = self.model_ref {
+            if cur.provider == id {
+                self.notice(transcript.Level.Dim, "this session keeps using {cur.to_str()}")
+            }
         }
     }
 

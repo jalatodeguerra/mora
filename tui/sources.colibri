@@ -181,29 +181,41 @@ pub fn session_items(
     return out
 }
 
-/// Model rows from the registry catalogs: `provider/id`, with the context window as the
-/// description and in `windows`. Providers that fail to list are skipped.
+/// Rows for one provider's catalog: `provider/id`, with the context window as the description
+/// and in `windows`. Embedding models are left out.
+pub fn catalog_items(
+    id: str,
+    cat: List[providers.ModelInfo],
+    windows: Map[str, int],
+) -> List[commands.MenuItem] {
+    let out: List[commands.MenuItem] = []
+    for m in cat {
+        if m.id.to_lower().contains("embedding") {
+            continue
+        }
+        let v = "{id}/{m.id}"
+        if m.context_length > 0 {
+            windows[v] = m.context_length
+        }
+        out.push(
+            commands.MenuItem {
+                value: v,
+                label: v,
+                desc: if m.context_length > 0 { "ctx {m.context_length / 1000}k" } else { "" },
+            },
+        )
+    }
+    return out
+}
+
+/// Model rows from the registry catalogs (see `catalog_items`). Providers that fail to list are
+/// skipped.
 pub fn model_items(reg: providers.Registry, windows: Map[str, int]) -> List[commands.MenuItem] {
     let out: List[commands.MenuItem] = []
     for id in reg.ids() {
         let spec = reg.get(id) or continue
         let cat = reg.catalog(spec) or continue
-        for m in cat {
-            if m.id.to_lower().contains("embedding") {
-                continue
-            }
-            let v = "{id}/{m.id}"
-            if m.context_length > 0 {
-                windows[v] = m.context_length
-            }
-            out.push(
-                commands.MenuItem {
-                    value: v,
-                    label: v,
-                    desc: if m.context_length > 0 { "ctx {m.context_length / 1000}k" } else { "" },
-                },
-            )
-        }
+        out.extend(catalog_items(id, cat, windows))
     }
     return out
 }

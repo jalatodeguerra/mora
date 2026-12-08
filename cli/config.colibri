@@ -127,6 +127,121 @@ pub fn load(home: str) -> Result[Config] {
     return parse(text).map_err(fn(e) => error("{file}: {e}"))
 }
 
+// ---- editing the file (for `/provider`) ---------------------------------------------------------
+
+/// The config file as a raw JSON object, so that edits keep every key mora does not know. A
+/// missing file is an empty object; invalid JSON, or JSON that is not an object, is an error (the
+/// file is then never overwritten).
+pub fn read_raw(home: str) -> Result[json.Value] {
+    let file = "{home}/config.json"
+    if !fs.exists(file) {
+        return ok(jsonx.empty_obj())
+    }
+    let text = fs.read(file)?
+    let v = json.parse(text)
+        .map_err(fn(e) => error("{file} is not valid JSON ({e}); fix it first"))?
+    if v.kind() != "map" {
+        return err("{file} is not a JSON object; fix it first")
+    }
+    return ok(v)
+}
+
+/// Writes `v` as `<home>/config.json` (2-space indent): to a temporary file next to it, then
+/// renamed over it. Creates `home` when missing.
+pub fn write_raw(home: str, v: json.Value) -> Result[()] {
+    fs.create_dir(home)?
+    let text = json.pretty(v)?
+    let file = "{home}/config.json"
+    let tmp = "{file}.tmp"
+    fs.write(tmp, "{text}\n")?
+    return fs.rename(tmp, file)
+}
+
+fn with_key(v: json.Value, key: str, val: json.Value) -> json.Value {
+    let m = Map[str, json.Value]()
+    for k in v.keys() {
+        if let some(x) = v.get(k) {
+            m[k] = x
+        }
+    }
+    m[key] = val
+    return json.Value.map(m)
+}
+
+fn provider_entries(v: json.Value) -> List[json.Value] => jsonx.get_list(v, "providers") or []
+
+/// The ids of the `providers` entries of a raw config.
+pub fn provider_ids(v: json.Value) -> List[str] {
+    let out: List[str] = []
+    for p in provider_entries(v) {
+        if let some(id) = jsonx.get_str(p, "id") {
+            out.push(id)
+        }
+    }
+    return out
+}
+
+/// `v` with a provider entry appended to `providers` (an entry with the same id is replaced in
+/// place). Other entries, with all their fields, stay as they are. The key itself is never
+/// stored: only the name of the environment variable that holds it.
+pub fn with_provider(
+    v: json.Value,
+    id: str,
+    wire: str,
+    base_url: str,
+    key_env: str,
+) -> json.Value {
+    let e = jsonx.obj()
+    e.str("id", id)
+    e.str("wire", wire)
+    e.str("base_url", base_url)
+    e.str("api_key_env", key_env)
+    let entry = e.build()
+    let out: List[json.Value] = []
+    let mut replaced = false
+    for p in provider_entries(v) {
+        if (jsonx.get_str(p, "id") or "") == id {
+            out.push(entry)
+            replaced = true
+        } else {
+            out.push(p)
+        }
+    }
+    if !replaced {
+        out.push(entry)
+    }
+    return with_key(v, "providers", json.Value.list(out))
+}
+
+/// `v` without the `providers` entry `id`; the flag says whether there was one.
+pub fn without_provider(v: json.Value, id: str) -> (json.Value, bool) {
+    let out: List[json.Value] = []
+    let mut found = false
+    for p in provider_entries(v) {
+        if (jsonx.get_str(p, "id") or "") == id {
+            found = true
+        } else {
+            out.push(p)
+        }
+    }
+    if !found {
+        return (v, false)
+    }
+    return (with_key(v, "providers", json.Value.list(out)), true)
+}
+
+/// `v` with `default_model` set.
+pub fn with_default_model(v: json.Value, model: str) -> json.Value {
+    return with_key(v, "default_model", json.Value.str(model))
+}
+
+/// Reads the file, applies `edit` and writes it back; an unreadable or invalid file is an error
+/// and stays untouched.
+pub fn update(home: str, edit: fn(json.Value) -> json.Value) -> Result[()] {
+    let raw = read_raw(home)?
+    return write_raw(home, edit(raw))
+}
+
 test "config parses providers and default model" {
     let c = parse(
         r#"{"default_model":"local/qwen","providers":[{"id":"local","wire":"openai","base_url":"http://h:1/v1/","headers":{"X-A":"b"}},{"id":"ant","wire":"anthropic","base_url":"http://a","api_key_env":"K"}]}"#,
@@ -172,4 +287,48 @@ test "config reads the routing mode" {
     assert_eq(parse(r#"{"routing":"session"}"#).expect("parses").routing, some("session"))
     assert_eq(parse("{{}}").expect("parses").routing, none)
     assert(parse(r#"{"routing":"global"}"#).is_err())
+}
+
+test "raw edits keep unknown keys and other providers" {
+    let src = r#"{"theme":{"a":[1,2]},"default_model":"x/y","providers":[{"id":"p1","base_url":"http://a","headers":{"X":"1"},"extra":true}]}"#
+    let v = json.parse(src).expect("parses")
+    let w = with_provider(v, "p2", "anthropic", "http://b/v1", "KEY_B")
+    assert_eq(provider_ids(w), ["p1", "p2"])
+    assert_eq(jsonx.get_str(w, "default_model"), some("x/y"))
+    assert(w.get("theme").is_some())
+    let p1 = jsonx.get_list(w, "providers").expect("list")[0]
+    assert_eq(jsonx.get_bool(p1, "extra"), some(true))
+    assert_eq(jsonx.get_str(p1.get("headers").expect("h"), "X"), some("1"))
+    // the new entry parses back through the normal loader
+    let c = parse(json.encode(w).expect("encodes")).expect("parses")
+    assert_eq(c.providers.len(), 2)
+    assert_eq(c.providers[1].key_envs, ["KEY_B"])
+    // same id replaces in place
+    let r = with_provider(w, "p1", "openai", "http://c", "")
+    assert_eq(provider_ids(r), ["p1", "p2"])
+    let (d, found) = without_provider(r, "p2")
+    assert(found)
+    assert_eq(provider_ids(d), ["p1"])
+    let (_, missing) = without_provider(d, "nope")
+    assert(!missing)
+    assert_eq(jsonx.get_str(with_default_model(d, "p1/m"), "default_model"), some("p1/m"))
+}
+
+test "update writes atomically, creates the home and refuses invalid files" {
+    let d = fs.make_temp_dir("mora-cfg") or panic("tmp")
+    let home = "{d}/nested/home"
+    update(home, fn(v) => with_default_model(v, "a/b")).expect("creates the file")
+    assert_eq(load(home).expect("loads").default_model, some("a/b"))
+    assert(!fs.exists("{home}/config.json.tmp"))
+    update(home, fn(v) => with_provider(v, "loc", "openai", "http://h:1/v1", "")).expect("adds")
+    let c = load(home).expect("loads")
+    assert_eq(c.default_model, some("a/b"))
+    assert_eq(c.providers.len(), 1)
+    assert(fs.read("{home}/config.json").expect("reads").contains("\n  \"default_model\""))
+    fs.write("{home}/config.json", "\{ nope").expect("writes")
+    assert(update(home, fn(v) => with_default_model(v, "c/d")).is_err())
+    assert_eq(fs.read("{home}/config.json").expect("reads"), "\{ nope")
+    fs.write("{home}/config.json", "[1]").expect("writes")
+    assert(read_raw(home).is_err())
+    let _ = fs.remove_tree(d)
 }
