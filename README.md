@@ -183,6 +183,12 @@ an unknown `/name` is sent unchanged. `mora config` lists everything that was di
 }
 ```
 
+Prompt-cache routing: providers such as OpenCode Go key their prompt cache on a session header
+(`x-opencode-session`). By default mora sends a stable id for the project, the first 32 hex digits of
+the SHA-256 of the working directory, so every run there (and every subagent, worktree children
+included) reuses the cached prompt prefix. `"routing": "session"` in `config.json` sends a fresh
+id per session instead. `$MORA_SESSION_HEADER` overrides the value for every request of a run.
+
 `"shell": "<program>"` (or `$MORA_SHELL`) picks the shell of the `bash` tool.
 
 Context windows and compaction can also be set in `config.json`: `"context_window": 200000`,

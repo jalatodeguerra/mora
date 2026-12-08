@@ -30,6 +30,9 @@ pub struct AgentConfig {
     pub on_event: fn(events.Event) = fn(e) {}
     pub cwd: str = "."
     pub session_id: str = ""
+    /// The value of the session (cache routing) header, when it is not `session_id`: subagents
+    /// send their parent's, so the provider's prompt cache is shared with it.
+    pub routing_id: str = ""
     pub max_tokens: int? = none
     /// Retries per model for retryable errors (so 2 means 3 attempts).
     pub max_retries: int = 2
@@ -281,7 +284,7 @@ impl Agent {
             models: self.cfg.models,
             abort: self.current,
             max_tokens: self.cfg.max_tokens,
-            session_id: self.cfg.session_id,
+            session_id: self.routing(),
             retry_delay: self.cfg.retry_base_delay,
         }
         let done = match compaction.summarize(summarizer, self.history[0..idx], instructions) {
@@ -525,6 +528,15 @@ impl Agent {
         }
     }
 
+    /// The session header value of this agent's model calls.
+    fn routing(self) -> str {
+        return if self.cfg.routing_id.is_empty() {
+            self.cfg.session_id
+        } else {
+            self.cfg.routing_id
+        }
+    }
+
     fn tool_defs(self) -> List[types.ToolDef] {
         return self.cfg.tools.map(
             fn(t) => types.ToolDef {
@@ -609,7 +621,7 @@ impl Agent {
             self.cfg.backend,
             s,
             self.current,
-            self.cfg.session_id,
+            self.routing(),
             st.task,
             msg,
             results,
@@ -654,7 +666,7 @@ impl Agent {
                     messages: messages,
                     tools: defs,
                     max_tokens: self.cfg.max_tokens,
-                    session_id: self.cfg.session_id,
+                    session_id: self.routing(),
                 }
                 // This call has its own abort so a rule can cut it short without ending the run.
                 let det = self.detector(rules_on)
@@ -916,6 +928,7 @@ impl Agent {
             cwd: self.cfg.cwd,
             abort: self.current,
             session_id: self.cfg.session_id,
+            routing_id: self.routing(),
             todos: self.todos,
             on_todos: fn() { self.todos_changed() },
             add_usage: fn(u) { self.child_usage = self.child_usage + u },

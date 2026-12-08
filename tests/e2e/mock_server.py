@@ -180,8 +180,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def scripted(self, body, wire, model, tool_text):
         names = [t["function"]["name"] for t in body.get("tools", [])]
-        # a subagent has the same tools as its parent (`task` included); its system prompt says so
-        if "You are a subagent" in json.dumps(body.get("messages", [])[:1]):
+        # a subagent has the same tools as its parent (`task` included); its first user message says so
+        if "You are a subagent" in json.dumps(body.get("messages", [])[:2]):
             names = [n for n in names if n != "task"]
         self.sse_start()
         if model == "lspedit":

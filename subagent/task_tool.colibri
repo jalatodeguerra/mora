@@ -121,9 +121,13 @@ impl TaskTool {
         return ok(out)
     }
 
+    /// The child's system prompt. A default child gets the parent's, byte for byte: everything
+    /// that is specific to the child (see `task_text`) goes into its first user message, because
+    /// providers render the tool definitions next to the system prompt, in either order, and the
+    /// prompt cache is only reused up to the first token that differs.
     fn system_for(self, def: agents.AgentDef, tools: List[tool.Tool], cwd: str) -> str {
         if def.prompt.is_empty() {
-            return "{self.cfg.base_system(tools)}\n\n{CHILD_NOTE}\n"
+            return self.cfg.base_system(tools)
         }
         return "{def.prompt}\n\n{CHILD_NOTE}\n\nCurrent working directory: {cwd}\n"
     }
@@ -134,10 +138,20 @@ impl TaskTool {
     }
 }
 
-/// Appended to a worktree child's system prompt.
+/// The child's first user message: for a default child the subagent note (and the worktree note)
+/// followed by the task; for an agent type with its own prompt, just the task (its system prompt
+/// already carries the note).
+pub fn task_text(def: agents.AgentDef, wt: worktree.Worktree?, prompt: str) -> str {
+    if !def.prompt.is_empty() {
+        return "{prompt}{worktree_note(wt)}"
+    }
+    return "{CHILD_NOTE}\n{worktree_note(wt)}\n# Task\n\n{prompt}"
+}
+
+/// Told to a worktree child.
 fn worktree_note(wt: worktree.Worktree?) -> str {
     return match wt {
-        some(w) => "\nYou work in an isolated git worktree ({w.path}) on branch {w.branch}. Your changes there do not touch the main checkout; they are committed on the branch when you finish. The worktree starts from the last commit (HEAD): uncommitted edits of the parent are not in it. Use paths relative to your working directory, not absolute paths into the main checkout.\n"
+        some(w) => "\nYou work in an isolated git worktree ({w.path}) on branch {w.branch}; this is your working directory, whatever the system prompt says. Your changes there do not touch the main checkout; they are committed on the branch when you finish. The worktree starts from the last commit (HEAD): uncommitted edits of the parent are not in it. Use paths relative to your working directory, not absolute paths into the main checkout.\n"
         none    => ""
     }
 }
@@ -237,7 +251,7 @@ impl tool.Tool for TaskTool {
         )
         let child = loop.Agent.new(
             loop.AgentConfig {
-                system: self.system_for(def, tools, child_cwd) + worktree_note(wt),
+                system: self.system_for(def, tools, child_cwd),
                 models: models,
                 backend: self.cfg.backend,
                 store: st,
@@ -251,6 +265,8 @@ impl tool.Tool for TaskTool {
                 } else {
                     "{ctx.session_id}.{task_id}"
                 },
+                // the parent's cache routing key, also for worktree children
+                routing_id: if ctx.routing_id.is_empty() { ctx.session_id } else { ctx.routing_id },
                 max_tokens: self.cfg.max_tokens,
                 max_retries: self.cfg.max_retries,
                 retry_base_delay: self.cfg.retry_base_delay,
@@ -264,7 +280,7 @@ impl tool.Tool for TaskTool {
         // after an abort (see `cleans_up_on_abort`; the child sees the abort at once and ends), so the
         // code below runs.
         defer ctx.abort.remove(token)
-        let outcome = child.run(prompt)
+        let outcome = child.run(task_text(def, wt, prompt))
         ctx.add_usage(outcome.usage)
         let u = outcome.usage
         let mut tree = ""

@@ -70,13 +70,13 @@ impl Usage {
         return float(self.cache_read) / float(p)
     }
 
-    /// `hit_rate` as a whole percentage (rounded), for text output.
+    /// `hit_rate` as a whole percentage, rounded down (99.7% shows as 99; only a true 100% is 100).
     pub fn hit_percent(self) -> int {
         let p = self.prompt_tokens()
         if p <= 0 {
             return 0
         }
-        return (self.cache_read * 100 + p / 2) / p
+        return (self.cache_read * 100) / p
     }
 
     /// JSON object form (used by session files and `--json` output).
@@ -303,6 +303,9 @@ test "usage: hit rate is cache_read over the whole prompt, input being uncached"
     assert(u.hit_rate() > 0.699 && u.hit_rate() < 0.701)
     assert_eq(Usage {}.hit_rate(), 0.0)
     assert_eq(Usage { output: 9 }.hit_percent(), 0)
-    assert_eq(Usage { input: 1, cache_read: 2 }.hit_percent(), 67)
+    assert_eq(Usage { input: 1, cache_read: 2 }.hit_percent(), 66)
     assert_eq((u + u).hit_percent(), 70)
+    // rounds down: 99.7% is 99, a true 100% stays 100
+    assert_eq(Usage { input: 3, cache_read: 997 }.hit_percent(), 99)
+    assert_eq(Usage { cache_read: 500 }.hit_percent(), 100)
 }

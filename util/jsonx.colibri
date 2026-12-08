@@ -71,6 +71,44 @@ pub fn stable_encode(v: json.Value) -> str {
     return sb.to_str()
 }
 
+/// Like `stable_encode`, but the keys of the top-level object listed in `first` come first, in
+/// that order; the rest follow sorted. Nested objects are sorted as usual. Used to put the parts
+/// of a request that do not change between calls ahead of the ones that do.
+pub fn stable_encode_first(v: json.Value, first: List[str]) -> str {
+    let m = v.as_map() or return stable_encode(v)
+    let sb = StrBuilder()
+    sb.push("\{")
+    let mut n = 0
+    let rest = m.keys()
+    rest.sort()
+    let order: List[str] = []
+    for k in first {
+        if m.contains_key(k) {
+            order.push(k)
+        }
+    }
+    for k in rest {
+        if !first.contains(k) {
+            order.push(k)
+        }
+    }
+    for k in order {
+        if n > 0 {
+            sb.push(",")
+        }
+        n += 1
+        sb.push(json.Value.str(k).to_json() or "\"\"")
+        sb.push(":")
+        if let some(x) = m.get(k) {
+            encode_into(x, sb)
+        } else {
+            sb.push("null")
+        }
+    }
+    sb.push("\}")
+    return sb.to_str()
+}
+
 fn encode_into(v: json.Value, sb: StrBuilder) {
     match v.kind() {
         "list" => {
@@ -124,6 +162,18 @@ pub fn get_list(v: json.Value, key: str) -> List[json.Value]? => v.get(key)?.as_
 
 /// An empty JSON object value.
 pub fn empty_obj() -> json.Value => json.Value.map(Map[str, json.Value]())
+
+test "stable_encode_first puts the listed keys first and sorts the rest" {
+    let o = obj()
+    o.int("b", 1)
+    o.int("a", 2)
+    o.int("z", 3)
+    o.val("n", empty_obj())
+    assert_eq(
+        stable_encode_first(o.build(), ["z", "missing", "n"]),
+        "\{\"z\":3,\"n\":\{\},\"a\":2,\"b\":1\}",
+    )
+}
 
 test "stable_encode sorts nested keys" {
     let inner = obj()

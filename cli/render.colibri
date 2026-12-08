@@ -154,6 +154,11 @@ pub class Renderer {
     turn_text_started: bool = false
     /// Incomplete lines of subagent output, by tag, waiting for their newline.
     sub_partial: Map[str, str] = Map[str, str]()
+    /// Stderr is in the middle of a line (streamed thinking), so the next diagnostic line must
+    /// break it first.
+    err_open: bool = false
+    /// A diagnostic line already broke the open stdout line; the next one need not.
+    broke: bool = false
     /// Model calls seen so far: of the main agent, and per subagent task path.
     calls: int = 0
     sub_calls: Map[str, int] = Map[str, int]()
@@ -178,16 +183,36 @@ impl Renderer {
             self.text_seen = true
         }
         self.at_line_start = t.ends_with("\n")
+        self.broke = false
         return "{pre}{t}"
     }
 
-    /// Writes a line to stderr; when stdout is in the middle of a line, breaks it first so
-    /// progress lines never start inline after model text.
+    /// Writes a diagnostic line to stderr. When stdout or stderr is in the middle of a line
+    /// (model text, streamed thinking), that line is ended first, so a `[usage]` or other
+    /// diagnostic line always starts on a new line.
     fn eline(self, s: str) {
-        if !self.at_line_start {
-            io.eprint("\n")
-        }
+        io.eprint(self.lead())
         io.eprintln(s)
+    }
+
+    /// What must precede the next diagnostic line: a newline when a line is still open.
+    pub fn lead(self) -> str {
+        let mut out = ""
+        if self.err_open || (!self.at_line_start && !self.broke) {
+            out = "\n"
+            self.broke = true
+        }
+        self.err_open = false
+        return out
+    }
+
+    /// Streams thinking text to stderr, remembering whether it left a line open.
+    fn think(self, t: str) {
+        if t.is_empty() {
+            return
+        }
+        io.eprint(t)
+        self.err_open = !t.ends_with("\n")
     }
 
     /// Complete lines (each prefixed with `tag`) that `t` finishes for the stream `key`; the rest
@@ -268,10 +293,16 @@ impl Renderer {
         }
         match ev {
             TurnStart(_) => self.turn_text_started = false
-            TextDelta(t) => io.write(self.text_chunk(t))
+            TextDelta(t) => {
+                if self.err_open && !t.is_empty() {
+                    io.eprint("\n")
+                    self.err_open = false
+                }
+                io.write(self.text_chunk(t))
+            }
             ThinkingDelta(t) => {
                 if self.style.verbose {
-                    io.eprint(t)
+                    self.think(t)
                 }
             }
             ToolStart(c) => {
@@ -289,27 +320,27 @@ impl Renderer {
                 }
             }
             Retry(model, attempt, delay, reason) => {
-                io.eprintln("[retry] {model} attempt {attempt} in {delay}s: {reason}")
+                self.eline("[retry] {model} attempt {attempt} in {delay}s: {reason}")
             }
             CompactionStart(reason) => {
-                io.eprintln("[compaction] summarizing earlier context ({reason})")
+                self.eline("[compaction] summarizing earlier context ({reason})")
             }
             Compaction(_, before, after, _, error) => {
                 if let some(e) = error {
-                    io.eprintln("[compaction] failed: {e}")
+                    self.eline("[compaction] failed: {e}")
                 } else {
-                    io.eprintln("[compaction] ~{before} -> ~{after} tokens")
+                    self.eline("[compaction] ~{before} -> ~{after} tokens")
                 }
             }
             TodoUpdate(items) => {
-                io.eprintln("[todo]")
+                self.eline("[todo]")
                 for it in items {
                     let mark = match it.status {
                         Pending    => "[ ]"
                         InProgress => "[~]"
                         Done       => "[x]"
                     }
-                    io.eprintln("  {mark} {it.id}. {it.content}")
+                    self.eline("  {mark} {it.id}. {it.content}")
                 }
             }
             RuleTriggered(name) => {
@@ -328,7 +359,7 @@ impl Renderer {
                     self.at_line_start = true
                 }
                 if self.style.verbose {
-                    io.eprintln(done_line(out))
+                    self.eline(done_line(out))
                 }
             }
             _ => {}
@@ -350,6 +381,22 @@ pub fn done_line(out: events.Outcome) -> str {
         line = "{line} (incl. advisor in={out.advisor.input} out={out.advisor.output})"
     }
     return line
+}
+
+test "render: diagnostic lines always start on a new line" {
+    let r = Renderer.new(Style { json: false, verbose: true })
+    assert_eq(r.lead(), "")
+    // streamed thinking without a newline: the usage line must not be glued to it
+    r.think("delegate directly.")
+    assert_eq(r.lead(), "\n")
+    assert_eq(r.lead(), "")
+    // model text without a newline on stdout
+    assert_eq(r.text_chunk("partial"), "partial")
+    assert_eq(r.lead(), "\n")
+    assert_eq(r.lead(), "")
+    // a finished line needs no break
+    assert_eq(r.text_chunk("x\n"), "x\n")
+    assert_eq(r.lead(), "")
 }
 
 test "render: shorten cuts on character boundaries" {
