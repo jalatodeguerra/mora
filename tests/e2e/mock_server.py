@@ -27,6 +27,9 @@ streaming SSE, plus GET /v1/models. The model name picks a behaviour:
   advised  calls `read`; once a request carries an "Advisor:" reminder it answers "Heeded advice."
   reviewer an advisor model: guidance "Run the tests." unless it sees the final "Heeded advice." answer (then "OK")
   remember calls `memory_save`, then answers "Saved."
+  ask-single / ask-multi / ask-text / ask-other  (openai wire) call `ask_user` (single choice with
+           options Postgres/SQLite/Redis; multi choice; free text; single choice with allow_other),
+           then answer "ask said: <tool result, newlines as |>"
 
 Any model answers a compaction request (system prompt "You compress the transcript ...") with the
 text "E2E SUMMARY".
@@ -146,6 +149,20 @@ class Handler(BaseHTTPRequestHandler):
                 self.emit_text(wire, ["Heeded advice."], usage=True)
             else:
                 self.emit_tool_call(wire)
+            return self.sse_end()
+        if model.startswith("ask-") and wire == "openai":
+            self.sse_start()
+            if tool_text is None:
+                opts = [{"label": "Postgres", "description": "relational"}, {"label": "SQLite"}, {"label": "Redis"}]
+                spec = {
+                    "ask-single": {"question": "Which database?", "header": "Storage", "options": opts},
+                    "ask-multi": {"question": "Which extras?", "kind": "multi", "options": opts},
+                    "ask-text": {"question": "What should the project be called?", "kind": "text"},
+                    "ask-other": {"question": "Which database?", "options": opts, "allow_other": True},
+                }[model]
+                self.emit_named_call("ask_user", json.dumps(spec))
+            else:
+                self.emit_text(wire, ["ask said: " + tool_text.replace("\n", "|")], usage=True)
             return self.sse_end()
         if model == "remember":
             self.sse_start()

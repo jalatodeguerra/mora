@@ -3,6 +3,8 @@
 /// Newline-delimited JSON-RPC 2.0. This module is pure: it builds and parses messages and maps
 /// mora's events, tool calls and sessions onto ACP's shapes. `acp.server` does the talking.
 import json
+import str
+import agent.ask
 import agent.compaction
 import agent.events
 import agent.todo
@@ -501,6 +503,196 @@ pub fn permission_choice(result_value: json.Value, options: List[json.Value]) ->
         }
     }
     return "reject_once"
+}
+
+// ---------------------------------------------------------------------------------------------
+// Questions of the model (`ask_user`)
+
+fn choice_values(q: ask.Question) -> List[json.Value] {
+    let out: List[json.Value] = []
+    for o in q.options {
+        let v = jsonx.obj()
+        v.str("const", o.label)
+        v.str("title", o.label)
+        if !o.description.is_empty() {
+            v.str("description", o.description)
+        }
+        out.push(v.build())
+    }
+    return out
+}
+
+fn question_message(q: ask.Question) -> str {
+    return if q.header.is_empty() { q.text } else { "{q.header}: {q.text}" }
+}
+
+/// Params of ACP's `elicitation/create` (form mode) for `q`: the choice is the property
+/// `answer`, "Other..." the optional string property `other`.
+pub fn elicitation_params(sid: str, q: ask.Question) -> json.Value {
+    let props = jsonx.obj()
+    let required: List[json.Value] = []
+    let answer = jsonx.obj()
+    if q.kind == ask.Kind.Text {
+        answer.str("type", "string")
+        answer.str("title", "Answer")
+        required.push(json.Value.str("answer"))
+    } else if q.kind == ask.Kind.Multi {
+        answer.str("type", "array")
+        answer.str("title", "Choose any number")
+        let items = jsonx.obj()
+        items.list("anyOf", choice_values(q))
+        answer.val("items", items.build())
+    } else {
+        answer.str("type", "string")
+        answer.str("title", "Choose one")
+        answer.list("oneOf", choice_values(q))
+        if !q.allow_other {
+            required.push(json.Value.str("answer"))
+        }
+    }
+    props.val("answer", answer.build())
+    if q.allow_other {
+        let other = jsonx.obj()
+        other.str("type", "string")
+        other.str("title", "Other")
+        other.str("description", "Type your own answer instead")
+        props.val("other", other.build())
+    }
+    let schema = jsonx.obj()
+    schema.str("type", "object")
+    schema.val("properties", props.build())
+    schema.list("required", required)
+    let p = jsonx.obj()
+    p.str("sessionId", sid)
+    p.str("mode", "form")
+    p.str("message", question_message(q))
+    p.val("requestedSchema", schema.build())
+    return p.build()
+}
+
+fn known_label(q: ask.Question, s: str) -> bool {
+    return q.options.any(fn(o) => o.label == s)
+}
+
+/// The answer in an `elicitation/create` result (`action` accept, decline or cancel).
+pub fn elicitation_answer(res: json.Value, q: ask.Question) -> ask.Answer {
+    if jsonx.get_str(res, "action") != some("accept") {
+        return ask.Answer.Dismissed
+    }
+    let content = res.get("content") or jsonx.empty_obj()
+    let other = (jsonx.get_str(content, "other") or "").trim()
+    if q.kind == ask.Kind.Text {
+        let t = (jsonx.get_str(content, "answer") or "").trim()
+        return if t.is_empty() { ask.Answer.Dismissed } else { ask.Answer.Text(text: t) }
+    }
+    let labels: List[str] = []
+    if q.kind == ask.Kind.Multi {
+        for v in jsonx.get_list(content, "answer") or [] {
+            let l = v.as_str() or ""
+            if known_label(q, l) && !labels.contains(l) {
+                labels.push(l)
+            }
+        }
+    } else if other.is_empty() {
+        let l = jsonx.get_str(content, "answer") or ""
+        if !known_label(q, l) {
+            return ask.Answer.Dismissed
+        }
+        labels.push(l)
+    }
+    return ask.Answer.Picked(
+        labels: labels,
+        other: if q.allow_other && !other.is_empty() { some(other) } else { none },
+    )
+}
+
+/// Params of mora's `_mora/ask_user` extension request.
+pub fn ask_ext_params(sid: str, q: ask.Question) -> json.Value {
+    let opts: List[json.Value] = []
+    for o in q.options {
+        let v = jsonx.obj()
+        v.str("label", o.label)
+        v.str("description", o.description)
+        opts.push(v.build())
+    }
+    let p = jsonx.obj()
+    p.str("sessionId", sid)
+    p.str("question", q.text)
+    p.str("kind", q.kind.name())
+    p.list("options", opts)
+    p.bool("allowOther", q.allow_other)
+    p.str("header", q.header)
+    return p.build()
+}
+
+/// The answer in a `_mora/ask_user` result: `{outcome: "answered", answer: str | [str]}` or
+/// `{outcome: "dismissed"}`. A text that is not an option label is the "Other" answer when the
+/// question allows it.
+pub fn ask_ext_answer(res: json.Value, q: ask.Question) -> ask.Answer {
+    if jsonx.get_str(res, "outcome") != some("answered") {
+        return ask.Answer.Dismissed
+    }
+    let raw = res.get("answer") or return ask.Answer.Dismissed
+    let given: List[str] = []
+    if let some(s) = raw.as_str() {
+        given.push(s)
+    } else if let some(xs) = raw.as_list() {
+        for x in xs {
+            given.push(x.as_str() or "")
+        }
+    } else {
+        return ask.Answer.Dismissed
+    }
+    if q.kind == ask.Kind.Text {
+        let t = given.join("\n").trim()
+        return if t.is_empty() { ask.Answer.Dismissed } else { ask.Answer.Text(text: t) }
+    }
+    let labels: List[str] = []
+    let mut other: str? = none
+    for g in given {
+        if known_label(q, g) {
+            if !labels.contains(g) {
+                labels.push(g)
+            }
+        } else if q.allow_other && !g.trim().is_empty() && other.is_none() {
+            other = some(g.trim())
+        }
+    }
+    if q.kind == ask.Kind.Single && labels.len() > 1 {
+        return ask.Answer.Picked(labels: [labels[0]], other: none)
+    }
+    if labels.is_empty() && other.is_none() && q.kind == ask.Kind.Single {
+        return ask.Answer.Dismissed
+    }
+    return ask.Answer.Picked(labels: labels, other: other)
+}
+
+/// Permission options standing for the options of a single-choice question: ids are the
+/// indices, names the labels.
+pub fn ask_permission_options(q: ask.Question) -> List[json.Value] {
+    let out: List[json.Value] = []
+    for (i, o) in q.options.iter().enumerate() {
+        let v = jsonx.obj()
+        v.str("optionId", "{i}")
+        v.str("name", o.label)
+        v.str("kind", "allow_once")
+        out.push(v.build())
+    }
+    return out
+}
+
+/// The answer in a `session/request_permission` result for `ask_permission_options`.
+pub fn ask_permission_answer(res: json.Value, q: ask.Question) -> ask.Answer {
+    let outcome = res.get("outcome") or return ask.Answer.Dismissed
+    if jsonx.get_str(outcome, "outcome") != some("selected") {
+        return ask.Answer.Dismissed
+    }
+    let id = jsonx.get_str(outcome, "optionId") or return ask.Answer.Dismissed
+    let i = str.parse_int(id) or return ask.Answer.Dismissed
+    if i < 0 || i >= q.options.len() {
+        return ask.Answer.Dismissed
+    }
+    return ask.Answer.Picked(labels: [q.options[i].label], other: none)
 }
 
 // ---------------------------------------------------------------------------------------------

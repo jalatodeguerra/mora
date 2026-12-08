@@ -238,7 +238,7 @@ it (nothing is printed twice).
 | Enter | send; while a run is going, queue as steering (delivered after the current tool) |
 | Alt+Enter | while running: queue a follow-up (sent when the run ends) |
 | Ctrl+J, Shift+Enter | newline (Shift+Enter needs a terminal with Kitty keys) |
-| Esc | abort the run (queued messages go back to the editor); close a menu or the Ctrl+O panel |
+| Esc | abort the run (queued messages go back to the editor); close a menu or the Ctrl+O panel; skip a question of the model (`ask_user`: Up/Down or 1-9, Enter, Space in multiple choice) |
 | Ctrl+C | clear the editor; on an empty one press twice to exit; while running: abort |
 | Ctrl+D | exit when the editor is empty |
 | Up / Down | move in the editor; on the first/last line browse prompt history (`$MORA_HOME/history.jsonl`) |
@@ -367,6 +367,30 @@ shows it; statuses are `pending`, `in_progress`, `done`. It returns the rendered
 `custom` session entry (`custom_type: "todo"`) so `--continue` restores it, and a `TodoUpdate(items)`
 event is emitted for UIs (`--json` prints `todo_update`, the text renderer prints the list on stderr).
 
+### ask_user tool
+
+`ask_user` lets the model ask the user a question and wait for the answer:
+`{"question", "kind"?: "single"|"multi"|"text", "options"?: [{"label", "description"?}], "allow_other"?, "header"?}`.
+`kind` defaults to `single` when options are given and `text` otherwise; `single` and `multi` need 2 to 8 options with
+distinct labels; `allow_other` adds an "Other..." row where the user types their own answer. The tool result is the
+chosen label (`single`; "Other: text" for a typed answer), the chosen labels one per line (`multi`; `(none selected)`
+for an empty selection), or the typed text. If the user skips the question, the result is "The user dismissed the
+question without answering." (not an error). Bad arguments are tool errors. The description tells the model to use it
+sparingly. The call is sequential (one question at a time).
+
+The tool needs a front end that can reach the user: it is registered in the interactive UI and in `mora acp`, **not
+in print mode** (`-p`, `--json`, piped use: the model simply cannot ask, and the tool does not appear in its tool
+list) and **not for subagents** (`task` children cannot reach the user). The front end supplies an
+`ask.Asker` (`agent/ask.colibri`: `ask(Question) -> Answer`) to `cli.app.build`.
+
+In the UI the question is a panel above the editor (header, wrapped question, options with descriptions). Single: Up/Down
+(or 1-9) and Enter. Multi: Space (or a number) toggles ☐/☑ boxes, Enter confirms. "Other..." and text questions
+use the editor (the question is its placeholder), Enter sends, Esc goes back (Other) or skips (text). Esc skips the
+question *without* aborting the run (a second Esc aborts as usual); Ctrl+C skips it and aborts. The footer says
+"waiting for your answer"; while the question is open every key goes to it (queued steering and the editor's draft wait,
+the draft comes back afterwards). The question and the answer are committed to the scrollback as `? question` /
+`› answer`.
+
 ### web_fetch tool
 
 `web_fetch {url, max_chars?, timeout?}` GETs an http(s) URL (other schemes are refused), follows up
@@ -463,7 +487,30 @@ other flags go before `acp` (`mora --model p/m --no-session acp`); logs go to st
 | `session/cancel` | aborts the stream and running tools, releases pending permission requests, the turn ends `cancelled` |
 | `session/set_mode` | `ask` (default) and `auto` (no permission requests) |
 | `session/request_permission` | sent before `write`, `edit`, `hashline_edit` and `bash` (options allow once / always, reject once / always; *always* is remembered per group, edit or execute, for the session); a reject or a cancelled outcome denies the call and the model is told. Also applies to subagents' calls |
+| `ask_user` questions | see below: `_mora/ask_user` (opt-in), ACP `elicitation/create`, or `session/request_permission` |
 | `fs/read_text_file`, `fs/write_text_file` | used for `read` and `write` when the client advertises them (editor buffers win over disk); on a client error mora falls back to the local file |
+
+#### Questions of the model (`ask_user`)
+
+The `ask_user` tool (see above) asks the client, by the first of these that applies:
+
+1. **`_mora/ask_user`** (mora's extension, opt-in). The client opts in with `"mora.askUser": true` in the `_meta` of the
+   `initialize` request (or of `clientCapabilities`). mora then sends the request
+   `_mora/ask_user {sessionId, question, kind: "single"|"multi"|"text", options: [{label, description}], allowOther, header}`
+   and expects `{outcome: "answered", answer: <string | [string]>}` (`single`/`text`: a string; `multi`: an array; an
+   answer that is not an option label counts as "Other" when `allowOther` is set) or `{outcome: "dismissed"}`. A JSON-RPC
+   error other than "method not found" counts as dismissed; "method not found" falls through to the next way.
+2. **ACP elicitation** (stable in the protocol, <https://agentclientprotocol.com/rfds/elicitation>). When the client
+   advertises `clientCapabilities.elicitation.form`, mora sends `elicitation/create` in `form` mode: `message` is the
+   question (prefixed by the header), `requestedSchema` has the property `answer` (`single`: a string with `oneOf`
+   `{const, title, description}`; `multi`: an array of `anyOf` items; `text`: a string) and, with `allow_other`, an
+   optional string `other` (which wins when filled). `action` other than `accept` is a dismissal.
+3. **`session/request_permission`** (single choice only). Options have `optionId` = the index ("0", "1", ...), `name` =
+   the label, `kind` `allow_once`; the tool call update's title is the question, and its id is the id of the `ask_user`
+   tool call. A cancelled outcome is a dismissal. Multi-choice and text questions cannot be asked this way: the tool
+   result tells the model to ask in its reply text instead. (Descriptions and "Other" are not shown.)
+
+`session/cancel` releases a pending question. Sessions that never call the tool see no new protocol traffic.
 
 Tool call ids are `t<turn>:<call id>` (unique per session, since models reuse call ids); a subagent's
 calls add the task path, `t<turn>:<task>:<call id>`, and their titles are prefixed `[agent]`; their
@@ -526,7 +573,7 @@ context overflow is detected, everything else is final.
 ```
 main.colibri            entry point
 cli/                    app.colibri (flags, wiring), config.colibri, prompt.colibri, render.colibri
-tui/                    interactive UI: app (event loop), commands (slash/menus/queue/footer), sources, transcript (events to items), markdown, editor, screen (inline renderer), ansi, text, history
+tui/                    interactive UI: app (event loop), question (the ask_user panel), commands (slash/menus/queue/footer), sources, transcript (events to items), markdown, editor, screen (inline renderer), ansi, text, history
 ai/                     provider layer (imports only util): types, request, sse, wire_openai,
                         wire_anthropic, parser (interface), providers (specs/registry/keys/wire choice),
                         errors, stream (the entry point: prepare + stream)
@@ -535,10 +582,10 @@ mcp/                    MCP client: jsonrpc (framing, SSE, result flattening), c
 subagent/               the task tool: agents (types, discovery), sessions (linked child sessions), worktree (git isolation), task_tool
 acp/                    ACP server: proto (wire format and mapping), server (sessions, permissions, client fs); cli/acp_cmd wires it
 agent/                  the loop: tool (Tool interface), hooks, store (SessionStore, MemoryStore),
-                        events, provider (ModelBackend interface), loop (Agent), compaction, todo,
+                        events, provider (ModelBackend interface), loop (Agent), compaction, todo, ask (Asker interface),
                         rules (stream rules), advisor
 memory/                 store.colibri: the memory JSONL files, search, prompt section
-tools/                  read write edit hashline bash grep find ls todo web_fetch html, support (schemas, globs), all
+tools/                  read write edit hashline bash grep find ls todo ask_user web_fetch html, support (schemas, globs), all
 resources/              frontmatter, skills, context (AGENTS.md/CLAUDE.md), templates (slash commands)
 session/                jsonl.colibri: SessionStore on JSONL files
 util/                   abort (cancellation), jsonx (deterministic JSON)

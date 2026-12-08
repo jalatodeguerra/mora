@@ -6,6 +6,7 @@ import io
 import os
 import term
 import time
+import agent.ask
 import agent.events
 import agent.loop
 import agent.store
@@ -22,6 +23,7 @@ import tui.commands
 import tui.editor
 import tui.history
 import tui.provider
+import tui.question
 import tui.screen
 import tui.settings
 import tui.sources
@@ -66,6 +68,22 @@ pub enum Msg {
     Files(files: List[str])
     /// A warning from a background job that must not write to the terminal itself.
     Warn(text: str)
+    /// The `ask_user` tool asks; the answer goes back through `reply`.
+    Ask(q: ask.Question, reply: Channel[ask.Answer])
+}
+
+/// What the `ask_user` tool calls (in the agent's coroutine): it hands the question to the UI
+/// and waits for the user's answer.
+class ChannelAsker {
+    ch: Channel[Msg]
+}
+
+impl ask.Asker for ChannelAsker {
+    fn ask(self, q: ask.Question) -> ask.Answer {
+        let reply = Channel[ask.Answer]()
+        self.ch.send(Msg.Ask(q: q.clone(), reply: reply.clone()))
+        return reply.recv() or ask.Answer.Dismissed
+    }
 }
 
 /// Seconds the second Ctrl+C has to come within to exit.
@@ -130,6 +148,11 @@ class Ui {
     prov_extra: str = ""
     /// Provider a pending `/provider remove` confirmation is about.
     confirm_id: str = ""
+    /// The question of the model on screen, where its answer goes, and what the editor held
+    /// before it (given back afterwards).
+    asking: question.Panel? = none
+    ask_reply: Channel[ask.Answer]? = none
+    ask_draft: str = ""
     /// `/settings`: the panel is open (hidden while a picker or an input of a row is up).
     settings_open: bool = false
     set_rows: List[settings.Row] = []
@@ -334,6 +357,7 @@ impl Ui {
             branch: self.branch,
             model: self.model_name,
             working: self.running || !self.busy.is_empty(),
+            waiting: self.asking.is_some(),
             frame: self.frame,
             ctx_tokens: self.ctx_tokens,
             ctx_window: self.ctx_window,
@@ -402,6 +426,12 @@ impl Ui {
             ansi.GREY_SGR
         }
         let mut ph = "Message mora"
+        if let some(p) = self.asking {
+            for l in p.render(self.w, self.st) {
+                below.push(l)
+            }
+            ph = if p.typing { p.placeholder() } else { "Answer the question above" }
+        }
         if let some(f) = self.form {
             ph = f.placeholder()
             if self.menu.is_none() {
@@ -487,7 +517,8 @@ impl Ui {
                 self.files_loaded = true
                 self.update_menu()
             }
-            Warn(text) => self.notice(transcript.Level.Warn, text)
+            Warn(text)    => self.notice(transcript.Level.Warn, text)
+            Ask(q, reply) => self.open_question(q, reply)
             Models(items, windows) => {
                 self.model_rows = items
                 for (k, v) in windows {
@@ -604,6 +635,10 @@ impl Ui {
     // ---- keys ----
 
     fn on_key(self, k: term.Key) {
+        if self.asking.is_some() {
+            self.on_question_key(k)
+            return
+        }
         if self.on_menu_key(k) {
             return
         }
@@ -723,6 +758,7 @@ impl Ui {
     /// Quitting: aborts a run, a `/compact` or a `!cmd`, lets the run wind down (so subprocesses
     /// are killed) while its events still reach the transcript, and prints what was streamed.
     fn shutdown(self) {
+        self.finish_question(ask.Answer.Dismissed)
         self.q.follow = []
         let _ = self.agent.take_steering()
         if self.running || self.busy == "compact" {
@@ -752,6 +788,7 @@ impl Ui {
     }
 
     fn abort_run(self) {
+        self.finish_question(ask.Answer.Dismissed)
         let _ = self.agent.take_steering()
         self.give_back(self.q.take_all())
         if self.running || self.busy == "compact" {
@@ -760,6 +797,89 @@ impl Ui {
         if let some(a) = self.shell_abort {
             a.abort()
         }
+    }
+
+    // ---- questions of the model ----
+
+    /// The model asks: the question takes the keys (and, for a text answer, the editor) until
+    /// it is answered or skipped.
+    fn open_question(self, q: ask.Question, reply: Channel[ask.Answer]) {
+        if self.asking.is_some() {
+            // one at a time (the tool is sequential); a stray second one is skipped
+            reply.send(ask.Answer.Dismissed)
+            return
+        }
+        self.ask_draft = self.ed.text()
+        self.ed.clear()
+        self.menu = none
+        self.expanded = false
+        self.asking = some(question.Panel.new(q))
+        self.ask_reply = some(reply)
+    }
+
+    fn on_question_key(self, k: term.Key) {
+        let p = self.asking or return
+        if k.ctrl && k.code == .Char('d') {
+            self.quit = true
+            return
+        }
+        if k.ctrl && k.code == .Char('c') {
+            // abort the run: the question is skipped on the way
+            self.abort_run()
+            return
+        }
+        let mut step = question.Step.Idle
+        if p.typing {
+            if k.code == .Esc {
+                step = p.typing_esc()
+                self.ed.clear()
+            } else {
+                match self.ed.handle_key(k) {
+                    Submit | SubmitAlt => step = p.submit_text(self.ed.submit_text())
+                    _                  => {}
+                }
+            }
+        } else {
+            step = p.key(k)
+        }
+        match step {
+            Done(a) => self.finish_question(a)
+            Dismiss => self.finish_question(ask.Answer.Dismissed)
+            Type    => self.ed.clear()
+            Idle    => {}
+        }
+    }
+
+    /// Ends the open question (if any) with `a`: both lines go to the scrollback and the tool
+    /// gets its answer.
+    fn finish_question(self, a: ask.Answer) {
+        let p = self.asking or return
+        let skipped = match a {
+            Dismissed => true
+            _         => false
+        }
+        let shown = match a {
+            Dismissed           => "skipped"
+            Text(t)             => t
+            Unavailable(reason) => reason
+            Picked(labels, other) => {
+                let parts = labels.clone()
+                if let some(o) = other {
+                    parts.push("Other: {o}")
+                }
+                if parts.is_empty() { "(none selected)" } else { parts.join(", ") }
+            }
+        }
+        self.commit_items(
+            [transcript.Item.Asked(question: p.q.text, answer: shown, skipped: skipped)],
+        )
+        self.asking = none
+        self.ed.set_text(self.ask_draft)
+        self.ask_draft = ""
+        if let some(r) = self.ask_reply {
+            r.send(a.clone())
+        }
+        self.ask_reply = none
     }
 
     // ---- menus ----
@@ -1165,7 +1285,10 @@ impl Ui {
     // ---- /settings ----
 
     fn panel_visible(self) -> bool {
-        return self.settings_open && self.menu.is_none() && self.set_key.is_empty()
+        return self.settings_open
+            && self.asking.is_none()
+            && self.menu.is_none()
+            && self.set_key.is_empty()
     }
 
     /// Reads config.json into the rows of the panel; `false` (with a notice) when it is unreadable.
@@ -1844,6 +1967,7 @@ pub fn launch(wr: cli_app.Wiring) -> int {
         wr.tool_list,
         fn(e) { ch.send(Msg.Agent(ev: e.clone())) },
         wr.parsed.flag("continue"),
+        some(ChannelAsker { ch: ch.clone() }),
     ) {
         ok(b) => b
         err(e) => {

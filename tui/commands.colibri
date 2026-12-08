@@ -391,6 +391,8 @@ pub struct Footer {
     pub branch: str = ""
     pub model: str = ""
     pub working: bool = false
+    /// A question of the model is open: the footer says the run waits for the user.
+    pub waiting: bool = false
     pub frame: int = 0
     /// Context tokens in use and the model's window (0: unknown).
     pub ctx_tokens: int = 0
@@ -456,7 +458,9 @@ pub fn footer_right(f: Footer) -> str {
 pub fn footer_line(f: Footer, w: int, st: viewkit.Style) -> str {
     let right = footer_right(f)
     let left_parts: List[str] = []
-    if f.working {
+    if f.waiting {
+        left_parts.push("{viewkit.spinner(f.frame)} waiting for your answer")
+    } else if f.working {
         left_parts.push("{viewkit.spinner(f.frame)} working")
     }
     left_parts.push(f.cwd)
@@ -479,7 +483,8 @@ pub fn hotkeys_text() -> List[str] {
         "Enter            send (while running: steer after the current tool)",
         "Alt+Enter        queue a follow-up while running",
         "Ctrl+J           newline (also Shift+Enter in terminals with Kitty keys)",
-        "Esc              abort the run (queued messages return to the editor) / close a menu",
+        "Esc              abort the run (queued messages return to the editor) / close a menu / skip a question of the model",
+        "                 (a question of the model: Up/Down or 1-9 and Enter pick, Space toggles in multiple choice)",
         "Ctrl+C           clear the editor; twice on an empty editor: exit; while running: abort",
         "Ctrl+D           exit when the editor is empty",
         "Up / Down        move in the editor; on the first/last line browse history",

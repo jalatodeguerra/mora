@@ -1,0 +1,341 @@
+/// The panel of an `ask_user` question: its state (selection, checkboxes), what keys do and how
+/// it is drawn. Pure: `tui.app` feeds it keys and acts on the `Step` it returns.
+import str
+import term
+import agent.ask
+import tui.viewkit
+
+/// What a key or a typed answer led to.
+pub enum Step {
+    /// Nothing changed that the UI must act on (the panel redraws anyway).
+    Idle
+    /// The question is answered.
+    Done(answer: ask.Answer)
+    /// The user closed it with Esc.
+    Dismiss
+    /// The editor takes the answer now (free text, or the "Other..." text).
+    Type
+}
+
+/// The row label of "Other...".
+pub const OTHER_LABEL = "Other…"
+
+/// An open question.
+pub class Panel {
+    pub q: ask.Question
+    pub sel: int = 0
+    pub checked: List[bool] = []
+    /// The editor is in use: a text question, or the text of "Other...".
+    pub typing: bool = false
+}
+
+impl Panel {
+    pub fn new(q: ask.Question) -> Panel {
+        let p = Panel { q: q }
+        for _ in 0..p.row_count() {
+            p.checked.push(false)
+        }
+        p.typing = q.kind == ask.Kind.Text
+        return p
+    }
+
+    /// Options plus the "Other..." row.
+    pub fn row_count(self) -> int {
+        if self.q.kind == ask.Kind.Text {
+            return 0
+        }
+        return self.q.options.len() + (if self.q.allow_other { 1 } else { 0 })
+    }
+
+    fn is_other(self, i: int) -> bool => i >= self.q.options.len()
+
+    fn is_multi(self) -> bool => self.q.kind == ask.Kind.Multi
+
+    /// The checked option labels, in order.
+    pub fn picked(self) -> List[str] {
+        let out: List[str] = []
+        for i in 0..self.q.options.len() {
+            if self.checked[i] {
+                out.push(self.q.options[i].label)
+            }
+        }
+        return out
+    }
+
+    fn other_checked(self) -> bool {
+        return self.q.allow_other && self.checked[self.q.options.len()]
+    }
+
+    /// Enter on row `i` (also a number key): single picks it, multi toggles it.
+    fn choose(self, i: int) -> Step {
+        self.sel = i
+        if self.is_multi() {
+            self.checked[i] = !self.checked[i]
+            return Step.Idle
+        }
+        if self.is_other(i) {
+            self.typing = true
+            return Step.Type
+        }
+        return Step.Done(answer: ask.Answer.Picked(labels: [self.q.options[i].label], other: none))
+    }
+
+    /// A key while the list has the keys (not while typing).
+    pub fn key(self, k: term.Key) -> Step {
+        if k.code == .Esc {
+            return Step.Dismiss
+        }
+        if self.q.kind == ask.Kind.Text || self.typing {
+            return Step.Idle
+        }
+        if k.alt || k.ctrl {
+            return Step.Idle
+        }
+        let n = self.row_count()
+        match k.code {
+            .Up => {
+                self.sel = (self.sel + n - 1) % n
+                return Step.Idle
+            }
+            .Down => {
+                self.sel = (self.sel + 1) % n
+                return Step.Idle
+            }
+            .Enter => {
+                if self.is_multi() {
+                    if self.other_checked() {
+                        self.typing = true
+                        return Step.Type
+                    }
+                    return Step.Done(answer: ask.Answer.Picked(labels: self.picked(), other: none))
+                }
+                return self.choose(self.sel)
+            }
+            .Char(c) => {
+                let s = "{c}"
+                if s == " " && self.is_multi() {
+                    return self.choose(self.sel)
+                }
+                if s >= "1" && s <= "9" {
+                    let i = (str.parse_int(s) or 1) - 1
+                    if i < n {
+                        return self.choose(i)
+                    }
+                }
+                return Step.Idle
+            }
+            _ => return Step.Idle
+        }
+    }
+
+    /// Esc while typing: a text question is dismissed, "Other..." goes back to the list.
+    pub fn typing_esc(self) -> Step {
+        if self.q.kind == ask.Kind.Text {
+            return Step.Dismiss
+        }
+        self.typing = false
+        return Step.Idle
+    }
+
+    /// The text the user submitted in the editor; empty text is not an answer.
+    pub fn submit_text(self, text: str) -> Step {
+        let t = text.trim()
+        if t.is_empty() {
+            return Step.Idle
+        }
+        if self.q.kind == ask.Kind.Text {
+            return Step.Done(answer: ask.Answer.Text(text: t))
+        }
+        if self.is_multi() {
+            return Step.Done(answer: ask.Answer.Picked(labels: self.picked(), other: some(t)))
+        }
+        return Step.Done(answer: ask.Answer.Picked(labels: [], other: some(t)))
+    }
+
+    /// The editor's placeholder while typing.
+    pub fn placeholder(self) -> str {
+        if self.q.kind == ask.Kind.Text {
+            return self.q.text.replace("\n", " ")
+        }
+        return "Other: {self.q.text.replace("\n", " ")}"
+    }
+
+    /// The rows of the panel, each at most `w` columns.
+    pub fn render(self, w: int, st: viewkit.Style) -> List[str] {
+        let out: List[str] = []
+        let hint = if self.typing {
+            "Enter sends, Esc {if self.q.kind == ask.Kind.Text { "skips" } else { "goes back" }}"
+        } else if self.is_multi() {
+            "Up/Down, Space toggles, Enter confirms, Esc skips"
+        } else {
+            "Up/Down or 1-9, Enter picks, Esc skips"
+        }
+        let title = if self.q.header.is_empty() { "question" } else { self.q.header }
+        out.push(
+            viewkit.fit(viewkit.paint(st, viewkit.Tone.Dim, "  {title}  ({hint})"), w),
+        )
+        let lead = viewkit.paint(st, viewkit.Tone.AccentBold, "? ")
+        for l in viewkit.wrap_prefixed(
+            viewkit.paint(st, viewkit.Tone.Bold, self.q.text),
+            w,
+            lead,
+            "  ",
+        ) {
+            out.push(l)
+        }
+        if self.q.kind == ask.Kind.Text {
+            return out
+        }
+        let mut label_w = 0
+        for o in self.q.options {
+            label_w = label_w.max(viewkit.width(o.label))
+        }
+        if self.q.allow_other {
+            label_w = label_w.max(viewkit.width(OTHER_LABEL))
+        }
+        label_w = label_w.min((w / 2).max(8))
+        for i in 0..self.row_count() {
+            let label = if self.is_other(i) { OTHER_LABEL } else { self.q.options[i].label }
+            let desc = if self.is_other(i) { "" } else { self.q.options[i].description }
+            let box = if self.is_multi() {
+                if self.checked[i] { "☑ " } else { "☐ " }
+            } else {
+                ""
+            }
+            let num = "{i + 1}. "
+            let name = viewkit.pad_to(viewkit.fit(label, label_w), label_w)
+            let tail = if desc.is_empty() {
+                ""
+            } else {
+                "  {viewkit.paint(st, viewkit.Tone.Dim, desc.replace("\n", " "))}"
+            }
+            if i == self.sel && !self.typing {
+                out.push(
+                    viewkit.fit(
+                        "{viewkit.paint(st, viewkit.Tone.Accent, "› ")}{box}{viewkit.paint(st, viewkit.Tone.AccentBold, "{num}{name}")}{tail}",
+                        w,
+                    ),
+                )
+            } else {
+                out.push(viewkit.fit("  {box}{num}{name}{tail}", w))
+            }
+        }
+        return out
+    }
+}
+
+// ---- tests ------------------------------------------------------------------------------------
+
+fn k(code: term.KeyCode) -> term.Key => term.Key {
+    code: code,
+    shift: false,
+    alt: false,
+    ctrl: false,
+}
+
+fn ch(c: char) -> term.Key => k(.Char(c))
+
+fn question(kind: ask.Kind, other: bool) -> ask.Question {
+    return ask.Question {
+        text: "Which database?",
+        kind: kind,
+        options: [
+            ask.Choice { label: "Postgres", description: "relational" },
+            ask.Choice { label: "SQLite" },
+            ask.Choice { label: "Redis" },
+        ],
+        allow_other: other,
+    }
+}
+
+fn picked(s: Step) -> (List[str], str?) {
+    return match s {
+        Done(a) => match a {
+            Picked(labels, other) => (labels, other)
+            _                     => (["?"], none)
+        }
+        _ => (["not done"], none)
+    }
+}
+
+test "single choice: Down and Enter pick the second option" {
+    let p = Panel.new(question(ask.Kind.Single, false))
+    assert(!p.typing)
+    let _ = p.key(k(.Down))
+    assert_eq(p.sel, 1)
+    assert_eq(picked(p.key(k(.Enter))), (["SQLite"], none))
+}
+
+test "single choice: the selection wraps and number keys pick directly" {
+    let p = Panel.new(question(ask.Kind.Single, false))
+    let _ = p.key(k(.Up))
+    assert_eq(p.sel, 2)
+    assert_eq(picked(p.key(ch('1'))), (["Postgres"], none))
+    let p2 = Panel.new(question(ask.Kind.Single, false))
+    assert_eq(p2.key(ch('7')), Step.Idle)
+}
+
+test "single choice: Other opens the editor and the typed text is the answer" {
+    let p = Panel.new(question(ask.Kind.Single, true))
+    assert_eq(p.row_count(), 4)
+    assert_eq(p.key(ch('4')), Step.Type)
+    assert(p.typing)
+    assert_eq(p.submit_text("  "), Step.Idle)
+    assert_eq(picked(p.submit_text(" Mongo ")), ([], some("Mongo")))
+}
+
+test "Esc dismisses; in Other it goes back to the list first" {
+    let p = Panel.new(question(ask.Kind.Single, true))
+    assert_eq(p.key(k(.Esc)), Step.Dismiss)
+    let _ = p.key(ch('4'))
+    assert_eq(p.typing_esc(), Step.Idle)
+    assert(!p.typing)
+    assert_eq(p.key(k(.Esc)), Step.Dismiss)
+}
+
+test "multi choice: Space toggles, Enter confirms the checked ones" {
+    let p = Panel.new(question(ask.Kind.Multi, false))
+    let _ = p.key(ch(' '))
+    let _ = p.key(k(.Down))
+    let _ = p.key(k(.Down))
+    let _ = p.key(ch(' '))
+    assert_eq(p.picked(), ["Postgres", "Redis"])
+    assert_eq(picked(p.key(k(.Enter))), (["Postgres", "Redis"], none))
+    let _ = p.key(ch('1'))
+    assert_eq(p.picked(), ["Redis"])
+}
+
+test "multi choice: an empty selection is allowed; Other asks for text on Enter" {
+    let p = Panel.new(question(ask.Kind.Multi, true))
+    assert_eq(picked(p.key(k(.Enter))), ([], none))
+    let _ = p.key(ch('2'))
+    let _ = p.key(ch('4'))
+    assert_eq(p.key(k(.Enter)), Step.Type)
+    assert_eq(picked(p.submit_text("Mongo")), (["SQLite"], some("Mongo")))
+}
+
+test "text question: starts in the editor; Esc dismisses; text is trimmed" {
+    let p = Panel.new(ask.Question { text: "Name?", kind: ask.Kind.Text })
+    assert(p.typing)
+    assert_eq(p.placeholder(), "Name?")
+    assert_eq(p.typing_esc(), Step.Dismiss)
+    assert_eq(p.submit_text(" mora "), Step.Done(answer: ask.Answer.Text(text: "mora")))
+}
+
+test "rendering: question, options with descriptions, checkboxes, every row fits" {
+    let st = viewkit.Style { color: false }
+    let p = Panel.new(question(ask.Kind.Multi, true))
+    let _ = p.key(ch(' '))
+    let rows = p.render(40, st)
+    assert(rows[1].strip_ansi().starts_with("? Which database?"))
+    let joined = rows.join("\n").strip_ansi()
+    assert(joined.contains("› ☑ 1. Postgres"))
+    assert(joined.contains("☐ 2. SQLite"))
+    assert(joined.contains("☐ 4. Other…"))
+    assert(joined.contains("relational"))
+    for r in rows {
+        assert(viewkit.width(r) <= 40)
+    }
+    let s = Panel.new(question(ask.Kind.Single, false))
+    assert(s.render(60, st).join("\n").strip_ansi().contains("› 1. Postgres"))
+}

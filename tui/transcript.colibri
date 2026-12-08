@@ -68,6 +68,8 @@ pub enum Item {
     Assistant(text: str, skip: int)
     Notice(level: Level, text: str)
     Todos(items: List[todo.Item])
+    /// A question the model asked and what the user answered (`skipped`: dismissed).
+    Asked(question: str, answer: str, skipped: bool)
 }
 
 /// The live state: the open tool group, streaming thinking and answer, running subagents.
@@ -799,6 +801,28 @@ pub fn render_item(item: Item, w: int, st: viewkit.Style) -> List[str] {
             let tone = tone_of(level)
             let lead = viewkit.paint(st, tone, "· ")
             first_n(viewkit.wrap_prefixed(viewkit.paint(st, tone, text), w, lead, "  "), 6)
+        }
+        Asked(question, answer, skipped) => {
+            let q = viewkit.wrap_prefixed(
+                viewkit.paint(st, viewkit.Tone.Bold, question),
+                w,
+                viewkit.paint(st, viewkit.Tone.AccentBold, "? "),
+                "  ",
+            )
+            let ls: List[str] = first_n(q, 3)
+            let tone = if skipped { viewkit.Tone.Dim } else { viewkit.Tone.Plain }
+            for l in first_n(
+                viewkit.wrap_prefixed(
+                    viewkit.paint(st, tone, answer.replace("\n", ", ")),
+                    w,
+                    viewkit.paint(st, viewkit.Tone.Accent, "› "),
+                    "  ",
+                ),
+                3,
+            ) {
+                ls.push(l)
+            }
+            ls
         }
         Todos(items) => {
             let (d, n) = todo_progress(items)

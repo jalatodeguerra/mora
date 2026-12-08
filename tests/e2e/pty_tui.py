@@ -549,4 +549,100 @@ t.send("\x1b")
 t.send("\x04")
 t.finish()
 
+# --- scenario 13: the model's questions (ask_user): single, multi, text, Other, dismiss ---
+def ask_session(model):
+    pid, fd = start(["--model", "mock/" + model, "--no-session"], {"MORA_HOME": shome})
+    t = Term(pid, fd)
+    t.wait_for("for commands")
+    t.send("ask me")
+    time.sleep(0.2)
+    t.send("\r")
+    return t
+
+
+def wait_plain(t, needle, timeout=40):
+    """Like wait_for, on the text with the colours removed (the selected row is styled)."""
+    end = time.time() + timeout
+    while time.time() < end:
+        if needle in plain(t.buf):
+            return True
+        if not t.pump(0.1):
+            break
+    return needle in plain(t.buf)
+
+
+def tail(t, n=2500):
+    return plain(t.buf[-n:])
+
+
+t = ask_session("ask-single")
+check("a single-choice question shows header, question, options and descriptions",
+      t.wait_for("Which database?") and t.wait_for("Storage") and t.wait_for("1. Postgres") and t.wait_for("relational") and t.wait_for("3. Redis"), tail(t))
+check("the footer says the run waits for the answer", t.wait_for("waiting for your answer"), tail(t))
+t.send("\x1b[B")
+time.sleep(0.2)
+t.send("\r")
+check("Down+Enter answers; the model gets the label", t.wait_for("ask said: SQLite"), tail(t))
+vt = screen_of(t)
+txt = vt.text()
+check("the question and the answer are committed as a line pair", "? Which database?" in txt and "› SQLite" in txt, txt)
+t.send("\x04")
+t.finish()
+
+t = ask_session("ask-single")
+t.wait_for("1. Postgres")
+t.send("3")
+check("a number key picks directly", t.wait_for("ask said: Redis"), tail(t))
+t.send("\x04")
+t.finish()
+
+t = ask_session("ask-multi")
+check("a multiple-choice question shows checkboxes", t.wait_for("Which extras?") and wait_plain(t, "\u2610 1. Postgres"), tail(t))
+t.send(" ")
+t.send("\x1b[B")
+t.send("\x1b[B")
+t.send(" ")
+check("Space toggles a checkbox", wait_plain(t, "\u2611 1. Postgres") and wait_plain(t, "\u2611 3. Redis"), tail(t))
+time.sleep(0.2)
+t.send("\r")
+check("Enter confirms the checked options, one per line", t.wait_for("ask said: Postgres|Redis"), tail(t))
+t.send("\x04")
+t.finish()
+
+t = ask_session("ask-multi")
+wait_plain(t, "\u2610 1. Postgres")
+t.send("\r")
+check("an empty multiple-choice answer is none selected", t.wait_for("ask said: (none selected)"), tail(t))
+t.send("\x04")
+t.finish()
+
+t = ask_session("ask-text")
+check("a text question uses the editor with the question as placeholder", t.wait_for("What should the project be called?") and t.wait_for("waiting for your answer"), tail(t))
+t.send("fruit-fly")
+time.sleep(0.2)
+t.send("\r")
+check("the typed text is the answer", t.wait_for("ask said: fruit-fly"), tail(t))
+t.send("\x04")
+t.finish()
+
+t = ask_session("ask-other")
+check("allow_other adds an Other row", t.wait_for("4. Other"), tail(t))
+t.send("4")
+time.sleep(0.3)
+t.send("Mongo")
+time.sleep(0.2)
+t.send("\r")
+check("Other opens the editor and the text is returned as Other: ...", t.wait_for("ask said: Other: Mongo"), tail(t))
+t.send("\x04")
+t.finish()
+
+t = ask_session("ask-single")
+t.wait_for("1. Postgres")
+t.send("\x1b")
+check("Esc dismisses the question without aborting the run", t.wait_for("ask said: The user dismissed the question without answering."), tail(t))
+check("a dismissed question is committed as skipped", "skipped" in screen_of(t).text(), screen_of(t).text())
+t.send("\x04")
+t.finish()
+
+
 sys.exit(0 if all(RESULTS) else 1)

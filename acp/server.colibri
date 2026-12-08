@@ -9,6 +9,7 @@ import io
 import json
 import path
 import rand
+import agent.ask
 import agent.events
 import agent.hooks
 import agent.loop
@@ -39,6 +40,8 @@ pub struct BuildArgs {
     pub hooks: hooks.Hooks
     /// Apply to the built-in tools before the `task` tool captures them (client file access).
     pub wrap: fn(tool.Tool) -> tool.Tool
+    /// Puts the `ask_user` tool's questions to the client.
+    pub asker: ask.Asker
 }
 
 /// A session's tools and system prompt.
@@ -136,6 +139,8 @@ class Session {
     waiting: List[str] = []
     /// The diff announced with a call, by ACP tool call id.
     diffs: Map[str, json.Value] = Map[str, json.Value]()
+    /// ACP id of the latest `ask_user` call (the tool call a question belongs to).
+    ask_tid: str = ""
     /// ACP ids of subagents' tool calls by the model's call id (the hook sees only the latter),
     /// oldest first: two children may use the same call id at the same time.
     alias: Map[str, List[str]] = Map[str, List[str]]()
@@ -262,7 +267,21 @@ pub class Server {
     next_id: int = 0
     client_read: bool = false
     client_write: bool = false
+    /// The client advertised `clientCapabilities.elicitation.form` (stable ACP elicitation).
+    client_elicit: bool = false
+    /// The client opted in to mora's `_mora/ask_user` extension (`mora.askUser` in `_meta`).
+    client_ask_ext: bool = false
     clock: int = 0
+}
+
+/// Answers the `ask_user` tool of one session through the client.
+class AcpAsker {
+    server: Server
+    sid: str
+}
+
+impl ask.Asker for AcpAsker {
+    fn ask(self, q: ask.Question) -> ask.Answer => self.server.ask_client(self.sid, q)
 }
 
 /// Sessions kept open at once; opening one more closes the least recently used idle one (its
@@ -429,6 +448,15 @@ impl Server {
         let fs_caps = caps.get("fs") or jsonx.empty_obj()
         self.client_read = jsonx.get_bool(fs_caps, "readTextFile") or false
         self.client_write = jsonx.get_bool(fs_caps, "writeTextFile") or false
+        let meta = params.get("_meta") or jsonx.empty_obj()
+        let caps_meta = caps.get("_meta") or jsonx.empty_obj()
+        self.client_ask_ext = (jsonx.get_bool(meta, "mora.askUser") or false)
+            || (jsonx.get_bool(caps_meta, "mora.askUser") or false)
+        if let some(el) = caps.get("elicitation") {
+            if let some(f) = el.get("form") {
+                self.client_elicit = !f.is_null()
+            }
+        }
         let prompt = jsonx.obj()
         prompt.bool("image", false)
         prompt.bool("audio", false)
@@ -497,6 +525,7 @@ impl Server {
                 forward: fn(e) { self.on_event(sid, e) },
                 hooks: hk,
                 wrap: fn(t) => self.wrap_tool(sid, t),
+                asker: AcpAsker { server: self, sid: sid },
             },
         )
         for w in built.warnings {
@@ -890,6 +919,56 @@ impl Server {
     }
 
     // -----------------------------------------------------------------------------------------
+    // Questions of the model (`ask_user`)
+
+    /// Puts `q` to the client: through mora's `_mora/ask_user` when the client opted in, else
+    /// through ACP elicitation when it advertised the `form` mode, else (single choice only)
+    /// through `session/request_permission`.
+    pub fn ask_client(self, sid: str, q: ask.Question) -> ask.Answer {
+        let s = self.sessions.get(sid) or return ask.Answer.Dismissed
+        if self.client_ask_ext {
+            let reply = self.call_client("_mora/ask_user", proto.ask_ext_params(sid, q), some(s))
+            if reply.success() {
+                return proto.ask_ext_answer(reply.value() or jsonx.empty_obj(), q)
+            }
+            if client_refusal(reply).is_some() {
+                return ask.Answer.Dismissed
+            }
+        }
+        if self.client_elicit {
+            let reply = self.call_client(
+                "elicitation/create",
+                proto.elicitation_params(sid, q),
+                some(s),
+            )
+            if reply.success() {
+                return proto.elicitation_answer(reply.value() or jsonx.empty_obj(), q)
+            }
+            if client_refusal(reply).is_some() {
+                return ask.Answer.Dismissed
+            }
+        }
+        if q.kind != ask.Kind.Single {
+            return ask.Answer.Unavailable(
+                reason: "This client cannot show {q.kind.name()} questions. Ask the user in your reply text instead and wait for their next message.",
+            )
+        }
+        let tc = jsonx.obj()
+        tc.str("toolCallId", if s.ask_tid.is_empty() { "ask:{s.turn}" } else { s.ask_tid })
+        tc.str("title", q.text)
+        tc.str("kind", "other")
+        tc.str("status", "pending")
+        let options = proto.ask_permission_options(q)
+        let p = jsonx.obj()
+        p.str("sessionId", sid)
+        p.val("toolCall", tc.build())
+        p.list("options", options)
+        let reply = self.call_client("session/request_permission", p.build(), some(s))
+        let res = reply.value() or return ask.Answer.Dismissed
+        return proto.ask_permission_answer(res, q)
+    }
+
+    // -----------------------------------------------------------------------------------------
     // Agent events
 
     pub fn on_event(self, sid: str, e: events.Event) {
@@ -979,6 +1058,9 @@ impl Server {
 
     fn announce(self, s: Session, prefix: str, label: str, call: types.ToolCall) {
         let tid = self.call_tid(s, prefix, call)
+        if call.name == "ask_user" && prefix.is_empty() {
+            s.ask_tid = tid
+        }
         if !prefix.is_empty() {
             let queue = s.alias.get(call.id) or []
             queue.push(tid)

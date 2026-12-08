@@ -480,6 +480,75 @@ def scenario_fs(env):
         c.close()
 
 
+def scenario_ask(env):
+    print("== acp: ask_user (request_permission, elicitation, _mora/ask_user)")
+    seen = []
+
+    def handler(method, params):
+        seen.append((method, params))
+        if method == "session/request_permission":
+            return {"outcome": {"outcome": "selected", "optionId": "1"}}
+        if method == "elicitation/create":
+            return {"action": "accept", "content": {"answer": "fruit-fly"}}
+        if method == "_mora/ask_user":
+            return {"outcome": "answered", "answer": ["Postgres", "Redis"]}
+
+    def run(model, caps, meta=None):
+        seen.clear()
+        c = env.client(model, handler=handler)
+        try:
+            p = {"protocolVersion": 1, "clientCapabilities": caps,
+                 "clientInfo": {"name": "acp-test", "version": "0"}}
+            if meta:
+                p["_meta"] = meta
+            c.request("initialize", p)
+            sid = new_session(c, env.work)
+            resp = c.request("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": "ask me"}]})
+            return c, sid, resp
+        except Exception:
+            c.close()
+            raise
+
+    c, sid, resp = run("mock/ask-single", {})
+    try:
+        check("plain ACP single choice: turn ends", resp.get("result") == {"stopReason": "end_turn"}, resp)
+        req = [p for m, p in seen if m == "session/request_permission"]
+        check("single choice goes through request_permission with index ids",
+              len(req) == 1 and req[0]["toolCall"]["title"] == "Which database?"
+              and [(o["optionId"], o["name"]) for o in req[0]["options"]] == [("0", "Postgres"), ("1", "SQLite"), ("2", "Redis")], req)
+        check("the model got the chosen label", "ask said: SQLite" in text_of(c, "agent_message_chunk"), text_of(c, "agent_message_chunk"))
+    finally:
+        c.close()
+
+    c, sid, resp = run("mock/ask-multi", {})
+    try:
+        check("plain ACP multi choice is not asked; the model is told to ask in text",
+              not seen and "Ask the user in your reply text" in text_of(c, "agent_message_chunk"), (seen, text_of(c, "agent_message_chunk")))
+    finally:
+        c.close()
+
+    c, sid, resp = run("mock/ask-text", {"elicitation": {"form": {}}})
+    try:
+        req = [p for m, p in seen if m == "elicitation/create"]
+        check("text question uses elicitation/create in form mode",
+              len(req) == 1 and req[0]["mode"] == "form" and req[0]["sessionId"] == sid
+              and req[0]["requestedSchema"]["properties"]["answer"]["type"] == "string", req)
+        check("the elicited text reached the model", "ask said: fruit-fly" in text_of(c, "agent_message_chunk"), text_of(c, "agent_message_chunk"))
+    finally:
+        c.close()
+
+    c, sid, resp = run("mock/ask-multi", {"elicitation": {"form": {}}}, meta={"mora.askUser": True})
+    try:
+        req = [p for m, p in seen if m == "_mora/ask_user"]
+        check("the _mora/ask_user extension wins when the client opted in",
+              len(req) == 1 and req[0]["kind"] == "multi" and req[0]["allowOther"] is False
+              and [o["label"] for o in req[0]["options"]] == ["Postgres", "SQLite", "Redis"]
+              and not [m for m, _ in seen if m == "elicitation/create"], seen)
+        check("the extension's answers reached the model", "ask said: Postgres|Redis" in text_of(c, "agent_message_chunk"), text_of(c, "agent_message_chunk"))
+    finally:
+        c.close()
+
+
 def scenario_mcp(env, fixture):
     print("== acp: mcpServers of session/new")
     c = env.client("mock/mcp")
@@ -520,7 +589,7 @@ def main():
     fixture = os.path.join(ROOT, "tests", "fixtures", "mcp_server.py")
     scenarios = {
         "basic": scenario_basic, "permission": scenario_permission, "cancel": scenario_cancel,
-        "load": scenario_load, "config": scenario_config_resume, "fs": scenario_fs, "mcp": lambda e: scenario_mcp(e, fixture),
+        "load": scenario_load, "config": scenario_config_resume, "fs": scenario_fs, "mcp": lambda e: scenario_mcp(e, fixture), "ask": scenario_ask,
     }
     names = argv or list(scenarios)
     try:
