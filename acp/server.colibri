@@ -25,6 +25,7 @@ import tools.support
 import util.jsonx
 import agent.compaction
 import agent.advisor
+import agent.orchestrator
 import agent.rules
 
 /// What `Env.build` needs to assemble one session's tools.
@@ -53,6 +54,8 @@ pub struct Built {
     /// Stream rules and the advisor, as in the CLI.
     pub rules: List[rules.Rule] = []
     pub advisor: advisor.Settings? = none
+    /// Orchestrator mode (its tools are already in `tools`).
+    pub orchestrator: orchestrator.Settings? = none
     /// The memory notes message (`memory.store.notes_block`), recorded first in a new session.
     pub memories: str = ""
 }
@@ -513,6 +516,7 @@ impl Server {
                 hooks: chain,
                 rules: built.rules,
                 advisor: built.advisor,
+                orchestrator: built.orchestrator,
                 memories: built.memories,
                 max_steps: some(self.env.max_steps),
                 on_event: fn(e) { self.on_event(sid, e) },
@@ -943,6 +947,17 @@ impl Server {
                 }
             }
             AdvisorError(_) => {}
+            Phase(phase, reason, model) => {
+                if prefix.is_empty() {
+                    self.notify(
+                        s.id,
+                        proto.text_chunk(
+                            "agent_thought_chunk",
+                            "{orchestrator.phase_line(phase, reason, model)}\n",
+                        ),
+                    )
+                }
+            }
             // ACP reports no steering of its own
             SteeringInjected(_) => {}
             _                   => {}

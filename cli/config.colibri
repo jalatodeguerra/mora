@@ -9,6 +9,9 @@
 ///   "context_windows": {"opencode-go/deepseek-v4.1-flash": 200000},
 ///   "compaction": {"enabled": true, "reserve_tokens": 16384, "keep_recent_tokens": 20000},
 ///   "advisor": {"model": "opencode-go/glm-5.4", "every": "turn", "prompt": "..."},
+///   "orchestrator": {"planner": "p/strong", "executor": "p/cheap,p/fallback", "enabled": true,
+///     "review": true, "max_reviews": 2, "check_every": 15, "escalate_after": 2,
+///     "planner_tools": ["read", "grep"]},
 ///   "providers": [
 ///     {"id": "local", "wire": "openai", "base_url": "http://localhost:11434/v1",
 ///      "api_key_env": "", "headers": {"X-Foo": "bar"}}
@@ -47,6 +50,16 @@ pub struct Config {
     pub advisor_model: str? = none
     pub advisor_every: str? = none
     pub advisor_prompt: str? = none
+    /// The `orchestrator` section (see `agent.orchestrator`): `planner` and `executor` are
+    /// `provider/model[,fallback...]` lists; `enabled` turns the mode on (`--orchestrator` too).
+    pub orchestrator_planner: str? = none
+    pub orchestrator_executor: str? = none
+    pub orchestrator_enabled: bool = false
+    pub orchestrator_review: bool? = none
+    pub orchestrator_max_reviews: int? = none
+    pub orchestrator_check_every: int? = none
+    pub orchestrator_escalate_after: int? = none
+    pub orchestrator_planner_tools: List[str]? = none
     /// `project` (default): the sticky-routing header is a stable hash of the project directory,
     /// shared by every session there (so provider prompt caches survive between runs);
     /// `session`: a fresh id per session.
@@ -97,6 +110,22 @@ pub fn parse(text: str) -> Result[Config] {
     }
     let comp = v.get("compaction") or jsonx.empty_obj()
     let adv = v.get("advisor") or jsonx.empty_obj()
+    let orch = v.get("orchestrator") or jsonx.empty_obj()
+    let mut planner_tools: List[str]? = none
+    if let some(items) = jsonx.get_list(orch, "planner_tools") {
+        let names: List[str] = []
+        for it in items {
+            names.push(it.as_str() or return err("`orchestrator.planner_tools` must list strings"))
+        }
+        planner_tools = some(names)
+    }
+    for k in ["max_reviews", "check_every", "escalate_after"] {
+        if let some(n) = jsonx.get_int(orch, k) {
+            if n < 0 {
+                return err("`orchestrator.{k}` must not be negative")
+            }
+        }
+    }
     return ok(
         Config {
             default_model: jsonx.get_str(v, "default_model"),
@@ -112,6 +141,14 @@ pub fn parse(text: str) -> Result[Config] {
             advisor_model: jsonx.get_str(adv, "model"),
             advisor_every: jsonx.get_str(adv, "every"),
             advisor_prompt: jsonx.get_str(adv, "prompt"),
+            orchestrator_planner: jsonx.get_str(orch, "planner"),
+            orchestrator_executor: jsonx.get_str(orch, "executor"),
+            orchestrator_enabled: jsonx.get_bool(orch, "enabled") or false,
+            orchestrator_review: jsonx.get_bool(orch, "review"),
+            orchestrator_max_reviews: jsonx.get_int(orch, "max_reviews"),
+            orchestrator_check_every: jsonx.get_int(orch, "check_every"),
+            orchestrator_escalate_after: jsonx.get_int(orch, "escalate_after"),
+            orchestrator_planner_tools: planner_tools,
             routing: routing,
         },
     )
@@ -172,4 +209,24 @@ test "config reads the routing mode" {
     assert_eq(parse(r#"{"routing":"session"}"#).expect("parses").routing, some("session"))
     assert_eq(parse("{{}}").expect("parses").routing, none)
     assert(parse(r#"{"routing":"global"}"#).is_err())
+}
+
+test "config reads the orchestrator section" {
+    let c = parse(
+        r#"{"orchestrator":{"planner":"a/big","executor":"b/small,b/other","enabled":true,"review":false,"max_reviews":3,"check_every":0,"escalate_after":4,"planner_tools":["read","mcp__*"]}}"#,
+    ).expect("parses")
+    assert_eq(c.orchestrator_planner, some("a/big"))
+    assert_eq(c.orchestrator_executor, some("b/small,b/other"))
+    assert(c.orchestrator_enabled)
+    assert_eq(c.orchestrator_review, some(false))
+    assert_eq(c.orchestrator_max_reviews, some(3))
+    assert_eq(c.orchestrator_check_every, some(0))
+    assert_eq(c.orchestrator_escalate_after, some(4))
+    assert_eq(c.orchestrator_planner_tools, some(["read", "mcp__*"]))
+    let d = parse("{{}}").expect("parses")
+    assert(!d.orchestrator_enabled)
+    assert_eq(d.orchestrator_planner, none)
+    assert_eq(d.orchestrator_planner_tools, none)
+    assert(parse(r#"{"orchestrator":{"check_every":-1}}"#).is_err())
+    assert(parse(r#"{"orchestrator":{"planner_tools":[1]}}"#).is_err())
 }

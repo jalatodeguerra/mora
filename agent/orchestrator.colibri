@@ -1,0 +1,361 @@
+/// Orchestrator mode: one conversation, two models. The planner (a strong model) explores
+/// read-only, writes the plan and reviews; the executor (a cheaper model) edits, builds and tests.
+/// Control moves between them through two tools, `handoff` (planner to executor) and `ask_planner`
+/// (executor to planner), and automatically after repeated failures, every few executor steps, when
+/// the executor says it is done, and when the user steers.
+///
+/// Both tools are in the tool list in both phases, and the system prompt never changes, so the
+/// request prefix (tools and system prompt) is identical whichever model answers and each model's
+/// prompt cache stays valid. The phase only decides the model and which calls the loop lets
+/// through.
+import json
+import ai.types
+import agent.tool
+import util.jsonx
+
+/// Tools the planner may call by default: read-only exploration plus the two switches.
+pub const DEFAULT_PLANNER_TOOLS = [
+    "read",
+    "grep",
+    "find",
+    "ls",
+    "lsp",
+    "web_fetch",
+    "todo",
+    "memory_search",
+    "handoff",
+    "ask_planner",
+]
+
+/// Who is in control.
+pub enum Phase {
+    Plan
+    Execute
+}
+
+impl Phase {
+    /// `plan` or `execute`.
+    pub fn to_str(self) -> str {
+        return match self {
+            Plan    => "plan"
+            Execute => "execute"
+        }
+    }
+}
+
+/// A switch a tool asked for; the loop applies it after the tool batch.
+pub enum Switch {
+    ToExecute
+    ToPlan
+}
+
+/// The phase and the pending switch, shared by the loop and the two tools.
+pub class State {
+    pub phase: Phase = Phase.Plan
+    pub pending: Switch? = none
+    /// The plan of the latest accepted `handoff`; compaction carries it over (`plan_reminder`).
+    pub plan: str = ""
+}
+
+impl State {
+    /// A new state in the plan phase.
+    pub fn new() -> State => State {}
+}
+
+/// How orchestrator mode is set up.
+pub struct Settings {
+    /// Models of the plan phase (first is primary, the rest are fallbacks).
+    pub planner: List[types.ModelRef]
+    /// Models of the execute phase.
+    pub executor: List[types.ModelRef]
+    /// Whether the planner verifies the work when the executor says it is done.
+    pub review: bool = true
+    /// Most such reviews per run.
+    pub max_reviews: int = 2
+    /// Executor tool batches between progress checks by the planner (0: never).
+    pub check_every: int = 15
+    /// Consecutive executor tool batches with an error result that hand control back (0: never).
+    pub escalate_after: int = 2
+    /// Tools the planner may call (exact names or `prefix*`); anything else is refused.
+    pub planner_tools: List[str] = DEFAULT_PLANNER_TOOLS
+    /// Phase and pending switch; make the tools from the same settings (`tools`).
+    pub state: State = State.new()
+}
+
+impl Settings {
+    /// The `handoff` and `ask_planner` tools bound to this settings' state. They belong in the
+    /// agent's tool list (and not in the subagents').
+    pub fn tools(self) -> List[tool.Tool] {
+        return [
+            HandoffTool { state: self.state, review: self.review },
+            AskPlannerTool { state: self.state },
+        ]
+    }
+
+    /// The model chain of `phase`.
+    pub fn models_for(self, phase: Phase) -> List[types.ModelRef] {
+        return match phase {
+            Plan    => self.planner
+            Execute => self.executor
+        }
+    }
+}
+
+/// Whether `name` matches an entry of `allowed` (exact or `prefix*`, case-insensitive).
+pub fn allows(allowed: List[str], name: str) -> bool {
+    let n = name.to_lower()
+    for a in allowed {
+        let p = a.trim().to_lower()
+        if p.ends_with("*") {
+            if n.starts_with(p[0..p.len() - 1]) {
+                return true
+            }
+        } else if p == n {
+            return true
+        }
+    }
+    return false
+}
+
+/// The schema of a tool with one required string argument.
+fn string_schema(name: str, description: str) -> json.Value {
+    let prop = jsonx.obj()
+    prop.str("type", "string")
+    prop.str("description", description)
+    let properties = jsonx.obj()
+    properties.val(name, prop.build())
+    let root = jsonx.obj()
+    root.str("type", "object")
+    root.val("properties", properties.build())
+    root.list("required", [json.Value.str(name)])
+    return root.build()
+}
+
+/// A required string argument that is not blank, or an error result.
+fn text_arg(args: json.Value, name: str) -> Result[str, tool.ToolResult] {
+    let s = jsonx.get_str(args, name) or {
+        return err(tool.ToolResult.error("Missing or non-string argument `{name}`."))
+    }
+    if s.trim().is_empty() {
+        return err(tool.ToolResult.error("`{name}` is empty."))
+    }
+    return ok(s)
+}
+
+/// Why a plan-phase call is refused, or none when the planner may make it. `lsp` rename writes
+/// files, so it is refused even though `lsp` is allowed.
+pub fn plan_denial(s: Settings, call: types.ToolCall) -> str? {
+    // the two switches are always allowed, whatever `planner_tools` lists
+    if call.name != "handoff" && call.name != "ask_planner" && !allows(s.planner_tools, call.name) {
+        return some("planning phase is read-only: hand off to the executor for this")
+    }
+    if call.name == "lsp" {
+        let args = json.parse(call.arguments).ok() or return none
+        if jsonx.get_str(args, "op") == some("rename") {
+            return some(
+                "planning phase is read-only: lsp rename writes files, hand off to the executor for this",
+            )
+        }
+    }
+    return none
+}
+
+/// What a reminder made by this module starts with.
+pub const REMINDER_PREFIX = "<system-reminder>Orchestrator: "
+
+/// A reminder message for the conversation.
+pub fn reminder(text: str) -> str {
+    return "{REMINDER_PREFIX}{text.trim()}</system-reminder>"
+}
+
+/// Whether `m` was made by `reminder`.
+pub fn is_reminder(m: types.Message) -> bool {
+    return match m {
+        User(t) => t.starts_with(REMINDER_PREFIX)
+        _       => false
+    }
+}
+
+/// What the reminder made by `plan_reminder` starts with.
+pub const PLAN_PREFIX = "<system-reminder>Orchestrator: current plan (from the planner):"
+
+/// The reminder that keeps the plan in the context after a compaction.
+pub fn plan_reminder(plan: str) -> str {
+    return reminder("current plan (from the planner):\n{plan.trim()}")
+}
+
+/// Whether `m` was made by `plan_reminder`.
+pub fn is_plan_reminder(m: types.Message) -> bool {
+    return match m {
+        User(t) => t.starts_with(PLAN_PREFIX)
+        _       => false
+    }
+}
+
+/// Focus given to the summarizer in orchestrator mode.
+pub const SUMMARY_FOCUS = "This is an orchestrated session: preserve the planner's plan and the progress made against it (what is done, what is left, what failed)."
+
+/// Told to the planner when a run starts. `tools` is the configured `planner_tools`: the only
+/// ones it may call while planning.
+pub fn start_text(tools: List[str]) -> str {
+    let listed = tools.filter(fn(t) => t != "handoff" && t != "ask_planner").join(", ")
+    return reminder(
+        "you are the planner. During planning you can only use these read-only tools: {listed}. You cannot run commands or tests (bash is blocked for you); running and testing is the executor's job after the handoff. Explore the code with those tools, then call handoff(plan) with a concise step-by-step plan; an executor model will carry it out. If the request needs no changes (a question), just answer it directly.",
+    )
+}
+
+/// Told to the planner when the executor failed repeatedly.
+pub fn errors_text(n: int) -> str {
+    return reminder(
+        "the executor's last {n} tool batches failed. You are the planner again: find out what went wrong with the read-only tools, then call handoff with a revised plan.",
+    )
+}
+
+/// Told to the planner for a progress check.
+pub fn check_text(n: int) -> str {
+    return reminder(
+        "the executor has run {n} tool batches since the last handoff. You are the planner again: check its progress against the plan with the read-only tools, then call handoff to continue (revise the plan if needed).",
+    )
+}
+
+/// Told to the planner when the executor says it is done.
+pub fn review_text() -> str {
+    return reminder(
+        "the executor says it is done. You are the planner again: verify the work against the plan with the read-only tools. You cannot run commands during review: verify by reading files (the executor's tool results in the conversation show what it ran). If it is complete, give the final answer to the user; otherwise call handoff with what is left.",
+    )
+}
+
+/// Told to the planner when the user sends a message during execution.
+pub fn steering_text() -> str {
+    return reminder(
+        "the user sent a new message while the executor was working. You are the planner again: take it into account and call handoff with the updated plan, or answer directly if no more changes are needed.",
+    )
+}
+
+/// `handoff(plan)`: the planner passes control to the executor.
+pub class HandoffTool {
+    state: State
+    /// Whether the planner reviews the executor's final answer (told to the executor).
+    review: bool = false
+}
+
+impl tool.Tool for HandoffTool {
+    fn name(self) -> str => "handoff"
+
+    fn sequential(self) -> bool => true
+
+    fn description(self) -> str {
+        return "Planner only: pass control to the executor model with the plan. The executor edits files, builds and tests; it cannot see your reasoning, only the plan you give here. Call it once the plan is ready."
+    }
+
+    fn schema(self) -> json.Value {
+        return string_schema("plan", "The step-by-step plan for the executor")
+    }
+
+    fn run(self, args: json.Value, ctx: tool.ToolContext) -> Result[tool.ToolResult] {
+        if self.state.phase == Phase.Execute {
+            return ok(
+                tool.ToolResult.error(
+                    "you are the executor; call ask_planner to reach the planner",
+                ),
+            )
+        }
+        let plan = text_arg(args, "plan") or |r| {
+            return ok(r)
+        }
+        self.state.plan = plan
+        self.state.pending = some(Switch.ToExecute)
+        let review = if self.review {
+            " The planner will review your work when you say it is done."
+        } else {
+            ""
+        }
+        return ok(
+            tool.ToolResult.text(
+                "Handed off to the executor. You are the executor now: carry out the plan above step by step, build and test your changes, and call ask_planner when you are stuck or the plan leaves a design choice open (control also goes back to the planner by itself after repeated failures).{review}",
+            ),
+        )
+    }
+}
+
+/// `ask_planner(question)`: the executor hands control back.
+pub class AskPlannerTool {
+    state: State
+}
+
+impl tool.Tool for AskPlannerTool {
+    fn name(self) -> str => "ask_planner"
+
+    fn sequential(self) -> bool => true
+
+    fn description(self) -> str {
+        return "Executor only: hand control back to the planner model with a question. Use it when you are stuck or the plan leaves a design choice open (control also goes back to the planner by itself after repeated failures)."
+    }
+
+    fn schema(self) -> json.Value {
+        return string_schema("question", "What you need from the planner")
+    }
+
+    fn run(self, args: json.Value, ctx: tool.ToolContext) -> Result[tool.ToolResult] {
+        if self.state.phase == Phase.Plan {
+            return ok(
+                tool.ToolResult.error("you are the planner; call handoff when the plan is ready"),
+            )
+        }
+        let _q = text_arg(args, "question") or |r| {
+            return ok(r)
+        }
+        self.state.pending = some(Switch.ToPlan)
+        return ok(
+            tool.ToolResult.text(
+                "Control is back with the planner. You are the planner now: answer the executor's question above, then call handoff with the revised plan.",
+            ),
+        )
+    }
+}
+
+/// The line shown when orchestrator mode changes phase: `[planner] model (reason)`.
+pub fn phase_line(phase: str, reason: str, model: str) -> str {
+    let who = if phase == "plan" { "planner" } else { "executor" }
+    return "[{who}] {model} ({reason})"
+}
+
+test "reminders are recognized and trimmed" {
+    let r = reminder(" go ")
+    assert_eq(r, "<system-reminder>Orchestrator: go</system-reminder>")
+    assert(is_reminder(types.Message.user(r)))
+    assert(!is_reminder(types.Message.user("hello")))
+}
+
+test "plan denial follows the allow-list and refuses lsp rename" {
+    let s = Settings { planner: [], executor: [] }
+    let c = fn(name: str, args: str) => types.ToolCall { id: "1", name: name, arguments: args }
+    assert(plan_denial(s, c("read", "{{}}")).is_none())
+    assert(plan_denial(s, c("handoff", "{{}}")).is_none())
+    // the switches are allowed even when a custom list leaves them out
+    let bare = Settings { planner: [], executor: [], planner_tools: ["read"] }
+    assert(plan_denial(bare, c("handoff", "{{}}")).is_none())
+    assert(plan_denial(bare, c("ask_planner", "{{}}")).is_none())
+    assert(plan_denial(bare, c("grep", "{{}}")).is_some())
+    assert(plan_denial(s, c("write", "{{}}")).is_some())
+    assert(plan_denial(s, c("lsp", r#"{"op":"hover"}"#)).is_none())
+    assert(plan_denial(s, c("lsp", r#"{"op":"rename"}"#)).is_some())
+    let wide = Settings { planner: [], executor: [], planner_tools: ["mcp__*"] }
+    assert(plan_denial(wide, c("mcp__x__y", "{{}}")).is_none())
+    assert(plan_denial(wide, c("read", "{{}}")).is_some())
+}
+
+test "plan reminders are recognized" {
+    let r = plan_reminder("1. a\n2. b ")
+    assert_eq(
+        r,
+        "<system-reminder>Orchestrator: current plan (from the planner):\n1. a\n2. b</system-reminder>",
+    )
+    assert(is_plan_reminder(types.Message.user(r)))
+    assert(!is_plan_reminder(types.Message.user(start_text(DEFAULT_PLANNER_TOOLS))))
+}
+
+test "phase lines name the role, the model and the reason" {
+    assert_eq(phase_line("plan", "start", "p/big"), "[planner] p/big (start)")
+    assert_eq(phase_line("execute", "handoff", "p/small"), "[executor] p/small (handoff)")
+}
