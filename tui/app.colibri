@@ -89,6 +89,8 @@ class Ui {
     ctx_tokens: int = 0
     ctx_window: int = 0
     model_name: str = ""
+    /// Model picked with `/model`; `/new` and `/resume` build their agent with it.
+    model_ref: types.ModelRef? = none
     branch: str = ""
     home_dir: str = ""
     files: List[str] = []
@@ -804,6 +806,7 @@ impl Ui {
         match types.ModelRef.parse(spec) {
             ok(ref) => {
                 self.agent.set_models([ref])
+                self.model_ref = some(ref)
                 self.model_name = ref.model
                 let full = ref.to_str()
                 self.ctx_window = self.windows.get(full)
@@ -813,6 +816,15 @@ impl Ui {
             }
             err(e) => self.notice(transcript.Level.Error, "{e}")
         }
+    }
+
+    /// A new agent for `/new` and `/resume` that keeps the model chosen with `/model`.
+    fn fresh_agent(self, st: store.SessionStore, sid: str) -> loop.Agent {
+        let a = self.b.fresh_agent(st, sid)
+        if let some(ref) = self.model_ref {
+            a.set_models([ref])
+        }
+        return a
     }
 
     fn new_session(self) {
@@ -833,7 +845,7 @@ impl Ui {
                 }
             }
         }
-        self.agent = self.b.fresh_agent(st, sid)
+        self.agent = self.fresh_agent(st, sid)
         self.session_path = path
         self.reset_conversation()
         self.notice(transcript.Level.Dim, "new session")
@@ -872,7 +884,7 @@ impl Ui {
                 return
             }
         }
-        let a = self.b.fresh_agent(js, js.id)
+        let a = self.fresh_agent(js, js.id)
         let n = match a.resume() {
             ok(n) => n
             err(e) => {
