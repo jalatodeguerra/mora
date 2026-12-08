@@ -13,6 +13,9 @@ pub struct Style {
     pub json: bool = false
     /// Also show thinking text (on stderr).
     pub verbose: bool = false
+    /// Orchestrator mode: a turn's text is not the answer (a review may follow), so it goes to
+    /// stderr, shown only with `-v`; stdout gets the run's final text once, at the end.
+    pub final_only: bool = false
 }
 
 /// `s` cut to at most `max` bytes (including the `...` marker) on a character boundary.
@@ -364,6 +367,14 @@ impl Renderer {
         match ev {
             TurnStart(_) => self.turn_text_started = false
             TextDelta(t) => {
+                if self.style.final_only {
+                    if self.style.verbose {
+                        for l in self.sub_lines("text", "[text]", t, false) {
+                            self.eline(l)
+                        }
+                    }
+                    return
+                }
                 if self.err_open && !t.is_empty() {
                     io.eprint("\n")
                     self.err_open = false
@@ -430,6 +441,16 @@ impl Renderer {
             )
             Subagent(task_id, agent, inner) => self.show_subagent(task_id, agent, inner)
             AgentEnd(out) => {
+                if self.style.final_only {
+                    if self.style.verbose {
+                        for l in self.sub_lines("text", "[text]", "", true) {
+                            self.eline(l)
+                        }
+                    }
+                    if !out.text.is_empty() {
+                        io.write(self.text_chunk(out.text))
+                    }
+                }
                 if !self.at_line_start {
                     io.write("\n")
                     self.at_line_start = true
@@ -612,4 +633,18 @@ test "render: usage lines and cache hit in the done line and JSON events" {
     assert_eq(jsonx.get_int(t.get("usage").expect("usage"), "cache_read"), some(70))
     let z = event_to_json(events.Event.TurnEnd(msg: m, usage: types.Usage {}))
     assert_eq(jsonx.get_float(z.get("usage").expect("usage"), "cache_hit"), some(0.0))
+}
+
+test "render: final_only keeps turn text off stdout and writes the outcome text once" {
+    let r = Renderer.new(Style { final_only: true })
+    r.show(events.Event.TurnStart(turn: 1))
+    r.show(events.Event.TextDelta(text: "executor says done"))
+    assert(r.at_line_start)
+    let v = Renderer.new(Style { final_only: true, verbose: true })
+    v.show(events.Event.TextDelta(text: "a\nb"))
+    assert_eq(v.sub_partial.get("text"), some("b"))
+    assert(v.at_line_start)
+    // json output is untouched by the mode
+    let j = Renderer.new(Style { final_only: true, json: true })
+    j.show(events.Event.TextDelta(text: "x"))
 }

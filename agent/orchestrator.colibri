@@ -195,10 +195,12 @@ pub fn is_plan_reminder(m: types.Message) -> bool {
 /// Focus given to the summarizer in orchestrator mode.
 pub const SUMMARY_FOCUS = "This is an orchestrated session: preserve the planner's plan and the progress made against it (what is done, what is left, what failed)."
 
-/// Told to the planner when a run starts.
-pub fn start_text() -> str {
+/// Told to the planner when a run starts. `tools` is the configured `planner_tools`: the only
+/// ones it may call while planning.
+pub fn start_text(tools: List[str]) -> str {
+    let listed = tools.filter(fn(t) => t != "handoff" && t != "ask_planner").join(", ")
     return reminder(
-        "you are the planner. Explore the code with the read-only tools, then call handoff(plan) with a concise step-by-step plan; an executor model will carry it out. If the request needs no changes (a question), just answer it directly.",
+        "you are the planner. During planning you can only use these read-only tools: {listed}. You cannot run commands or tests (bash is blocked for you); running and testing is the executor's job after the handoff. Explore the code with those tools, then call handoff(plan) with a concise step-by-step plan; an executor model will carry it out. If the request needs no changes (a question), just answer it directly.",
     )
 }
 
@@ -219,7 +221,7 @@ pub fn check_text(n: int) -> str {
 /// Told to the planner when the executor says it is done.
 pub fn review_text() -> str {
     return reminder(
-        "the executor says it is done. You are the planner again: verify the work against the plan with the read-only tools. If it is complete, give the final answer to the user; otherwise call handoff with what is left.",
+        "the executor says it is done. You are the planner again: verify the work against the plan with the read-only tools. You cannot run commands during review: verify by reading files (the executor's tool results in the conversation show what it ran). If it is complete, give the final answer to the user; otherwise call handoff with what is left.",
     )
 }
 
@@ -350,7 +352,7 @@ test "plan reminders are recognized" {
         "<system-reminder>Orchestrator: current plan (from the planner):\n1. a\n2. b</system-reminder>",
     )
     assert(is_plan_reminder(types.Message.user(r)))
-    assert(!is_plan_reminder(types.Message.user(start_text())))
+    assert(!is_plan_reminder(types.Message.user(start_text(DEFAULT_PLANNER_TOOLS))))
 }
 
 test "phase lines name the role, the model and the reason" {
