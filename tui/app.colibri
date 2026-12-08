@@ -772,6 +772,8 @@ impl Ui {
     /// Quitting: aborts a run, a `/compact` or a `!cmd`, lets the run wind down (so subprocesses
     /// are killed) while its events still reach the transcript, and prints what was streamed.
     fn shutdown(self) {
+        // a stepped number still waiting for its debounce is written before quitting
+        self.flush_pending()
         self.aborting = true
         self.finish_question(ask.Answer.Dismissed)
         self.q.follow = []
@@ -1384,7 +1386,9 @@ impl Ui {
         let text = self.pend_text
         self.pend_key = ""
         self.pend_text = ""
-        if !self.save_setting(key, text, true) {
+        if self.save_setting(key, text, true) {
+            self.mark_saved(key)
+        } else {
             let _ = self.load_settings_rows()
         }
     }
@@ -1494,8 +1498,9 @@ impl Ui {
                     cur.to_str(),
                     fn(v: str) {
                         self.set_key = ""
-                        self.pick_model(v)
-                        self.mark_saved("default_model")
+                        if self.pick_model(v) {
+                            self.mark_saved("default_model")
+                        }
                         let _ = self.load_settings_rows()
                     },
                 )
@@ -1664,7 +1669,7 @@ impl Ui {
     fn open_provider_models(self, id: str, extra: str, added: bool) {
         self.open_picker(
             picker.Spec { label: "models", current: extra, scope: id, added: added },
-            fn(v: str) { self.pick_model(v) },
+            fn(v: str) { let _ = self.pick_model(v) },
         )
     }
 
@@ -1789,17 +1794,32 @@ impl Ui {
     }
 
     /// Switches to `value` (`provider/model`) and saves it as `default_model`.
-    fn pick_model(self, value: str) {
-        let full = self.apply_model(value) or return
+    /// Switches to `value` and saves it as default_model; false when nothing was saved (an
+    /// unknown provider is refused, so a typed `ghost/x` never reaches config.json).
+    fn pick_model(self, value: str) -> bool {
+        match settings.check_model_ref(value, self.b.registry.ids()) {
+            ok(_) => {}
+            err(e) => {
+                self.notice(transcript.Level.Error, "{e}")
+                return false
+            }
+        }
+        let full = self.apply_model(value) or return false
         match config.update(self.b.home, fn(raw) => config.with_default_model(raw, full)) {
-            ok(_) => self.notice(
-                transcript.Level.Dim,
-                "saved default_model = {full} in {self.b.home}/config.json",
-            )
-            err(e) => self.notice(
-                transcript.Level.Error,
-                "switched to {full}, but config.json was not updated: {e}",
-            )
+            ok(_) => {
+                self.notice(
+                    transcript.Level.Dim,
+                    "saved default_model = {full} in {self.b.home}/config.json",
+                )
+                return true
+            }
+            err(e) => {
+                self.notice(
+                    transcript.Level.Error,
+                    "switched to {full}, but config.json was not updated: {e}",
+                )
+                return false
+            }
         }
     }
 

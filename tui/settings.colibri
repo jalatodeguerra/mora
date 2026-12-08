@@ -339,7 +339,7 @@ pub fn cycle(options: List[str], cur: str, dir: int) -> str {
 
 /// The number row `key` after one step from `cur` in `dir` (1 or -1; `big` steps ten times as far).
 /// The window goes through `windows()` and never below the room reserve and keep need; the
-/// others move by `STEP`, between 1024 and one below the window. Never moves against `dir`.
+/// others move by `STEP`, from 1024 up to where reserve + keep would reach the window. Never moves against `dir`.
 pub fn step_number(key: str, cur: int, dir: int, big: bool, lim: Limits) -> int {
     if key == "context_window" {
         let floor = (lim.reserve + lim.keep + 1).max(MIN_WINDOW)
@@ -368,9 +368,17 @@ pub fn step_number(key: str, cur: int, dir: int, big: bool, lim: Limits) -> int 
         }
         return out
     }
+    // reserve + keep must stay below the window, so each is capped by the other
+    let other = if key == "compaction.reserve_tokens" {
+        lim.keep
+    } else if key == "compaction.keep_recent_tokens" {
+        lim.reserve
+    } else {
+        0
+    }
     let delta = if big { STEP * 10 } else { STEP }
-    let mut out = (cur + dir * delta).max(STEP).min((lim.window - 1).max(STEP))
-    if (dir > 0 && out < cur) || (dir < 0 && out > cur) {
+    let mut out = (cur + dir * delta).max(STEP).min(lim.window - other - 1)
+    if (dir > 0 && out < cur) || (dir < 0 && out > cur) || out < 1 {
         out = cur
     }
     return out
@@ -687,9 +695,15 @@ pub fn parse_number(key: str, text: str, window: int, reserve: int, keep: int) -
     if n < 1 {
         return err("the number must be at least 1")
     }
-    if (key == "compaction.reserve_tokens" || key == "compaction.keep_recent_tokens")
-        && n >= window {
-        return err("must stay below the context window ({window} tokens)")
+    if key == "compaction.reserve_tokens" && n + keep >= window {
+        return err(
+            "reserve_tokens + keep_recent_tokens ({keep}) must stay below the context window ({window} tokens)",
+        )
+    }
+    if key == "compaction.keep_recent_tokens" && n + reserve >= window {
+        return err(
+            "keep_recent_tokens + reserve_tokens ({reserve}) must stay below the context window ({window} tokens)",
+        )
     }
     if key == "context_window" {
         if n < MIN_WINDOW {
@@ -869,7 +883,10 @@ test "number editor takes positive whole numbers, empty unsets, reserve stays be
     assert(parse_number("context_window", "1.5", 128000, 1000, 1000).is_err())
     assert(parse_number("context_window", "99999999999", 128000, 1000, 1000).is_err())
     assert(parse_number("compaction.reserve_tokens", "128000", 128000, 1000, 1000).is_err())
-    assert(parse_number("compaction.keep_recent_tokens", "127999", 128000, 1000, 1000).is_ok())
+    assert(parse_number("compaction.keep_recent_tokens", "126999", 128000, 1000, 1000).is_ok())
+    assert(parse_number("compaction.keep_recent_tokens", "127000", 128000, 1000, 1000).is_err())
+    assert(parse_number("compaction.reserve_tokens", "107999", 128000, 16384, 20000).is_ok())
+    assert(parse_number("compaction.reserve_tokens", "108000", 128000, 16384, 20000).is_err())
     assert(parse_number("context_window", "1000", 128000, 10, 10).is_err())
     assert(parse_number("context_window", "1024", 128000, 10, 10).is_ok())
     assert(parse_number("context_window", "36384", 128000, 16384, 20000).is_err())
@@ -975,7 +992,11 @@ test "numbers step, clamp and open the editor on enter" {
     assert(is_act(react(r, Input.Space, lim()), "nothing"))
     assert_eq(step_number("compaction.reserve_tokens", 1500, -1, false, lim()), 1024)
     assert_eq(step_number("compaction.reserve_tokens", 1024, -1, false, lim()), 1024)
-    assert_eq(step_number("compaction.reserve_tokens", 127500, 1, false, lim()), 127999)
+    // reserve + keep stays below the window: reserve tops out at 128000 - 20000 - 1
+    assert_eq(step_number("compaction.reserve_tokens", 107500, 1, false, lim()), 107999)
+    assert_eq(step_number("compaction.reserve_tokens", 107999, 1, true, lim()), 107999)
+    assert_eq(step_number("compaction.keep_recent_tokens", 111000, 1, false, lim()), 111615)
+    assert_eq(step_number("compaction.keep_recent_tokens", 111615, 1, false, lim()), 111615)
     assert_eq(step_number("compaction.keep_recent_tokens", 20000, 1, true, lim()), 30240)
     // already at the end: nothing to save
     let top = rows_of(r#"{"compaction":{"reserve_tokens":1024}}"#)

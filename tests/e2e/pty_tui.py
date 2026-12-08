@@ -585,6 +585,41 @@ check("Esc closes the panel", not any("Reserve tokens" in r for r in vt.rows), r
 t.send("\x04")
 t.finish()
 
+# a stepped number still waiting for its debounce is written when quitting right away;
+# a model with an unknown provider typed in the Model picker is refused, not saved
+pid, fd = start(["--model", "mock/default", "--no-session"], {"MORA_HOME": shome})
+t = Term(pid, fd)
+t.wait_for("for commands")
+t.send("/settings")
+time.sleep(0.2)
+t.send("\r")
+t.wait_for("Reserve tokens")
+t.pump(0.4)
+t.send("\r")
+t.wait_for("Model (type to filter")
+t.pump(0.6)
+t.send("ghost/x")
+t.pump(0.4)
+t.send("\r")
+check("the Model picker refuses an unknown provider", t.wait_for("unknown provider"), plain(t.buf[-1500:]))
+c = json.load(open(scfg))
+check("config.json: no default_model for an unknown provider", "default_model" not in c, repr(c))
+t.pump(0.4)
+txt = screen_txt(t)
+if "Model (type to filter" in txt:
+    t.send("\x1b")
+    t.pump(0.4)
+for _ in range(6):
+    t.send("\x1b[B")
+time.sleep(0.2)
+txt = screen_txt(t)
+check("the panel is on Reserve tokens", "› Reserve tokens" in txt, txt)
+t.send("\x1b[C")
+t.send("\x04")
+t.finish()
+c = json.load(open(scfg))
+check("Ctrl+D right after stepping still saves the number", c.get("compaction", {}).get("reserve_tokens") == 2048, repr(c))
+
 # the panel is cut to the rows the terminal has
 pid, fd = start(["--model", "mock/default", "--no-session"], {"MORA_HOME": shome})
 fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 12, 70, 0, 0))
