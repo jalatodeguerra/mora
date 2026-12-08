@@ -52,20 +52,40 @@ pub fn check_url(url: str) -> str? {
     return none
 }
 
-/// Why `name` is no environment variable name, or `none`. Empty is fine (a local server).
+/// Why `name` is no environment variable name, or `none`. Empty is fine (a local server). The
+/// rejected input is never echoed: it may be a key.
 pub fn check_key_env(name: str) -> str? {
     if name.is_empty() {
         return none
     }
+    if name.len() > 64 {
+        return some("enter the NAME of an environment variable (like GROQ_API_KEY), not the key")
+    }
     let mut first = true
     for c in name.graphemes() {
+        let upper = c >= "A" && c <= "Z"
         let digit = c >= "0" && c <= "9"
-        if !(is_alnum(c) || c == "_") || (first && digit) {
+        if !(upper || digit || c == "_") || (first && digit) {
             return some(
-                "give the NAME of the environment variable (such as MY_API_KEY), never the key itself",
+                "enter the NAME of an environment variable (like GROQ_API_KEY), not the key",
             )
         }
         first = false
+    }
+    return none
+}
+
+/// Where `id` is still in use, given the model ref (`provider/model`) of the session and the
+/// advisor's, or `none` when nothing needs it. A provider in use cannot be removed: the next
+/// step would look it up and fail with "unknown provider".
+pub fn in_use_by(id: str, model: str, advisor: str?) -> str? {
+    if model.starts_with("{id}/") {
+        return some("the current model ({model})")
+    }
+    if let some(a) = advisor {
+        if a.starts_with("{id}/") {
+            return some("the advisor ({a})")
+        }
     }
     return none
 }
@@ -282,10 +302,24 @@ test "check_url wants http or https and a host" {
 test "check_key_env takes names, not keys" {
     assert(check_key_env("").is_none())
     assert(check_key_env("MY_API_KEY").is_none())
-    assert(check_key_env("_k2").is_none())
+    assert(check_key_env("_K2").is_none())
+    assert(check_key_env("_k2").is_some())
+    assert(check_key_env("gsk_abc123").is_some())
+    assert(check_key_env("hf_abc").is_some())
+    assert(check_key_env("A".repeat(65)).is_some())
+    assert(check_key_env("A".repeat(64)).is_none())
+    let e = check_key_env("gsk_SECRET") or ""
+    assert(!e.contains("SECRET"))
     assert(check_key_env("sk-abc123").is_some())
     assert(check_key_env("2KEY").is_some())
     assert(check_key_env("A B").is_some())
+}
+
+test "in_use_by names the model or advisor that needs the provider" {
+    assert(in_use_by("groq", "groq/llama", none).is_some())
+    assert(in_use_by("groq", "other/x", some("groq/y")).is_some())
+    assert(in_use_by("groq", "other/x", some("o/y")).is_none())
+    assert(in_use_by("groq", "groqx/x", none).is_none())
 }
 
 test "the form walks its steps and keeps a step on bad input" {

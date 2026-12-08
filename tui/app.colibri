@@ -1676,6 +1676,12 @@ impl Ui {
             transcript.Level.Dim,
             "added provider {f.id} ({wire}, {f.base_url}) to {self.b.home}/config.json",
         )
+        if !f.key_env.is_empty() && os.env(f.key_env).is_none() {
+            self.notice(
+                transcript.Level.Warn,
+                "{f.key_env} is not set in this environment; export it before using {f.id}",
+            )
+        }
         let extra = if f.model.is_empty() { "" } else { "{f.id}/{f.model}" }
         self.open_provider_models(f.id, extra, true)
     }
@@ -1735,6 +1741,15 @@ impl Ui {
     }
 
     fn do_remove(self, id: str) {
+        let cur = self.model_ref or self.b.models[0]
+        let adv = self.b.parsed.option("advisor") or self.b.cfg.advisor_model
+        if let some(why) = provider.in_use_by(id, cur.to_str(), adv) {
+            self.notice(
+                transcript.Level.Error,
+                "`{id}` is used by {why}; switch to another model first (/model), then remove it",
+            )
+            return
+        }
         let mut was_default = false
         if let ok(raw) = config.read_raw(self.b.home) {
             was_default = (jsonx.get_str(raw, "default_model") or "").starts_with("{id}/")
@@ -1760,11 +1775,6 @@ impl Ui {
                 transcript.Level.Warn,
                 "default_model in config.json still names {id}; pick another with /provider",
             )
-        }
-        if let some(cur) = self.model_ref {
-            if cur.provider == id {
-                self.notice(transcript.Level.Dim, "this session keeps using {cur.to_str()}")
-            }
         }
     }
 
