@@ -189,13 +189,21 @@ key variable, optional model; mora never asks for or stores the key). `/provider
 provider of `config.json`. Other keys of the file are kept as they are; the file is rewritten atomically
 with 2-space indentation, and an invalid file is never overwritten.
 
-`/settings` is a panel over the same file: model, providers, edit mode, routing, compaction (on/off,
-reserve and keep-recent tokens), context window, advisor model and schedule, shell and `tui.show_thinking`
-(`{"tui": {"show_thinking": true}}`: start with the thinking expanded). Each row shows its value (dim
-`default (X)` when unset); Enter edits it with a picker, a toggle or a validated input, and only that key
-is written (nested ones as nested objects). The model, show thinking, compaction and the token numbers
-apply at once; edit mode, routing, shell and the advisor say `(next start)`. LSP servers and the advisor
-prompt are edited in `config.json` directly.
+`/settings` is an interactive panel over the same file, grouped under Model, Agent, Compaction, Advisor,
+Interface and Info. Every row is edited in place with an inline control: toggles `[on]`, choices
+`‹ hashline ›`, numbers `‹ 16384 ›` and models `name ▸`. Up/Down select; Left/Right change the value
+(toggles flip, choices cycle, numbers step: reserve and keep-recent tokens by 1024, the context window
+through 8k, 16k, 32k, 64k, 128k, 200k, 256k, 400k and 1M; Shift/Alt+arrow or PageUp/PageDown step ten
+times as far), clamped to what is valid (the window must exceed reserve + keep). Space toggles; Enter
+cycles a choice, opens the shared model picker on the Model and Advisor model rows (also Right; Esc comes
+back to the same row), opens the `/provider` picker on Providers, and types an exact value into the
+row on the number rows and Shell (empty unsets). `r`, Delete or Backspace reset a row to its default
+(the key is removed from `config.json`). Each change is saved at once, only that key (nested ones as
+nested objects), and the row shows a `saved` mark for a moment; held-down number steps are written
+once, 0.4 s after the last one. Unset rows show the default dimmed with `default`; the selected row's
+description is shown under the rows. The model, show thinking, compaction and the token numbers apply
+at once; edit mode, routing, shell and the advisor say `(next start)`. LSP servers and the advisor prompt
+are edited in `config.json` directly. The panel scrolls with the selection on short terminals.
 
 Prompt-cache routing: providers such as OpenCode Go key their prompt cache on a session header
 (`x-opencode-session`). By default mora sends a stable id for the project, the first 32 hex digits of
@@ -263,8 +271,8 @@ press Enter when nothing matches to use an id by hand. The advisor picker has an
 Commands (type `/` for the menu): `/model` (picker; or `/model provider/id`), `/provider` (picker of
 providers with wire, base URL and key status, then of its models; the choice is saved as `default_model`
 in `config.json`; "+ Add a custom provider…" runs a form, Esc cancels it; `/provider remove ID` for
-providers of `config.json`), `/settings` (panel of the settings saved in `config.json`: Up/Down select,
-Enter edits, Esc closes; the Model and Advisor model rows open the model picker), `/new`,
+providers of `config.json`), `/settings` (interactive panel of the settings saved in `config.json`: Up/Down select,
+Left/Right change, Enter edits or picks, Space toggles, `r` resets, Esc closes), `/new`,
 `/resume` (sessions of this directory, newest first), `/compact [focus]`, `/todo`, `/copy` (last
 answer to the clipboard through OSC 52), `/hotkeys`, `/quit` (`/exit`). Prompt templates appear as
 `/name` and skills as `/skill:name`. `@path` completes files of the project (`.gitignore`

@@ -92,6 +92,10 @@ impl ask.Asker for ChannelAsker {
 
 /// Seconds the second Ctrl+C has to come within to exit.
 const CTRL_C_WINDOW = 0.5
+/// Stepped numbers of `/settings` are written once the keys stop for this long (seconds).
+const STEP_DEBOUNCE = 0.4
+/// How long the `saved` mark of a setting stays.
+const SAVED_SECS = 1.5
 
 class Ui {
     b: cli_app.Built
@@ -167,6 +171,13 @@ class Ui {
     set_key: str = ""
     /// The editor takes the value of the row `set_key`.
     set_input: bool = false
+    /// A stepped number waits here (debounced) to be written: key, text and when it is due.
+    pend_key: str = ""
+    pend_text: str = ""
+    pend_at: float = 0.0
+    /// The row just saved shows a `saved` mark until `saved_until`.
+    saved_key: str = ""
+    saved_until: float = 0.0
     windows: Map[str, int] = Map[str, int]()
     shell_abort: abort.Abort? = none
     compact_events: bool = false
@@ -315,6 +326,8 @@ impl Ui {
             || !self.busy.is_empty()
             || !self.live.compacting.is_empty()
             || (!self.hint.is_empty() && self.hint_until > 0.0)
+            || !self.pend_key.is_empty()
+            || !self.saved_key.is_empty()
     }
 
     fn notice(self, level: transcript.Level, text: str) {
@@ -467,9 +480,14 @@ impl Ui {
         for l in panel {
             lines.push(l)
         }
-        if self.panel_visible() {
+        if self.panel_shown() {
             let room = self.h - lines.len() - below.len() - view.lines.len() - 1
-            for l in settings.render(self.set_rows, self.set_sel, self.w, room, self.st) {
+            let sv = settings.View {
+                editing: self.set_input,
+                text: self.ed.text(),
+                saved_key: self.saved_key,
+            }
+            for l in settings.render(self.set_rows, self.set_sel, self.w, room, self.st, sv) {
                 lines.push(l)
             }
         }
@@ -506,6 +524,7 @@ impl Ui {
             Tick => {
                 self.tick_pending = false
                 self.frame += 1
+                self.settings_tick()
             }
             Settled(seq) => {
                 if seq == self.resize_seq {
@@ -1021,8 +1040,9 @@ impl Ui {
                 self.menu = none
                 self.ed.clear()
                 let key = self.set_key
-                if self.save_setting(key, it.value) {
+                if self.save_setting(key, it.value, false) {
                     self.set_key = ""
+                    let _ = self.load_settings_rows()
                 }
             }
         }
@@ -1288,11 +1308,20 @@ impl Ui {
 
     // ---- /settings ----
 
+    /// The panel has the keys.
     fn panel_visible(self) -> bool {
         return self.settings_open
             && self.asking.is_none()
             && self.menu.is_none()
             && self.set_key.is_empty()
+    }
+
+    /// The panel is on screen: also while a row is typed into.
+    fn panel_shown(self) -> bool {
+        return self.settings_open
+            && self.asking.is_none()
+            && self.menu.is_none()
+            && (self.set_key.is_empty() || self.set_input)
     }
 
     /// Reads config.json into the rows of the panel; `false` (with a notice) when it is unreadable.
@@ -1330,13 +1359,48 @@ impl Ui {
     }
 
     fn close_settings(self) {
+        self.flush_pending()
         self.settings_open = false
         self.set_key = ""
         self.set_input = false
+        self.saved_key = ""
+    }
+
+    /// Writes a stepped number that is due (or all of them with `force`).
+    fn settings_tick(self) {
+        if !self.pend_key.is_empty() && time.now() >= self.pend_at {
+            self.flush_pending()
+        }
+        if !self.saved_key.is_empty() && time.now() >= self.saved_until {
+            self.saved_key = ""
+        }
+    }
+
+    fn flush_pending(self) {
+        if self.pend_key.is_empty() {
+            return
+        }
+        let key = self.pend_key
+        let text = self.pend_text
+        self.pend_key = ""
+        self.pend_text = ""
+        if !self.save_setting(key, text, true) {
+            let _ = self.load_settings_rows()
+        }
+    }
+
+    fn mark_saved(self, key: str) {
+        self.saved_key = key
+        self.saved_until = time.now() + SAVED_SECS
+    }
+
+    fn setting_limits(self) -> settings.Limits {
+        return settings.limits_of(self.set_rows, self.agent.compaction_settings().context_window)
     }
 
     fn on_settings_key(self, k: term.Key) {
         let plain = !k.alt && !k.ctrl && !k.shift
+        let big = k.alt || k.shift
         match k.code {
             .Esc => self.close_settings()
             .Up => {
@@ -1349,63 +1413,80 @@ impl Ui {
                     self.set_sel = settings.step(self.set_rows, self.set_sel, 1)
                 }
             }
+            .Left => {
+                if !k.ctrl {
+                    self.act_setting(if big { settings.Input.BigLeft } else { settings.Input.Left })
+                }
+            }
+            .Right => {
+                if !k.ctrl {
+                    self.act_setting(
+                        if big { settings.Input.BigRight } else { settings.Input.Right },
+                    )
+                }
+            }
+            .PageUp   => self.act_setting(settings.Input.BigRight)
+            .PageDown => self.act_setting(settings.Input.BigLeft)
             .Enter => {
                 if plain {
-                    self.edit_setting()
+                    self.act_setting(settings.Input.Enter)
                 }
             }
-            _ => {
-                // Ctrl+C closes, Ctrl+D leaves, anything typed is ignored
-                match self.ed.handle_key(k) {
-                    CtrlC => self.close_settings()
-                    CtrlD => self.quit = true
-                    _     => {}
+            .Delete | .Backspace => {
+                if plain {
+                    self.act_setting(settings.Input.Reset)
                 }
-                self.ed.clear()
             }
+            .Char(c) => {
+                if plain && c == ' ' {
+                    self.act_setting(settings.Input.Space)
+                } else if plain && (c == 'r' || c == 'R') {
+                    self.act_setting(settings.Input.Reset)
+                } else if k.ctrl {
+                    match self.ed.handle_key(k) {
+                        CtrlC => self.close_settings()
+                        CtrlD => self.quit = true
+                        _     => {}
+                    }
+                    self.ed.clear()
+                }
+            }
+            _ => {}
         }
     }
 
-    /// Enter on the selected row.
-    fn edit_setting(self) {
+    /// What key `inp` does on the selected row.
+    fn act_setting(self, inp: settings.Input) {
         if self.set_sel < 0 || self.set_sel >= self.set_rows.len() {
             return
         }
         let r = self.set_rows[self.set_sel]
-        match r.kind {
-            Toggle => {
-                let _ = self.save_setting(r.key, if r.value == "on" { "off" } else { "on" })
-            }
-            Pick => {
-                let items: List[commands.MenuItem] = []
-                let mut at = 0
-                for o in r.options {
-                    if o == r.value {
-                        at = items.len()
+        let act = settings.react(r, inp, self.setting_limits())
+        match act {
+            Nothing => {}
+            Save(text) => {
+                if r.kind == settings.Kind.Number {
+                    self.step_setting(self.set_sel, r.key, text)
+                } else {
+                    self.flush_pending()
+                    if self.save_setting(r.key, text, true) {
+                        self.mark_saved(r.key)
                     }
-                    items.push(
-                        commands.MenuItem {
-                            value: o,
-                            label: o,
-                            desc: if o == r.value { "current" } else { "" },
-                        },
-                    )
+                    let _ = self.load_settings_rows()
                 }
-                let m = commands.Menu.new(
-                    commands.MenuKind.Setting,
-                    "{r.name}: {r.desc} (Enter picks, Esc goes back)",
-                    items,
-                )
-                m.sel = at
-                self.set_key = r.key
-                self.menu = some(m)
             }
-            Number | Text => {
+            Reset => {
+                self.flush_pending()
+                self.reset_setting(r)
+            }
+            Type => {
+                self.flush_pending()
                 self.set_key = r.key
                 self.set_input = true
                 self.ed.set_text(r.stored)
             }
-            Model => {
+            PickModel => {
+                self.flush_pending()
                 let cur = self.model_ref or self.b.models[0]
                 self.set_key = r.key
                 self.open_model_picker(
@@ -1414,26 +1495,62 @@ impl Ui {
                     fn(v: str) {
                         self.set_key = ""
                         self.pick_model(v)
+                        self.mark_saved("default_model")
                         let _ = self.load_settings_rows()
                     },
                 )
             }
-            Advisor => {
+            PickAdvisor => {
+                self.flush_pending()
                 self.set_key = r.key
                 self.open_picker(
                     picker.Spec { label: r.name, current: r.stored, off: true },
                     fn(v: str) {
                         self.set_key = ""
-                        let _ = self.save_setting("advisor.model", v)
+                        if self.save_setting("advisor.model", v, true) {
+                            self.mark_saved("advisor.model")
+                        }
+                        let _ = self.load_settings_rows()
                     },
                 )
             }
             Providers => {
+                self.flush_pending()
                 self.close_settings()
                 self.provider_command("")
             }
-            Info => {}
         }
+    }
+
+    /// A number stepped with the arrows: shown at once, written once the keys stop for a moment.
+    fn step_setting(self, i: int, key: str, text: str) {
+        if !self.pend_key.is_empty() && self.pend_key != key {
+            self.flush_pending()
+        }
+        self.set_rows[i].value = text
+        self.set_rows[i].stored = text
+        self.set_rows[i].unset = false
+        self.pend_key = key
+        self.pend_text = text
+        self.pend_at = time.now() + STEP_DEBOUNCE
+        self.saved_key = ""
+    }
+
+    /// Removes the key of `r` from config.json (back to the default).
+    fn reset_setting(self, r: settings.Row) {
+        let ch = settings.reset_change(r)
+        match config.set_path(self.b.home, ch.path, ch.val) {
+            ok(_) => {}
+            err(e) => {
+                self.notice(transcript.Level.Error, "{r.key} not reset: {e}")
+                return
+            }
+        }
+        let later = if ch.next { " (applies at next start)" } else { "" }
+        self.notice(transcript.Level.Dim, "reset {r.key} to its default{later}")
+        self.apply_setting_live(r.key, ch)
+        self.mark_saved(r.key)
+        let _ = self.load_settings_rows()
     }
 
     fn cancel_setting_input(self) {
@@ -1443,23 +1560,26 @@ impl Ui {
     }
 
     fn setting_submit(self, text: str) {
-        if self.save_setting(self.set_key, text) {
+        let key = self.set_key
+        if self.save_setting(key, text, true) {
+            self.mark_saved(key)
             self.set_input = false
             self.set_key = ""
             self.ed.clear()
+            let _ = self.load_settings_rows()
         }
     }
 
     /// Validates `text` for `key`, writes only that key to config.json and applies it live where
     /// that is cheap. `false` (with a notice) when it was refused: an editor then stays open.
-    fn save_setting(self, key: str, text: str) -> bool {
-        let cs = self.agent.compaction_settings()
+    fn save_setting(self, key: str, text: str, quiet: bool) -> bool {
+        let lim = self.setting_limits()
         let ch = match settings.change_for(
             key,
             text,
-            cs.context_window,
-            cs.reserve_tokens,
-            cs.keep_recent_tokens,
+            lim.window,
+            lim.reserve,
+            lim.keep,
             self.b.registry.ids(),
         ) {
             ok(c) => c
@@ -1475,10 +1595,11 @@ impl Ui {
                 return false
             }
         }
-        let later = if ch.next { " (applies at next start)" } else { "" }
-        self.notice(transcript.Level.Dim, "saved {key} = {ch.shown}{later}")
+        if !quiet {
+            let later = if ch.next { " (applies at next start)" } else { "" }
+            self.notice(transcript.Level.Dim, "saved {key} = {ch.shown}{later}")
+        }
         self.apply_setting_live(key, ch)
-        let _ = self.load_settings_rows()
         return true
     }
 

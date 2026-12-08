@@ -183,6 +183,16 @@ pub fn build_rows(raw: json.Value, env: Env) -> List[Row] {
             "prompt-cache header per project or session",
             true,
         ),
+        Row {
+            key: "shell",
+            name: "Shell",
+            value: shell or "auto",
+            unset: shell.is_none(),
+            desc: "program of the bash tool",
+            next: true,
+            kind: Kind.Text,
+            stored: shell or "",
+        },
         toggle_row(
             "compaction.enabled",
             "Compaction",
@@ -230,16 +240,6 @@ pub fn build_rows(raw: json.Value, env: Env) -> List[Row] {
             "when the advisor looks",
             true,
         ),
-        Row {
-            key: "shell",
-            name: "Shell",
-            value: shell or "auto",
-            unset: shell.is_none(),
-            desc: "program of the bash tool",
-            next: true,
-            kind: Kind.Text,
-            stored: shell or "",
-        },
         toggle_row(
             "tui.show_thinking",
             "Show thinking",
@@ -276,21 +276,312 @@ pub fn step(rows: List[Row], sel: int, dir: int) -> int {
     return sel
 }
 
-/// Lines the full panel needs at least: the title, one row, the note (with fewer it shows a
-/// short form).
-pub const MIN_ROWS = 3
+// ---- keys: what a key does to the selected row -------------------------------------------------
 
-/// The note under the rows.
-pub const FOOTER = "edit config.json for LSP servers and the advisor prompt"
+/// A key of the panel, told apart from the terminal's by `tui.app`.
+pub enum Input {
+    Left
+    Right
+    /// Shift/Alt+Left or PageDown: a bigger step down.
+    BigLeft
+    /// Shift/Alt+Right or PageUp: a bigger step up.
+    BigRight
+    Enter
+    Space
+    /// `r`, Delete or Backspace.
+    Reset
+}
 
-/// The panel: a title, a window of the rows around the selection (a `›` marks it) and a note,
-/// at most `max` lines of at most `w` columns.
-pub fn render(rows: List[Row], sel: int, w: int, max: int, st: viewkit.Style) -> List[str] {
+/// What the selected row does with a key.
+pub enum Act {
+    Nothing
+    /// Save this text for the row (a toggle, a choice or a stepped number).
+    Save(text: str)
+    /// Remove the key from config.json.
+    Reset
+    /// Open the inline editor (a number or text).
+    Type
+    PickModel
+    PickAdvisor
+    Providers
+}
+
+/// The numbers a number row is clamped by: the context window in effect, the effective
+/// compaction reserve and kept tokens.
+pub struct Limits {
+    pub window: int
+    pub reserve: int
+    pub keep: int
+}
+
+/// Step of the reserve and keep-recent numbers (times 10 for a big step).
+pub const STEP = 1024
+
+/// The common context sizes `Context window` steps through.
+pub fn windows() -> List[int] {
+    return [8192, 16384, 32768, 65536, 128000, 200000, 256000, 400000, 1000000]
+}
+
+/// The option after (`dir` 1) or before (-1) `cur`, wrapping.
+pub fn cycle(options: List[str], cur: str, dir: int) -> str {
+    let n = options.len()
+    if n == 0 {
+        return cur
+    }
+    let mut at = 0
+    for i in 0..n {
+        if options[i] == cur {
+            at = i
+        }
+    }
+    return options[(at + dir + n) % n]
+}
+
+/// The number row `key` after one step from `cur` in `dir` (1 or -1; `big` steps ten times as far).
+/// The window goes through `windows()` and never below the room reserve and keep need; the
+/// others move by `STEP`, between 1024 and one below the window. Never moves against `dir`.
+pub fn step_number(key: str, cur: int, dir: int, big: bool, lim: Limits) -> int {
+    if key == "context_window" {
+        let floor = (lim.reserve + lim.keep + 1).max(MIN_WINDOW)
+        let mut out = cur
+        let mut found = false
+        if dir > 0 {
+            for w in windows() {
+                if w > cur && !found {
+                    out = w
+                    found = true
+                }
+            }
+        } else {
+            for w in windows() {
+                if w < cur {
+                    out = w
+                }
+            }
+            if out == cur {
+                out = floor
+            }
+            out = out.max(floor)
+        }
+        if (dir > 0 && out < cur) || (dir < 0 && out > cur) {
+            return cur
+        }
+        return out
+    }
+    let delta = if big { STEP * 10 } else { STEP }
+    let mut out = (cur + dir * delta).max(STEP).min((lim.window - 1).max(STEP))
+    if (dir > 0 && out < cur) || (dir < 0 && out > cur) {
+        out = cur
+    }
+    return out
+}
+
+/// What `inp` does on row `r`.
+pub fn react(r: Row, inp: Input, lim: Limits) -> Act {
+    if inp == Input.Reset {
+        if r.unset || r.kind == Kind.Info || r.kind == Kind.Providers {
+            return Act.Nothing
+        }
+        return Act.Reset
+    }
+    let down = inp == Input.Left || inp == Input.BigLeft
+    let up = inp == Input.Right || inp == Input.BigRight
+    let big = inp == Input.BigLeft || inp == Input.BigRight
+    let enter = inp == Input.Enter
+    let space = inp == Input.Space
+    match r.kind {
+        Kind.Toggle => {
+            if down || up || enter || space {
+                return Act.Save(if r.value == "on" { "off" } else { "on" })
+            }
+        }
+        Kind.Pick => {
+            if down {
+                return Act.Save(cycle(r.options, r.value, -1))
+            }
+            if up || enter || space {
+                return Act.Save(cycle(r.options, r.value, 1))
+            }
+        }
+        Kind.Number => {
+            if enter {
+                return Act.Type
+            }
+            if down || up {
+                let cur = str.parse_int(r.value) or return Act.Nothing
+                let n = step_number(r.key, cur, if down { -1 } else { 1 }, big, lim)
+                if n != cur {
+                    return Act.Save("{n}")
+                }
+            }
+        }
+        Kind.Text => {
+            if enter {
+                return Act.Type
+            }
+        }
+        Kind.Model => {
+            if enter || up || space {
+                return Act.PickModel
+            }
+        }
+        Kind.Advisor => {
+            if enter || up || space {
+                return Act.PickAdvisor
+            }
+        }
+        Kind.Providers => {
+            if enter || up || space {
+                return Act.Providers
+            }
+        }
+        Kind.Info => {}
+    }
+    return Act.Nothing
+}
+
+/// The limits in effect for the rows as shown (a stepped number may not be saved yet):
+/// `window` is the stored context window, else `fallback` (what the agent runs with).
+pub fn limits_of(rows: List[Row], fallback: int) -> Limits {
+    let mut lim = Limits { window: fallback, reserve: DEFAULT_RESERVE, keep: DEFAULT_KEEP }
+    for r in rows {
+        let n = str.parse_int(r.value) or 0
+        if r.key == "context_window" && !r.unset && n > 0 {
+            lim.window = n
+        }
+        if r.key == "compaction.reserve_tokens" && n > 0 {
+            lim.reserve = n
+        }
+        if r.key == "compaction.keep_recent_tokens" && n > 0 {
+            lim.keep = n
+        }
+    }
+    return lim
+}
+
+/// The change that removes the key of `r` (back to its default).
+pub fn reset_change(r: Row) -> Change {
+    return Change { path: r.key.split("."), val: none, shown: "default", next: r.next }
+}
+
+// ---- rendering --------------------------------------------------------------------------------
+
+/// What the panel shows besides the rows.
+pub struct View {
+    /// The selected row is being typed into: `text` is shown in its value cell.
+    pub editing: bool = false
+    pub text: str = ""
+    /// The row that was just saved (shows a `saved` mark).
+    pub saved_key: str = ""
+}
+
+pub const HINT = "↑↓ move · ←→ change · Enter edit/pick · Space toggle · r reset · Esc close"
+pub const HINT_EDIT = "type a value · Enter confirm · Esc cancel · empty restores the default"
+
+/// Lines the full panel needs at least: the title, one row, the description and the key hint
+/// (with fewer it shows a short form).
+pub const MIN_ROWS = 4
+
+/// The section header a row sits under.
+pub fn section(r: Row) -> str {
+    if r.kind == Kind.Info {
+        return "Info"
+    }
+    if r.key == "default_model" || r.key == "providers" {
+        return "Model"
+    }
+    if r.key.starts_with("compaction.") || r.key == "context_window" {
+        return "Compaction"
+    }
+    if r.key.starts_with("advisor.") {
+        return "Advisor"
+    }
+    if r.key.starts_with("tui.") {
+        return "Interface"
+    }
+    return "Agent"
+}
+
+/// The inline control of a row as plain text.
+pub fn control(r: Row, v: View, selected: bool) -> str {
+    if selected && v.editing {
+        return "✎ {v.text}▏"
+    }
+    return match r.kind {
+        Kind.Toggle    => "[{r.value}]"
+        Kind.Pick      => "‹ {r.value} ›"
+        Kind.Number    => "‹ {r.value} ›"
+        Kind.Model     => "{r.value} ▸"
+        Kind.Advisor   => "{r.value} ▸"
+        Kind.Providers => "{r.value} ▸"
+        Kind.Text      => "{r.value} ✎"
+        Kind.Info      => r.value
+    }
+}
+
+/// The right part of a row: the control and its tags. A selected row stays unpainted (the whole
+/// line is reversed).
+fn right_part(r: Row, v: View, selected: bool, st: viewkit.Style) -> str {
+    let c = control(r, v, selected)
+    let dimmed = r.unset && !(selected && v.editing)
+    let saved = r.key == v.saved_key && !r.key.is_empty()
+    if selected {
+        let d = if dimmed { " default" } else { "" }
+        let n = if r.next { "  (next start)" } else { "" }
+        let s = if saved { "  ✓ saved" } else { "" }
+        return "{c}{d}{n}{s}"
+    }
+    let mut out = if dimmed { viewkit.paint(st, viewkit.Tone.Dim, "{c} default") } else { c }
+    if r.next {
+        out = "{out}{viewkit.paint(st, viewkit.Tone.Dim, "  (next start)")}"
+    }
+    if saved {
+        out = "{out}{viewkit.paint(st, viewkit.Tone.Ok, "  ✓ saved")}"
+    }
+    return out
+}
+
+fn row_line(
+    r: Row,
+    v: View,
+    selected: bool,
+    name_w: int,
+    inner: int,
+    w: int,
+    st: viewkit.Style,
+) -> str {
+    let name = viewkit.pad_to(viewkit.fit(r.name, name_w), name_w)
+    if r.kind == Kind.Info {
+        return viewkit.fit(
+            viewkit.paint(st, viewkit.Tone.Dim, "  {name}  {r.value}"),
+            w,
+        )
+    }
+    let right = right_part(r, v, selected, st)
+    let gap = (inner - 2 - name_w - viewkit.width(right)).max(2)
+    if selected {
+        let plain = viewkit.fit("› {name}{viewkit.spaces(gap)}{right}", w)
+        return viewkit.paint(st, viewkit.Tone.Reverse, viewkit.pad_to(plain, inner.min(w)))
+    }
+    return viewkit.fit("  {name}{viewkit.spaces(gap)}{right}", w)
+}
+
+/// The panel: a title, the rows under dim section headers (the selected one reversed, its
+/// description under the rows) and the key hint, at most `max` lines of at most `w` columns. The
+/// rows scroll with the selection.
+pub fn render(
+    rows: List[Row],
+    sel: int,
+    w: int,
+    max: int,
+    st: viewkit.Style,
+    v: View,
+) -> List[str] {
     if max < 1 {
         return []
     }
     let n = rows.len()
-    // too few rows for title, rows and note: show what fits, the selected row first
+    // too few rows for title, rows, description and hint: what fits, the selected row first
     if max < MIN_ROWS {
         let tight: List[str] = []
         if max >= 2 {
@@ -309,57 +600,50 @@ pub fn render(rows: List[Row], sel: int, w: int, max: int, st: viewkit.Style) ->
         }
         return tight
     }
-    let cap = max - 2
-    let mut from = 0
-    if n > cap {
-        from = (sel - cap / 2).max(0).min(n - cap)
-    }
-    let to = (from + cap).min(n)
+    let inner = w.min(72).max(20)
     let mut name_w = 0
-    let mut value_w = 0
     for r in rows {
         name_w = name_w.max(viewkit.width(r.name))
-        value_w = value_w.max(viewkit.width(shown_value(r)))
     }
-    name_w = name_w.min((w / 3).max(8))
-    value_w = value_w.min((w / 3).max(8))
-    let pos = if n > cap { "  {sel + 1}/{n}" } else { "" }
-    let out: List[str] = [
+    name_w = name_w.min((inner / 2).max(8))
+    let body: List[str] = []
+    let mut sel_line = 0
+    let mut last = ""
+    for i in 0..n {
+        let r = rows[i]
+        let sec = section(r)
+        if sec != last {
+            body.push(viewkit.fit(viewkit.paint(st, viewkit.Tone.Dim, "  {sec}"), w))
+            last = sec
+        }
+        if i == sel {
+            sel_line = body.len()
+        }
+        body.push(row_line(r, v, i == sel, name_w, inner, w, st))
+    }
+    let cap = max - 3
+    let mut from = 0
+    if body.len() > cap {
+        from = (sel_line - cap / 2).max(0).min(body.len() - cap)
+    }
+    let to = (from + cap).min(body.len())
+    let pos = if body.len() > cap { "  {sel + 1}/{n}" } else { "" }
+    let out: List[str] = [viewkit.fit(viewkit.paint(st, viewkit.Tone.Dim, "  settings{pos}"), w)]
+    for i in from..to {
+        out.push(body[i])
+    }
+    let desc = if n > 0 { rows[sel.max(0).min(n - 1)].desc } else { "" }
+    out.push(viewkit.fit(viewkit.paint(st, viewkit.Tone.Dim, "  {desc}"), w))
+    out.push(
         viewkit.fit(
-            viewkit.paint(
-                st,
-                viewkit.Tone.Dim,
-                "  settings{pos}  (Up/Down select, Enter edit, Esc close)",
-            ),
+            viewkit.paint(st, viewkit.Tone.Dim, "  {if v.editing { HINT_EDIT } else { HINT }}"),
             w,
         ),
-    ]
-    for i in from..to {
-        let r = rows[i]
-        let name = viewkit.pad_to(viewkit.fit(r.name, name_w), name_w)
-        let value = viewkit.pad_to(viewkit.fit(shown_value(r), value_w), value_w)
-        let dim = r.unset || r.kind == Kind.Info
-        let value_text = if dim { viewkit.paint(st, viewkit.Tone.Dim, value) } else { value }
-        let hint = if r.next { "(next start) " } else { "" }
-        let desc = viewkit.paint(st, viewkit.Tone.Dim, "{hint}{r.desc}")
-        if r.kind == Kind.Info {
-            out.push(viewkit.fit("  {viewkit.paint(st, viewkit.Tone.Dim, name)}  {value_text}", w))
-        } else if i == sel {
-            out.push(
-                viewkit.fit(
-                    "{viewkit.paint(st, viewkit.Tone.Accent, "› ")}{viewkit.paint(st, viewkit.Tone.AccentBold, name)}  {value_text}  {desc}",
-                    w,
-                ),
-            )
-        } else {
-            out.push(viewkit.fit("  {name}  {value_text}  {desc}", w))
-        }
-    }
-    out.push(viewkit.fit(viewkit.paint(st, viewkit.Tone.Dim, "  {FOOTER}"), w))
+    )
     return out
 }
 
-/// The value as the panel prints it: `default (X)` when config.json does not set it.
+/// The value as the tight form prints it: `default (X)` when config.json does not set it.
 pub fn shown_value(r: Row) -> str {
     if r.unset && r.kind != Kind.Info {
         return "default ({r.value})"
@@ -635,30 +919,183 @@ test "changes written through with_path keep unknown keys" {
     assert_eq(jsonx.get_str(w.get("advisor").expect("a"), "every"), some("tool_batch"))
 }
 
+fn lim() -> Limits => Limits { window: 128000, reserve: 16384, keep: 20000 }
+
+fn rows_of(src: str) -> List[Row] => build_rows(json.parse(src).expect("p"), env())
+
+fn save_of(a: Act) -> str {
+    return match a {
+        Act.Save(t) => t
+        _           => "-"
+    }
+}
+
+fn is_act(a: Act, want: str) -> bool {
+    return match a {
+        Act.Nothing     => want == "nothing"
+        Act.Save(_)     => want == "save"
+        Act.Reset       => want == "reset"
+        Act.Type        => want == "type"
+        Act.PickModel   => want == "model"
+        Act.PickAdvisor => want == "advisor"
+        Act.Providers   => want == "providers"
+    }
+}
+
+test "toggles flip with space, enter and both arrows" {
+    let rows = rows_of("{{}}")
+    let t = row_of(rows, "compaction.enabled")
+    for i in [Input.Space, Input.Enter, Input.Left, Input.Right] {
+        assert_eq(save_of(react(t, i, lim())), "off")
+    }
+    let on = rows_of(r#"{"tui":{"show_thinking":true}}"#)
+    assert_eq(save_of(react(row_of(on, "tui.show_thinking"), Input.Space, lim())), "off")
+}
+
+test "choices cycle with the arrows and enter" {
+    let rows = rows_of("{{}}")
+    let e = row_of(rows, "edit_mode")
+    assert_eq(save_of(react(e, Input.Right, lim())), "replace")
+    assert_eq(save_of(react(e, Input.Left, lim())), "replace")
+    assert_eq(save_of(react(e, Input.Enter, lim())), "replace")
+    let a = row_of(rows_of(r#"{"advisor":{"every":"tool_batch"}}"#), "advisor.every")
+    assert_eq(save_of(react(a, Input.Right, lim())), "turn")
+    assert_eq(cycle(["a", "b", "c"], "a", -1), "c")
+    assert_eq(cycle(["a", "b", "c"], "c", 1), "a")
+    assert_eq(cycle([], "x", 1), "x")
+}
+
+test "numbers step, clamp and open the editor on enter" {
+    let rows = rows_of("{{}}")
+    let r = row_of(rows, "compaction.reserve_tokens")
+    assert_eq(save_of(react(r, Input.Right, lim())), "17408")
+    assert_eq(save_of(react(r, Input.BigRight, lim())), "26624")
+    assert_eq(save_of(react(r, Input.Left, lim())), "15360")
+    assert(is_act(react(r, Input.Enter, lim()), "type"))
+    assert(is_act(react(r, Input.Space, lim()), "nothing"))
+    assert_eq(step_number("compaction.reserve_tokens", 1500, -1, false, lim()), 1024)
+    assert_eq(step_number("compaction.reserve_tokens", 1024, -1, false, lim()), 1024)
+    assert_eq(step_number("compaction.reserve_tokens", 127500, 1, false, lim()), 127999)
+    assert_eq(step_number("compaction.keep_recent_tokens", 20000, 1, true, lim()), 30240)
+    // already at the end: nothing to save
+    let top = rows_of(r#"{"compaction":{"reserve_tokens":1024}}"#)
+    assert(is_act(react(row_of(top, "compaction.reserve_tokens"), Input.Left, lim()), "nothing"))
+}
+
+test "the context window steps through the common sizes and keeps room for reserve and keep" {
+    assert_eq(step_number("context_window", 128000, 1, false, lim()), 200000)
+    assert_eq(step_number("context_window", 128000, -1, false, lim()), 65536)
+    assert_eq(step_number("context_window", 100000, 1, false, lim()), 128000)
+    assert_eq(step_number("context_window", 100000, -1, false, lim()), 65536)
+    assert_eq(step_number("context_window", 1000000, 1, false, lim()), 1000000)
+    assert_eq(step_number("context_window", 8192, -1, false, lim()), 8192)
+    // reserve + keep = 36384: 32768 is too small, the floor is one above
+    assert_eq(step_number("context_window", 65536, -1, false, lim()), 36385)
+    assert_eq(step_number("context_window", 36385, -1, false, lim()), 36385)
+    let small = Limits { window: 8192, reserve: 10, keep: 10 }
+    assert_eq(step_number("context_window", 8192, -1, false, small), 1024)
+    assert_eq(step_number("context_window", 2000, -1, false, small), 1024)
+}
+
+test "limits come from the rows as shown" {
+    let rows = rows_of(r#"{"context_window":50000,"compaction":{"reserve_tokens":999}}"#)
+    let l = limits_of(rows, 77)
+    assert_eq(l.window, 50000)
+    assert_eq(l.reserve, 999)
+    assert_eq(l.keep, 20000)
+    assert_eq(limits_of(rows_of("{{}}"), 77).window, 77)
+}
+
+test "models and providers open their pickers, shell opens the editor" {
+    let rows = rows_of("{{}}")
+    assert(is_act(react(row_of(rows, "default_model"), Input.Enter, lim()), "model"))
+    assert(is_act(react(row_of(rows, "default_model"), Input.Right, lim()), "model"))
+    assert(is_act(react(row_of(rows, "default_model"), Input.Left, lim()), "nothing"))
+    assert(is_act(react(row_of(rows, "advisor.model"), Input.Enter, lim()), "advisor"))
+    assert(is_act(react(row_of(rows, "providers"), Input.Enter, lim()), "providers"))
+    assert(is_act(react(row_of(rows, "shell"), Input.Enter, lim()), "type"))
+    assert(is_act(react(row_of(rows, "shell"), Input.Right, lim()), "nothing"))
+}
+
+test "reset only acts on a row that is set, and removes its key" {
+    let unset = rows_of("{{}}")
+    assert(is_act(react(row_of(unset, "edit_mode"), Input.Reset, lim()), "nothing"))
+    let set = rows_of(
+        r#"{"edit_mode":"replace","advisor":{"model":"a/b"},"providers":[{"id":"p","base_url":"http://h"}]}"#,
+    )
+    assert(is_act(react(row_of(set, "edit_mode"), Input.Reset, lim()), "reset"))
+    assert(is_act(react(row_of(set, "advisor.model"), Input.Reset, lim()), "reset"))
+    assert(is_act(react(row_of(set, "providers"), Input.Reset, lim()), "nothing"))
+    let c = reset_change(row_of(set, "advisor.model"))
+    assert_eq(c.path, ["advisor", "model"])
+    assert(c.val.is_none())
+    assert(c.next)
+    assert(!reset_change(row_of(set, "compaction.enabled")).next)
+}
+
+test "rows sit under section headers in the documented order" {
+    let rows = rows_of("{{}}")
+    let secs: List[str] = []
+    for r in rows {
+        let s = section(r)
+        if !secs.contains(s) {
+            secs.push(s)
+        }
+    }
+    assert_eq(secs, ["Model", "Agent", "Compaction", "Advisor", "Interface", "Info"])
+}
+
 test "the panel never exceeds the rows it is given and scrolls with the selection" {
-    let rows = build_rows(json.parse("{{}}").expect("p"), env())
+    let rows = rows_of("{{}}")
     let st = viewkit.Style { color: false }
-    for max in [0, 1, 2, 3, 5, 8, 30] {
+    for max in [0, 1, 2, 3, 4, 5, 8, 30] {
         for sel in [0, 5, 11] {
-            let out = render(rows, sel, 60, max, st)
-            assert(out.len() <= max)
-            for l in out {
-                assert(viewkit.width(l) <= 60)
+            for w in [20, 40, 60, 120] {
+                let out = render(rows, sel, w, max, st, View { saved_key: "shell" })
+                assert(out.len() <= max)
+                for l in out {
+                    assert(viewkit.width(l) <= w)
+                }
             }
         }
     }
-    let one = render(rows, 11, 80, 1, st)
+    let one = render(rows, 11, 80, 1, st, View {})
     assert_eq(one.len(), 1)
     assert(one[0].contains("Show thinking"))
-    let small = render(rows, 11, 80, 6, st)
-    assert_eq(small.len(), 6)
+    let small = render(rows, 11, 80, 7, st, View {})
+    assert_eq(small.len(), 7)
+    assert(small[small.len() - 1].contains("Esc close"))
+    assert(small[small.len() - 2].contains("start with the thinking expanded"))
+    assert(small.join("\n").contains("Show thinking"))
+    // everything fits: title, 6 headers, 17 rows, description and hint
+    let all = render(rows, 0, 80, 40, st, View {})
+    assert_eq(all.len(), rows.len() + 6 + 3)
+    assert(all[2].contains("› Model"))
+    assert(all[2].contains("▸"))
+}
+
+test "the selected row shows its description and controls show inline" {
+    let rows = rows_of(r#"{"edit_mode":"replace","compaction":{"enabled":false}}"#)
+    let st = viewkit.Style { color: false }
+    let out = render(rows, 2, 80, 40, st, View { saved_key: "edit_mode" })
+    let txt = out.join("\n")
+    assert(txt.contains("‹ replace ›"))
+    assert(txt.contains("(next start)"))
+    assert(txt.contains("✓ saved"))
+    assert(txt.contains("[off]"))
+    assert(txt.contains("‹ project › default"))
+    assert(txt.contains("‹ 16384 › default"))
+    assert(txt.contains("[on] default") == false)
+    // only the selected row's description is shown
+    assert(out[out.len() - 2].contains("hashline anchors or string replace"))
+    assert(!txt.contains("prompt-cache header"))
     assert(
-        small[small.len() - 2].contains("Show thinking")
-            || small[small.len() - 3].contains("Show thinking"),
+        out[out.len() - 1].contains(
+            "↑↓ move · ←→ change · Enter edit/pick · Space toggle · r reset · Esc close",
+        ),
     )
-    assert(small[small.len() - 1].contains("edit config.json for LSP"))
-    let all = render(rows, 0, 80, 40, st)
-    assert_eq(all.len(), rows.len() + 2)
-    assert(all[1].starts_with("› "))
-    assert(all[1].contains("Model"))
+    // editing shows the typed text in the cell
+    let ed = render(rows, 6, 80, 40, st, View { editing: true, text: "123" })
+    assert(ed.join("\n").contains("✎ 123▏"))
+    assert(ed[ed.len() - 1].contains("Enter confirm"))
 }
