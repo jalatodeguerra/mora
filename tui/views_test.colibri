@@ -326,7 +326,9 @@ test "summaries per tool kind and failed counts" {
         ),
         "+1 -2",
     )
-    assert_eq(transcript.summarize("write", r#"{"content":"hello"}"#, "Wrote", false), "5 bytes")
+    assert_eq(transcript.summarize("write", r#"{"content":"hello"}"#, "Wrote", false), "+1 lines")
+    let hl = r#"{"path":"a.txt","edits":[{"op":"replace","start":"3:abc","end":"5:def","text":"x\ny"},{"op":"insert_after","start":"9:123","text":"z"},{"op":"delete","start":"12:aaa"}]}"#
+    assert_eq(transcript.summarize("hashline_edit", hl, "Edited a.txt", false), "+3 -4")
     assert_eq(
         transcript.summarize("grep", "{{}}", "a:1:x\nb:2:x\n[3 more matches not shown]", false),
         "2 matches",
@@ -628,4 +630,24 @@ test "an aborted run commits the partly streamed answer before the notice" {
         transcript.stop_now(live2, 0.2).flat_map(fn(it) => transcript.render_item(it, 40, ST)),
     )
     assert_eq(stopped, ["cut off", "· stopped"])
+}
+
+test "hashline_edit shows +a -b and a diff in the expanded group" {
+    let live = transcript.Live.new()
+    let _ = run_tool(
+        live,
+        "1",
+        "hashline_edit",
+        r#"{"path":"p.txt","edits":[{"op":"replace","start":"3:abc","end":"4:def","text":"new one\nnew two\nnew three"}]}"#,
+        tool.ToolResult.text("Edited p.txt (1 edit(s))."),
+        0.0,
+    )
+    let items = transcript.apply(live, outcome(types.StopReason.Stop, none), 1.0)
+    assert_eq(
+        plain(transcript.render_item(items[0], 80, ST)),
+        ["▸ hashline_edit p.txt   ✓ +3 -2"],
+    )
+    let exp = plain(transcript.render_expanded(tools_of(items, 0), 80, ST))
+    assert(exp.any(fn(l) => l.contains("- 2 line(s) at 3:abc")))
+    assert(exp.any(fn(l) => l.contains("+ new two")))
 }

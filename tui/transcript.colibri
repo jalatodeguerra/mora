@@ -4,6 +4,7 @@
 /// (through `render_item`) into the scrollback, and every frame prints `render_live`. Between
 /// events it may call `drain_stable` to commit the completed blocks of a streaming answer.
 import json
+import str
 import agent.events
 import agent.todo
 import ai.types
@@ -122,6 +123,45 @@ fn arg_str(args: str, key: str) -> str {
     return jsonx.get_str(v, key) or ""
 }
 
+/// One `hashline_edit` edit as far as the transcript can tell: lines removed (from the anchor
+/// numbers, the old text is not in the call) and the new lines.
+struct HashEdit {
+    op: str
+    start: str
+    removed: int
+    added: List[str]
+}
+
+fn anchor_line(a: str) -> int? {
+    let head = a.split(":")[0].trim()
+    return match str.parse_int(head) {
+        ok(n)  => some(n)
+        err(_) => none
+    }
+}
+
+fn hash_edits(args: str) -> List[HashEdit] {
+    let out: List[HashEdit] = []
+    let v = json.parse(args) or return out
+    let items = (v.get("edits") or return out).as_list() or return out
+    for it in items {
+        let op = jsonx.get_str(it, "op") or ""
+        let start = jsonx.get_str(it, "start") or (jsonx.get_str(it, "anchor") or "")
+        let mut removed = 0
+        if op == "replace" || op == "delete" {
+            removed = 1
+            if let some(a) = anchor_line(start) {
+                let b = anchor_line(jsonx.get_str(it, "end") or start) or a
+                removed = (b - a + 1).max(1)
+            }
+        }
+        let text = jsonx.get_str(it, "text") or ""
+        let added: List[str] = if op == "delete" || text.is_empty() { [] } else { text.lines() }
+        out.push(HashEdit { op: op, start: start, removed: removed, added: added })
+    }
+    return out
+}
+
 fn one_line(s: str) -> str => s.replace("\n", " ").replace("\t", " ").trim()
 
 /// Short description of a call's arguments.
@@ -194,8 +234,17 @@ pub fn summarize(name: str, args: str, content: str, is_error: bool) -> str {
         let new = arg_str(args, "new_string").lines().len()
         return "+{new} -{old}"
     }
+    if name == "hashline_edit" {
+        let mut plus = 0
+        let mut minus = 0
+        for e in hash_edits(args) {
+            plus += e.added.len()
+            minus += e.removed
+        }
+        return "+{plus} -{minus}"
+    }
     if name == "write" {
-        return "{arg_str(args, "content").len()} bytes"
+        return "+{arg_str(args, "content").lines().len()} lines"
     }
     if name == "grep" || name == "find" {
         if content.starts_with("No ") {
@@ -601,6 +650,18 @@ fn diff_lines(st: viewkit.Style, r: ToolRec, w: int) -> List[str] {
         }
         for l in arg_str(r.args, "new_string").lines() {
             rows.push((true, l))
+        }
+    } else if r.name == "hashline_edit" {
+        // the old text is not in the call: show which lines go, then the new ones
+        for e in hash_edits(r.args) {
+            if e.removed > 0 {
+                rows.push((false, "{e.removed} line(s) at {e.start}"))
+            } else if e.op.starts_with("insert") {
+                rows.push((true, "({e.op} {e.start})"))
+            }
+            for l in e.added {
+                rows.push((true, l))
+            }
         }
     } else if r.name == "write" {
         for l in arg_str(r.args, "content").lines() {
