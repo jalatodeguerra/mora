@@ -105,6 +105,9 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         log({"method": "GET", "path": self.path, "headers": dict(self.headers)})
         if self.path.endswith("/models"):
+            # a key containing "slowkey" gets its catalog after 15 s (tests that quit meanwhile)
+            if "slowkey" in (self.headers.get("authorization", "") + self.headers.get("x-api-key", "")):
+                time.sleep(15)
             self.send_json(200, {"data": [
                 {"id": "mock-a", "context_length": 1000, "supported_endpoints": ["/chat/completions"]},
                 {"id": "mock-b", "supported_endpoints": ["/messages"]},

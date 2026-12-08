@@ -42,7 +42,7 @@ pub enum Msg {
     /// Animation tick (only sent while something animates).
     Tick
     /// SIGINT / SIGTERM.
-    Signal
+    Signal(terminate: bool)
     /// The model catalogs were fetched.
     Models(items: List[commands.MenuItem], windows: Map[str, int])
     /// A `/compact` finished (`error` set when it failed).
@@ -76,6 +76,8 @@ class Ui {
     frame: int = 0
     tick_pending: bool = false
     quit: bool = false
+    /// 130 / 143 after SIGINT / SIGTERM.
+    exit_code: int = 0
     last_ctrl_c: float = -10.0
     hint: str = ""
     hint_until: float = 0.0
@@ -126,8 +128,8 @@ fn run_agent(agent: loop.Agent, prompt: str, ch: Channel[Msg]) {
 }
 
 fn watch_signals(sig: Channel[str], ch: Channel[Msg]) {
-    for _ in sig {
-        ch.send(Msg.Signal)
+    for kind in sig {
+        ch.send(Msg.Signal(terminate: kind == "terminate"))
     }
 }
 
@@ -287,7 +289,10 @@ impl Ui {
                 self.tick_pending = false
                 self.frame += 1
             }
-            Signal     => self.quit = true
+            Signal(terminate) => {
+                self.quit = true
+                self.exit_code = if terminate { 143 } else { 130 }
+            }
             Warn(text) => self.notice(transcript.Level.Warn, text)
             Models(items, windows) => {
                 self.model_rows = items
@@ -388,7 +393,7 @@ impl Ui {
 
     /// Runs the next queued follow-up when nothing is going on.
     fn after_idle(self) {
-        if self.running || !self.busy.is_empty() {
+        if self.quit || self.running || !self.busy.is_empty() {
             return
         }
         if let some(next) = self.q.pop_follow() {
@@ -489,10 +494,41 @@ impl Ui {
         self.ed.set_text(if cur.is_empty() { text } else { "{text}\n\n{cur}" })
     }
 
+    /// Quitting: aborts a run, a `/compact` or a `!cmd`, lets the run wind down (so subprocesses
+    /// are killed) while its events still reach the transcript, and prints what was streamed.
+    fn shutdown(self) {
+        self.q.follow = []
+        let _ = self.agent.take_steering()
+        if self.running || self.busy == "compact" {
+            self.agent.abort()
+        }
+        if let some(a) = self.shell_abort {
+            a.abort()
+        }
+        let mut waited = 0.0
+        while (self.running || !self.busy.is_empty()) && waited < 3.0 {
+            match task.select([self.ch], timeout: 0.1) {
+                some((_, some(m))) => {
+                    match m {
+                        Agent(_) | Done(_) | CompactDone(_) | ShellDone(_, _, _, _) => self.handle(
+                            m,
+                        )
+                        _                                                           => {}
+                    }
+                }
+                _ => waited += 0.1
+            }
+        }
+        if self.running || !self.busy.is_empty() {
+            self.commit_items(transcript.stop_now(self.live, time.now()))
+        }
+        self.draw()
+    }
+
     fn abort_run(self) {
         let _ = self.agent.take_steering()
         self.give_back(self.q.take_all())
-        if self.running {
+        if self.running || self.busy == "compact" {
             self.agent.abort()
         }
         if let some(a) = self.shell_abort {
@@ -830,6 +866,14 @@ impl Ui {
         return a
     }
 
+    /// `!cmd` output waits in the agent's steering queue for the next message; a new or resumed
+    /// session would silently lose it, so say so.
+    fn drop_shell_output(self) {
+        if !self.agent.take_steering().is_empty() {
+            self.notice(transcript.Level.Dim, "shell output not sent (new session)")
+        }
+    }
+
     fn new_session(self) {
         let mut sid = cli_app.ephemeral_session_id()
         let mut path = ""
@@ -848,6 +892,7 @@ impl Ui {
                 }
             }
         }
+        self.drop_shell_output()
         self.agent = self.fresh_agent(st, sid)
         self.session_path = path
         self.reset_conversation()
@@ -895,6 +940,7 @@ impl Ui {
                 return
             }
         }
+        self.drop_shell_output()
         self.agent = a
         self.session_path = js.path
         self.reset_conversation()
@@ -1005,7 +1051,9 @@ pub fn launch(wr: cli_app.Wiring) -> int {
     }
     let code = run(built, ch)
     built.close()
-    return code
+    // A background job blocked in a request (the model catalog) would keep the program waiting
+    // after the UI is gone; leave at once. The terminal is already restored.
+    os.exit(code)
 }
 
 fn run(b: cli_app.Built, ch: Channel[Msg]) -> int {
@@ -1070,22 +1118,9 @@ fn run(b: cli_app.Built, ch: Channel[Msg]) -> int {
         }
     }
 
-    if ui.running {
-        ui.agent.abort()
-        // give the run a moment to wind down so subprocesses are killed
-        let mut waited = 0.0
-        while ui.running && waited < 3.0 {
-            match task.select([ch], timeout: 0.1) {
-                some((_, some(Msg.Done(_)))) => ui.running = false
-                _                            => waited += 0.1
-            }
-        }
-    }
-    if let some(a) = ui.shell_abort {
-        a.abort()
-    }
+    ui.shutdown()
     timer.cancel()
     reader.cancel()
     raw.restore()
-    return 0
+    return ui.exit_code
 }

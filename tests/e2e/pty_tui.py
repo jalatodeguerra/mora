@@ -203,4 +203,30 @@ check("the process is still alive after it", os.waitpid(t.pid, os.WNOHANG)[0] ==
 t.send("\x04")
 t.finish()
 
+# --- scenario 7: quitting while /model is still loading its catalog -------------------------
+pid, fd = start(["--model", "mock/default", "--no-session"], {"MOCK_KEY": "slowkey"})
+t = Term(pid, fd)
+t.wait_for("for commands")
+t.send("/model\r")
+t.pump(0.5)
+t.send("\x1b")
+time.sleep(0.3)
+t.send("/quit\r")
+t0 = time.time()
+code = t.finish(10)
+check("quitting during /model loading exits 0 within 1 s", code == 0 and time.time() - t0 < 1.5, "{} after {:.1f}s".format(code, time.time() - t0))
+
+# --- scenario 8: SIGTERM exits 143; quitting mid-answer keeps the streamed text -------------
+pid, fd = start(["--model", "mock/hang", "--no-session"])
+t = Term(pid, fd)
+t.wait_for("for commands")
+t.send("go\r")
+t.wait_for("partial")
+t.pump(0.3)
+os.kill(pid, signal.SIGTERM)
+code = t.finish(10)
+check("SIGTERM exits 143", code == 143, str(code))
+k = t.buf.rfind(b"aborted")
+check("the partly streamed answer reaches the scrollback on exit", k > 0 and b"partial" in t.buf[max(0, k - 120):k], repr(t.buf[-300:]))
+
 sys.exit(0 if all(RESULTS) else 1)

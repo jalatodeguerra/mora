@@ -614,3 +614,18 @@ test "every rendered line fits the width (CJK, emoji)" {
     assert_eq(tl[0], "todo 1/2")
     assert_fits(tl, 30)
 }
+
+test "an aborted run commits the partly streamed answer before the notice" {
+    let live = transcript.Live.new()
+    let _ = transcript.apply(live, events.Event.AgentStart, 0.0)
+    let _ = transcript.apply(live, events.Event.TextDelta(text: "partial"), 0.1)
+    let items = transcript.apply(live, outcome(types.StopReason.Aborted, none), 0.2)
+    let ls = plain(items.flat_map(fn(it) => transcript.render_item(it, 40, ST)))
+    assert_eq(ls, ["partial", "· aborted"])
+    let live2 = transcript.Live.new()
+    let _ = transcript.apply(live2, events.Event.TextDelta(text: "cut off"), 0.1)
+    let stopped = plain(
+        transcript.stop_now(live2, 0.2).flat_map(fn(it) => transcript.render_item(it, 40, ST)),
+    )
+    assert_eq(stopped, ["cut off", "· stopped"])
+}
