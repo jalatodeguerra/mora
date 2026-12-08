@@ -254,3 +254,28 @@ test "prefix: a worktree child changes the user message only, the system prompt 
         assert(common_prefix(a, b) >= a.find(escaped(task_tool.CHILD_NOTE)).expect("note"))
     }
 }
+
+test "prefix: request bodies before and after a new memory note share everything up to the memories" {
+    let root = fs.make_temp_dir("mora-prefix-memreq-").expect("tmp")
+    defer fs.remove_tree(root)
+    let (home, cwd) = project(root)
+    let a = setup(home, cwd)
+    memstore.save(memstore.paths(home, cwd), "A new fact.", [], "project", false).expect("save")
+    let b = setup(home, cwd)
+    let marker = escaped("\n# Memories\n")
+    for wire in ["openai", "anthropic"] {
+        let before = body_with(a.system, a.tools, wire)
+        let after = body_with(b.system, b.tools, wire)
+        assert(before != after)
+        let cut = before.find(marker).expect("memory section in body")
+        // model, parameters, the whole tool block and the system prompt up to the memories
+        assert(common_prefix(before, after) >= cut, "{wire}: bodies differ before the memories")
+        assert(before.find("\"tools\"").expect("tools") < cut)
+        // the first difference is inside the memory section, not earlier
+        let d = common_prefix(before, after)
+        assert(d >= cut + marker.len(), "{wire}: the memories header itself changed")
+        // and the same for a session in the same project with another session id
+        let other = body_with(b.system, b.tools, wire)
+        assert_eq(after, other)
+    }
+}
