@@ -1,0 +1,127 @@
+/// Image attachments named on the command line (`--image FILE`) or typed in the UI: finding them
+/// and loading them as `types.Image`.
+import fs
+import ai.image
+import ai.types
+import tools.support
+
+/// The files named by `--image FILE` / `--image=FILE` in `argv`, in order (the option can repeat).
+pub fn image_args(argv: List[str]) -> List[str] {
+    let out: List[str] = []
+    let mut i = 0
+    while i < argv.len() {
+        let a = argv[i]
+        if a == "--" {
+            break
+        }
+        if a == "--image" {
+            if i + 1 < argv.len() {
+                out.push(argv[i + 1])
+            }
+            i += 1
+        } else if a.starts_with("--image=") {
+            out.push(a["--image=".len()..a.len()])
+        }
+        i += 1
+    }
+    return out
+}
+
+/// Loads the image at `p` (relative to `cwd`, `~/` allowed); it is named after the file.
+pub fn load(cwd: str, p: str) -> Result[types.Image] {
+    return image.load(support.resolve(cwd, p))
+}
+
+/// Loads every path; the first failure is the error (with the path in it).
+pub fn load_all(cwd: str, paths: List[str]) -> Result[List[types.Image]] {
+    let out: List[types.Image] = []
+    for p in paths {
+        out.push(load(cwd, p)?)
+    }
+    return ok(out)
+}
+
+/// The path when pasted text is nothing but the path of an existing image file, as a terminal
+/// pastes it on drag-and-drop (plain, in quotes, with `\ ` escapes or as a `file://` URI);
+/// `none` for any other text.
+pub fn pasted_image_path(cwd: str, pasted: str) -> str? {
+    let mut t = pasted.trim()
+    if t.is_empty() || t.contains("\n") {
+        return none
+    }
+    if t.len() >= 2
+        && (
+            (t.starts_with("'") && t.ends_with("'")) || (t.starts_with("\"") && t.ends_with("\""))
+        ) {
+        t = t[1..t.len() - 1]
+    }
+    if t.starts_with("file://") {
+        t = t["file://".len()..t.len()]
+    }
+    t = t.replace("\\ ", " ")
+    if !image.has_image_extension(t) {
+        return none
+    }
+    if !fs.is_file(support.resolve(cwd, t)) {
+        return none
+    }
+    return some(t)
+}
+
+/// The paths of `@path` mentions in `text` that name image files (by extension): a mention starts
+/// a word. Order of appearance, without repeats.
+pub fn at_image_paths(text: str) -> List[str] {
+    let out: List[str] = []
+    for line in text.split("\n") {
+        for w in line.split(" ") {
+            if w.len() > 1 && w.starts_with("@") {
+                let p = w[1..w.len()]
+                if image.has_image_extension(p) && !out.contains(p) {
+                    out.push(p)
+                }
+            }
+        }
+    }
+    return out
+}
+
+test "pasted_image_path accepts drag-and-drop forms of existing image files" {
+    let dir = fs.make_temp_dir("mora-attach-").expect("tmp dir")
+    defer fs.remove_tree(dir)
+    fs.write_bytes("{dir}/a b.png", image.tiny_png()).expect("w")
+    fs.write("{dir}/n.txt", "x").expect("w")
+    assert_eq(pasted_image_path(dir, "{dir}/a b.png\n"), some("{dir}/a b.png"))
+    assert_eq(pasted_image_path(dir, "'{dir}/a b.png'"), some("{dir}/a b.png"))
+    assert_eq(pasted_image_path(dir, "{dir}/a\\ b.png"), some("{dir}/a b.png"))
+    assert_eq(pasted_image_path(dir, "file://{dir}/a b.png"), some("{dir}/a b.png"))
+    assert_eq(pasted_image_path(dir, "a b.png"), some("a b.png"))
+    assert_eq(pasted_image_path(dir, "{dir}/n.txt"), none)
+    assert_eq(pasted_image_path(dir, "{dir}/missing.png"), none)
+    assert_eq(pasted_image_path(dir, "see {dir}/a b.png\nand more"), none)
+    assert_eq(pasted_image_path(dir, ""), none)
+}
+
+test "at_image_paths finds @mentions of images only" {
+    assert_eq(
+        at_image_paths("look at @shots/a.png and @src/x.rs, also @b.JPG @shots/a.png"),
+        ["shots/a.png", "b.JPG"],
+    )
+    assert_eq(at_image_paths("mail me@x.png"), [])
+    assert(at_image_paths("").is_empty())
+}
+
+test "image_args finds repeated and = forms and stops at --" {
+    assert_eq(
+        image_args(
+            ["-p", "x", "--image", "a.png", "--image=b.jpg", "--model", "m", "--", "--image", "z"],
+        ),
+        ["a.png", "b.jpg"],
+    )
+    assert(image_args(["--image"]).is_empty())
+    assert(image_args([]).is_empty())
+}
+
+test "load_all reports the failing file" {
+    let e = load_all("/nonexistent-dir", ["nope.png"]).err().expect("missing file fails")
+    assert(e.message().contains("nope.png"))
+}

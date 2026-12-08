@@ -20,6 +20,7 @@ import ai.providers
 import ai.types
 import lsp.setup
 import cli.acp_cmd
+import cli.attach
 import cli.config
 import cli.listing
 import cli.prompt
@@ -88,6 +89,10 @@ pub fn make_parser() -> args.Parser {
     p.option(
         "edit-mode",
         help: "hashline (read shows LINE:HASH anchors, hashline_edit edits by them; default) or replace (string-replace edit)",
+    )
+    p.option(
+        "image",
+        help: "Attach an image (PNG, JPEG, GIF, WebP) to the prompt; repeat for several",
     )
     p.flag("no-skills", help: "Do not discover or list skills")
     p.flag("list-resources", help: "List context files, skills and prompt templates, then exit")
@@ -355,6 +360,12 @@ pub fn run(front: fn(Wiring) -> int) -> int {
         return 2
     }
 
+    let image_cwd = parsed.option("cwd") or (os.cwd() or ".")
+    let images = match attach.load_all(image_cwd, attach.image_args(args.list())) {
+        ok(l)  => l
+        err(e) => return fail("--image: {e.message()}")
+    }
+
     // In orchestrator mode only the run's final answer goes to stdout (see `render.Style`).
     let orchestrated = match orchestrator_settings(parsed, cfg, models) {
         ok(o)  => o.is_some()
@@ -387,7 +398,7 @@ pub fn run(front: fn(Wiring) -> int) -> int {
     // Ctrl-C aborts the run (kills the stream and any running command) instead of the process.
     let interrupts = os.interrupted()
     let watcher = go watch_interrupts(interrupts, agent)
-    let outcome = agent.run(final_prompt)
+    let outcome = agent.run_with_images(final_prompt, images)
     watcher.cancel()
     built.close()
 

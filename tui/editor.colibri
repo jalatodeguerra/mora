@@ -18,6 +18,7 @@
 /// paste marker (`[paste #N +X lines]` / `[paste #N X chars]`) that is edited and moved over as
 /// one piece and expanded to the pasted text by `text()` and `submit_text()`.
 import term
+import ai.types
 import tui.ansi
 import tui.text
 
@@ -89,6 +90,9 @@ pub class Editor {
     col: int = 0
     pastes: Map[str, str] = {:}
     paste_seq: int = 0
+    /// Attached images by their marker (`[image #N name.png]`, also a key of `pastes`).
+    images: Map[str, types.Image] = {:}
+    image_seq: int = 0
     goal: int = -1
     wrap_w: int = 0
     scroll: int = 0
@@ -154,6 +158,7 @@ impl Editor {
     /// Replaces the whole buffer by `s`; the cursor goes to the end; paste markers are forgotten.
     pub fn set_text(self, s: str) {
         self.pastes.clear()
+        self.images.clear()
         self.lines = [[]]
         self.row = 0
         self.col = 0
@@ -163,6 +168,7 @@ impl Editor {
     /// Empties the buffer.
     pub fn clear(self) {
         self.set_text("")
+        self.image_seq = 0
         self.scroll = 0
     }
 
@@ -236,6 +242,32 @@ impl Editor {
         self.lines[self.row].insert(self.col, marker)
         self.col += 1
         self.goal = -1
+    }
+
+    /// Inserts an atomic `[image #N name]` marker for `im` at the cursor. The text of the editor
+    /// holds the marker as it is; `images()` returns the attached images.
+    pub fn attach_image(self, im: types.Image) {
+        self.image_seq += 1
+        let shown = if im.name.is_empty() { "image" } else { im.name }
+        let marker = "[image #{self.image_seq} {shown}]"
+        self.pastes[marker] = marker
+        self.images[marker] = im
+        self.lines[self.row].insert(self.col, marker)
+        self.col += 1
+        self.goal = -1
+    }
+
+    /// The images whose markers are still in the buffer, in text order.
+    pub fn images(self) -> List[types.Image] {
+        let out: List[types.Image] = []
+        for line in self.lines {
+            for u in line {
+                if let some(im) = self.images.get(u) {
+                    out.push(im)
+                }
+            }
+        }
+        return out
     }
 
     /// Deletes the `n` units before the cursor on its line (for completion).
