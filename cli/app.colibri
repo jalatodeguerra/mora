@@ -4,8 +4,10 @@ import io
 import os
 import rand
 import str
+import term
 import agent.advisor
 import agent.compaction
+import agent.events
 import agent.hooks
 import agent.loop
 import agent.provider
@@ -185,8 +187,22 @@ test "models listing hides embeddings unless --all and shows names with -v" {
     assert(format_models("p", ms, false, true).contains("    GLM 5.4\n"))
 }
 
-/// Runs the CLI and returns the process exit code.
-pub fn run() -> int {
+/// What a front end needs to call `build`: the parsed command line and everything resolved from
+/// it and from the configuration so far.
+pub struct Wiring {
+    pub parsed: args.Parsed
+    pub home: str
+    pub cfg: config.Config
+    pub registry: providers.Registry
+    pub models: List[types.ModelRef]
+    pub tool_list: List[tool.Tool]
+    pub edit_mode: str
+}
+
+/// Runs the CLI and returns the process exit code. `front` is the interactive UI: it is called
+/// when there is no prompt and standard input and output are terminals (`tui` imports `cli`, so
+/// `main` hands the function in).
+pub fn run(front: fn(Wiring) -> int) -> int {
     let parser = make_parser()
     let parsed = match parser.parse_args() {
         ok(p) => p
@@ -296,11 +312,119 @@ pub fn run() -> int {
         none    => positional.join(" ")
     }
     if prompt_text.trim().is_empty() {
+        // No prompt on a terminal: the interactive UI. Piped input or output keeps the error.
+        if term.is_tty(term.Stream.Stdin) && term.is_tty(term.Stream.Stdout) {
+            return front(
+                Wiring {
+                    parsed: parsed,
+                    home: home,
+                    cfg: cfg,
+                    registry: reg,
+                    models: models,
+                    tool_list: tool_list,
+                    edit_mode: edit_mode,
+                },
+            )
+        }
         io.eprintln("mora: no prompt given (use -p \"...\")")
         io.eprintln(parser.help_text())
         return 2
     }
 
+    let renderer = render.Renderer.new(
+        render.Style { json: parsed.flag("json"), verbose: parsed.flag("verbose") },
+    )
+    let built = match build(
+        parsed,
+        home,
+        cfg,
+        reg,
+        models,
+        tool_list,
+        fn(e) { renderer.show(e) },
+        parsed.flag("continue"),
+    ) {
+        ok(b)  => b
+        err(e) => return fail("{e}")
+    }
+    let agent = built.agent
+    let final_prompt = templates.expand_prompt(prompt_text, built.templates) or prompt_text
+
+    // Ctrl-C aborts the run (kills the stream and any running command) instead of the process.
+    let interrupts = os.interrupted()
+    let watcher = go watch_interrupts(interrupts, agent)
+    let outcome = agent.run(final_prompt)
+    watcher.cancel()
+    built.close()
+
+    return match outcome.stop {
+        Aborted => 130
+        Error => {
+            io.eprintln("mora: {outcome.reason or "error"}")
+            1
+        }
+        _ => {
+            if let some(r) = outcome.reason {
+                io.eprintln("mora: stopped: {r}")
+            }
+            0
+        }
+    }
+}
+
+/// An agent with everything wired (config, tools, skills, rules, memory, LSP, MCP, session
+/// store, compaction), shared by print mode and the interactive UI.
+pub class Built {
+    pub agent: loop.Agent
+    pub home: str
+    pub cwd: str
+    pub models: List[types.ModelRef]
+    pub registry: providers.Registry
+    pub cfg: config.Config
+    pub templates: List[templates.Template]
+    pub skills: List[skills.Skill]
+    pub settings: compaction.Settings
+    pub session_id: str
+    /// Path of the session file (empty without a session).
+    pub session_path: str
+    pub no_session: bool
+    /// The configuration `agent` was made from; `fresh_agent` derives new agents from it.
+    pub agent_cfg: loop.AgentConfig
+    mcp_clients: List[mcp_client.Client]
+    lsp_setup: setup.Installed
+}
+
+impl Built {
+    /// Closes the MCP clients and language servers.
+    pub fn close(self) {
+        mcp_tools.close_all(self.mcp_clients)
+        setup.close(self.lsp_setup)
+    }
+
+    /// A new agent with the same tools and settings on `store` (`/new`, `/resume`). Subagents
+    /// and tools keep forwarding events to the same `on_event`.
+    pub fn fresh_agent(self, st: store.SessionStore, session_id: str) -> loop.Agent {
+        let mut c = self.agent_cfg
+        c.store = st
+        c.session_id = session_id
+        return loop.Agent.new(c)
+    }
+}
+
+/// Wires everything for `cwd` (`--cwd` or the current directory): context files, skills, rules,
+/// memory, session store, compaction, LSP, MCP, subagents and the `Agent` itself. `on_event`
+/// receives the events of the agent and of its subagents. `err` carries the message to print
+/// after `mora: `.
+pub fn build(
+    parsed: args.Parsed,
+    home: str,
+    cfg: config.Config,
+    reg: providers.Registry,
+    models: List[types.ModelRef],
+    tool_list: List[tool.Tool],
+    on_event: fn(events.Event),
+    resume: bool,
+) -> Result[Built] {
     let cwd = match parsed.option("cwd") {
         some(c) => c
         none    => os.cwd() or "."
@@ -338,10 +462,7 @@ pub fn run() -> int {
         }
         d.rules
     }
-    let advisor_cfg = match advisor_settings(parsed, cfg) {
-        ok(a)  => a
-        err(e) => return fail("{e}")
-    }
+    let advisor_cfg = advisor_settings(parsed, cfg)?
     let mut memory_section = ""
     let mut memory_notes = ""
     if !parsed.flag("no-memory") {
@@ -353,40 +474,28 @@ pub fn run() -> int {
         memory_notes = memstore.notes_block(memstore.load_all(mp), MEMORY_PROMPT_TOKENS)
     }
     let templates_found = templates.discover(home, context.user_home(), cwd)
-    let final_prompt = templates.expand_prompt(prompt_text, templates_found) or prompt_text
 
     // Providers such as OpenCode Go reject requests without a session id, so a run without a
     // session file still gets one random id, used for the whole run (subagents derive from it).
     let mut session_id = ephemeral_session_id()
+    let mut session_path = ""
     let st: store.SessionStore = if parsed.flag("no-session") {
         store.MemoryStore.new()
     } else {
-        let js = match open_session(home, cwd, parsed.flag("continue")) {
+        let js = match open_session(home, cwd, resume) {
             ok(s)  => s
-            err(e) => return fail("cannot open session: {e}")
+            err(e) => return err("cannot open session: {e}")
         }
         session_id = js.id
+        session_path = js.path
         if verbose {
             io.eprintln("[session] {js.path}")
         }
         js
     }
 
-    let settings = match compaction_settings(parsed, cfg, models[0]) {
-        ok(x)  => x
-        err(e) => return fail("{e}")
-    }
-    let renderer = render.Renderer.new(render.Style { json: parsed.flag("json"), verbose: verbose })
-    let lsp_setup = match setup.install(
-        tool_list,
-        cfg.lsp,
-        cwd,
-        parsed.flag("no-lsp"),
-        hooks.NoHooks {},
-    ) {
-        ok(i)  => i
-        err(e) => return fail("{e}")
-    }
+    let settings = compaction_settings(parsed, cfg, models[0])?
+    let lsp_setup = setup.install(tool_list, cfg.lsp, cwd, parsed.flag("no-lsp"), hooks.NoHooks {})?
     let mcp_clients = add_ecosystem_tools(
         tool_list,
         parsed,
@@ -397,65 +506,59 @@ pub fn run() -> int {
         files,
         found_skills,
         settings,
-        renderer,
+        on_event,
         verbose,
         memory_section,
         memory_notes,
         lsp_setup.hooks,
     )
-    let agent = loop.Agent.new(
-        loop.AgentConfig {
-            system: "{prompt.build_with(tool_list, cwd, files, found_skills)}{memory_section}",
-            models: models,
-            backend: provider.RegistryBackend { registry: reg },
-            store: st,
-            tools: tool_list,
-            max_steps: some(parsed.int_option("max-steps") or MAX_STEPS_DEFAULT),
-            on_event: fn(e) { renderer.show(e) },
-            cwd: cwd,
-            session_id: session_id,
-            compaction: settings,
-            hooks: lsp_setup.hooks,
-            rules: found_rules,
-            advisor: advisor_cfg,
-            memories: memory_notes,
-        },
-    )
-    if parsed.flag("continue") {
+    let agent_cfg = loop.AgentConfig {
+        system: "{prompt.build_with(tool_list, cwd, files, found_skills)}{memory_section}",
+        models: models,
+        backend: provider.RegistryBackend { registry: reg },
+        store: st,
+        tools: tool_list,
+        max_steps: some(parsed.int_option("max-steps") or MAX_STEPS_DEFAULT),
+        on_event: on_event,
+        cwd: cwd,
+        session_id: session_id,
+        compaction: settings,
+        hooks: lsp_setup.hooks,
+        rules: found_rules,
+        advisor: advisor_cfg,
+        memories: memory_notes,
+    }
+    let agent = loop.Agent.new(agent_cfg)
+    let built = Built {
+        agent: agent,
+        home: home,
+        cwd: cwd,
+        models: models,
+        registry: reg,
+        cfg: cfg,
+        templates: templates_found,
+        skills: found_skills,
+        settings: settings,
+        session_id: session_id,
+        session_path: session_path,
+        no_session: parsed.flag("no-session"),
+        agent_cfg: agent_cfg,
+        mcp_clients: mcp_clients,
+        lsp_setup: lsp_setup,
+    }
+    if resume {
         let n = match agent.resume() {
             ok(n) => n
             err(e) => {
-                mcp_tools.close_all(mcp_clients)
-                setup.close(lsp_setup)
-                return fail("cannot load session: {e}")
+                built.close()
+                return err("cannot load session: {e}")
             }
         }
         if verbose {
             io.eprintln("[session] resumed {n} message(s)")
         }
     }
-
-    // Ctrl-C aborts the run (kills the stream and any running command) instead of the process.
-    let interrupts = os.interrupted()
-    let watcher = go watch_interrupts(interrupts, agent)
-    let outcome = agent.run(final_prompt)
-    watcher.cancel()
-    mcp_tools.close_all(mcp_clients)
-    setup.close(lsp_setup)
-
-    return match outcome.stop {
-        Aborted => 130
-        Error => {
-            io.eprintln("mora: {outcome.reason or "error"}")
-            1
-        }
-        _ => {
-            if let some(r) = outcome.reason {
-                io.eprintln("mora: stopped: {r}")
-            }
-            0
-        }
-    }
+    return ok(built)
 }
 
 /// Token budget of the saved notes block of a session.
@@ -521,7 +624,7 @@ fn add_ecosystem_tools(
     files: List[context.ContextFile],
     found_skills: List[skills.Skill],
     settings: compaction.Settings,
-    renderer: render.Renderer,
+    on_event: fn(events.Event),
     verbose: bool,
     memory_section: str,
     memory_notes: str,
@@ -568,7 +671,7 @@ fn add_ecosystem_tools(
                         ts,
                     ) => "{prompt.build_with(ts, cwd, files, found_skills)}{memory_section}",
                     agents: found.agents,
-                    on_event: fn(e) { renderer.show(e) },
+                    on_event: on_event,
                     hooks: child_hooks,
                     home: if parsed.flag("no-session") { none } else { some(home) },
                     max_depth: depth,
