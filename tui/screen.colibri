@@ -16,10 +16,9 @@
 ///   lines no longer fit, newlines at the last row scroll the oldest rows into the scrollback.
 /// - Frames redraw only the rows that differ from the previous frame. Each row is erased first
 ///   (`CSI 2K`) and then written; nothing is erased after a full-width line (pending wrap).
-/// - Resize: how the terminal reflowed the committed rows is unknown, so `top` becomes
-///   `height - live_len` and the whole region is redrawn at the new size. Committed content above
-///   stays wherever the terminal put it, and a window that grew leaves a gap of blank rows
-///   between the committed lines and the live area until the next scroll.
+/// - Resize: how the terminal reflowed the committed rows is unknown. `resize` alone only moves
+///   `top` to `height - live_len`; the app instead debounces resizes and calls `repaint` with
+///   the history re-rendered at the new width (see there).
 /// - Exit: the region is erased and the cursor left at `top`, so the shell prompt follows the
 ///   transcript.
 ///
@@ -60,6 +59,8 @@ pub class Screen {
     renew: bool = false
     /// The next frame recomputes `top` and redraws the region (resize).
     full: bool = false
+    /// The next frame wipes the visible screen and repaints it (`repaint`).
+    wipe: bool = false
     frames: int = 0
 }
 
@@ -99,6 +100,21 @@ impl Screen {
             self.height = height.max(1)
             self.full = true
         }
+    }
+
+    /// Repaints everything after a resize: erases every visible row (one `CSI row;1H` +
+    /// `CSI 2K` each), writes the end of the history (`tail`, already rendered at the new
+    /// width; only its last rows that fit above the live area are kept) from the top row, then
+    /// draws the live area bottom-aligned. `top` is the row below the tail.
+    ///
+    /// The erase is per row on purpose: `CSI 2J` is turned into a scrollback push by Windows
+    /// Terminal and VTE, and `CSI 3J` would destroy the user's scrollback. Rows that already
+    /// scrolled into the scrollback are not touched, so the terminal's own reflow of them
+    /// during a drag (fragments of old, differently wrapped frames) stays there; that cannot be
+    /// repaired and is accepted.
+    pub fn repaint(self, tail: List[str], lines: List[str], cursor: (int, int)?) {
+        self.wipe = true
+        self.frame(tail, lines, cursor)
     }
 
     /// Forces the next frame to redraw the whole live region.
@@ -182,7 +198,7 @@ impl Screen {
         }
     }
 
-    fn frame(self, commits: List[str], lines_in: List[str], cursor_in: (int, int)?) {
+    fn frame(self, commits_in: List[str], lines_in: List[str], cursor_in: (int, int)?) {
         // keep only the bottom rows that fit on the terminal
         let mut lines = lines_in
         let mut cursor = cursor_in
@@ -201,6 +217,7 @@ impl Screen {
             }
         }
         let n = lines.len()
+        let mut commits = commits_in
 
         let b = StrBuilder()
         let mut wrote = false
@@ -224,7 +241,23 @@ impl Screen {
             b.push(goto(0, 0))
             self.top = 0
             self.started = true
+            self.wipe = false
             self.renew = false
+            self.full = false
+            self.forget()
+            wrote = true
+        } else if self.wipe {
+            b.push(ansi.hide_cursor())
+            for r in 0..self.height {
+                b.push(goto(r, 0))
+                b.push(ansi.erase_line())
+            }
+            let room = (self.height - n).max(0)
+            if commits.len() > room {
+                commits = commits[commits.len() - room..]
+            }
+            self.top = 0
+            self.wipe = false
             self.full = false
             self.forget()
             wrote = true

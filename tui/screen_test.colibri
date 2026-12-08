@@ -292,3 +292,45 @@ test "clear_live before anything was drawn only shows the cursor" {
     s.clear_live()
     assert_eq(cap.frames, [SHOW])
 }
+
+test "repaint erases every row one by one, never with 2J or 3J, and refills from the top" {
+    let (s, cap) = setup(20, 6)
+    s.commit(["a", "b", "c", "d", "e", "f", "g"])
+    s.draw(["box", "foot"], some((0, 0)))
+    let n = cap.frames.len()
+    s.resize(12, 8)
+    s.repaint(["h1", "h2", "h3", "h4", "h5", "h6", "h7", "h8"], ["box", "foot"], some((0, 0)))
+    assert_eq(cap.frames.len(), n + 1)
+    let f = cap.frames[n]
+    for r in 1..9 {
+        assert(f.contains("{E}[{r};1H{E}[2K"))
+    }
+    for fr in cap.frames {
+        assert_eq(fr.contains("{E}[2J"), false)
+        assert_eq(fr.contains("{E}[3J"), false)
+    }
+    let t = term_new(8)
+    term_feed(t, f)
+    // the last six history rows fit above the two live rows
+    assert_eq(t.rows, ["h3", "h4", "h5", "h6", "h7", "h8", "box", "foot"])
+    assert_eq(s.top_row(), 6)
+    assert_eq(t.scrollback, [])
+}
+
+test "repaint with a short history leaves blank padding above the live area" {
+    let (s, cap) = setup(20, 6)
+    s.draw(["box", "foot"], some((0, 0)))
+    s.resize(20, 8)
+    s.repaint(["h1", "h2"], ["box", "foot"], none)
+    let t = term_new(8)
+    feed_all(t, cap, 1)
+    assert_eq(t.rows, ["h1", "h2", "", "", "", "", "box", "foot"])
+    assert_eq(s.top_row(), 2)
+    // the next frame only diffs from the repainted state
+    let n = cap.frames.len()
+    s.draw(["box", "foot"], none)
+    assert_eq(cap.frames.len(), n)
+    s.commit(["h3"])
+    term_feed(t, cap.frames[n])
+    assert_eq(t.rows, ["h1", "h2", "h3", "", "", "", "box", "foot"])
+}

@@ -41,6 +41,8 @@ pub enum Msg {
     Done(outcome: events.Outcome)
     /// Animation tick (only sent while something animates).
     Tick
+    /// 150 ms passed since resize number `seq`; the repaint runs when it was the last one.
+    Settled(seq: int)
     /// SIGINT / SIGTERM.
     Signal(terminate: bool)
     /// The model catalogs were fetched.
@@ -112,7 +114,22 @@ class Ui {
     compact_events: bool = false
     pending: List[str] = []
     session_path: str = ""
+    /// The committed items of this session (the last `HISTORY_CAP`), kept so that a resize can
+    /// re-render them at the new width. Assistant items are stored whole (`skip: 0`).
+    history: List[transcript.Item] = []
+    /// Number of Resize events so far; a `Settled` message only counts for the last one.
+    resize_seq: int = 0
+    /// A resize is waiting to settle: no frames are drawn meanwhile.
+    resizing: bool = false
+    /// The next frame repaints the whole screen from `history`.
+    repaint: bool = false
 }
+
+/// Committed items kept for repaints.
+const HISTORY_CAP = 300
+
+/// Quiet time after the last Resize event before the screen is repainted.
+const RESIZE_SETTLE = 0.15
 
 // ---- background jobs --------------------------------------------------------------------------
 
@@ -147,6 +164,11 @@ fn ticker(ui: Ui) {
             ui.ch.send(Msg.Tick)
         }
     }
+}
+
+fn settle_after(seq: int, ch: Channel[Msg]) {
+    wait(RESIZE_SETTLE)
+    ch.send(Msg.Settled(seq: seq))
 }
 
 fn compact_job(agent: loop.Agent, focus: str, ch: Channel[Msg]) {
@@ -213,6 +235,13 @@ impl Ui {
             if let some(tools) = tools_of(it) {
                 self.last_group = tools
             }
+            self.history.push(match it {
+                Assistant(text, _) => transcript.Item.Assistant(text: text, skip: 0)
+                _                  => it
+            })
+            if self.history.len() > HISTORY_CAP {
+                self.history = self.history[self.history.len() - HISTORY_CAP..]
+            }
             for l in transcript.render_item(it, self.w, self.st) {
                 self.pending.push(l)
             }
@@ -251,9 +280,31 @@ impl Ui {
     }
 
     fn draw(self) {
+        if self.resizing {
+            // the geometry is changing: draw nothing until the resize settles
+            return
+        }
         if !self.hint.is_empty() && self.hint_until > 0.0 && time.now() >= self.hint_until {
             self.hint = ""
             self.hint_until = 0.0
+        }
+        if self.repaint {
+            self.repaint = false
+            self.pending = []
+            // blocks of the streaming answer committed at the old width are committed again
+            self.live.committed = 0
+            let (lines, cursor) = self.live_frame()
+            let budget = (self.h - lines.len()).max(0)
+            let mut tail: List[str] = []
+            let mut i = self.history.len()
+            while i > 0 && tail.len() < budget {
+                i -= 1
+                let rows = transcript.render_item(self.history[i], self.w, self.st)
+                rows.extend(tail)
+                tail = rows
+            }
+            self.scr.repaint(tail, lines, cursor)
+            return
         }
         let commit: List[str] = []
         for l in self.pending {
@@ -263,6 +314,12 @@ impl Ui {
         for l in transcript.drain_stable(self.live, self.w, self.st) {
             commit.push(l)
         }
+        let (lines, cursor) = self.live_frame()
+        self.scr.commit_and_draw(commit, lines, cursor)
+    }
+
+    /// The live area (streaming text, queue, menu, editor box, footer) and the cursor in it.
+    fn live_frame(self) -> (List[str], (int, int)?) {
         let now = time.now()
         let lines: List[str] = transcript.render_live(self.live, self.w, self.st, self.frame, now)
         let below: List[str] = self.q.render(self.w, self.st)
@@ -289,7 +346,7 @@ impl Ui {
             lines.push(l)
         }
         lines.push(commands.footer_line(self.footer(), self.w, self.st))
-        self.scr.commit_and_draw(commit, lines, some((top + view.cursor_row, view.cursor_col)))
+        return (lines, some((top + view.cursor_row, view.cursor_col)))
     }
 
     /// The Ctrl+O panel: the last tool group expanded, cut to the rows the terminal has left
@@ -314,6 +371,12 @@ impl Ui {
             Tick => {
                 self.tick_pending = false
                 self.frame += 1
+            }
+            Settled(seq) => {
+                if seq == self.resize_seq {
+                    self.resizing = false
+                    self.repaint = true
+                }
             }
             Signal(terminate) => {
                 self.quit = true
@@ -362,6 +425,9 @@ impl Ui {
                 self.w = c
                 self.h = r
                 self.scr.resize(c, r)
+                self.resize_seq += 1
+                self.resizing = true
+                let _ = go settle_after(self.resize_seq, self.ch.clone())
             }
             Focus(_) => {}
         }
@@ -947,6 +1013,7 @@ impl Ui {
             self.pending = []
         }
         self.scr.reset()
+        self.history = []
         self.commit_items([transcript.Item.Banner(text: banner_text())])
     }
 
