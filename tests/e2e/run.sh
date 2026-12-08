@@ -381,6 +381,21 @@ else
   echo "  skip worktree isolation: git is not on PATH"
 fi
 
+echo "== image input"
+"${PY[@]}" -c '
+import base64,sys
+open(sys.argv[1],"wb").write(base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4//8/AAX+Av6nNYGEAAAAAElFTkSuQmCC"))' "$PROJ/pic.png"
+OUT="$(mora -p "what is this picture" --image "$PROJ/pic.png" --model mock/plain --no-session 2>/dev/null)"
+contains "$OUT" "plain answers" && ok "print mode --image runs" || bad "--image run: $OUT"
+[ "$(req_query '[p["type"] for p in posts[-1]["body"]["messages"][-1]["content"]]')" = "['text', 'image_url']" ] && ok "--image sent as text plus image_url part" || bad "--image content parts"
+[ "$(req_query 'posts[-1]["body"]["messages"][-1]["content"][1]["image_url"]["url"][:22]')" = "data:image/png;base64," ] && ok "image is a base64 data URL" || bad "image data URL"
+OUT="$(mora -p "x" --image "$PROJ/hello.txt" --model mock/plain --no-session 2>&1)"
+contains "$OUT" "not a PNG, JPEG, GIF or WebP" && ok "--image of a non-image is a clear error" || bad "--image non-image: $OUT"
+OUT="$(mora -p "look at the picture" --model mock/readimg --no-session 2>/dev/null)"
+contains "$OUT" "image said: [image pic.png" && ok "read of a PNG returns the image label" || bad "read image: $OUT"
+[ "$(req_query '[p["type"] for p in posts[-1]["body"]["messages"][-1]["content"]]')" = "['text', 'image_url']" ] && ok "tool-result image follows the tool message as a user message" || bad "tool-result image message"
+[ "$(req_query 'posts[-1]["body"]["messages"][-2]["role"]')" = "tool" ] && ok "tool message precedes the image message" || bad "tool then image order"
+
 echo "== ACP server (mora acp)"
 ACPOUT="$("${PY[@]}" "$ROOT/tests/fixtures/acp_client.py" "$COLIBRI" "$ROOT" --base-url "$BASE" 2>&1)"
 echo "$ACPOUT" | grep -E '^(==|  ok|  FAIL)'

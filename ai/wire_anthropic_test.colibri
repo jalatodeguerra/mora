@@ -34,8 +34,20 @@ fn sample_request(cache: bool) -> request.Request {
                     ],
                 },
             ),
-            types.Message.ToolResult(call_id: "c1", name: "ls", content: "a", is_error: false),
-            types.Message.ToolResult(call_id: "c2", name: "ls", content: "boom", is_error: true),
+            types.Message.ToolResult(
+                call_id: "c1",
+                name: "ls",
+                content: "a",
+                is_error: false,
+                images: [],
+            ),
+            types.Message.ToolResult(
+                call_id: "c2",
+                name: "ls",
+                content: "boom",
+                is_error: true,
+                images: [],
+            ),
         ],
         tools: [
             types.ToolDef { name: "zed", description: "z", input_schema: jsonx.empty_obj() },
@@ -158,7 +170,13 @@ test "anthropic request: orphan tool calls in a stored history are answered afte
                 ],
             },
         ),
-        types.Message.ToolResult(call_id: "c1", name: "ls", content: "a", is_error: false),
+        types.Message.ToolResult(
+            call_id: "c1",
+            name: "ls",
+            content: "a",
+            is_error: false,
+            images: [],
+        ),
         types.Message.user("again"),
     ]
     let req = request.Request {
@@ -174,4 +192,70 @@ test "anthropic request: orphan tool calls in a stored history are answered afte
     assert_eq(results.len(), 3)
     assert_eq(results.map(fn(b) => jsonx.get_str(b, "tool_use_id") or "")[0..2], ["c1", "c2"])
     assert_eq(jsonx.get_bool(results[1], "is_error"), some(true))
+}
+
+fn png(name: str) -> types.Image => types.Image {
+    media_type: "image/png",
+    data: "QUJD",
+    name: name,
+}
+
+test "anthropic request: user images go before the text as base64 sources" {
+    let req = request.Request {
+        model: types.ModelRef { provider: "p", model: "claude-x" },
+        system: "",
+        messages: [types.Message.user_with("what is this?", [png("a.png")])],
+    }
+    let body = json.parse(wire_anthropic.build_request(req)).expect("json")
+    let msgs = jsonx.get_list(body, "messages").expect("messages")
+    let blocks = jsonx.get_list(msgs[0], "content").expect("blocks")
+    assert_eq(blocks.len(), 2)
+    assert_eq(jsonx.get_str(blocks[0], "type"), some("image"))
+    let src = blocks[0].get("source").expect("source")
+    assert_eq(jsonx.get_str(src, "type"), some("base64"))
+    assert_eq(jsonx.get_str(src, "media_type"), some("image/png"))
+    assert_eq(jsonx.get_str(src, "data"), some("QUJD"))
+    assert_eq(jsonx.get_str(blocks[1], "text"), some("what is this?"))
+    // an image-only message has no empty text block
+    let only = request.Request {
+        model: types.ModelRef { provider: "p", model: "claude-x" },
+        system: "",
+        messages: [types.Message.user_with("", [png("a.png")])],
+    }
+    let b2 = json.parse(wire_anthropic.build_request(only)).expect("json")
+    let m2 = jsonx.get_list(b2, "messages").expect("messages")
+    assert_eq(jsonx.get_list(m2[0], "content").expect("blocks").len(), 1)
+}
+
+test "anthropic request: a tool result with images has a content list of text and images" {
+    let req = request.Request {
+        model: types.ModelRef { provider: "p", model: "claude-x" },
+        system: "",
+        messages: [
+            types.Message.user("look"),
+            types.Message.Assistant(
+                msg: types.AssistantMessage {
+                    tool_calls: [types.ToolCall { id: "c1", name: "read", arguments: "{{}}" }],
+                },
+            ),
+            types.Message.ToolResult(
+                call_id: "c1",
+                name: "read",
+                content: "[image a.png, 1 KB]",
+                is_error: false,
+                images: [png("a.png")],
+            ),
+        ],
+    }
+    let text = wire_anthropic.build_request(req)
+    assert_eq(wire_anthropic.build_request(req), text)
+    let body = json.parse(text).expect("json")
+    let msgs = jsonx.get_list(body, "messages").expect("messages")
+    let tr = jsonx.get_list(msgs[2], "content").expect("blocks")[0]
+    assert_eq(jsonx.get_str(tr, "type"), some("tool_result"))
+    let inner = jsonx.get_list(tr, "content").expect("content list")
+    assert_eq(inner.len(), 2)
+    assert_eq(jsonx.get_str(inner[0], "text"), some("[image a.png, 1 KB]"))
+    assert_eq(jsonx.get_str(inner[1], "type"), some("image"))
+    assert_eq(jsonx.get_str(inner[1].get("source").expect("source"), "data"), some("QUJD"))
 }

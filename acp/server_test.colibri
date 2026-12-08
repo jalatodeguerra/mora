@@ -1,5 +1,6 @@
 /// The ACP server driven in-process: a scripted model, real file tools, and the test acting as
 /// the client through the server's line interface.
+import base64
 import fs
 import json
 import os
@@ -11,6 +12,7 @@ import agent.rules
 import agent.tool
 import acp.proto
 import acp.server
+import ai.image
 import ai.request
 import ai.types
 import tools.ask_user
@@ -30,6 +32,8 @@ class Script {
     /// The model of every request, and the number of messages it carried.
     models_seen: List[str] = []
     sizes_seen: List[int] = []
+    /// Images of the user messages of the latest request.
+    images_seen: List[types.Image] = []
 }
 
 impl provider.ModelBackend for Script {
@@ -41,6 +45,14 @@ impl provider.ModelBackend for Script {
     ) -> Result[types.AssistantMessage] {
         self.models_seen.push(req.model.to_str())
         self.sizes_seen.push(req.messages.len())
+        self.images_seen = []
+        for m in req.messages {
+            if let User(_, imgs) = m {
+                for im in imgs {
+                    self.images_seen.push(im)
+                }
+            }
+        }
         if self.hang {
             on_event(types.StreamEvent.TextDelta(text: "partial "))
             while !ab.is_aborted() {
@@ -240,6 +252,10 @@ test "initialize negotiates the version and advertises the capabilities" {
         jsonx.get_bool(caps.get("promptCapabilities") or jsonx.empty_obj(), "embeddedContext"),
         some(true),
     )
+    assert_eq(
+        jsonx.get_bool(caps.get("promptCapabilities") or jsonx.empty_obj(), "image"),
+        some(true),
+    )
     assert_eq(jsonx.get_str(res.get("agentInfo") or jsonx.empty_obj(), "name"), some("mora"))
     req(r, 2, "authenticate", "\{\"methodId\":\"none\"\}")
     assert(response(r, 2).get("error").is_none())
@@ -251,6 +267,26 @@ test "initialize negotiates the version and advertises the capabilities" {
     send(r, "this is not json")
     let bad = await_line(r, "parse error", fn(m) => (m.get("id") or json.Value.int(0)).is_null())
     assert_eq(jsonx.get_int(bad.get("error") or jsonx.empty_obj(), "code"), some(-32700))
+    finish(r)
+}
+
+test "an image block of session/prompt reaches the model as an image" {
+    let dir = fs.make_temp_dir("mora-acp-i-").expect("tmp")
+    defer fs.remove_tree(dir)
+    let script = Script { steps: [say("a pixel")] }
+    let r = rig(script, [])
+    let sid = open(r, dir)
+    let data = base64.encode(image.tiny_png())
+    req(
+        r,
+        3,
+        "session/prompt",
+        "\{\"sessionId\":\"{sid}\",\"prompt\":[\{\"type\":\"text\",\"text\":\"what is it\"\},\{\"type\":\"image\",\"data\":\"{data}\",\"mimeType\":\"image/png\"\}]\}",
+    )
+    assert_eq(stop_reason(response(r, 3)), "end_turn")
+    assert_eq(script.images_seen.len(), 1)
+    assert_eq(script.images_seen[0].media_type, "image/png")
+    assert_eq(script.images_seen[0].data, data)
     finish(r)
 }
 

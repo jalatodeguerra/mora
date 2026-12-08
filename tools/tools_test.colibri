@@ -1,7 +1,9 @@
+import base64
 import fs
 import time
 import json
 import agent.tool
+import ai.image
 import tools.all
 import tools.bash
 import tools.edit
@@ -249,4 +251,27 @@ test "model_path: backslash paths become forward-slash paths on Windows only" {
     assert_eq(support.resolve_for("/w", "/etc/x", false), "/etc/x")
     // on Windows a relative backslash path joins onto cwd with forward slashes
     assert_eq(support.resolve_for("/w", "sub\\file.txt", true), "/w/sub/file.txt")
+}
+
+test "read returns an image file as an image part" {
+    let dir = sandbox()
+    defer fs.remove_tree(dir)
+    fs.write_bytes("{dir}/pic.png", image.tiny_png()).expect("w")
+    let r = read.ReadTool {}.run(args([("path", s("pic.png"))]), ctx(dir)).expect("run")
+    assert(!r.is_error)
+    assert_eq(r.content, "[image pic.png, 1 KB]")
+    assert_eq(r.images.len(), 1)
+    assert_eq(r.images[0].media_type, "image/png")
+    assert_eq(r.images[0].data, base64.encode(image.tiny_png()))
+}
+
+test "read reports a fake image and a missing one as errors" {
+    let dir = sandbox()
+    defer fs.remove_tree(dir)
+    fs.write("{dir}/fake.png", "just text").expect("w")
+    let r = read.ReadTool {}.run(args([("path", s("fake.png"))]), ctx(dir)).expect("run")
+    assert(r.is_error)
+    assert(r.content.contains("not a PNG, JPEG, GIF or WebP"))
+    let m = read.ReadTool {}.run(args([("path", s("none.png"))]), ctx(dir)).expect("run")
+    assert(m.is_error)
 }

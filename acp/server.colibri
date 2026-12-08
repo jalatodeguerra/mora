@@ -471,7 +471,7 @@ impl Server {
             }
         }
         let prompt = jsonx.obj()
-        prompt.bool("image", false)
+        prompt.bool("image", true)
         prompt.bool("audio", false)
         prompt.bool("embeddedContext", true)
         let mcp = jsonx.obj()
@@ -816,15 +816,17 @@ impl Server {
                 "a prompt turn is already running in this session",
             )
         }
-        let text = proto.prompt_text(jsonx.get_list(params, "prompt") or [])
-        if text.trim().is_empty() {
+        let blocks = jsonx.get_list(params, "prompt") or []
+        let text = proto.prompt_text(blocks)
+        let images = proto.prompt_images(blocks)
+        if text.trim().is_empty() && images.is_empty() {
             return self.reply_err(id, proto.INVALID_PARAMS, "the prompt is empty")
         }
         s.running = true
         s.cancelled = false
         s.turn += 1
         s.used = self.tick()
-        let outcome = s.agent.run(text)
+        let outcome = s.agent.run_with_images(text, images)
         s.running = false
         // After `session/cancel` the answer is always `cancelled` (what the client asked for),
         // whatever way the run ended.

@@ -2,12 +2,14 @@
 ///
 /// Newline-delimited JSON-RPC 2.0. This module is pure: it builds and parses messages and maps
 /// mora's events, tool calls and sessions onto ACP's shapes. `acp.server` does the talking.
+import base64
 import json
 import str
 import agent.ask
 import agent.compaction
 import agent.events
 import agent.todo
+import ai.image
 import ai.types
 import mcp.config
 import tools.hashline
@@ -404,6 +406,18 @@ pub fn text_chunk(kind: str, t: str) -> json.Value {
     return o.build()
 }
 
+/// An image chunk of `kind` (see `text_chunk`).
+pub fn image_chunk(kind: str, im: types.Image) -> json.Value {
+    let inner = jsonx.obj()
+    inner.str("type", "image")
+    inner.str("data", im.data)
+    inner.str("mimeType", im.media_type)
+    let o = jsonx.obj()
+    o.str("sessionUpdate", kind)
+    o.val("content", inner.build())
+    return o.build()
+}
+
 /// The `plan` update for a todo list.
 pub fn plan_update(items: List[todo.Item]) -> json.Value {
     let entries: List[json.Value] = []
@@ -716,8 +730,32 @@ pub fn ask_permission_answer(res: json.Value, q: ask.Question) -> ask.Answer {
 // ---------------------------------------------------------------------------------------------
 // Prompts and sessions
 
+/// The image of an `image` prompt block (`data` base64, `mimeType`), or `none` when the data is not
+/// a PNG, JPEG, GIF or WebP, or is too large. The media type comes from the bytes, not the block.
+pub fn block_image(b: json.Value) -> types.Image? {
+    if (jsonx.get_str(b, "type") or "") != "image" {
+        return none
+    }
+    let data = jsonx.get_str(b, "data") or return none
+    let bytes = base64.decode(data) or return none
+    let im = image.from_bytes(bytes, "") or return none
+    return some(im)
+}
+
+/// The images of a prompt, in order (see `block_image`).
+pub fn prompt_images(blocks: List[json.Value]) -> List[types.Image] {
+    let out: List[types.Image] = []
+    for b in blocks {
+        if let some(im) = block_image(b) {
+            out.push(im)
+        }
+    }
+    return out
+}
+
 /// Text of a prompt: text blocks as they are, links and embedded resources as references the
-/// model can act on. Images and audio are not supported and are noted as omitted.
+/// model can act on. Valid images are returned by `prompt_images` and add no text; images that
+/// cannot be used and audio are noted as omitted.
 pub fn prompt_text(blocks: List[json.Value]) -> str {
     let parts: List[str] = []
     for b in blocks {
@@ -736,8 +774,12 @@ pub fn prompt_text(blocks: List[json.Value]) -> str {
             } else {
                 parts.push("[Attached binary resource: {uri}]")
             }
-        } else if kind == "image" || kind == "audio" {
-            parts.push("[{kind} attachment omitted: not supported]")
+        } else if kind == "image" {
+            if block_image(b).is_none() {
+                parts.push("[image attachment omitted: not a PNG, JPEG, GIF or WebP, or too large]")
+            }
+        } else if kind == "audio" {
+            parts.push("[audio attachment omitted: not supported]")
         }
     }
     return parts.join("\n\n")
@@ -825,8 +867,8 @@ pub fn parse_mcp_servers(servers: List[json.Value]) -> (List[config.ServerConfig
 /// or the compaction summary; session files carry no separate flag.
 pub fn is_internal_user(m: types.Message) -> bool {
     return match m {
-        User(t) => t.starts_with("<system-reminder>") || compaction.is_summary(m)
-        _       => false
+        User(t, _) => t.starts_with("<system-reminder>") || compaction.is_summary(m)
+        _          => false
     }
 }
 
@@ -835,20 +877,25 @@ pub fn is_internal_user(m: types.Message) -> bool {
 pub fn replay_updates(messages: List[types.Message], cwd: str) -> List[json.Value] {
     let results = Map[str, types.Message]()
     for m in messages {
-        if let ToolResult(id, _, _, _) = m {
+        if let ToolResult(id, _, _, _, _) = m {
             results[id] = m
         }
     }
     let out: List[json.Value] = []
     for m in messages {
         match m {
-            User(t) => {
+            User(t, images) => {
                 let kind = if is_internal_user(m) {
                     "agent_thought_chunk"
                 } else {
                     "user_message_chunk"
                 }
-                out.push(text_chunk(kind, t))
+                for im in images {
+                    out.push(image_chunk(kind, im))
+                }
+                if !t.is_empty() || images.is_empty() {
+                    out.push(text_chunk(kind, t))
+                }
             }
             Assistant(msg) => {
                 if !msg.thinking.is_empty() {
@@ -860,12 +907,12 @@ pub fn replay_updates(messages: List[types.Message], cwd: str) -> List[json.Valu
                 for c in msg.tool_calls {
                     let start = tool_call_update(c.id, tool_title(c), c, cwd, none)
                     out.push(start)
-                    if let some(ToolResult(_, _, content, is_err)) = results.get(c.id) {
+                    if let some(ToolResult(_, _, content, is_err, _)) = results.get(c.id) {
                         out.push(tool_result_update(c.id, content, is_err, none, c.name))
                     }
                 }
             }
-            ToolResult(_, _, _, _) => {}
+            ToolResult(_, _, _, _, _) => {}
         }
     }
     return out

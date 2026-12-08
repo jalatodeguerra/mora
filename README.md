@@ -37,6 +37,7 @@ $ colibri build . -o mora && ./mora -p "..."                      # one executab
 | `--json` | print agent events as JSONL on stdout |
 | `-v, --verbose` | show thinking, token usage and the session path on stderr |
 | `--cwd DIR` | working directory for tools (default: current) |
+| `--image FILE` | attach an image (PNG, JPEG, GIF, WebP; max 5 MB) to the prompt; repeatable (see Images) |
 | `--edit-mode hashline\|replace` | file editing style (default `hashline`, see below; also `$MORA_EDIT_MODE`, `edit_mode` in `config.json`) |
 | `--no-skills` | do not discover or list skills |
 | `--list-resources` | list discovered context files, skills and prompt templates, then exit (same as `mora config`) |
@@ -264,7 +265,7 @@ it (nothing is printed twice).
 | Ctrl+A/E, Alt+B/F, Ctrl+W, Ctrl+U/K, Alt+Backspace | editing |
 
 Large pastes (more than 10 lines or 1000 characters) show as `[paste #1 +42 lines]` and are
-expanded when sent.
+expanded when sent. Images show as `[image #1 name.png]` (see Images).
 
 Menus and pickers show as many rows as fit above the input box (3 to 20 for pickers) and scroll:
 a dim `↑ 12 more  ↓ 40 more` line says how many rows are out of view. The **model picker** (`/model`,
@@ -289,6 +290,31 @@ conversation (it is sent with your next message); `!!cmd` only shows it.
 Shift+Enter is usually not distinguishable from Enter: use **Ctrl+J** for a newline.
 
 ## Features
+
+### Images
+
+Models can see images: PNG, JPEG, GIF and WebP, detected by their magic bytes, at most 5 MiB per file
+(a bigger file or another format is a clear error). An image is stored base64-encoded in the message
+(`images` list with `media_type`, `data`, `name` in the session JSONL), so sessions stay self-contained
+and old session files without it still load. Ways in:
+
+- **`read`** on an image file returns the text `[image path, N KB]` plus the image.
+- **MCP** tool results with `image` blocks become images of the tool result.
+- **Print mode**: `mora -p "what is wrong here?" --image shot.png --image other.jpg`.
+- **Interactive UI**: `@path/to/img.png` (Tab-completing an image path in the `@` menu, or typing it)
+  attaches the image; pasting or dropping a file path that is an image (plain, quoted, `\ `-escaped or
+  `file://`) attaches it. Attachments show as `[image #1 name.png]` in the editor, are atomic like paste
+  markers and are sent with the message (only when mora is idle).
+- **ACP**: `image` content blocks in `session/prompt` (advertised as `promptCapabilities.image`);
+  resumed sessions replay them as image chunks.
+
+On the wire, Anthropic gets `{"type":"image","source":{"type":"base64",...}}` blocks in user messages
+(before the text) and inside `tool_result` content. OpenAI chat completions gets `image_url` parts with a
+`data:` URL in user messages; a `tool` message cannot hold images there, so the tool messages of a batch
+keep their text and one user message with the images, each group labeled with its tool call, follows the
+last of them. Compaction counts an image as 1500 tokens and sends the summarizer a placeholder line instead
+of the bytes. When the provider answers that the model does not accept images, mora reports
+"this model does not accept images; remove the image or switch to a vision-capable model".
 
 ### Compaction
 
@@ -585,7 +611,8 @@ priority first, `~/.mora/mcp.json`, `./.cursor/mcp.json`, `./.mcp.json` (Claude 
 `${VAR}` / `${VAR:-default}` are expanded from the environment, `"disabled": true` skips an entry,
 `timeout` is seconds per tool call (default 120). Every server's tools become mora tools named
 `mcp__<server>__<tool>` with the server's `inputSchema`; text results are returned as text, images and
-audio become a one-line placeholder (mora has no image input yet), `isError` results are error results.
+audio become a one-line placeholder; PNG, JPEG, GIF and WebP images (up to 5 MB) are passed to the model as real images
+(see Images); `isError` results are error results.
 **Trust.** Project files are repo-supplied and start programs, so they only load for a trusted project;
 `~/.mora/mcp.json` (user level) always loads. See [Project trust](#project-trust). All servers are connected at startup in parallel; one that fails to start or answer is skipped with a
 warning on stderr. `--no-mcp` turns the feature off. The servers are shut down (stdin closed, then
@@ -666,7 +693,7 @@ other flags go before `acp` (`mora --model p/m --no-session acp`); logs go to st
 
 | ACP | mora |
 | --- | --- |
-| `initialize` | protocol version 1; `loadSession`, `sessionCapabilities` (`resume`, `close`), `promptCapabilities.embeddedContext`, `mcpCapabilities.http`; no auth methods (`authenticate` is a no-op) |
+| `initialize` | protocol version 1; `loadSession`, `sessionCapabilities` (`resume`, `close`), `promptCapabilities` (`image`, `embeddedContext`), `mcpCapabilities.http`; no auth methods (`authenticate` is a no-op) |
 | `session/new {cwd, mcpServers}` | a session in `cwd` with the built-in tools, mora's own `mcp.json` servers plus the client's (stdio and http), the `task` tool; session files as usual |
 | `session/resume` | reopens the stored session like `session/load`, but sends no replay (the client keeps its own history); the context is back for the next prompt |
 | `session/set_config_option` | `configId: "model"`, `value: "provider/model"` (any model of a known provider; `-32602` otherwise): the session's following model calls use it, without fallbacks. `session/new`, `session/load` and `session/resume` list the option in `configOptions` (category `model`, a select; the current model is always among its values) |
@@ -707,8 +734,7 @@ Tool call ids are `t<turn>:<call id>` (unique per session, since models reuse ca
 calls add the task path, `t<turn>:<task>:<call id>`, and their titles are prefixed `[agent]`; their
 text is not streamed. Paths in titles, locations, diffs and `fs/*` requests are absolute and in the
 platform's native form (`E:\proj\a.txt` on Windows). The text of `read` results shown to the client has
-the hashline anchors (`12:a3f|`) removed; the model still gets them. Not implemented: terminals (`bash` runs locally), `session/list`, images and
-audio in prompts, slash commands, other config options than the model.
+the hashline anchors (`12:a3f|`) removed; the model still gets them. Not implemented: terminals (`bash` runs locally), `session/list`, audio in prompts, slash commands, other config options than the model.
 
 A session gets the same setup as the CLI: memory tools and the Memories prompt section (`--no-memory`),
 the `lsp` tool and diagnostics appended to edit results (`--no-lsp`, `lsp` in `config.json`), stream rules
@@ -764,10 +790,10 @@ context overflow is detected, everything else is final.
 
 ```
 main.colibri            entry point
-cli/                    app.colibri (flags, wiring), config.colibri, prompt.colibri, render.colibri
+cli/                    app.colibri (flags, wiring), attach.colibri (image attachments), config.colibri, prompt.colibri, render.colibri
 tui/                    interactive UI: app (event loop), question (the ask_user panel), commands (slash/menus/queue/footer), sources, transcript (events to items), markdown, editor, screen (inline renderer), ansi, text, history
 ai/                     provider layer (imports only util): types, request, sse, wire_openai,
-                        wire_anthropic, parser (interface), providers (specs/registry/keys/wire choice),
+                        wire_anthropic, image (image files), parser (interface), providers (specs/registry/keys/wire choice),
                         errors, stream (the entry point: prepare + stream)
 mcp/                    MCP client: jsonrpc (framing, SSE, result flattening), config, client (stdio + HTTP),
                         tools (McpTool, connect_all)
@@ -823,7 +849,7 @@ $ tests/e2e/run.sh       # end-to-end against the mock provider (needs python3)
 ## Not done yet
 
 In the interactive UI: linking a `task` call to its subagent, Ctrl+Z and an external editor (Colibri #224/#225). A session tree UI (entries carry `parent_id` but only one linear branch is
-written), image input, extended-thinking signatures on the Anthropic wire (thinking is not requested,
+written), image output, steering a running turn with an image, extended-thinking signatures on the Anthropic wire (thinking is not requested,
 so none are needed), model-catalog lookup of context windows (windows come from flags and
 `config.json`), splitting a single huge turn when compacting, token streaming to stdout (line-granular because Colibri cannot flush partial lines, see
 NOTES-colibri-gaps.md).

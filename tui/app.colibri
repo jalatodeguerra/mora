@@ -11,9 +11,11 @@ import agent.events
 import agent.loop
 import agent.store
 import agent.tool
+import ai.image
 import ai.providers
 import ai.types
 import cli.app as cli_app
+import cli.attach
 import cli.config
 import resources.templates
 import session.jsonl
@@ -126,6 +128,8 @@ class Ui {
     /// The Ctrl+O panel (the last tool group expanded) is open in the live area.
     expanded: bool = false
     last_answer: str = ""
+    /// Images of the message being submitted, taken from the editor before it is cleared.
+    next_images: List[types.Image] = []
     /// Tokens of finished runs and of the run in progress.
     tok_in: int = 0
     tok_out: int = 0
@@ -214,8 +218,8 @@ fn read_terminal(ch: Channel[Msg]) {
     }
 }
 
-fn run_agent(agent: loop.Agent, prompt: str, ch: Channel[Msg]) {
-    let o = agent.run(prompt)
+fn run_agent(agent: loop.Agent, prompt: str, images: List[types.Image], ch: Channel[Msg]) {
+    let o = agent.run_with_images(prompt, images)
     ch.send(Msg.Done(outcome: o))
 }
 
@@ -564,7 +568,12 @@ impl Ui {
         match ev {
             Key(k) => self.on_key(k)
             Paste(t) => {
-                self.ed.paste(t)
+                // dropping an image file into the terminal pastes its path
+                if let some(p) = attach.pasted_image_path(self.b.cwd, t) {
+                    self.attach_file(p)
+                } else {
+                    self.ed.paste(t)
+                }
                 self.hist.reset()
                 self.update_menu()
             }
@@ -992,7 +1001,17 @@ impl Ui {
                 let before = self.ed.cursor_prefix()
                 // replace the token by `@path `: delete it, then insert
                 self.ed.delete_back(token.graphemes().len())
-                self.ed.insert("@{it.value} ")
+                // an image file becomes an `[image #N name]` marker instead of text
+                let loaded = if image.has_image_extension(it.value) {
+                    attach.load(self.b.cwd, it.value).ok()
+                } else {
+                    none
+                }
+                if let some(im) = loaded {
+                    self.ed.attach_image(im)
+                } else {
+                    self.ed.insert("@{it.value} ")
+                }
                 let _ = before
                 self.update_menu()
             }
@@ -1118,6 +1137,30 @@ impl Ui {
 
     // ---- submit and commands ----
 
+    /// Puts the image file `p` in the editor as an `[image #N name]` marker; a failure is a hint.
+    fn attach_file(self, p: str) {
+        match attach.load(self.b.cwd, p) {
+            ok(im) => self.ed.attach_image(im)
+            err(e) => self.set_hint("{e.message()}", 4.0)
+        }
+    }
+
+    /// The images of the message in the editor: the attached ones, then `@path` mentions of image
+    /// files. `none` (with a hint) when an `@path` image cannot be read.
+    fn collect_images(self, text: str) -> List[types.Image]? {
+        let imgs = self.ed.images()
+        for p in attach.at_image_paths(text) {
+            match attach.load(self.b.cwd, p) {
+                ok(im) => imgs.push(im)
+                err(e) => {
+                    self.set_hint("@{p}: {e.message()}", 4.0)
+                    return none
+                }
+            }
+        }
+        return some(imgs)
+    }
+
     fn submit(self, alt: bool) {
         let text = self.ed.submit_text()
         self.menu = none
@@ -1129,6 +1172,8 @@ impl Ui {
             self.form_submit(text)
             return
         }
+        let imgs = self.collect_images(text) or return
+        self.next_images = imgs
         match commands.parse_input(text) {
             Empty => {}
             Shell(cmd, send) => {
@@ -1148,11 +1193,18 @@ impl Ui {
             }
             Text(t) => self.send_text(t, t, alt)
         }
+        self.next_images = []
     }
 
     /// Sends `shown` (what the transcript prints) as the prompt `prompt` to the agent, or queues
     /// it when a run is going.
     fn send_text(self, shown: str, prompt: str, alt: bool) {
+        let images = self.next_images
+        self.next_images = []
+        if !images.is_empty() && (self.running || !self.busy.is_empty()) {
+            self.set_hint("images can only be sent when mora is idle (Esc aborts the run)", 3.0)
+            return
+        }
         self.hist.add(shown)
         self.ed.clear()
         if self.running {
@@ -1168,15 +1220,15 @@ impl Ui {
             self.q.add_follow(prompt)
             return
         }
-        self.start_run(shown, prompt)
+        self.start_run(shown, prompt, images)
     }
 
-    fn start_run(self, shown: str, prompt: str) {
+    fn start_run(self, shown: str, prompt: str, images: List[types.Image] = []) {
         self.aborting = false
         self.commit_items(transcript.push_user(self.live, shown, time.now()))
         self.running = true
         self.live.running = true
-        let _ = go run_agent(self.agent, prompt, self.ch)
+        let _ = go run_agent(self.agent, prompt, images, self.ch)
     }
 
     fn need_idle(self, what: str) -> bool {
@@ -2133,9 +2185,11 @@ impl Ui {
         let items: List[transcript.Item] = []
         for m in msgs {
             match m {
-                User(t) => {
+                User(t, imgs) => {
                     if !t.trim().starts_with("<system-reminder>") {
-                        items.push(transcript.Item.User(text: t))
+                        let labels = imgs.map(fn(im) => im.label())
+                        let shown = if labels.is_empty() { t } else { "{t}\n{labels.join(" ")}" }
+                        items.push(transcript.Item.User(text: shown))
                     }
                 }
                 Assistant(a) => {

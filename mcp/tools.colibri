@@ -56,10 +56,14 @@ impl tool.Tool for McpTool {
 
     fn run(self, args: json.Value, ctx: tool.ToolContext) -> Result[tool.ToolResult] {
         let a = if args.kind() == "map" { args } else { jsonx.empty_obj() }
-        return match self.client.call_tool(self.remote, a, some(ctx.abort)) {
-            ok((text, is_error)) => {
+        return match self.client.call_tool_images(self.remote, a, some(ctx.abort)) {
+            ok((text, is_error, images)) => {
                 let body = support.keep_head(text, MAX_RESULT)
-                ok(if is_error { tool.ToolResult.error(body) } else { tool.ToolResult.text(body) })
+                if is_error {
+                    ok(tool.ToolResult.error(body))
+                } else {
+                    ok(tool.ToolResult.with_images(body, images))
+                }
             }
             err(e) => ok(tool.ToolResult.error("MCP `{self.client.name}`: {e.message()}"))
         }
