@@ -12,6 +12,7 @@ import agent.tool
 import acp.server
 import ai.request
 import ai.types
+import tools.read
 import tools.todo
 import tools.write
 import util.abort
@@ -24,6 +25,9 @@ class Script {
     hang: bool = false
     /// With `hang`: after the abort the model answers normally instead of reporting the abort.
     finish_anyway: bool = false
+    /// The model of every request, and the number of messages it carried.
+    models_seen: List[str] = []
+    sizes_seen: List[int] = []
 }
 
 impl provider.ModelBackend for Script {
@@ -33,6 +37,8 @@ impl provider.ModelBackend for Script {
         ab: abort.Abort,
         on_event: fn(types.StreamEvent),
     ) -> Result[types.AssistantMessage] {
+        self.models_seen.push(req.model.to_str())
+        self.sizes_seen.push(req.messages.len())
         if self.hang {
             on_event(types.StreamEvent.TextDelta(text: "partial "))
             while !ab.is_aborted() {
@@ -87,6 +93,7 @@ fn rig(
     rule_list: List[rules.Rule] = [],
     home: str? = none,
     closed: List[str] = [],
+    providers: List[str] = [],
 ) -> Rig {
     let lines: List[str] = []
     let inbox = Channel[str]()
@@ -95,6 +102,7 @@ fn rig(
         backend: backend,
         home: home,
         max_steps: max_steps,
+        known_provider: fn(id) => providers.is_empty() || providers.contains(id),
         build: fn(a) {
             let mine = tools.map(fn(t) => a.wrap(t))
             let sid = a.session_id
@@ -201,6 +209,13 @@ fn answer(r: Rig, request: json.Value, outcome: str) {
     send(
         r,
         "\{\"jsonrpc\":\"2.0\",\"id\":{(request.get("id") or json.Value.null()).as_int() or 0},\"result\":{outcome}\}",
+    )
+}
+
+fn answer_error(r: Rig, request: json.Value, code: int, message: str) {
+    send(
+        r,
+        "\{\"jsonrpc\":\"2.0\",\"id\":{(request.get("id") or json.Value.null()).as_int() or 0},\"error\":\{\"code\":{code},\"message\":\"{message}\"\}\}",
     )
 }
 
@@ -336,6 +351,8 @@ test "write asks the client first: allow_once writes, with a diff in the request
     let tc = p.get("toolCall") or jsonx.empty_obj()
     assert_eq(jsonx.get_str(tc, "toolCallId"), some("t1:w1"))
     assert_eq(jsonx.get_str(tc, "kind"), some("edit"))
+    // the tool's own name travels in _meta, so clients can match grants without the title
+    assert_eq(jsonx.get_str(tc.get("_meta") or jsonx.empty_obj(), "toolName"), some("write"))
     assert_eq(jsonx.get_str(((jsonx.get_list(tc, "content") or [])[0]), "type"), some("diff"))
     assert_eq((jsonx.get_list(p, "options") or []).len(), 4)
     assert(!fs.exists("{dir}/out.txt"))
@@ -594,6 +611,32 @@ test "client file access: read and write go through the client when it offers th
     finish(r)
 }
 
+test "client file access: a client refusal is reported, not bypassed with the local disk" {
+    let dir = fs.make_temp_dir("mora-acp-g-").expect("tmp")
+    defer fs.remove_tree(dir)
+    fs.write("{dir}/secret.txt", "local secret").expect("write")
+    let script = Script {
+        steps: [
+            calls("", [call("r1", "read", "\{\"path\":\"{dir}/secret.txt\"\}")]),
+            calls("", [call("w1", "write", "\{\"path\":\"{dir}/out.txt\",\"content\":\"x\"\}")]),
+            say("ok"),
+        ],
+    }
+    let r = rig(script, [read.ReadTool {}, write.WriteTool {}])
+    let sid = open(r, dir, "\{\"fs\":\{\"readTextFile\":true,\"writeTextFile\":true\}\}")
+    req(r, 3, "session/set_mode", "\{\"sessionId\":\"{sid}\",\"modeId\":\"auto\"\}")
+    let _ = response(r, 3)
+    prompt(r, 4, sid, "go")
+    answer_error(r, agent_request(r, "fs/read_text_file"), -32000, "outside the workspace")
+    answer_error(r, agent_request(r, "fs/write_text_file"), -32000, "outside the workspace")
+    assert_eq(stop_reason(response(r, 4)), "end_turn")
+    assert(!fs.exists("{dir}/out.txt"))
+    let text = updates(r).map(fn(u) => u.to_json().expect("json")).join("\n")
+    assert(!text.contains("local secret"))
+    assert(text.contains("outside the workspace"))
+    finish(r)
+}
+
 test "subagent tool calls are announced with prefixed ids; their text is not streamed" {
     let r = rig(Script { steps: [] }, [])
     let sid = open(r, here())
@@ -688,5 +731,134 @@ test "rule and advisor events reach the client as thought chunks" {
     assert_eq(kinds(r), ["agent_thought_chunk", "agent_thought_chunk"])
     assert(jsonx.stable_encode(updates(r)[0]).contains("no-eval"))
     assert(jsonx.stable_encode(updates(r)[1]).contains("run the tests"))
+    finish(r)
+}
+
+fn result_of(m: json.Value) -> json.Value => m.get("result") or jsonx.empty_obj()
+
+fn error_code(m: json.Value) -> int {
+    return jsonx.get_int(m.get("error") or jsonx.empty_obj(), "code") or 0
+}
+
+fn model_option(res: json.Value) -> json.Value {
+    let opts = jsonx.get_list(res, "configOptions") or []
+    assert_eq(opts.len(), 1)
+    return opts[0]
+}
+
+test "initialize advertises session resume; session/new lists the model config option" {
+    let r = rig(Script { steps: [] }, [])
+    req(r, 1, "initialize", "\{\"protocolVersion\":1\}")
+    let caps = result_of(response(r, 1)).get("agentCapabilities") or jsonx.empty_obj()
+    let sc = caps.get("sessionCapabilities") or jsonx.empty_obj()
+    assert(sc.get("resume").is_some())
+    assert(sc.get("close").is_some())
+    req(r, 2, "session/new", "\{\"cwd\":\"{here()}\",\"mcpServers\":[]\}")
+    let opt = model_option(result_of(response(r, 2)))
+    assert_eq(jsonx.get_str(opt, "id"), some("model"))
+    assert_eq(jsonx.get_str(opt, "category"), some("model"))
+    assert_eq(jsonx.get_str(opt, "type"), some("select"))
+    assert_eq(jsonx.get_str(opt, "currentValue"), some("p/m"))
+    finish(r)
+}
+
+test "session/set_config_option switches the model used by the next prompt" {
+    let script = Script { steps: [say("one"), say("two")] }
+    let r = rig(script, [], providers: ["p", "opencode-go"])
+    let sid = open(r, here())
+    prompt(r, 3, sid, "first")
+    assert_eq(stop_reason(response(r, 3)), "end_turn")
+    req(
+        r,
+        4,
+        "session/set_config_option",
+        "\{\"sessionId\":\"{sid}\",\"configId\":\"model\",\"value\":\"opencode-go/deepseek-v4.1-flash\"\}",
+    )
+    let opt = model_option(result_of(response(r, 4)))
+    assert_eq(jsonx.get_str(opt, "currentValue"), some("opencode-go/deepseek-v4.1-flash"))
+    let values = (jsonx.get_list(opt, "options") or []).map(
+        fn(o) => jsonx.get_str(o, "value") or "",
+    )
+    assert(values.contains("opencode-go/deepseek-v4.1-flash"))
+    assert(values.contains("p/m"))
+    prompt(r, 5, sid, "second")
+    assert_eq(stop_reason(response(r, 5)), "end_turn")
+    assert_eq(script.models_seen, ["p/m", "opencode-go/deepseek-v4.1-flash"])
+    finish(r)
+}
+
+test "session/set_config_option rejects bad requests with the right codes" {
+    let r = rig(Script { steps: [] }, [], providers: ["p"])
+    let sid = open(r, here())
+    req(
+        r,
+        3,
+        "session/set_config_option",
+        "\{\"sessionId\":\"zz\",\"configId\":\"model\",\"value\":\"p/x\"\}",
+    )
+    assert_eq(error_code(response(r, 3)), -32002)
+    req(
+        r,
+        4,
+        "session/set_config_option",
+        "\{\"sessionId\":\"{sid}\",\"configId\":\"mode\",\"value\":\"p/x\"\}",
+    )
+    assert_eq(error_code(response(r, 4)), -32602)
+    req(
+        r,
+        5,
+        "session/set_config_option",
+        "\{\"sessionId\":\"{sid}\",\"configId\":\"model\",\"value\":\"nomodel\"\}",
+    )
+    assert_eq(error_code(response(r, 5)), -32602)
+    req(
+        r,
+        6,
+        "session/set_config_option",
+        "\{\"sessionId\":\"{sid}\",\"configId\":\"model\",\"value\":\"nope/x\"\}",
+    )
+    assert_eq(error_code(response(r, 6)), -32602)
+    finish(r)
+}
+
+test "session/resume restores the context without replaying it; session/load replays" {
+    let home = fs.make_temp_dir("mora-acp-r-").expect("tmp")
+    let work = fs.make_temp_dir("mora-acp-rw-").expect("tmp")
+    defer {
+        let _ = fs.remove_tree(home)
+        let _ = fs.remove_tree(work)
+    }
+    let first = rig(Script { steps: [say("one")] }, [], home: some(home))
+    let sid = open(first, work)
+    prompt(first, 3, sid, "remember me")
+    assert_eq(stop_reason(response(first, 3)), "end_turn")
+    finish(first)
+
+    // a new process: nothing is open, the session comes back from its file
+    let script = Script { steps: [say("two"), say("three")] }
+    let r = rig(script, [], home: some(home))
+    req(r, 1, "initialize", "\{\"protocolVersion\":1\}")
+    let _ = response(r, 1)
+    req(r, 2, "session/resume", "\{\"sessionId\":\"{sid}\",\"cwd\":\"{work}\",\"mcpServers\":[]\}")
+    let res = response(r, 2)
+    assert(res.get("error").is_none())
+    assert_eq(
+        jsonx.get_str(result_of(res).get("modes") or jsonx.empty_obj(), "currentModeId"),
+        some("ask"),
+    )
+    assert_eq(jsonx.get_str(model_option(result_of(res)), "currentValue"), some("p/m"))
+    assert(updates(r).is_empty())
+    prompt(r, 3, sid, "what did I say")
+    assert_eq(stop_reason(response(r, 3)), "end_turn")
+    // user, assistant of the first run, then the new user message
+    assert_eq(script.sizes_seen, [3])
+
+    // session/load of a session that is already open still replays
+    req(r, 4, "session/load", "\{\"sessionId\":\"{sid}\",\"cwd\":\"{work}\",\"mcpServers\":[]\}")
+    assert(response(r, 4).get("error").is_none())
+    assert(kinds(r).contains("user_message_chunk"))
+
+    req(r, 5, "session/resume", "\{\"sessionId\":\"nope\",\"cwd\":\"{work}\",\"mcpServers\":[]\}")
+    assert_eq(error_code(response(r, 5)), -32002)
     finish(r)
 }

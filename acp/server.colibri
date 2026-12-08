@@ -53,6 +53,8 @@ pub struct Built {
     /// Stream rules and the advisor, as in the CLI.
     pub rules: List[rules.Rule] = []
     pub advisor: advisor.Settings? = none
+    /// The memory notes message (`memory.store.notes_block`), recorded first in a new session.
+    pub memories: str = ""
 }
 
 /// Everything the server needs from its host.
@@ -64,6 +66,9 @@ pub struct Env {
     pub compaction: compaction.Settings = compaction.Settings {}
     pub max_steps: int = 50
     pub version: str = "0.1.0"
+    /// Whether a provider id is one the backend can call (`session/set_config_option` refuses a
+    /// model of an unknown provider instead of failing at the first prompt).
+    pub known_provider: fn(str) -> bool = fn(id) => true
     pub build: fn(BuildArgs) -> Built
 }
 
@@ -92,6 +97,20 @@ fn cancelled_reply() -> Reply {
     return Reply { result: some(jsonx.stable_encode(r.build())), error: none }
 }
 
+/// The message of a client's refusal: an error reply other than "method not found". The tool
+/// reports it instead of falling back to the local disk, so that a client's workspace rules
+/// (e.g. Flora's) are not bypassed.
+fn client_refusal(reply: Reply) -> str? {
+    let text = reply.error or return none
+    let e = json.parse(text).ok() or return some("the client refused the request")
+    if let some(code) = jsonx.get_int(e, "code") {
+        if code == proto.METHOD_NOT_FOUND {
+            return none
+        }
+    }
+    return some(jsonx.get_str(e, "message") or "the client refused the request")
+}
+
 fn failed_reply(msg: str) -> Reply {
     let e = jsonx.obj()
     e.int("code", proto.INTERNAL_ERROR)
@@ -108,6 +127,9 @@ class Session {
     /// Permission group (`edit`, `execute`) to `allow` or `reject`, after an "always" answer.
     always: Map[str, str] = Map[str, str]()
     mode: str = "ask"
+    /// The model chain of the session: the server's models, or the one chosen with
+    /// `session/set_config_option`.
+    models: List[types.ModelRef] = []
     running: bool = false
     cancelled: bool = false
     /// Keys of requests this session waits on, so a cancel can release them.
@@ -140,7 +162,7 @@ impl hooks.Hooks for AcpHooks {
 }
 
 /// `read` through the client's `fs/read_text_file` (which sees unsaved editor buffers); falls
-/// back to the local file when the client cannot answer.
+/// back to the local file only when the client does not implement it; a refusal is reported.
 class ClientReadTool {
     server: Server
     sid: str
@@ -162,8 +184,11 @@ impl tool.Tool for ClientReadTool {
         let full = support.resolve(ctx.cwd, p)
         let params = jsonx.obj()
         params.str("sessionId", self.sid)
-        params.str("path", full)
+        params.str("path", proto.native_path(full))
         let reply = self.server.call_client("fs/read_text_file", params.build(), none)
+        if let some(msg) = client_refusal(reply) {
+            return ok(tool.ToolResult.error("Cannot read {p}: {msg}"))
+        }
         let text = match reply.value() {
             some(r) => jsonx.get_str(r, "content")
             none    => none
@@ -186,7 +211,8 @@ impl tool.Tool for ClientReadTool {
     }
 }
 
-/// `write` through the client's `fs/write_text_file`; falls back to the local file.
+/// `write` through the client's `fs/write_text_file`; falls back to the local file only when the
+/// client does not implement it; a refusal is reported.
 class ClientWriteTool {
     server: Server
     sid: str
@@ -211,11 +237,14 @@ impl tool.Tool for ClientWriteTool {
         }
         let params = jsonx.obj()
         params.str("sessionId", self.sid)
-        params.str("path", support.resolve(ctx.cwd, p))
+        params.str("path", proto.native_path(support.resolve(ctx.cwd, p)))
         params.str("content", content)
         let reply = self.server.call_client("fs/write_text_file", params.build(), none)
         if reply.success() {
             return ok(tool.ToolResult.text("Wrote {content.len()} bytes to {p}"))
+        }
+        if let some(msg) = client_refusal(reply) {
+            return ok(tool.ToolResult.error("Cannot write {p}: {msg}"))
         }
         return self.inner.run(args, ctx)
     }
@@ -375,13 +404,15 @@ impl Server {
 
     fn handle_request(self, id: json.Value, method: str, params: json.Value) {
         match method {
-            "initialize"       => self.on_initialize(id, params)
-            "authenticate"     => self.reply_ok(id, jsonx.empty_obj())
-            "session/new"      => self.on_new(id, params)
-            "session/load"     => self.on_load(id, params)
-            "session/prompt"   => self.on_prompt(id, params)
-            "session/set_mode" => self.on_set_mode(id, params)
-            "session/close"    => self.on_close(id, params)
+            "initialize"                => self.on_initialize(id, params)
+            "authenticate"              => self.reply_ok(id, jsonx.empty_obj())
+            "session/new"               => self.on_new(id, params)
+            "session/load"              => self.on_load(id, params, true)
+            "session/resume"            => self.on_load(id, params, false)
+            "session/set_config_option" => self.on_set_config_option(id, params)
+            "session/prompt"            => self.on_prompt(id, params)
+            "session/set_mode"          => self.on_set_mode(id, params)
+            "session/close"             => self.on_close(id, params)
             _ => self.reply_err(
                 id,
                 proto.METHOD_NOT_FOUND,
@@ -409,6 +440,7 @@ impl Server {
         agent_caps.bool("loadSession", true)
         let session_caps = jsonx.obj()
         session_caps.val("close", jsonx.empty_obj())
+        session_caps.val("resume", jsonx.empty_obj())
         agent_caps.val("sessionCapabilities", session_caps.build())
         agent_caps.val("promptCapabilities", prompt.build())
         agent_caps.val("mcpCapabilities", mcp.build())
@@ -481,6 +513,7 @@ impl Server {
                 hooks: chain,
                 rules: built.rules,
                 advisor: built.advisor,
+                memories: built.memories,
                 max_steps: some(self.env.max_steps),
                 on_event: fn(e) { self.on_event(sid, e) },
                 cwd: cwd,
@@ -488,7 +521,14 @@ impl Server {
                 compaction: self.env.compaction,
             },
         )
-        let s = Session { id: sid, cwd: cwd, st: st, built: built, agent: agent }
+        let s = Session {
+            id: sid,
+            cwd: cwd,
+            st: st,
+            built: built,
+            agent: agent,
+            models: self.env.models,
+        }
         s.used = self.tick()
         self.sessions[sid] = s
         self.evict_idle(sid)
@@ -582,10 +622,11 @@ impl Server {
                 "cannot create the session: {e.message()}",
             )
         }
-        let _ = self.open_session(st, sid, cwd, self.mcp_from(params))
+        let s = self.open_session(st, sid, cwd, self.mcp_from(params))
         let r = jsonx.obj()
         r.str("sessionId", sid)
         r.val("modes", modes_value("ask"))
+        r.list("configOptions", self.config_options(s))
         self.reply_ok(id, r.build())
     }
 
@@ -605,7 +646,9 @@ impl Server {
         return none
     }
 
-    fn on_load(self, id: json.Value, params: json.Value) {
+    /// `session/load` (`replay`: the history is sent back as updates) and `session/resume` (it is
+    /// not: the client keeps its own copy and only wants the context back).
+    fn on_load(self, id: json.Value, params: json.Value, replay: bool) {
         let sid = jsonx.get_str(params, "sessionId") or ""
         let cwd = jsonx.get_str(params, "cwd") or ""
         if sid.is_empty() || cwd.is_empty() {
@@ -649,11 +692,54 @@ impl Server {
             }
         }
         s.used = self.tick()
-        for u in proto.replay_updates(s.agent.messages(), s.cwd) {
-            self.notify(sid, u)
+        if replay {
+            for u in proto.replay_updates(s.agent.messages(), s.cwd) {
+                self.notify(sid, u)
+            }
         }
         let r = jsonx.obj()
         r.val("modes", modes_value(s.mode))
+        r.list("configOptions", self.config_options(s))
+        self.reply_ok(id, r.build())
+    }
+
+    /// The session's configuration options: the model, as `provider/model`. Any model of a known
+    /// provider is accepted, so the list holds the server's models and the one in use.
+    fn config_options(self, s: Session) -> List[json.Value] {
+        let values: List[str] = []
+        for m in self.env.models {
+            values.push(m.to_str())
+        }
+        let current = if s.models.is_empty() { "" } else { s.models[0].to_str() }
+        return [proto.model_config_option(current, values)]
+    }
+
+    fn on_set_config_option(self, id: json.Value, params: json.Value) {
+        let sid = jsonx.get_str(params, "sessionId") or ""
+        let s = self.sessions.get(sid) or {
+            return self.reply_err(id, proto.RESOURCE_NOT_FOUND, "session not found: {sid}")
+        }
+        let config_id = jsonx.get_str(params, "configId") or ""
+        if config_id != "model" {
+            return self.reply_err(
+                id,
+                proto.INVALID_PARAMS,
+                "unknown config option `{config_id}` (only `model`)",
+            )
+        }
+        let value = jsonx.get_str(params, "value") or ""
+        let m = match types.ModelRef.parse(value) {
+            ok(x)  => x
+            err(e) => return self.reply_err(id, proto.INVALID_PARAMS, e.message())
+        }
+        let known = self.env.known_provider
+        if !known(m.provider) {
+            return self.reply_err(id, proto.INVALID_PARAMS, "unknown provider `{m.provider}`")
+        }
+        s.models = [m]
+        s.agent.set_models([m])
+        let r = jsonx.obj()
+        r.list("configOptions", self.config_options(s))
         self.reply_ok(id, r.build())
     }
 
@@ -783,6 +869,7 @@ impl Server {
         tc.str("toolCallId", tid)
         tc.str("title", proto.tool_title(call))
         tc.str("kind", proto.tool_kind(call.name))
+        tc.val("_meta", proto.tool_meta(call.name))
         tc.str("status", "pending")
         tc.val("rawInput", proto.raw_input(call))
         tc.list("locations", proto.tool_locations(call, s.cwd))
@@ -829,7 +916,7 @@ impl Server {
                 let diff = s.diffs.get(tid)
                 self.notify(
                     s.id,
-                    proto.tool_result_update(tid, result.content, result.is_error, diff),
+                    proto.tool_result_update(tid, result.content, result.is_error, diff, call.name),
                 )
                 let _ = s.diffs.remove(tid)
                 self.forget_alias(s, call.id, tid)

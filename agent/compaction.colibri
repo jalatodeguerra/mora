@@ -11,6 +11,7 @@ import agent.store
 import ai.errors
 import ai.request
 import ai.types
+import memory.store as memstore
 import util.abort
 import util.jsonx
 import util.text
@@ -542,8 +543,11 @@ pub fn rebuild(entries: List[store.Entry]) -> Rebuilt {
         if i == last_c {
             usage_from = messages.len()
         }
-        // Injected stream rules outlive a compaction: they stay right after the summary.
-        let carried = i < start && e.kind == store.KIND_MESSAGE && rules.is_reminder(e.message)
+        // Injected stream rules and the session's memory notes outlive a compaction: they stay right
+        // after the summary.
+        let carried = i < start
+            && e.kind == store.KIND_MESSAGE
+            && (rules.is_reminder(e.message) || memstore.is_notes(e.message))
         if carried {
             messages.push(e.message)
             ids.push(e.id)

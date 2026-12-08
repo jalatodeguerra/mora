@@ -1,3 +1,4 @@
+import ai.types
 import fs
 import memory.store as mem
 
@@ -67,17 +68,19 @@ test "search ranks by word overlap, tags and phrases; zero matches are dropped" 
     assert_eq(mem.search(all, "the", 1).len(), 1)
 }
 
-test "prompt section: hint always, pinned first, capped by the token budget" {
-    let empty = mem.prompt_section([], 400)
-    assert(empty.contains("# Memories"))
-    assert(empty.contains("memory_search"))
-    assert(!empty.contains("Saved notes"))
+test "notes block: hint is static, notes pinned first and capped by the token budget" {
+    assert(mem.prompt_hint().contains("# Memories"))
+    assert(mem.prompt_hint().contains("memory_search"))
+    assert_eq(mem.notes_block([], 400), "")
     let p = sandbox()
     let _ = mem.save(p, "old pinned fact", [], mem.GLOBAL, true)
     for i in 0..30 {
         let _ = mem.save(p, "filler note number {i} {"x".repeat(100)}", [], mem.PROJECT, false)
     }
-    let s = mem.prompt_section(mem.load_all(p), 100)
+    let s = mem.notes_block(mem.load_all(p), 100)
+    assert(s.starts_with("<system-reminder>") && s.ends_with("</system-reminder>"))
+    assert(mem.is_notes(types.Message.User(text: s)))
+    assert(!mem.is_notes(types.Message.User(text: "hello")))
     assert(s.contains("old pinned fact"))
     assert(s.find("old pinned fact").expect("at") < s.find("filler").expect("at"))
     assert(s.len() < 1200)

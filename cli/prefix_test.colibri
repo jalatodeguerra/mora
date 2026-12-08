@@ -9,6 +9,7 @@ import ai.wire_anthropic
 import ai.wire_openai
 import cli.prompt
 import memory.store as memstore
+import acp.proto
 import json
 import resources.skills
 import subagent.agents
@@ -23,17 +24,20 @@ struct Setup {
     system: str
     child_tools: List[tool.Tool]
     child_system: str
+    /// The notes message a new session starts with.
+    notes: str
 }
 
 /// The setup `cli.app` builds for a project: hashline tools, memory tools, the `task` tool,
-/// context files, skills, and the memory section last.
+/// context files, skills, and the memory hint; the saved notes are a message, not prompt.
 fn setup(home: str, cwd: str) -> Setup {
     let tool_list = all.tools_for("hashline").expect("tools")
     let mp = memstore.paths(home, cwd)
     for t in memtools.tools_for(mp) {
         tool_list.push(t)
     }
-    let memory_section = memstore.prompt_section(memstore.load_all(mp), 1000)
+    let memory_section = memstore.prompt_hint()
+    let notes = memstore.notes_block(memstore.load_all(mp), 1000)
     let files = prompt.load_context_files(home, cwd)
     let found = skills.discover(home, "{home}/nouser", cwd).skills
     let base = tool_list.clone()
@@ -55,6 +59,7 @@ fn setup(home: str, cwd: str) -> Setup {
         system: "{prompt.build_with(tool_list, cwd, files, found)}{memory_section}",
         child_tools: child_tools,
         child_system: "{prompt.build_with(child_tools, cwd, files, found)}{memory_section}",
+        notes: notes,
     }
 }
 
@@ -124,45 +129,64 @@ test "prefix: two runs in one project build byte-identical request bodies" {
     assert_eq(aa, ab)
     assert(a.system.contains("Project rules: be nice."))
     assert(a.system.contains("<name>demo</name>"))
-    assert(a.system.contains("Use tabs."))
+    assert(!a.system.contains("Use tabs."))
+    assert(a.notes.contains("Use tabs."))
 }
 
-test "prefix: memories come last, so a new note only changes the tail of the system prompt" {
+test "prefix: a new memory note changes the messages only, never the tools or the system prompt" {
     let root = fs.make_temp_dir("mora-prefix-mem-").expect("tmp")
     defer fs.remove_tree(root)
     let (home, cwd) = project(root)
     let a = setup(home, cwd)
     memstore.save(memstore.paths(home, cwd), "A new fact.", [], "project", false).expect("save")
     let b = setup(home, cwd)
-    assert(a.system != b.system)
-    let cut = a.system.find("\n# Memories\n").expect("memory section")
-    // everything before the memory section is shared, and nothing but memories follows it
-    assert_eq(a.system[0..cut], b.system[0..cut])
-    assert(common_prefix(a.system, b.system) >= cut)
-    assert(!a.system[0..cut].contains("Use tabs."))
-    assert(a.system.find("# Project context").expect("ctx") < cut)
-    assert(a.system.find("# Skills").expect("skills") < cut)
-    // the tool definitions do not depend on the memories at all
-    let (oa, _) = bodies(a, "s")
-    let (ob, _) = bodies(b, "s")
-    assert(oa != ob)
-    let ta = wire_openai.build_request(
-        request.Request {
-            model: types.ModelRef.parse("p/m").expect("m"),
-            system: "",
-            messages: [],
-            tools: defs(a.tools),
-        },
+    assert_eq(a.system, b.system)
+    assert_eq(a.child_system, b.child_system)
+    assert(!b.system.contains("A new fact."))
+    assert_eq(
+        wire_openai.build_request(request_of(a, [])),
+        wire_openai.build_request(request_of(b, [])),
     )
-    let tb = wire_openai.build_request(
-        request.Request {
-            model: types.ModelRef.parse("p/m").expect("m"),
-            system: "",
-            messages: [],
-            tools: defs(b.tools),
-        },
-    )
-    assert_eq(ta, tb)
+    assert(a.notes != b.notes)
+    assert(b.notes.contains("A new fact.") && !a.notes.contains("A new fact."))
+    assert(b.notes.starts_with(memstore.NOTES_PREFIX))
+    assert(memstore.is_notes(types.Message.User(text: b.notes)))
+    assert(proto.is_internal_user(types.Message.User(text: b.notes)))
+    // tools and system serialize identically; the bodies first differ inside the notes message
+    for wire in ["openai", "anthropic"] {
+        let before = body_msgs(a, wire)
+        let after = body_msgs(b, wire)
+        assert(before != after)
+        let conv = before.find("\"messages\":").expect("messages key")
+        let d = common_prefix(before, after)
+        assert(d > conv, "{wire}: the bodies differ before the messages")
+        assert(before.find("\"tools\"").expect("tools") < conv)
+        assert(d >= before.find(escaped(memstore.NOTES_PREFIX)).expect("notes"))
+        // another session id in the same project: identical bodies
+        assert_eq(after, body_msgs(b, wire))
+    }
+}
+
+/// A request with the setup's tools and system prompt and the given messages.
+fn request_of(s: Setup, messages: List[types.Message]) -> request.Request {
+    return request.Request {
+        model: types.ModelRef.parse("p/m").expect("m"),
+        system: s.system,
+        messages: messages,
+        tools: defs(s.tools),
+        session_id: "s",
+        cache_control: true,
+    }
+}
+
+/// The body of a session start: the notes message, then the user's prompt.
+fn body_msgs(s: Setup, wire: str) -> str {
+    let req = request_of(s, [types.Message.User(text: s.notes), types.Message.User(text: "hello")])
+    return if wire == "openai" {
+        wire_openai.build_request(req)
+    } else {
+        wire_anthropic.build_request(req)
+    }
 }
 
 /// The request body for `system` with the given tools and one user message.

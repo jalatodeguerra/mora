@@ -1,5 +1,6 @@
 /// Waiting for a child process without blocking the other coroutines.
 import process
+import util.platform
 
 /// Waits at most `secs` seconds for `child` to exit; true when it did. Only the calling coroutine
 /// waits. A timeout leaves the program running: the caller decides whether to kill it.
@@ -19,12 +20,20 @@ fn report_exit(child: process.Child, done: Channel[bool]) {
     done.send(true)
 }
 
+fn with_arg(args: List[str], last: str) -> List[str] {
+    let out = args.clone()
+    out.push(last)
+    return out
+}
+
 test "wait_exit: true for a program that ends, false (and the program lives) for one that does not" {
-    let quick = process.spawn("sh", ["-c", "exit 0"]).expect("spawn")
+    // the shell mora itself uses: `sh` here, Git Bash or PowerShell on Windows
+    let sh = platform.resolve_shell()
+    let quick = process.spawn(sh.program, with_arg(sh.args, "exit 0")).expect("spawn")
     assert(wait_exit(quick, 5.0))
     let mut opts = process.options()
     opts.group = true
-    let slow = process.spawn_with("sh", ["-c", "sleep 30"], opts).expect("spawn")
+    let slow = process.spawn_with(sh.program, with_arg(sh.args, "sleep 30"), opts).expect("spawn")
     assert(!wait_exit(slow, 0.1))
     assert(slow.try_wait().expect("poll").is_none())
     let _ = slow.kill()

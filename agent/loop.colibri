@@ -13,6 +13,7 @@ import agent.rules
 import agent.store
 import agent.todo
 import agent.tool
+import memory.store as memstore
 import util.abort
 import util.jsonx
 
@@ -46,6 +47,9 @@ pub struct AgentConfig {
     pub max_rule_retries: int = 3
     /// The advisor model (see `agent.advisor`), if any.
     pub advisor: advisor.Settings? = none
+    /// The session's memory notes (`memory.store.notes_block`), a `<system-reminder>` user message
+    /// recorded before the first prompt of a new session. Never part of `system`.
+    pub memories: str = ""
 }
 
 /// Mutable bookkeeping of one `run`.
@@ -194,6 +198,11 @@ impl Agent {
     /// The conversation so far.
     pub fn messages(self) -> List[types.Message] => self.history
 
+    /// Replaces the model chain (first is primary) for the calls that follow.
+    pub fn set_models(self, models: List[types.ModelRef]) {
+        self.cfg.models = models
+    }
+
     /// Queues a user message that is injected before the next model call, even while a run is
     /// in progress.
     pub fn steer(self, text: str) {
@@ -340,7 +349,7 @@ impl Agent {
         let rebuilt_ids = [cid]
         // Injected stream rules stay in the context, right after the summary.
         for (k, m) in self.history[0..idx].iter().enumerate() {
-            if rules.is_reminder(m) {
+            if rules.is_reminder(m) || memstore.is_notes(m) {
                 rebuilt.push(m)
                 rebuilt_ids.push(self.history_ids[k])
             }
@@ -392,6 +401,11 @@ impl Agent {
     }
 
     fn drive(self, prompt: str, st: RunState) -> events.Outcome {
+        if self.history.is_empty() && !self.cfg.memories.is_empty() {
+            self.record(types.Message.user(self.cfg.memories)) or |e| {
+                return self.finish(st, types.StopReason.Error, some("cannot save message: {e}"))
+            }
+        }
         self.record(types.Message.user(prompt)) or |e| {
             return self.finish(st, types.StopReason.Error, some("cannot save message: {e}"))
         }
@@ -607,15 +621,20 @@ impl Agent {
         if self.current.is_aborted() {
             return false
         }
-        let results: List[types.Message] = []
-        let mut i = self.history.len() - 1
-        while i >= 0 {
-            if let ToolResult(_, _, _, _) = self.history[i] {
-                results.insert(0, self.history[i])
-                i -= 1
-            } else {
-                break
+        // everything since the task began (the last user message that is not an injected
+        // reminder), so the advisor can check a final answer against earlier reads
+        let mut start = self.history.len() - 1
+        while start > 0 {
+            if let User(t) = self.history[start] {
+                if !t.starts_with("<system-reminder>") {
+                    break
+                }
             }
+            start -= 1
+        }
+        let trail: List[types.Message] = []
+        for i in start..self.history.len() {
+            trail.push(self.history[i])
         }
         let r = match advisor.review(
             self.cfg.backend,
@@ -624,7 +643,7 @@ impl Agent {
             self.routing(),
             st.task,
             msg,
-            results,
+            trail,
         ) {
             ok(r) => r
             err(e) => {
