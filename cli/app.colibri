@@ -10,6 +10,7 @@ import agent.ask
 import agent.compaction
 import agent.events
 import agent.cmdhooks
+import agent.hookcfg
 import agent.hooks
 import agent.orchestrator
 import agent.loop
@@ -606,7 +607,7 @@ pub fn build(
         home,
         cwd,
         !parsed.flag("no-hooks"),
-        cmdhooks.project_hooks_trusted(),
+        trust.project_trusted(home, cwd),
         fn(m) {
             if verbose {
                 io.eprintln(m)
@@ -615,6 +616,16 @@ pub fn build(
     )
     for w in cmd_hooks.warnings {
         io.eprintln("mora: warning: hooks: {w}")
+    }
+    if !parsed.flag("no-hooks") && !trust.project_trusted(home, cwd) {
+        let undecided = match trust.state(home, cwd) {
+            Unknown => true
+            _       => false
+        }
+        let files = hookcfg.project_files(cwd)
+        if undecided && !files.is_empty() {
+            io.eprintln(trust.skipped_notice(trust.project_root(cwd), "hooks", files))
+        }
     }
     let agent_hooks = hooks.Chain { items: [lsp_setup.hooks, cmd_hooks.hooks] }
     let mcp_clients = add_ecosystem_tools(
@@ -815,7 +826,7 @@ pub fn compaction_settings(
 /// to trust it, asks once (plain line prompt, before the UI takes the terminal) and records the
 /// answer. Anything but `y`/`yes` (or end of input) records `untrusted`.
 fn ask_trust(parsed: args.Parsed, home: str) {
-    if parsed.flag("no-mcp") || trust.trust_all_env() {
+    if (parsed.flag("no-mcp") && parsed.flag("no-hooks")) || trust.trust_all_env() {
         return
     }
     let cwd = parsed.option("cwd") or (os.cwd() or ".")
@@ -826,12 +837,17 @@ fn ask_trust(parsed: args.Parsed, home: str) {
     if !undecided {
         return
     }
-    let found = mcp_config.load_gated(home, cwd, false)
-    if found.skipped.is_empty() {
+    let servers = if parsed.flag("no-mcp") {
+        []
+    } else {
+        mcp_config.load_gated(home, cwd, false).skipped
+    }
+    let hook_files = if parsed.flag("no-hooks") { [] } else { hookcfg.project_files(cwd) }
+    if servers.is_empty() && hook_files.is_empty() {
         return
     }
     let root = trust.project_root(cwd)
-    io.eprint("{trust.question(root, found.skipped)} [y/N] ")
+    io.eprint("{trust.question(root, servers, hook_files)} [y/N] ")
     let line = match io.read_line() {
         ok(some(l)) => l
         _           => ""
@@ -843,7 +859,7 @@ fn ask_trust(parsed: args.Parsed, home: str) {
     }
     if !yes {
         io.eprintln(
-            "mora: not trusted: MCP servers of the project are skipped (`mora trust` changes that)",
+            "mora: not trusted: the project's MCP servers and hooks are skipped (`mora trust` changes that)",
         )
     }
 }

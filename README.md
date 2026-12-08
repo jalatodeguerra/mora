@@ -486,8 +486,8 @@ mora runs user commands at points of the agent's life, in the shape of Claude Co
 Files, lowest priority first (all of them run, in this order, identical commands once):
 `$MORA_HOME/hooks.json`, the `hooks` key of `$MORA_HOME/config.json`, then the project's
 `.mora/hooks.json` and the `hooks` key of `.claude/settings.json`. `~/.claude/settings.json` is never
-read (its hooks expect Claude Code). **Project files load only when the project is trusted**; until the
-trust gate lands that means `MORA_TRUST_ALL=1` in the environment. `--no-hooks` turns everything off.
+read (its hooks expect Claude Code). **Project files load only when the project is trusted** (see
+[Project trust](#project-trust)). `--no-hooks` turns everything off.
 Hooks work in print mode, the TUI and ACP; subagents run the tool hooks only.
 
 | Event | Fires | Matcher is matched against |
@@ -656,15 +656,16 @@ the process group killed) when the run ends.
 A cloned repository must not run commands just because you opened it. Decisions are kept per project
 root (the git root of the working directory, else the directory) in `$MORA_HOME/trust.json`
 (`{"projects": {"/abs/path": "trusted"|"untrusted"}}`); a project with no entry is *unknown*
-(`resources/trust.colibri`, `trust.project_trusted(home, cwd)` is the gate project hooks and agents
-will use too).
+(`resources/trust.colibri`, `trust.project_trusted(home, cwd)`). The gate covers everything in a
+repository that starts programs: the project MCP files and the project hook files (`.mora/hooks.json`,
+`hooks` in `.claude/settings.json`).
 
-| situation | project MCP files (`.mcp.json`, `.cursor/mcp.json`, `mcp.json`, `.mora/mcp.json`) |
+| situation | project MCP files (`.mcp.json`, `.cursor/mcp.json`, `mcp.json`, `.mora/mcp.json`) and hook files |
 | --- | --- |
 | trusted, or `MORA_TRUST_ALL=1` | loaded |
 | untrusted | skipped, silently |
 | unknown, interactive UI | asked once on the terminal before the UI starts (`y`/`yes` trusts, anything else records untrusted) |
-| unknown, print mode (`-p`) or `mora acp` | treated as untrusted; one stderr line names the skipped servers and how to trust |
+| unknown, print mode (`-p`) or `mora acp` | treated as untrusted; one stderr line names the skipped servers or hook files and how to trust |
 
 ```console
 $ mora trust [DIR]            # trust the project of DIR (default: the current directory)
