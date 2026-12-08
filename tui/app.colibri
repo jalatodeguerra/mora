@@ -9,6 +9,7 @@ import time
 import agent.ask
 import agent.events
 import agent.loop
+import agent.rewind
 import agent.store
 import agent.tool
 import ai.providers
@@ -183,6 +184,8 @@ class Ui {
     compact_events: bool = false
     pending: List[str] = []
     session_path: str = ""
+    /// `/rewind`: the message picked, while the mode is being asked.
+    rewind_id: str = ""
     /// The committed items of this session (the last `HISTORY_CAP`), kept so that a resize can
     /// re-render them at the new width. Assistant items are stored whole (`skip: 0`).
     history: List[transcript.Item] = []
@@ -205,7 +208,7 @@ const RESIZE_SETTLE = 0.15
 fn read_terminal(ch: Channel[Msg]) {
     while true {
         match term.read_event() {
-            ok(e) => ch.send(Msg.Term(ev: e))
+            ok(e) => ch.send(Msg.Term(ev: e.clone()))
             err(_) => {
                 ch.send(Msg.Eof)
                 return
@@ -577,6 +580,7 @@ impl Ui {
                 let _ = go settle_after(self.resize_seq, self.ch.clone())
             }
             Focus(_) => {}
+            _        => {}
         }
     }
 
@@ -1021,6 +1025,25 @@ impl Ui {
                 self.ed.clear()
                 self.resume_session(it.value)
             }
+            Rewind => {
+                let it = sel or return
+                self.ed.clear()
+                self.rewind_id = it.value
+                self.menu = some(
+                    commands.Menu.new(
+                        commands.MenuKind.RewindMode,
+                        "put back (Esc cancels)",
+                        sources.mode_items(),
+                    ),
+                )
+            }
+            RewindMode => {
+                let it = sel or return
+                self.menu = none
+                self.ed.clear()
+                let mode = rewind.Mode.parse(it.value) or return
+                self.rewind_to(self.rewind_id, mode, false)
+            }
             Provider => {
                 let it = sel or return
                 self.menu = none
@@ -1223,6 +1246,26 @@ impl Ui {
             "resume" => {
                 if self.need_idle("/resume") {
                     self.open_session_menu()
+                }
+            }
+            "undo" => {
+                if self.need_idle("/undo") {
+                    self.undo_last(false)
+                }
+            }
+            "retry" => {
+                if self.need_idle("/retry") {
+                    self.undo_last(true)
+                }
+            }
+            "rewind" => {
+                if self.need_idle("/rewind") {
+                    self.open_rewind_menu()
+                }
+            }
+            "fork" => {
+                if self.need_idle("/fork") {
+                    self.fork_session()
                 }
             }
             "compact" => {
@@ -2123,6 +2166,119 @@ impl Ui {
         self.fresh_screen()
         self.replay(a.messages(), 12)
         self.notice(transcript.Level.Dim, "resumed a session of {n} messages")
+    }
+
+    /// `/undo` and `/retry`: back to before the last message, its text into the editor (`/retry`
+    /// sends it again).
+    fn undo_last(self, send: bool) {
+        let ts = match self.agent.turns() {
+            ok(t) => t
+            err(e) => {
+                self.notice(transcript.Level.Error, "{e}")
+                return
+            }
+        }
+        let last = ts.first() or {
+            self.notice(transcript.Level.Dim, "nothing to undo")
+            return
+        }
+        self.rewind_to(last.id, rewind.Mode.Both, send)
+    }
+
+    /// `/rewind`: the picker of the branch's user messages, newest first.
+    fn open_rewind_menu(self) {
+        let ts = match self.agent.turns() {
+            ok(t) => t
+            err(e) => {
+                self.notice(transcript.Level.Error, "{e}")
+                return
+            }
+        }
+        if ts.is_empty() {
+            self.notice(transcript.Level.Dim, "nothing to rewind to")
+            return
+        }
+        self.ed.clear()
+        self.menu = some(
+            commands.Menu.new(
+                commands.MenuKind.Rewind,
+                "rewind to a message (type to filter)",
+                sources.rewind_items(ts),
+            ),
+        )
+    }
+
+    /// Rewinds to the user message `id`; with `send` the message goes out again, otherwise it
+    /// lands in the editor (when the conversation moved back).
+    fn rewind_to(self, id: str, mode: rewind.Mode, send: bool) {
+        let r = match self.agent.rewind(id, mode) {
+            ok(r) => r
+            err(e) => {
+                self.notice(transcript.Level.Error, "{e}")
+                return
+            }
+        }
+        if mode.conversation() {
+            self.drop_shell_output()
+            self.reset_conversation()
+            self.fresh_screen()
+            self.live.todos = self.agent.todos.items.clone()
+            self.replay(self.agent.messages(), 12)
+        }
+        let level = if r.conflicts.is_empty() {
+            transcript.Level.Dim
+        } else {
+            transcript.Level.Warn
+        }
+        self.notice(level, r.message())
+        if mode.conversation() {
+            if send {
+                self.start_run(r.text, r.text)
+            } else {
+                self.ed.set_text(r.text)
+            }
+        }
+    }
+
+    /// `/fork`: copies the branch into a new session file and continues there.
+    fn fork_session(self) {
+        if self.b.no_session || self.session_path.is_empty() {
+            self.notice(transcript.Level.Warn, "no session file to fork (--no-session)")
+            return
+        }
+        let parent = match jsonl.JsonlStore.open_file(self.session_path) {
+            ok(s) => s
+            err(e) => {
+                self.notice(transcript.Level.Warn, "nothing to fork yet: {e}")
+                return
+            }
+        }
+        let child = match parent.fork() {
+            ok(s) => s
+            err(e) => {
+                self.notice(transcript.Level.Error, "cannot fork: {e}")
+                return
+            }
+        }
+        let a = self.fresh_agent(child, child.id)
+        let n = match a.resume() {
+            ok(n) => n
+            err(e) => {
+                self.notice(transcript.Level.Error, "cannot load the fork: {e}")
+                return
+            }
+        }
+        self.drop_shell_output()
+        self.agent = a
+        self.session_path = child.path
+        self.reset_conversation()
+        self.fresh_screen()
+        self.live.todos = a.todos.items.clone()
+        self.replay(a.messages(), 12)
+        self.notice(
+            transcript.Level.Dim,
+            "forked into a new session of {n} messages ({child.path})",
+        )
     }
 
     /// Prints the last `max` user and assistant messages of a resumed conversation.

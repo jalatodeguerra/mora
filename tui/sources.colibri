@@ -5,6 +5,7 @@ import json
 import process
 import time
 import ai.providers
+import agent.rewind
 import resources.skills
 import resources.templates
 import session.jsonl
@@ -181,6 +182,39 @@ pub fn session_items(
     return out
 }
 
+/// `/rewind` rows: the user messages of a branch as `turns` gives them (newest first); `value` is
+/// the entry id, `label` the text on one line.
+pub fn rewind_items(turns: List[rewind.Turn]) -> List[commands.MenuItem] {
+    return turns.map(
+        fn(t) => commands.MenuItem {
+            value: t.id,
+            label: t.text.replace("\n", " ").trim(),
+            desc: "#{t.number}",
+        },
+    )
+}
+
+/// `/rewind` rows for what to put back; `value` is a `rewind.Mode` name.
+pub fn mode_items() -> List[commands.MenuItem] {
+    return [
+        commands.MenuItem {
+            value: "both",
+            label: "Conversation and files",
+            desc: "back to before the message",
+        },
+        commands.MenuItem {
+            value: "conversation",
+            label: "Conversation only",
+            desc: "keep the files as they are",
+        },
+        commands.MenuItem {
+            value: "code",
+            label: "Files only",
+            desc: "keep the conversation (bash changes are not tracked)",
+        },
+    ]
+}
+
 /// Rows for one provider's catalog: `provider/id`, with the context window as the description
 /// and in `windows`. Embedding models are left out.
 pub fn catalog_items(
@@ -231,6 +265,27 @@ test "first_user_text skips the memory reminder and folds white space" {
     let c = r#"{"type":"message","id":"2","message":{"role":"user","content":"fix the\nparser"}}"#
     assert_eq(first_user_text("{a}\n{b}\n{c}\n"), "fix the parser")
     assert_eq(first_user_text("{a}\n"), "")
+}
+
+test "rewind rows show the messages on one line, newest first as given" {
+    let ts = [
+        rewind.Turn { id: "b", text: "second\nline", number: 2 },
+        rewind.Turn { id: "a", text: "first", number: 1 },
+    ]
+    let rows = rewind_items(ts)
+    assert_eq(rows[0].value, "b")
+    assert_eq(rows[0].label, "second line")
+    assert_eq(rows[1].desc, "#1")
+    for m in mode_items() {
+        assert(rewind.Mode.parse(m.value).is_some())
+    }
+}
+
+test "the rewind commands are in the slash menu" {
+    let labels = slash_items([], []).map(fn(i) => i.label)
+    for c in ["/undo", "/retry", "/rewind", "/fork"] {
+        assert(labels.contains(c))
+    }
 }
 
 test "slash items list commands, templates and skills" {

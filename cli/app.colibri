@@ -82,6 +82,10 @@ pub fn make_parser() -> args.Parser {
     )
     p.flag("no-compact", help: "Never compact the conversation")
     p.flag("continue", short: "c", help: "Resume the latest session of this directory")
+    p.flag(
+        "fork",
+        help: "With --continue: copy the latest session into a new one and continue there",
+    )
     p.flag("no-session", help: "Do not write a session file")
     p.flag("json", help: "Print events as JSON lines")
     p.flag("verbose", short: "v", help: "Show thinking, usage and session details on stderr")
@@ -532,7 +536,10 @@ pub fn build(
     let st: store.SessionStore = if parsed.flag("no-session") {
         store.MemoryStore.new()
     } else {
-        let js = match open_session(home, cwd, resume) {
+        if parsed.flag("fork") && !resume {
+            return err("--fork needs --continue")
+        }
+        let js = match open_session(home, cwd, resume, parsed.flag("fork")) {
             ok(s)  => s
             err(e) => return err("cannot open session: {e}")
         }
@@ -827,10 +834,10 @@ pub fn ephemeral_session_id() -> str {
     return sb.to_str()
 }
 
-fn open_session(home: str, cwd: str, resume: bool) -> Result[jsonl.JsonlStore] {
+fn open_session(home: str, cwd: str, resume: bool, fork: bool) -> Result[jsonl.JsonlStore] {
     if resume {
         if let some(s) = jsonl.JsonlStore.latest(home, cwd)? {
-            return ok(s)
+            return if fork { s.fork() } else { ok(s) }
         }
     }
     return jsonl.JsonlStore.create_lazy(home, cwd)
