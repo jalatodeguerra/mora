@@ -1,0 +1,735 @@
+/// A multi-line prompt editor: a pure model (buffer, cursor, editing keys, paste markers) plus
+/// a renderer for the rounded input box.
+///
+/// How the app drives it:
+///
+/// ```text
+/// let ed = editor.Editor.new()
+/// match event {
+///     .Key(k) => match ed.handle_key(k) { .Submit => send(ed.submit_text()), .HistoryPrev => ..., _ => {} }
+///     .Paste(t) => ed.paste(t)
+///     ..
+/// }
+/// let view = ed.render(width, theme, ansi.GREY_SGR, placeholder: "Message mora")
+/// // view.lines are the box rows; put the hardware cursor at (view.cursor_row, view.cursor_col)
+/// ```
+///
+/// The buffer is a list of lines; a line is a list of units. A unit is a grapheme cluster or a
+/// paste marker (`[paste #N +X lines]` / `[paste #N X chars]`) that is edited and moved over as
+/// one piece and expanded to the pasted text by `text()` and `submit_text()`.
+import term
+import tui.ansi
+import tui.text
+
+/// What `handle_key` tells the app.
+pub enum EditorAction {
+    /// The key was handled (a move) or ignored; the text did not change.
+    None
+    /// The text changed (typing, deleting, a newline).
+    Edited
+    /// Enter: send. While running the app queues it as steering.
+    Submit
+    /// Alt+Enter: queue a follow-up while running; idle it is the same as `Submit`.
+    SubmitAlt
+    /// Esc.
+    Abort
+    /// Ctrl+C: the app clears the editor, exits on a second press, or aborts a run.
+    CtrlC
+    /// Ctrl+D on an empty editor (on a non-empty one it deletes the character under the cursor).
+    CtrlD
+    /// Up on the first visual row: the app browses history backwards.
+    HistoryPrev
+    /// Down on the last visual row: the app browses history forwards.
+    HistoryNext
+    /// Tab: the app completes a slash command or `@file`.
+    Tab
+    /// Ctrl+T.
+    ToggleThinking
+    /// Ctrl+O.
+    ExpandTools
+    /// Alt+Up: pull queued messages back into the editor.
+    PullQueue
+}
+
+/// The rendered input box and where the hardware cursor goes.
+pub struct View {
+    /// The box rows, top border to bottom border; each at most `width` columns.
+    pub lines: List[str]
+    /// Row of the cursor within `lines`.
+    pub cursor_row: int
+    /// Column of the cursor (0-based).
+    pub cursor_col: int
+}
+
+/// Pastes of more than this many lines become a marker.
+pub const PASTE_MAX_LINES = 10
+/// Pastes of more than this many characters become a marker.
+pub const PASTE_MAX_CHARS = 1000
+
+fn first_char(u: str) -> char? => u.chars().to_list().first()
+
+fn is_word_char(u: str) -> bool {
+    let c = first_char(u) or return false
+    return c.is_alphanumeric() || c == '_'
+}
+
+fn is_space_unit(u: str) -> bool {
+    let c = first_char(u) or return false
+    return c.is_whitespace()
+}
+
+fn normalize_newlines(s: str) -> str => s.replace("\r\n", "\n").replace("\r", "\n")
+
+/// A visual row: `(line index, start unit, end unit)`.
+type VRow = (int, int, int)
+
+pub class Editor {
+    lines: List[List[str]] = [[]]
+    row: int = 0
+    col: int = 0
+    pastes: Map[str, str] = {:}
+    paste_seq: int = 0
+    goal: int = -1
+    wrap_w: int = 0
+    scroll: int = 0
+    killed: str = ""
+}
+
+impl Editor {
+    /// An empty editor.
+    pub fn new() -> Editor => Editor {}
+
+    // ---- reading ----
+
+    fn expand_unit(self, u: str) -> str => self.pastes.get(u) or u
+
+    fn line_str(self, units: List[str], expand: bool) -> str {
+        let b = StrBuilder()
+        for u in units {
+            b.push(if expand { self.expand_unit(u) } else { u })
+        }
+        return b.to_str()
+    }
+
+    fn join_lines(self, expand: bool) -> str {
+        return self.lines.map(fn(l) => self.line_str(l, expand)).join("\n")
+    }
+
+    /// The text with every paste marker expanded to the pasted text.
+    pub fn text(self) -> str => self.join_lines(true)
+
+    /// The text as displayed, paste markers unexpanded.
+    pub fn display_text(self) -> str => self.join_lines(false)
+
+    /// What to send on Enter: `text()` without leading and trailing white space.
+    pub fn submit_text(self) -> str => self.text().trim()
+
+    /// Whether there is no text at all (an editor holding only a paste marker is not empty).
+    pub fn is_empty(self) -> bool => self.lines.len() == 1 && self.lines[0].is_empty()
+
+    /// The number of lines of text.
+    pub fn line_count(self) -> int => self.lines.len()
+
+    /// The cursor as `(line, unit column)`.
+    pub fn cursor(self) -> (int, int) => (self.row, self.col)
+
+    /// The text of line `i` as displayed (markers unexpanded).
+    pub fn line_text(self, i: int) -> str => self.line_str(self.lines[i], false)
+
+    /// The text of the cursor's line before the cursor.
+    pub fn cursor_prefix(self) -> str => self.line_str(self.lines[self.row][0..self.col], false)
+
+    /// The last whitespace-delimited word before the cursor (for `/command` and `@file` completion).
+    pub fn token_before_cursor(self) -> str {
+        let line = self.lines[self.row]
+        let mut i = self.col
+        while i > 0 && !is_space_unit(line[i - 1]) {
+            i -= 1
+        }
+        return self.line_str(line[i..self.col], false)
+    }
+
+    // ---- replacing ----
+
+    /// Replaces the whole buffer by `s`; the cursor goes to the end; paste markers are forgotten.
+    pub fn set_text(self, s: str) {
+        self.pastes.clear()
+        self.lines = [[]]
+        self.row = 0
+        self.col = 0
+        self.insert(s)
+    }
+
+    /// Empties the buffer.
+    pub fn clear(self) {
+        self.set_text("")
+        self.scroll = 0
+    }
+
+    // ---- inserting ----
+
+    fn put(self, g: str) {
+        let line = self.lines[self.row]
+        if self.col > 0 {
+            let prev = line[self.col - 1]
+            if !self.pastes.contains_key(prev) {
+                let merged = prev + g
+                if merged.graphemes().len() == 1 {
+                    line[self.col - 1] = merged
+                    return
+                }
+            }
+        }
+        line.insert(self.col, g)
+        self.col += 1
+    }
+
+    fn split_line(self) {
+        let line = self.lines[self.row]
+        let tail = line[self.col..]
+        self.lines[self.row] = line[0..self.col]
+        self.lines.insert(self.row + 1, tail)
+        self.row += 1
+        self.col = 0
+    }
+
+    /// Inserts text at the cursor (`\n`, `\r\n` and `\r` are line breaks, a tab is four spaces,
+    /// other control characters are dropped). Never makes a paste marker.
+    pub fn insert(self, s: str) {
+        self.goal = -1
+        let mut first = true
+        for part in normalize_newlines(s).split("\n") {
+            if !first {
+                self.split_line()
+            }
+            first = false
+            for g in part.graphemes() {
+                if g == "\t" {
+                    for _ in 0..4 {
+                        self.put(" ")
+                    }
+                } else if g.len() == 1 && (g.chars().to_list()[0] < ' ' || g == "\u{7f}") {
+                    // dropped control character
+                } else {
+                    self.put(g)
+                }
+            }
+        }
+    }
+
+    /// Inserts pasted text. More than 10 lines or 1000 characters become one atomic marker.
+    pub fn paste(self, s: str) {
+        let t = normalize_newlines(s)
+        let n_lines = t.split("\n").len()
+        let n_chars = t.char_count()
+        if n_lines <= PASTE_MAX_LINES && n_chars <= PASTE_MAX_CHARS {
+            self.insert(t)
+            return
+        }
+        self.paste_seq += 1
+        let marker = if n_lines > PASTE_MAX_LINES {
+            "[paste #{self.paste_seq} +{n_lines} lines]"
+        } else {
+            "[paste #{self.paste_seq} {n_chars} chars]"
+        }
+        self.pastes[marker] = t
+        self.lines[self.row].insert(self.col, marker)
+        self.col += 1
+        self.goal = -1
+    }
+
+    /// Deletes the `n` units before the cursor on its line (for completion).
+    pub fn delete_back(self, n: int) {
+        let a = (self.col - n).max(0)
+        self.splice(a, self.col)
+        self.col = a
+    }
+
+    // ---- low level deletion ----
+
+    fn splice(self, a: int, b: int) {
+        let line = self.lines[self.row]
+        let removed = line[a..b]
+        self.killed = self.line_str(removed, true)
+        let kept = line[0..a]
+        kept.extend(line[b..])
+        self.lines[self.row] = kept
+    }
+
+    fn join_next(self, r: int) {
+        let next = self.lines.remove(r + 1)
+        self.lines[r].extend(next)
+    }
+
+    fn backspace(self) -> bool {
+        if self.col > 0 {
+            let line = self.lines[self.row]
+            line.remove(self.col - 1)
+            self.col -= 1
+            return true
+        }
+        if self.row > 0 {
+            self.col = self.lines[self.row - 1].len()
+            self.join_next(self.row - 1)
+            self.row -= 1
+            return true
+        }
+        return false
+    }
+
+    fn delete_fwd(self) -> bool {
+        let line = self.lines[self.row]
+        if self.col < line.len() {
+            line.remove(self.col)
+            return true
+        }
+        if self.row + 1 < self.lines.len() {
+            self.join_next(self.row)
+            return true
+        }
+        return false
+    }
+
+    fn is_word_unit(self, u: str) -> bool => self.pastes.contains_key(u) || is_word_char(u)
+
+    fn word_left_col(self) -> int {
+        let line = self.lines[self.row]
+        let mut i = self.col
+        while i > 0 && !self.is_word_unit(line[i - 1]) {
+            i -= 1
+        }
+        while i > 0 && self.is_word_unit(line[i - 1]) {
+            i -= 1
+        }
+        return i
+    }
+
+    fn word_right_col(self) -> int {
+        let line = self.lines[self.row]
+        let mut i = self.col
+        while i < line.len() && !self.is_word_unit(line[i]) {
+            i += 1
+        }
+        while i < line.len() && self.is_word_unit(line[i]) {
+            i += 1
+        }
+        return i
+    }
+
+    fn space_left_col(self) -> int {
+        let line = self.lines[self.row]
+        let mut i = self.col
+        while i > 0 && is_space_unit(line[i - 1]) {
+            i -= 1
+        }
+        while i > 0 && !is_space_unit(line[i - 1]) {
+            i -= 1
+        }
+        return i
+    }
+
+    // ---- editing operations (public so the app can use them directly) ----
+
+    /// Moves left one unit, over a line break at the start of a line.
+    pub fn move_left(self) {
+        if self.col > 0 {
+            self.col -= 1
+        } else if self.row > 0 {
+            self.row -= 1
+            self.col = self.lines[self.row].len()
+        }
+    }
+
+    /// Moves right one unit, over a line break at the end of a line.
+    pub fn move_right(self) {
+        if self.col < self.lines[self.row].len() {
+            self.col += 1
+        } else if self.row + 1 < self.lines.len() {
+            self.row += 1
+            self.col = 0
+        }
+    }
+
+    /// Moves to the start of the previous word (Alt+B).
+    pub fn move_word_left(self) {
+        if self.col == 0 {
+            self.move_left()
+        } else {
+            self.col = self.word_left_col()
+        }
+    }
+
+    /// Moves to the end of the next word (Alt+F).
+    pub fn move_word_right(self) {
+        if self.col == self.lines[self.row].len() {
+            self.move_right()
+        } else {
+            self.col = self.word_right_col()
+        }
+    }
+
+    /// Moves to the start of the line (Home, Ctrl+A).
+    pub fn move_line_start(self) {
+        self.col = 0
+    }
+
+    /// Moves to the end of the line (End, Ctrl+E).
+    pub fn move_line_end(self) {
+        self.col = self.lines[self.row].len()
+    }
+
+    /// Moves to the very start of the buffer.
+    pub fn move_buffer_start(self) {
+        self.row = 0
+        self.col = 0
+    }
+
+    /// Moves to the very end of the buffer.
+    pub fn move_buffer_end(self) {
+        self.row = self.lines.len() - 1
+        self.col = self.lines[self.row].len()
+    }
+
+    /// Inserts a line break at the cursor.
+    pub fn newline(self) {
+        self.goal = -1
+        self.split_line()
+    }
+
+    /// Deletes the word before the cursor, delimited by white space (Ctrl+W). At the start of a
+    /// line it joins the line with the previous one. Returns whether anything changed.
+    pub fn delete_space_word_back(self) -> bool {
+        if self.col == 0 {
+            return self.backspace()
+        }
+        let a = self.space_left_col()
+        self.splice(a, self.col)
+        self.col = a
+        return true
+    }
+
+    /// Deletes the word before the cursor, delimited by letters and digits (Alt+Backspace).
+    pub fn delete_word_back(self) -> bool {
+        if self.col == 0 {
+            return self.backspace()
+        }
+        let a = self.word_left_col()
+        self.splice(a, self.col)
+        self.col = a
+        return true
+    }
+
+    /// Deletes the word after the cursor (Alt+D).
+    pub fn delete_word_fwd(self) -> bool {
+        if self.col == self.lines[self.row].len() {
+            return self.delete_fwd()
+        }
+        let b = self.word_right_col()
+        self.splice(self.col, b)
+        return true
+    }
+
+    /// Deletes from the cursor to the start of the line (Ctrl+U); at the start of a line it
+    /// joins with the previous line.
+    pub fn kill_to_line_start(self) -> bool {
+        if self.col == 0 {
+            return self.backspace()
+        }
+        self.splice(0, self.col)
+        self.col = 0
+        return true
+    }
+
+    /// Deletes from the cursor to the end of the line (Ctrl+K); at the end of a line it joins
+    /// the next line.
+    pub fn kill_to_line_end(self) -> bool {
+        let n = self.lines[self.row].len()
+        if self.col == n {
+            return self.delete_fwd()
+        }
+        self.splice(self.col, n)
+        return true
+    }
+
+    // ---- vertical movement over visual (soft-wrapped) rows ----
+
+    /// Sets the text width used to find the visual rows for Up and Down (done by `render`).
+    pub fn set_text_width(self, w: int) {
+        self.wrap_w = w
+    }
+
+    fn spans_of(self, r: int) -> List[(int, int)] {
+        let units = self.lines[r]
+        if self.wrap_w <= 0 {
+            return [(0, units.len())]
+        }
+        return text.wrap_spans(units.map(fn(u) => u), self.wrap_w)
+    }
+
+    fn visual_rows(self) -> List[VRow] {
+        let out: List[VRow] = []
+        for r in 0..self.lines.len() {
+            for (a, b) in self.spans_of(r) {
+                out.push((r, a, b))
+            }
+        }
+        return out
+    }
+
+    /// Index in `rows` of the visual row that holds the cursor.
+    fn cursor_vrow(self, rows: List[VRow]) -> int {
+        let mut last = 0
+        for i in 0..rows.len() {
+            let (r, a, b) = rows[i]
+            if r == self.row {
+                last = i
+                if self.col >= a && self.col < b {
+                    return i
+                }
+            }
+        }
+        return last
+    }
+
+    fn unit_width(self, u: str) -> int => u.display_width()
+
+    fn x_of(self, r: int, upto: int) -> int {
+        let line = self.lines[r]
+        let mut x = 0
+        for i in 0..upto {
+            x += self.unit_width(line[i])
+        }
+        return x
+    }
+
+    fn move_to_vrow(self, v: VRow) {
+        let (r, a, b) = v
+        let line = self.lines[r]
+        let cap = if b == line.len() { b } else { (b - 1).max(a) }
+        let mut i = a
+        let mut x = 0
+        while i < cap && x + self.unit_width(line[i]) <= self.goal {
+            x += self.unit_width(line[i])
+            i += 1
+        }
+        self.row = r
+        self.col = i
+    }
+
+    fn move_vertical(self, delta: int) -> bool {
+        let rows = self.visual_rows()
+        let vi = self.cursor_vrow(rows)
+        let target = vi + delta
+        if target < 0 || target >= rows.len() {
+            return false
+        }
+        if self.goal < 0 {
+            let (_, a, _) = rows[vi]
+            self.goal = self.x_of(self.row, self.col) - self.x_of(self.row, a)
+        }
+        self.move_to_vrow(rows[target])
+        return true
+    }
+
+    // ---- keys ----
+
+    /// Applies a key: edits and moves are done here, anything else is returned for the app.
+    pub fn handle_key(self, key: term.Key) -> EditorAction {
+        let vertical = match key.code {
+            .Up | .Down => !key.alt && !key.ctrl
+            _ => false
+        }
+        if !vertical {
+            self.goal = -1
+        }
+        return match key.code {
+            .Enter => self.on_enter(key)
+            .Tab => if key.shift { .None } else { .Tab }
+            .Esc => .Abort
+            .Backspace => self.edited(if key.alt || key.ctrl { self.delete_word_back() } else { self.backspace() })
+            .Delete => self.edited(if key.alt || key.ctrl { self.delete_word_fwd() } else { self.delete_fwd() })
+            .Left => {
+                if key.alt || key.ctrl { self.move_word_left() } else { self.move_left() }
+                .None
+            }
+            .Right => {
+                if key.alt || key.ctrl { self.move_word_right() } else { self.move_right() }
+                .None
+            }
+            .Home => {
+                if key.ctrl { self.move_buffer_start() } else { self.move_line_start() }
+                .None
+            }
+            .End => {
+                if key.ctrl { self.move_buffer_end() } else { self.move_line_end() }
+                .None
+            }
+            .Up => {
+                if key.alt {
+                    .PullQueue
+                } else if self.move_vertical(-1) {
+                    .None
+                } else {
+                    .HistoryPrev
+                }
+            }
+            .Down => {
+                if key.alt {
+                    .None
+                } else if self.move_vertical(1) {
+                    .None
+                } else {
+                    .HistoryNext
+                }
+            }
+            .Char(c) => self.on_char(c, key)
+            _ => .None
+        }
+    }
+
+    fn edited(self, changed: bool) -> EditorAction => if changed { .Edited } else { .None }
+
+    fn on_enter(self, key: term.Key) -> EditorAction {
+        if key.shift {
+            self.newline()
+            return .Edited
+        }
+        if key.alt {
+            return .SubmitAlt
+        }
+        // a trailing backslash turns Enter into a newline (for terminals without Shift+Enter)
+        let line = self.lines[self.row]
+        if self.col == line.len() && self.col > 0 && line[self.col - 1] == "\\" {
+            self.backspace()
+            self.newline()
+            return .Edited
+        }
+        return .Submit
+    }
+
+    fn on_char(self, c: char, key: term.Key) -> EditorAction {
+        if key.ctrl && !key.alt {
+            return match c {
+                'a' => {
+                    self.move_line_start()
+                    .None
+                }
+                'e' => {
+                    self.move_line_end()
+                    .None
+                }
+                'b' => {
+                    self.move_left()
+                    .None
+                }
+                'f' => {
+                    self.move_right()
+                    .None
+                }
+                'j' => {
+                    self.newline()
+                    .Edited
+                }
+                'w' => self.edited(self.delete_space_word_back())
+                'u' => self.edited(self.kill_to_line_start())
+                'k' => self.edited(self.kill_to_line_end())
+                'y' => {
+                    let k = self.killed
+                    if k.is_empty() {
+                        .None
+                    } else {
+                        self.insert(k)
+                        .Edited
+                    }
+                }
+                'c' => .CtrlC
+                'd' => if self.is_empty() { .CtrlD } else { self.edited(self.delete_fwd()) }
+                't' => .ToggleThinking
+                'o' => .ExpandTools
+                _ => .None
+            }
+        }
+        if key.alt && !key.ctrl {
+            return match c {
+                'b' => {
+                    self.move_word_left()
+                    .None
+                }
+                'f' => {
+                    self.move_word_right()
+                    .None
+                }
+                'd' => self.edited(self.delete_word_fwd())
+                _ => .None
+            }
+        }
+        if key.alt || key.ctrl {
+            return .None
+        }
+        self.insert(c.to_str())
+        return .Edited
+    }
+
+    // ---- rendering ----
+
+    /// Draws the rounded input box at `width` columns and says where the cursor goes.
+    ///
+    /// - `border_sgr`: the SGR code of the border (`ansi.GREY_SGR` normally, `ansi.WARN_SGR`
+    ///   while a run is going); ignored when the theme has no colour.
+    /// - `placeholder`: dim text shown while the editor is empty.
+    /// - `max_rows`: at most this many text rows are shown; the view scrolls to keep the cursor
+    ///   visible.
+    ///
+    /// The first text row starts with the prompt `› `; text is soft-wrapped at spaces (a word
+    /// longer than a row is broken). Also records the wrap width for Up/Down.
+    pub fn render(
+        self,
+        width: int,
+        theme: ansi.Theme,
+        border_sgr: str,
+        placeholder: str = "",
+        max_rows: int = 10,
+    ) -> View {
+        let w = width.max(7)
+        let tw = w - 6
+        self.wrap_w = tw
+        let rows = self.visual_rows()
+        let vi = self.cursor_vrow(rows)
+        let cap = max_rows.max(1)
+        if vi < self.scroll {
+            self.scroll = vi
+        }
+        if vi >= self.scroll + cap {
+            self.scroll = vi - cap + 1
+        }
+        self.scroll = self.scroll.min((rows.len() - cap).max(0)).max(0)
+        let hi = (self.scroll + cap).min(rows.len())
+
+        let bar = fn(s: str) => theme.fg(s, border_sgr)
+        let out: List[str] = []
+        out.push(bar("╭{"─".repeat(w - 2)}╮"))
+        let empty = self.is_empty()
+        for i in self.scroll..hi {
+            let (r, a, b) = rows[i]
+            let prefix = if i == 0 { theme.accent("› ") } else { "  " }
+            let content = StrBuilder()
+            if empty {
+                content.push(theme.dim(placeholder))
+            } else {
+                let line = self.lines[r]
+                for k in a..b {
+                    let u = line[k]
+                    content.push(if self.pastes.contains_key(u) { theme.accent(u) } else { u })
+                }
+            }
+            let body = text.fit(content.to_str(), tw)
+            out.push("{bar("│")} {prefix}{body} {bar("│")}")
+        }
+        out.push(bar("╰{"─".repeat(w - 2)}╯"))
+
+        let (_, a, _) = rows[vi]
+        let x = self.x_of(self.row, self.col) - self.x_of(self.row, a)
+        let cursor_col = 4 + (if empty { 0 } else { x.min(tw) })
+        return View { lines: out, cursor_row: 1 + vi - self.scroll, cursor_col: cursor_col }
+    }
+}

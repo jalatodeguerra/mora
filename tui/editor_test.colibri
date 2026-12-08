@@ -1,0 +1,415 @@
+import term
+import tui.ansi
+import tui.editor
+import tui.text
+
+fn key(code: term.KeyCode) -> term.Key => term.Key { code: code, shift: false, alt: false, ctrl: false }
+
+fn ctrl(c: char) -> term.Key => term.Key { code: .Char(c), shift: false, alt: false, ctrl: true }
+
+fn alt(code: term.KeyCode) -> term.Key => term.Key { code: code, shift: false, alt: true, ctrl: false }
+
+fn typed(ed: editor.Editor, s: str) {
+    for c in s.chars() {
+        ed.handle_key(key(.Char(c)))
+    }
+}
+
+fn mk(s: str) -> editor.Editor {
+    let ed = editor.Editor.new()
+    ed.set_text(s)
+    return ed
+}
+
+test "typing builds text and moves the cursor" {
+    let ed = editor.Editor.new()
+    assert(ed.is_empty())
+    typed(ed, "héllo")
+    assert_eq(ed.text(), "héllo")
+    assert_eq(ed.cursor(), (0, 5))
+    assert(!ed.is_empty())
+}
+
+test "combining marks join the previous grapheme" {
+    let ed = editor.Editor.new()
+    typed(ed, "e\u{301}x")
+    assert_eq(ed.cursor(), (0, 2))
+    ed.handle_key(key(.Backspace))
+    ed.handle_key(key(.Backspace))
+    assert(ed.is_empty())
+}
+
+test "emoji and CJK are one unit each" {
+    let ed = mk("a👨‍👩‍👧日b")
+    assert_eq(ed.cursor(), (0, 4))
+    ed.handle_key(key(.Left))
+    ed.handle_key(key(.Left))
+    ed.handle_key(key(.Backspace))
+    assert_eq(ed.text(), "a日b")
+}
+
+test "left and right cross line breaks" {
+    let ed = mk("ab\ncd")
+    assert_eq(ed.cursor(), (1, 2))
+    ed.handle_key(key(.Left))
+    ed.handle_key(key(.Left))
+    assert_eq(ed.cursor(), (1, 0))
+    ed.handle_key(key(.Left))
+    assert_eq(ed.cursor(), (0, 2))
+    ed.handle_key(key(.Right))
+    assert_eq(ed.cursor(), (1, 0))
+}
+
+test "home end and ctrl a e" {
+    let ed = mk("hello")
+    ed.handle_key(key(.Home))
+    assert_eq(ed.cursor(), (0, 0))
+    ed.handle_key(key(.End))
+    assert_eq(ed.cursor(), (0, 5))
+    ed.handle_key(ctrl('a'))
+    assert_eq(ed.cursor(), (0, 0))
+    ed.handle_key(ctrl('e'))
+    assert_eq(ed.cursor(), (0, 5))
+    ed.handle_key(ctrl('b'))
+    ed.handle_key(ctrl('b'))
+    ed.handle_key(ctrl('f'))
+    assert_eq(ed.cursor(), (0, 4))
+}
+
+test "shift enter and ctrl j insert a newline, enter submits" {
+    let ed = mk("ab")
+    ed.handle_key(key(.Left))
+    let shift = term.Key { code: .Enter, shift: true, alt: false, ctrl: false }
+    assert_eq(ed.handle_key(shift), editor.EditorAction.Edited)
+    assert_eq(ed.text(), "a\nb")
+    assert_eq(ed.handle_key(ctrl('j')), editor.EditorAction.Edited)
+    assert_eq(ed.text(), "a\n\nb")
+    assert_eq(ed.cursor(), (2, 0))
+    assert_eq(ed.handle_key(key(.Enter)), editor.EditorAction.Submit)
+    assert_eq(ed.handle_key(alt(.Enter)), editor.EditorAction.SubmitAlt)
+}
+
+test "backslash enter makes a newline" {
+    let ed = mk("one\\")
+    assert_eq(ed.handle_key(key(.Enter)), editor.EditorAction.Edited)
+    assert_eq(ed.text(), "one\n")
+    assert_eq(ed.handle_key(key(.Enter)), editor.EditorAction.Submit)
+}
+
+test "backspace and delete join lines" {
+    let ed = mk("ab\ncd")
+    ed.handle_key(key(.Left))
+    ed.handle_key(key(.Left))
+    ed.handle_key(key(.Backspace))
+    assert_eq(ed.text(), "abcd")
+    assert_eq(ed.cursor(), (0, 2))
+    let ed2 = mk("ab\ncd")
+    ed2.handle_key(key(.Up))
+    ed2.handle_key(key(.End))
+    ed2.handle_key(key(.Delete))
+    assert_eq(ed2.text(), "abcd")
+    assert_eq(ed.handle_key(key(.Delete)), editor.EditorAction.Edited)
+    assert_eq(ed.text(), "abd")
+}
+
+test "backspace at the start of the buffer does nothing" {
+    let ed = mk("a")
+    ed.handle_key(key(.Home))
+    assert_eq(ed.handle_key(key(.Backspace)), editor.EditorAction.None)
+    assert_eq(ed.text(), "a")
+}
+
+test "word movement with alt b and alt f" {
+    let ed = mk("foo bar_baz  qux")
+    ed.handle_key(alt(.Char('b')))
+    assert_eq(ed.cursor(), (0, 13))
+    ed.handle_key(alt(.Char('b')))
+    assert_eq(ed.cursor(), (0, 4))
+    ed.handle_key(alt(.Char('b')))
+    assert_eq(ed.cursor(), (0, 0))
+    ed.handle_key(alt(.Char('f')))
+    assert_eq(ed.cursor(), (0, 3))
+    ed.handle_key(alt(.Char('f')))
+    assert_eq(ed.cursor(), (0, 11))
+    ed.handle_key(alt(.Right))
+    assert_eq(ed.cursor(), (0, 16))
+    ed.handle_key(alt(.Left))
+    assert_eq(ed.cursor(), (0, 13))
+}
+
+test "ctrl w deletes back to white space, alt backspace to a word start" {
+    let ed = mk("see src/a.rs")
+    ed.handle_key(ctrl('w'))
+    assert_eq(ed.text(), "see ")
+    ed.handle_key(ctrl('w'))
+    assert_eq(ed.text(), "")
+    let ed2 = mk("see src/a.rs")
+    ed2.handle_key(alt(.Backspace))
+    assert_eq(ed2.text(), "see src/a.")
+    ed2.handle_key(alt(.Backspace))
+    assert_eq(ed2.text(), "see src/")
+    let ed3 = mk("a b  ")
+    ed3.handle_key(ctrl('w'))
+    assert_eq(ed3.text(), "a ")
+}
+
+test "alt d deletes the next word" {
+    let ed = mk("foo bar baz")
+    ed.handle_key(key(.Home))
+    ed.handle_key(alt(.Char('d')))
+    assert_eq(ed.text(), " bar baz")
+}
+
+test "ctrl u and ctrl k kill within the line, ctrl y yanks" {
+    let ed = mk("one\ntwo three")
+    for _ in 0..6 {
+        ed.handle_key(key(.Left))
+    }
+    assert_eq(ed.cursor(), (1, 3))
+    ed.handle_key(ctrl('k'))
+    assert_eq(ed.text(), "one\ntwo")
+    ed.handle_key(ctrl('u'))
+    assert_eq(ed.text(), "one\n")
+    ed.handle_key(ctrl('y'))
+    assert_eq(ed.text(), "one\ntwo")
+    ed.handle_key(ctrl('u'))
+    ed.handle_key(ctrl('u'))
+    assert_eq(ed.text(), "one")
+    let ed2 = mk("ab\ncd")
+    ed2.handle_key(key(.Up))
+    ed2.handle_key(key(.End))
+    ed2.handle_key(ctrl('k'))
+    assert_eq(ed2.text(), "abcd")
+}
+
+test "up and down move between lines keeping the column" {
+    let ed = mk("abcdef\nxy\nlonger line")
+    assert_eq(ed.cursor(), (2, 11))
+    assert_eq(ed.handle_key(key(.Up)), editor.EditorAction.None)
+    assert_eq(ed.cursor(), (1, 2))
+    assert_eq(ed.handle_key(key(.Up)), editor.EditorAction.None)
+    assert_eq(ed.cursor(), (0, 6))
+    ed.handle_key(key(.Left))
+    ed.handle_key(key(.Left))
+    assert_eq(ed.handle_key(key(.Down)), editor.EditorAction.None)
+    assert_eq(ed.cursor(), (1, 2))
+    assert_eq(ed.handle_key(key(.Down)), editor.EditorAction.None)
+    assert_eq(ed.cursor(), (2, 4))
+}
+
+test "up on the first line and down on the last signal history" {
+    let ed = mk("a\nb")
+    assert_eq(ed.handle_key(key(.Up)), editor.EditorAction.None)
+    assert_eq(ed.handle_key(key(.Up)), editor.EditorAction.HistoryPrev)
+    assert_eq(ed.cursor(), (0, 1))
+    assert_eq(ed.handle_key(key(.Down)), editor.EditorAction.None)
+    assert_eq(ed.handle_key(key(.Down)), editor.EditorAction.HistoryNext)
+}
+
+test "up and down follow soft wrapped rows" {
+    let ed = mk("aaaa bbbb cccc")
+    ed.set_text_width(5)
+    // rows: "aaaa " / "bbbb " / "cccc"
+    assert_eq(ed.cursor(), (0, 14))
+    assert_eq(ed.handle_key(key(.Up)), editor.EditorAction.None)
+    assert_eq(ed.cursor(), (0, 9))
+    assert_eq(ed.handle_key(key(.Up)), editor.EditorAction.None)
+    assert_eq(ed.cursor(), (0, 4))
+    assert_eq(ed.handle_key(key(.Up)), editor.EditorAction.HistoryPrev)
+}
+
+test "keys for the app" {
+    let ed = editor.Editor.new()
+    assert_eq(ed.handle_key(key(.Esc)), editor.EditorAction.Abort)
+    assert_eq(ed.handle_key(key(.Tab)), editor.EditorAction.Tab)
+    assert_eq(ed.handle_key(ctrl('c')), editor.EditorAction.CtrlC)
+    assert_eq(ed.handle_key(ctrl('d')), editor.EditorAction.CtrlD)
+    assert_eq(ed.handle_key(ctrl('t')), editor.EditorAction.ToggleThinking)
+    assert_eq(ed.handle_key(ctrl('o')), editor.EditorAction.ExpandTools)
+    assert_eq(ed.handle_key(alt(.Up)), editor.EditorAction.PullQueue)
+    assert_eq(ed.handle_key(key(.F(1))), editor.EditorAction.None)
+    typed(ed, "ab")
+    ed.handle_key(key(.Left))
+    assert_eq(ed.handle_key(ctrl('d')), editor.EditorAction.Edited)
+    assert_eq(ed.text(), "a")
+}
+
+test "set_text, clear and submit_text" {
+    let ed = mk("  hi there \n\n")
+    assert_eq(ed.submit_text(), "hi there")
+    assert_eq(ed.line_count(), 3)
+    ed.clear()
+    assert(ed.is_empty())
+    assert_eq(ed.cursor(), (0, 0))
+}
+
+test "insert normalises line breaks, tabs and control characters" {
+    let ed = editor.Editor.new()
+    ed.insert("a\r\nb\rc\td\u{1b}e")
+    assert_eq(ed.text(), "a\nb\nc    de")
+}
+
+test "small pastes are inserted as text" {
+    let ed = editor.Editor.new()
+    ed.paste("one\r\ntwo")
+    assert_eq(ed.text(), "one\ntwo")
+    assert_eq(ed.display_text(), "one\ntwo")
+}
+
+test "a long paste becomes one atomic marker that expands on submit" {
+    let ed = editor.Editor.new()
+    typed(ed, "see ")
+    let big = "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\nl11"
+    ed.paste(big)
+    assert_eq(ed.display_text(), "see [paste #1 +11 lines]")
+    assert_eq(ed.text(), "see {big}")
+    assert_eq(ed.cursor(), (0, 5))
+    typed(ed, " ok")
+    assert_eq(ed.submit_text(), "see {big} ok")
+    // backspace removes the marker whole
+    for _ in 0..3 {
+        ed.handle_key(key(.Backspace))
+    }
+    ed.handle_key(key(.Backspace))
+    assert_eq(ed.display_text(), "see ")
+    assert_eq(ed.text(), "see ")
+}
+
+test "a paste of many characters is counted in chars" {
+    let ed = editor.Editor.new()
+    let s = "x".repeat(1500)
+    ed.paste(s)
+    assert_eq(ed.display_text(), "[paste #1 1500 chars]")
+    ed.paste(s + "y")
+    assert_eq(ed.display_text(), "[paste #1 1500 chars][paste #2 1501 chars]")
+    assert_eq(ed.text().len(), 3001)
+    ed.handle_key(key(.Left))
+    ed.handle_key(key(.Delete))
+    assert_eq(ed.text().len(), 1500)
+}
+
+test "exactly the limits stay text" {
+    let ed = editor.Editor.new()
+    ed.paste("a\n".repeat(9) + "a")
+    assert_eq(ed.line_count(), 10)
+    let ed2 = editor.Editor.new()
+    ed2.paste("x".repeat(1000))
+    assert_eq(ed2.display_text().len(), 1000)
+}
+
+test "markers move as one unit and count as a word" {
+    let ed = editor.Editor.new()
+    ed.paste("x".repeat(2000))
+    typed(ed, " end")
+    ed.handle_key(alt(.Char('b')))
+    ed.handle_key(alt(.Char('b')))
+    assert_eq(ed.cursor(), (0, 0))
+}
+
+test "completion helpers" {
+    let ed = mk("fix @src/pa")
+    assert_eq(ed.token_before_cursor(), "@src/pa")
+    assert_eq(ed.cursor_prefix(), "fix @src/pa")
+    ed.delete_back(7)
+    ed.insert("@src/parser.colibri ")
+    assert_eq(ed.text(), "fix @src/parser.colibri ")
+}
+
+fn plain_widths(v: editor.View, w: int) {
+    for l in v.lines {
+        assert_eq(text.visible_width(l), w)
+    }
+}
+
+test "render draws a rounded box with a prompt" {
+    let ed = mk("hello")
+    let v = ed.render(20, ansi.Theme.plain(), ansi.GREY_SGR)
+    assert_eq(v.lines.map(fn(l) => l.strip_ansi()), [
+        "╭──────────────────╮",
+        "│ › hello          │",
+        "╰──────────────────╯",
+    ])
+    assert_eq(v.cursor_row, 1)
+    assert_eq(v.cursor_col, 9)
+    plain_widths(v, 20)
+}
+
+test "render shows the placeholder when empty and the cursor before it" {
+    let ed = editor.Editor.new()
+    let v = ed.render(24, ansi.Theme.plain(), ansi.GREY_SGR, placeholder: "ask anything")
+    assert_eq(v.lines[1].strip_ansi(), "│ › ask anything       │")
+    assert_eq(v.cursor_col, 4)
+    assert_eq(v.cursor_row, 1)
+}
+
+test "render border colour follows the parameter and NO_COLOR theme drops it" {
+    let ed = editor.Editor.new()
+    let c = ed.render(12, ansi.Theme.colour(), ansi.WARN_SGR)
+    assert(c.lines[0].starts_with("\u{1b}[{ansi.WARN_SGR}m╭"))
+    let p = ed.render(12, ansi.Theme.plain(), ansi.WARN_SGR)
+    assert_eq(p.lines[0], "╭──────────╮")
+}
+
+test "render soft wraps and multi-line text, cursor on the right row" {
+    let ed = mk("aaaa bbbb cccc\nxy")
+    let v = ed.render(11, ansi.Theme.plain(), ansi.GREY_SGR)
+    // text width 5
+    assert_eq(v.lines.map(fn(l) => l.strip_ansi()), [
+        "╭─────────╮",
+        "│ › aaaa  │",
+        "│   bbbb  │",
+        "│   cccc  │",
+        "│   xy    │",
+        "╰─────────╯",
+    ])
+    assert_eq(v.cursor_row, 4)
+    assert_eq(v.cursor_col, 6)
+    ed.handle_key(key(.Up))
+    ed.handle_key(key(.Up))
+    let v2 = ed.render(11, ansi.Theme.plain(), ansi.GREY_SGR)
+    assert_eq(v2.cursor_row, 2)
+    plain_widths(v2, 11)
+}
+
+test "render cursor at the end of a full row sits in the padding column" {
+    let ed = mk("abcde")
+    let v = ed.render(11, ansi.Theme.plain(), ansi.GREY_SGR)
+    assert_eq(v.lines.len(), 3)
+    assert_eq(v.cursor_col, 9)
+}
+
+test "render with CJK keeps widths and counts columns" {
+    let ed = mk("日本語")
+    let v = ed.render(14, ansi.Theme.plain(), ansi.GREY_SGR)
+    plain_widths(v, 14)
+    assert_eq(v.cursor_col, 4 + 6)
+}
+
+test "render scrolls to keep the cursor visible" {
+    let ed = mk("1\n2\n3\n4\n5\n6")
+    let v = ed.render(12, ansi.Theme.plain(), ansi.GREY_SGR, max_rows: 3)
+    assert_eq(v.lines.len(), 5)
+    assert_eq(v.lines[3].strip_ansi(), "│   6      │")
+    assert_eq(v.cursor_row, 3)
+    for _ in 0..5 {
+        ed.handle_key(key(.Up))
+    }
+    let v2 = ed.render(12, ansi.Theme.plain(), ansi.GREY_SGR, max_rows: 3)
+    assert_eq(v2.lines[1].strip_ansi(), "│ › 1      │")
+    assert_eq(v2.cursor_row, 1)
+}
+
+test "render shows paste markers" {
+    let ed = editor.Editor.new()
+    ed.paste("x".repeat(2000))
+    let v = ed.render(40, ansi.Theme.plain(), ansi.GREY_SGR)
+    assert(v.lines[1].contains("[paste #1 2000 chars]"))
+}
+
+test "render on a tiny width stays within bounds" {
+    let ed = mk("hello world this is long")
+    let v = ed.render(7, ansi.Theme.plain(), ansi.GREY_SGR)
+    for l in v.lines {
+        assert(text.visible_width(l) <= 7)
+    }
+}
