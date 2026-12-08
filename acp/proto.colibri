@@ -528,7 +528,8 @@ fn question_message(q: ask.Question) -> str {
 
 /// Params of ACP's `elicitation/create` (form mode) for `q`: the choice is the property
 /// `answer`, "Other..." the optional string property `other`.
-pub fn elicitation_params(sid: str, q: ask.Question) -> json.Value {
+/// `tool_call_id` (optional in the RFD) ties the request to the `ask_user` tool call when known.
+pub fn elicitation_params(sid: str, q: ask.Question, tool_call_id: str = "") -> json.Value {
     let props = jsonx.obj()
     let required: List[json.Value] = []
     let answer = jsonx.obj()
@@ -564,6 +565,9 @@ pub fn elicitation_params(sid: str, q: ask.Question) -> json.Value {
     schema.list("required", required)
     let p = jsonx.obj()
     p.str("sessionId", sid)
+    if !tool_call_id.is_empty() {
+        p.str("toolCallId", tool_call_id)
+    }
     p.str("mode", "form")
     p.str("message", question_message(q))
     p.val("requestedSchema", schema.build())
@@ -600,10 +604,11 @@ pub fn elicitation_answer(res: json.Value, q: ask.Question) -> ask.Answer {
         }
         labels.push(l)
     }
-    return ask.Answer.Picked(
-        labels: labels,
-        other: if q.allow_other && !other.is_empty() { some(other) } else { none },
-    )
+    let picked_other = if q.allow_other && !other.is_empty() { some(other) } else { none }
+    if q.kind == ask.Kind.Single && labels.is_empty() && picked_other.is_none() {
+        return ask.Answer.Dismissed
+    }
+    return ask.Answer.Picked(labels: labels, other: picked_other)
 }
 
 /// Params of mora's `_mora/ask_user` extension request.

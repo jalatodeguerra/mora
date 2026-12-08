@@ -879,6 +879,7 @@ fn ask_script(args: str) -> Script {
 }
 
 const SINGLE = r#"{"question":"Which database?","options":[{"label":"Postgres"},{"label":"SQLite"}]}"#
+const SINGLE_OTHER = r#"{"question":"Which database?","options":["Postgres","SQLite"],"allow_other":true}"#
 const MULTI = r#"{"question":"Which?","kind":"multi","options":["a","b","c"],"allow_other":true}"#
 
 /// The text of the completed tool call update of the question.
@@ -989,6 +990,28 @@ test "ask_user through elicitation: decline is a dismissal; text is a string fie
         2,
     )
     answer(r, ask, "\{\"action\":\"decline\"\}")
+    let _ = response(r, 3)
+    assert(ask_result(r).contains("dismissed the question"))
+    finish(r)
+}
+
+test "elicitation carries the toolCallId of the ask_user call" {
+    let r = rig(ask_script(SINGLE), [], with_ask: true)
+    let sid = open(r, here(), "\{\"elicitation\":\{\"form\":\{\}\}\}")
+    prompt(r, 3, sid, "go")
+    let ask = agent_request(r, "elicitation/create")
+    let p = ask.get("params") or jsonx.empty_obj()
+    assert(!(jsonx.get_str(p, "toolCallId") or "").is_empty())
+    answer(r, ask, "\{\"action\":\"accept\",\"content\":\{\"answer\":\"a\"\}\}")
+    let _ = response(r, 3)
+    finish(r)
+}
+
+test "a single choice with allow_other accepted with no pick is a dismissal, not none selected" {
+    let r = rig(ask_script(SINGLE_OTHER), [], with_ask: true)
+    let sid = open(r, here(), "\{\"elicitation\":\{\"form\":\{\}\}\}")
+    prompt(r, 3, sid, "go")
+    answer(r, agent_request(r, "elicitation/create"), "\{\"action\":\"accept\",\"content\":\{\}\}")
     let _ = response(r, 3)
     assert(ask_result(r).contains("dismissed the question"))
     finish(r)
