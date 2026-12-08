@@ -1,0 +1,336 @@
+import str
+import tui.screen
+
+const E = "\u{1b}"
+const SB = "\u{1b}[?2026h"
+const SE = "\u{1b}[?2026l"
+const HIDE = "\u{1b}[?25l"
+const SHOW = "\u{1b}[?25h"
+
+class Capture {
+    frames: List[str] = []
+}
+
+fn setup(w: int, h: int) -> (screen.Screen, Capture) {
+    let cap = Capture {}
+    let s = screen.Screen.new(w, h, fn(f: str) { cap.frames.push(f) })
+    return (s, cap)
+}
+
+/// A minimal terminal: absolute moves (`CSI r;c H`), `CSI 2K`, `\n` (scrolling at the last row)
+/// and plain text; other sequences are skipped. Rows that scroll off go to `scrollback`.
+class Term {
+    h: int
+    rows: List[str] = []
+    scrollback: List[str] = []
+    row: int = 0
+    cursor_on: bool = true
+}
+
+fn term_new(h: int) -> Term {
+    let t = Term { h: h }
+    for _ in 0..h {
+        t.rows.push("")
+    }
+    return t
+}
+
+fn term_feed(t: Term, data: str) {
+    let cs = data.chars().to_list()
+    let mut i = 0
+    while i < cs.len() {
+        let c = cs[i]
+        if c == '\u{1b}' {
+            if i + 1 < cs.len() && cs[i + 1] == '[' {
+                let mut j = i + 2
+                let mut args = ""
+                while j < cs.len()
+                    && ((cs[j] >= '0' && cs[j] <= '9') || cs[j] == ';' || cs[j] == '?') {
+                    args = "{args}{cs[j]}"
+                    j += 1
+                }
+                let fin = cs[j]
+                if fin == 'H' {
+                    let parts = args.split(";")
+                    t.row = (str.parse_int(parts[0]) or 1) - 1
+                } else if fin == 'K' && args == "2" {
+                    t.rows[t.row] = ""
+                } else if fin == 'h' && args == "?25" {
+                    t.cursor_on = true
+                } else if fin == 'l' && args == "?25" {
+                    t.cursor_on = false
+                }
+                i = j + 1
+            } else {
+                i += 1
+            }
+        } else if c == '\n' {
+            if t.row == t.h - 1 {
+                t.scrollback.push(t.rows[0])
+                let next: List[str] = t.rows[1..t.h]
+                next.push("")
+                t.rows = next
+            } else {
+                t.row += 1
+            }
+            i += 1
+        } else if c == '\r' {
+            i += 1
+        } else {
+            t.rows[t.row] = "{t.rows[t.row]}{c}"
+            i += 1
+        }
+    }
+}
+
+fn feed_all(t: Term, cap: Capture, from: int) {
+    for i in from..cap.frames.len() {
+        term_feed(t, cap.frames[i])
+    }
+}
+
+fn all_text(t: Term) -> List[str] {
+    let out: List[str] = t.scrollback.clone()
+    for r in t.rows {
+        out.push(r)
+    }
+    return out
+}
+
+test "the first frame takes the screen over, then pins the live area to the last rows" {
+    let (s, cap) = setup(20, 6)
+    s.draw(["box", "foot"], some((0, 1)))
+    assert_eq(cap.frames.len(), 1)
+    assert(cap.frames[0].starts_with("{SB}{HIDE}{E}[6;1H\n\n\n\n\n\n{E}[1;1H"))
+    assert(cap.frames[0].ends_with("{E}[5;2H{SHOW}{SE}"))
+    let t = term_new(6)
+    feed_all(t, cap, 0)
+    assert_eq(t.rows, ["", "", "", "", "box", "foot"])
+    assert_eq(s.top_row(), 0)
+}
+
+test "an unchanged redraw writes nothing, a cursor-only change only moves the cursor" {
+    let (s, cap) = setup(20, 6)
+    s.draw(["a", "b"], some((1, 1)))
+    s.draw(["a", "b"], some((1, 1)))
+    assert_eq(cap.frames.len(), 1)
+    s.draw(["a", "b"], some((0, 0)))
+    assert_eq(cap.frames[1], "{E}[5;1H")
+    s.draw(["a", "b"], none)
+    assert_eq(cap.frames[2], HIDE)
+    s.draw(["a", "b"], some((0, 0)))
+    assert_eq(cap.frames[3], "{E}[5;1H{SHOW}")
+}
+
+test "only changed rows are rewritten, each erased first" {
+    let (s, cap) = setup(20, 6)
+    s.draw(["one", "two", "three"], some((2, 5)))
+    s.draw(["one", "TWO", "three"], some((2, 5)))
+    assert_eq(cap.frames[1], "{SB}{HIDE}{E}[5;1H{E}[2KTWO{E}[6;6H{SHOW}{SE}")
+}
+
+test "the footer stays on the last row when the live area grows and shrinks" {
+    let (s, cap) = setup(20, 8)
+    let t = term_new(8)
+    s.draw(["box", "foot"], none)
+    feed_all(t, cap, 0)
+    assert_eq(t.rows[7], "foot")
+    s.draw(["menu1", "menu2", "box", "foot"], none)
+    feed_all(t, cap, 1)
+    assert_eq(t.rows, ["", "", "", "", "menu1", "menu2", "box", "foot"])
+    s.draw(["box", "foot"], none)
+    feed_all(t, cap, 2)
+    assert_eq(t.rows, ["", "", "", "", "", "", "box", "foot"])
+}
+
+test "commits fill the screen from the top and push the live area's padding down" {
+    let (s, cap) = setup(20, 8)
+    let t = term_new(8)
+    s.commit(["banner"])
+    s.draw(["box", "foot"], none)
+    s.commit(["you", "answer"])
+    feed_all(t, cap, 0)
+    assert_eq(t.rows, ["banner", "you", "answer", "", "", "", "box", "foot"])
+    assert_eq(s.top_row(), 3)
+    assert_eq(t.scrollback.len(), 8)
+}
+
+test "committing past the free rows scrolls the oldest committed rows into the scrollback" {
+    let (s, cap) = setup(20, 6)
+    let t = term_new(6)
+    s.draw(["box", "foot"], none)
+    s.commit(["1", "2", "3", "4"])
+    s.commit(["5"])
+    feed_all(t, cap, 0)
+    assert_eq(t.rows, ["2", "3", "4", "5", "box", "foot"])
+    assert_eq(s.top_row(), 4)
+    s.commit(["6", "7"])
+    feed_all(t, cap, 3)
+    assert_eq(t.rows, ["4", "5", "6", "7", "box", "foot"])
+    // everything committed is somewhere, once and in order
+    let seen: List[str] = []
+    for l in all_text(t) {
+        if l.len() == 1 && l != "" {
+            seen.push(l)
+        }
+    }
+    assert_eq(seen, ["1", "2", "3", "4", "5", "6", "7"])
+}
+
+test "a commit taller than the screen still reaches the scrollback in order" {
+    let (s, cap) = setup(20, 5)
+    let t = term_new(5)
+    s.draw(["box", "foot"], none)
+    s.commit(["a", "b", "c", "d", "e", "f", "g", "h"])
+    feed_all(t, cap, 0)
+    assert_eq(t.rows, ["f", "g", "h", "box", "foot"])
+    let seen: List[str] = []
+    for l in all_text(t) {
+        if l.len() == 1 {
+            seen.push(l)
+        }
+    }
+    assert_eq(seen, ["a", "b", "c", "d", "e", "f", "g", "h"])
+}
+
+test "a live area that grows scrolls committed rows up instead of overwriting them" {
+    let (s, cap) = setup(20, 6)
+    let t = term_new(6)
+    s.commit(["c1", "c2", "c3"])
+    s.draw(["box", "foot"], none)
+    feed_all(t, cap, 0)
+    assert_eq(t.rows, ["c1", "c2", "c3", "", "box", "foot"])
+    s.draw(["m1", "m2", "m3", "box", "foot"], none)
+    feed_all(t, cap, 2)
+    assert_eq(t.rows, ["c3", "m1", "m2", "m3", "box", "foot"])
+    assert_eq(t.scrollback.contains("c1"), true)
+    assert_eq(t.scrollback.contains("c2"), true)
+    assert_eq(s.top_row(), 1)
+    s.draw(["box", "foot"], none)
+    feed_all(t, cap, 3)
+    assert_eq(t.rows, ["c3", "", "", "", "box", "foot"])
+}
+
+test "a live area taller than the terminal keeps only its bottom rows" {
+    let (s, cap) = setup(20, 3)
+    s.draw(["1", "2", "3", "4", "5"], some((4, 1)))
+    assert_eq(s.live_lines(), ["3", "4", "5"])
+    let t = term_new(3)
+    feed_all(t, cap, 0)
+    assert_eq(t.rows, ["3", "4", "5"])
+    s.draw(["1", "2", "3", "4", "5"], some((4, 1)))
+    assert_eq(cap.frames.len(), 1)
+    s.draw(["1", "2", "3", "4", "5"], some((0, 0)))
+    assert_eq(s.live_lines(), ["3", "4", "5"])
+}
+
+test "cursor column is clamped to the width" {
+    let (s, cap) = setup(5, 6)
+    s.draw(["abcde"], some((0, 9)))
+    assert(cap.frames[0].contains("{E}[6;5H"))
+}
+
+test "a full-width line is never followed by an erase" {
+    let (s, cap) = setup(6, 6)
+    s.draw(["123456", "abcdef"], none)
+    assert(!cap.frames[0].contains("6{E}[2K"))
+    assert(!cap.frames[0].contains("f{E}[2K"))
+}
+
+test "reset pushes the committed rows up and starts a clean screen" {
+    let (s, cap) = setup(20, 6)
+    let t = term_new(6)
+    s.commit(["old1", "old2"])
+    s.draw(["box", "foot"], some((0, 0)))
+    s.reset()
+    s.commit(["banner"])
+    s.draw(["box", "foot"], some((0, 0)))
+    feed_all(t, cap, 0)
+    assert_eq(t.rows, ["banner", "", "", "", "box", "foot"])
+    assert_eq(t.scrollback.contains("old1"), true)
+    assert_eq(t.scrollback.contains("old2"), true)
+    // the old composer is not left behind in the scrollback
+    assert_eq(t.scrollback.contains("foot"), false)
+    assert_eq(s.top_row(), 1)
+}
+
+test "resize moves top to the top of the live region and redraws it" {
+    let (s, cap) = setup(20, 6)
+    let t = term_new(6)
+    s.commit(["c"])
+    s.draw(["box", "foot"], some((0, 0)))
+    feed_all(t, cap, 0)
+    s.resize(20, 10)
+    s.draw(["box", "foot"], some((0, 0)))
+    let t2 = term_new(10)
+    feed_all(t2, cap, 2)
+    assert_eq(t2.rows[8], "box")
+    assert_eq(t2.rows[9], "foot")
+    assert_eq(s.top_row(), 8)
+    assert_eq(s.size(), (20, 10))
+    // same size again changes nothing
+    s.resize(20, 10)
+    s.draw(["box", "foot"], some((0, 0)))
+    assert_eq(cap.frames.len(), 3)
+}
+
+test "clear_live erases the live region and leaves the cursor below the transcript" {
+    let (s, cap) = setup(20, 6)
+    let t = term_new(6)
+    s.commit(["one", "two"])
+    s.draw(["box", "foot"], some((0, 1)))
+    s.clear_live()
+    feed_all(t, cap, 0)
+    assert_eq(t.rows, ["one", "two", "", "", "", ""])
+    assert_eq(t.row, 2)
+    assert(cap.frames[cap.frames.len() - 1].ends_with("{E}[3;1H{SHOW}"))
+    assert_eq(s.live_lines(), [])
+}
+
+test "clear_live before anything was drawn only shows the cursor" {
+    let (s, cap) = setup(20, 6)
+    s.clear_live()
+    assert_eq(cap.frames, [SHOW])
+}
+
+test "repaint erases every row one by one, never with 2J or 3J, and refills from the top" {
+    let (s, cap) = setup(20, 6)
+    s.commit(["a", "b", "c", "d", "e", "f", "g"])
+    s.draw(["box", "foot"], some((0, 0)))
+    let n = cap.frames.len()
+    s.resize(12, 8)
+    s.repaint(["h1", "h2", "h3", "h4", "h5", "h6", "h7", "h8"], ["box", "foot"], some((0, 0)))
+    assert_eq(cap.frames.len(), n + 1)
+    let f = cap.frames[n]
+    for r in 1..9 {
+        assert(f.contains("{E}[{r};1H{E}[2K"))
+    }
+    for fr in cap.frames {
+        assert_eq(fr.contains("{E}[2J"), false)
+        assert_eq(fr.contains("{E}[3J"), false)
+    }
+    let t = term_new(8)
+    term_feed(t, f)
+    // the last six history rows fit above the two live rows
+    assert_eq(t.rows, ["h3", "h4", "h5", "h6", "h7", "h8", "box", "foot"])
+    assert_eq(s.top_row(), 6)
+    assert_eq(t.scrollback, [])
+}
+
+test "repaint with a short history leaves blank padding above the live area" {
+    let (s, cap) = setup(20, 6)
+    s.draw(["box", "foot"], some((0, 0)))
+    s.resize(20, 8)
+    s.repaint(["h1", "h2"], ["box", "foot"], none)
+    let t = term_new(8)
+    feed_all(t, cap, 1)
+    assert_eq(t.rows, ["h1", "h2", "", "", "", "", "box", "foot"])
+    assert_eq(s.top_row(), 2)
+    // the next frame only diffs from the repainted state
+    let n = cap.frames.len()
+    s.draw(["box", "foot"], none)
+    assert_eq(cap.frames.len(), n)
+    s.commit(["h3"])
+    term_feed(t, cap.frames[n])
+    assert_eq(t.rows, ["h1", "h2", "h3", "", "", "", "box", "foot"])
+}

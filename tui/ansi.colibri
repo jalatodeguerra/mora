@@ -1,0 +1,154 @@
+/// SGR styles, cursor and erase sequences, hyperlinks and clipboard copy for the TUI.
+///
+/// Styles are applied with `Theme` so `NO_COLOR` is honoured in one place: with colour off the
+/// colour methods return the text unchanged while bold, dim and italic are kept. Styles close
+/// with the specific "off" code (22, 23, 39), never `ESC[0m`, so they nest inside each other and
+/// inside text that carries its own style.
+import base64
+import os
+
+/// The escape character.
+pub const ESC = "\u{1b}"
+
+/// Accent colour (blue, #7aa2f7).
+pub const ACCENT_SGR = "38;2;122;162;247"
+/// OK colour (green).
+pub const OK_SGR = "38;2;158;206;106"
+/// Error colour (red).
+pub const ERR_SGR = "38;2;247;118;142"
+/// Warning / running colour (orange).
+pub const WARN_SGR = "38;2;255;158;100"
+/// Muted grey for borders and secondary text.
+pub const GREY_SGR = "38;5;244"
+
+/// The SGR sequence `ESC [ code m`.
+pub fn sgr(code: str) -> str => "{ESC}[{code}m"
+
+/// Reset every attribute.
+pub fn reset() -> str => "{ESC}[0m"
+
+/// A palette that may have colour switched off.
+pub struct Theme {
+    /// Emit colour SGR codes. Bold, dim and italic are emitted either way.
+    pub color: bool = true
+}
+
+/// Whether the environment asks for no colour (`NO_COLOR` set to a non-empty value).
+pub fn no_color_requested() -> bool {
+    let v = os.env("NO_COLOR") or return false
+    return !v.is_empty()
+}
+
+impl Theme {
+    /// Colour on, unless `NO_COLOR` is set.
+    pub fn detect() -> Theme => Theme { color: !no_color_requested() }
+
+    /// Colours always on (for tests).
+    pub fn colour() -> Theme => Theme { color: true }
+
+    /// Colours always off (for tests, `NO_COLOR`).
+    pub fn plain() -> Theme => Theme { color: false }
+
+    /// `s` wrapped in the SGR `on` code and its `off` code. Empty text stays empty.
+    pub fn wrap(self, s: str, on: str, off: str) -> str {
+        if s.is_empty() {
+            return s
+        }
+        return "{sgr(on)}{s}{sgr(off)}"
+    }
+
+    fn paint(self, s: str, code: str) -> str {
+        if !self.color {
+            return s
+        }
+        return self.wrap(s, code, "39")
+    }
+
+    /// Bold.
+    pub fn bold(self, s: str) -> str => self.wrap(s, "1", "22")
+    /// Dim (faint).
+    pub fn dim(self, s: str) -> str => self.wrap(s, "2", "22")
+    /// Italic.
+    pub fn italic(self, s: str) -> str => self.wrap(s, "3", "23")
+    /// Underline.
+    pub fn underline(self, s: str) -> str => self.wrap(s, "4", "24")
+    /// Reverse video.
+    pub fn reverse(self, s: str) -> str => self.wrap(s, "7", "27")
+    /// Accent (blue).
+    pub fn accent(self, s: str) -> str => self.paint(s, ACCENT_SGR)
+    /// Success (green).
+    pub fn success(self, s: str) -> str => self.paint(s, OK_SGR)
+    /// Error (red).
+    pub fn error(self, s: str) -> str => self.paint(s, ERR_SGR)
+    /// Warning / running (orange).
+    pub fn warn(self, s: str) -> str => self.paint(s, WARN_SGR)
+    /// Grey text (borders; use `dim` for secondary text).
+    pub fn grey(self, s: str) -> str => self.paint(s, GREY_SGR)
+
+    /// Paint with a raw foreground SGR code such as `WARN_SGR`; plain when colour is off.
+    pub fn fg(self, s: str, code: str) -> str => self.paint(s, code)
+}
+
+// ---- cursor and erase sequences ----
+
+/// Hide the hardware cursor.
+pub fn hide_cursor() -> str => "{ESC}[?25l"
+/// Show the hardware cursor.
+pub fn show_cursor() -> str => "{ESC}[?25h"
+/// Begin synchronized output.
+pub fn sync_begin() -> str => "{ESC}[?2026h"
+/// End synchronized output.
+pub fn sync_end() -> str => "{ESC}[?2026l"
+/// Move up `n` rows (nothing for `n <= 0`).
+pub fn up(n: int) -> str => if n > 0 { "{ESC}[{n}A" } else { "" }
+/// Move down `n` rows (nothing for `n <= 0`).
+pub fn down(n: int) -> str => if n > 0 { "{ESC}[{n}B" } else { "" }
+/// Move right `n` columns (nothing for `n <= 0`).
+pub fn right(n: int) -> str => if n > 0 { "{ESC}[{n}C" } else { "" }
+/// Move left `n` columns (nothing for `n <= 0`).
+pub fn left(n: int) -> str => if n > 0 { "{ESC}[{n}D" } else { "" }
+/// Move to column `col` (0-based) of the current row.
+pub fn to_col(col: int) -> str => "{ESC}[{col + 1}G"
+/// Erase from the cursor to the end of the screen.
+pub fn erase_below() -> str => "{ESC}[J"
+/// Erase the whole current line.
+pub fn erase_line() -> str => "{ESC}[2K"
+/// Erase from the cursor to the end of the line.
+pub fn erase_to_eol() -> str => "{ESC}[K"
+
+// ---- links and clipboard ----
+
+/// `text` as an OSC 8 hyperlink to `url`.
+pub fn link(url: str, text: str) -> str => "{ESC}]8;;{url}{ESC}\\{text}{ESC}]8;;{ESC}\\"
+
+/// The OSC 52 sequence that puts `text` on the system clipboard.
+pub fn clipboard_copy(text: str) -> str {
+    return "{ESC}]52;c;{base64.encode(text.to_bytes())}\u{7}"
+}
+
+test "theme with colour wraps in specific off codes" {
+    let t = Theme.colour()
+    assert_eq(t.bold("x"), "\u{1b}[1mx\u{1b}[22m")
+    assert_eq(t.accent("x"), "\u{1b}[38;2;122;162;247mx\u{1b}[39m")
+    assert_eq(t.dim(""), "")
+}
+
+test "plain theme keeps bold and dim but drops colour" {
+    let t = Theme.plain()
+    assert_eq(t.accent("x"), "x")
+    assert_eq(t.warn("x"), "x")
+    assert_eq(t.bold("x"), "\u{1b}[1mx\u{1b}[22m")
+    assert_eq(t.dim("x"), "\u{1b}[2mx\u{1b}[22m")
+}
+
+test "cursor helpers" {
+    assert_eq(up(3), "\u{1b}[3A")
+    assert_eq(up(0), "")
+    assert_eq(to_col(0), "\u{1b}[1G")
+    assert_eq(erase_below(), "\u{1b}[J")
+}
+
+test "link and clipboard" {
+    assert_eq(link("http://a", "t"), "\u{1b}]8;;http://a\u{1b}\\t\u{1b}]8;;\u{1b}\\")
+    assert_eq(clipboard_copy("hi"), "\u{1b}]52;c;aGk=\u{7}")
+}

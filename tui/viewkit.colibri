@@ -1,0 +1,153 @@
+/// Private view helpers shared by the pure TUI views: colours, an ANSI-aware word wrap and
+/// width fitting. A rendered line is a `str` with SGR codes whose `strip_ansi().display_width()`
+/// is at most the width it was rendered for.
+
+import tui.ansi
+import tui.text
+
+/// ESC.
+pub const ESC = "\u{1b}"
+/// SGR reset.
+pub const RESET = "\u{1b}[0m"
+
+/// How the views paint. `color: false` (NO_COLOR) drops every colour code and keeps bold, dim and
+/// italic. The caller reads the environment; the views stay pure.
+pub struct Style {
+    pub color: bool = true
+}
+
+/// The style for this environment: colour unless `NO_COLOR` is set (same rule as `ansi.Theme`).
+pub fn detect() -> Style => Style { color: !ansi.no_color_requested() }
+
+/// The `ansi.Theme` that agrees with `st`.
+pub fn theme_of(st: Style) -> ansi.Theme => ansi.Theme { color: st.color }
+
+/// A paint job.
+pub enum Tone {
+    Plain
+    Bold
+    Dim
+    Italic
+    DimItalic
+    Accent
+    AccentBold
+    Ok
+    Err
+    Warn
+}
+
+/// SGR parameters of `tone`, empty for none.
+pub fn sgr(st: Style, tone: Tone) -> str {
+    let c = st.color
+    return match tone {
+        Plain      => ""
+        Bold       => "1"
+        Dim        => "2"
+        Italic     => "3"
+        DimItalic  => "2;3"
+        Accent     => if c { ansi.ACCENT_SGR } else { "" }
+        AccentBold => if c { "1;{ansi.ACCENT_SGR}" } else { "1" }
+        Ok         => if c { ansi.OK_SGR } else { "" }
+        Err        => if c { ansi.ERR_SGR } else { "" }
+        Warn       => if c { ansi.WARN_SGR } else { "" }
+    }
+}
+
+/// `s` painted with `tone`; unchanged when the tone has no codes under `st`.
+pub fn paint(st: Style, tone: Tone, s: str) -> str {
+    let p = sgr(st, tone)
+    if p.is_empty() || s.is_empty() {
+        return s
+    }
+    return "{ESC}[{p}m{s}{RESET}"
+}
+
+/// Columns `s` takes, escape sequences ignored.
+pub fn width(s: str) -> int => text.visible_width(s)
+
+/// `s` cut with an ellipsis to at most `w` columns.
+pub fn fit(s: str, w: int) -> str {
+    if w <= 0 {
+        return ""
+    }
+    return text.truncate(s, w)
+}
+
+/// `s` padded with spaces on the right to `w` columns (not cut when wider).
+pub fn pad_to(s: str, w: int) -> str {
+    let n = w - width(s)
+    return if n > 0 { "{s}{" ".repeat(n)}" } else { s }
+}
+
+/// `n` spaces.
+pub fn spaces(n: int) -> str => if n > 0 { " ".repeat(n) } else { "" }
+
+/// Seconds as `0.4s`, `12s` or `1m05s`.
+pub fn dur(secs: float) -> str {
+    let s = if secs < 0.0 { 0.0 } else { secs }
+    if s < 10.0 {
+        let t = int(s * 10.0 + 0.01)
+        return "{t / 10}.{t % 10}s"
+    }
+    let n = int(s)
+    if n < 60 {
+        return "{n}s"
+    }
+    let sec = n % 60
+    return "{n / 60}m{if sec < 10 { "0" } else { "" }}{sec}s"
+}
+
+/// Token count as `950`, `12.4k`.
+pub fn tokens(n: int) -> str {
+    if n < 1000 {
+        return "{n}"
+    }
+    if n < 100000 {
+        return "{n / 1000}.{(n % 1000) / 100}k"
+    }
+    return "{n / 1000}k"
+}
+
+/// Braille spinner frame.
+pub fn spinner(frame: int) -> str {
+    let fs = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+    let i = frame % 10
+    return fs[if i < 0 { i + 10 } else { i }]
+}
+
+/// `s` (one paragraph; `\n` counts as a space) wrapped to `w` columns at spaces; a word longer
+/// than `w` is cut. Active SGR styles and OSC 8 links are closed at each line end and reopened
+/// on the next. Always returns at least one line. Delegates to `text.wrap`.
+pub fn wrap(s: str, w: int) -> List[str] {
+    let one = s.replace("\t", "    ").replace("\n", " ")
+    let lines = text.wrap(one, w.max(2))
+    return if lines.is_empty() { [""] } else { lines }
+}
+
+/// `s` wrapped to `w` columns, the first line starting with `first`, the others with `rest`
+/// (hanging indent). Prefixes are already styled; their widths are measured.
+pub fn wrap_prefixed(s: str, w: int, first: str, rest: str) -> List[str] {
+    let pw = width(first).max(width(rest))
+    let body = wrap(s, (w - pw).max(2))
+    let out: List[str] = []
+    let mut i = 0
+    for l in body {
+        let p = if i == 0 { first } else { rest }
+        out.push("{pad_to(p, pw)}{l}")
+        i += 1
+    }
+    return out
+}
+
+/// Every line cut to at most `w` columns.
+pub fn clamp(lines: List[str], w: int) -> List[str] => lines.map(fn(l) => fit(l, w))
+
+/// `lines` cut to `max` rows: the last row becomes a dim `… N more lines` when something was cut.
+pub fn cap_rows(lines: List[str], max: int, st: Style) -> List[str] {
+    if lines.len() <= max || max < 2 {
+        return lines
+    }
+    let out: List[str] = lines[0..max - 1]
+    out.push(paint(st, Tone.Dim, "… {lines.len() - (max - 1)} more lines"))
+    return out
+}

@@ -1,0 +1,663 @@
+import agent.events
+import agent.tool
+import agent.todo
+import ai.types
+import tui.markdown
+import tui.transcript
+import tui.viewkit
+
+const ST = viewkit.Style {}
+
+fn plain(ls: List[str]) -> List[str] => ls.map(fn(l) => l.strip_ansi())
+
+fn assert_fits(ls: List[str], w: int) {
+    for l in ls {
+        assert(viewkit.width(l) <= w, "line too wide ({viewkit.width(l)} > {w}): {l.strip_ansi()}")
+    }
+}
+
+fn call(id: str, name: str, args: str) -> types.ToolCall {
+    return types.ToolCall { id: id, name: name, arguments: args }
+}
+
+fn run_tool(
+    live: transcript.Live,
+    id: str,
+    name: str,
+    args: str,
+    res: tool.ToolResult,
+    t: float,
+) -> List[transcript.Item] {
+    let out: List[transcript.Item] = []
+    let c = call(id, name, args)
+    for it in transcript.apply(live, events.Event.ToolCallStart(id: id, name: name), t) {
+        out.push(it)
+    }
+    for it in transcript.apply(live, events.Event.ToolStart(call: c), t) {
+        out.push(it)
+    }
+    for it in transcript.apply(live, events.Event.ToolEnd(call: c, result: res), t + 0.5) {
+        out.push(it)
+    }
+    return out
+}
+
+fn outcome(stop: types.StopReason, reason: str?) -> events.Event {
+    return events.Event.AgentEnd(
+        outcome: events.Outcome {
+            text: "",
+            stop: stop,
+            usage: types.Usage {},
+            steps: 1,
+            reason: reason,
+        },
+    )
+}
+
+// ---- viewkit ------------------------------------------------------------------------------
+
+test "wrap: words, hanging indent, CJK, emoji and styles stay within width" {
+    let s = "The quick brown fox jumps over the lazy dog 日本語のテキストです 🎉🎉 averyveryverylongwordthatdoesnotfit"
+    for w in [8, 10, 20, 33] {
+        let ls = viewkit.wrap(s, w)
+        assert_fits(ls, w)
+        assert(ls.len() > 1)
+    }
+    let styled = "{viewkit.ESC}[1mbold text that wraps around{viewkit.RESET} tail"
+    let ls = viewkit.wrap(styled, 12)
+    assert_fits(ls, 12)
+    // the style is reopened on the second line
+    assert(ls[1].starts_with("{viewkit.ESC}[1m"))
+    assert(ls[0].ends_with(viewkit.RESET))
+    let h = viewkit.wrap_prefixed("one two three four five six", 12, "• ", "  ")
+    assert_eq(h, ["• one two", "  three four", "  five six"])
+}
+
+// ---- markdown -----------------------------------------------------------------------------
+
+test "markdown: inline styles, code, links" {
+    let s = markdown.inline("a **b** *c* `d` [e](http://x.y)", ST)
+    assert_eq(s.strip_ansi(), "a b c d e")
+    assert(s.contains("{viewkit.ESC}]8;;http://x.y{viewkit.ESC}\\"))
+    assert(s.contains("{viewkit.ESC}[0;1m"))
+    assert_eq(
+        markdown.inline("snake_case_name and 2 * 3 * 4", ST).strip_ansi(),
+        "snake_case_name and 2 * 3 * 4",
+    )
+    assert_eq(markdown.inline("\\*not\\*", ST).strip_ansi(), "*not*")
+    let nc = markdown.inline("**b** `c`", viewkit.Style { color: false })
+    assert(!nc.contains("38;5"))
+    assert(nc.contains("[0;1m"))
+}
+
+test "markdown: blocks render within width" {
+    let src = """# Title here
+
+Some **bold** text that is long enough to wrap around the narrow width we give it.
+
+- first item that is long enough to need a hanging indent
+  - nested
+- second
+1. one
+2. two
+
+> quoted text that also wraps around nicely
+
+---
+
+```colibri
+let x = 1
+let very_long_line = "日本語日本語日本語日本語日本語日本語日本語日本語"
+```
+
+| name | value |
+|------|-------|
+| a | 日本語日本語 |
+| bbbbbbbbbbbbbbbbbbbb | cccccccccccccccccccc |
+"""
+    for w in [16, 24, 40, 80] {
+        let ls = markdown.render(src, w, ST)
+        assert_fits(ls, w)
+    }
+    let ls = plain(markdown.render(src, 30, ST))
+    assert_eq(ls[0], "# Title here")
+    assert(ls.contains("• first item that is long"))
+    assert(
+        ls.contains("  hanging indent")
+            || ls.any(fn(l) => l.starts_with("  ") && l.contains("hanging")),
+    )
+    assert(ls.contains("◇") == false)
+    assert(ls.any(fn(l) => l.starts_with("╭─ colibri")))
+    assert(ls.contains("╰─"))
+    assert(ls.any(fn(l) => l.starts_with("│ quoted")))
+    assert(ls.any(fn(l) => l.contains(" │ ") && l.contains("name")))
+    assert(ls.contains("1. one"))
+}
+
+test "markdown: streaming split keeps an open fence in the tail" {
+    let w = 40
+    let t1 = "Intro paragraph.\n\n```py\nprint(1)\n"
+    let s1 = markdown.split_stream(t1, w, ST, 0)
+    assert_eq(plain(s1.stable), ["Intro paragraph."])
+    assert_eq(s1.committed, 1)
+    assert(s1.tail.any(fn(l) => l.strip_ansi().contains("print(1)")))
+    // fence still open: the code block is never stable
+    let t2 = "{t1}print(2)\n\nnot a paragraph yet"
+    let s2 = markdown.split_stream(t2, w, ST, s1.committed)
+    assert_eq(s2.stable, [])
+    assert_eq(s2.committed, 1)
+    // closed: the code block becomes stable, the new paragraph is the tail
+    let t3 = "{t1}print(2)\n```\n\nnext paragraph\n"
+    let s3 = markdown.split_stream(t3, w, ST, s2.committed)
+    assert_eq(s3.committed, 2)
+    let p3 = plain(s3.stable)
+    assert_eq(p3[0], "")
+    assert_eq(p3[1], "╭─ py")
+    assert_eq(p3[p3.len() - 1], "╰─")
+    assert_eq(plain(s3.tail), ["", "next paragraph"])
+    // nothing is handed out twice
+    let s4 = markdown.split_stream(t3, w, ST, s3.committed)
+    assert_eq(s4.stable, [])
+    // committed pieces + the final render of the rest equal the whole render
+    let all = plain(markdown.render(t3, w, ST))
+    let joined = plain(s1.stable)
+    joined.extend(plain(s3.stable))
+    joined.extend(plain(markdown.render_from(t3, w, ST, 2)))
+    assert_eq(joined, all)
+}
+
+test "markdown: list items commit one by one" {
+    // an item may still get a continuation line, so it is stable once the next item is complete
+    let s = markdown.split_stream("- a\n- b\n- c", 30, ST, 0)
+    assert_eq(plain(s.stable), ["• a"])
+    assert_eq(plain(s.tail), ["• b", "• c"])
+}
+
+fn stream_all(text: str, cuts: List[int], w: int) -> List[str] {
+    let out: List[str] = []
+    let mut committed = 0
+    for k in cuts {
+        let s = markdown.split_stream(text[0..k], w, ST, committed)
+        committed = s.committed
+        out.extend(plain(s.stable))
+    }
+    let s = markdown.split_stream(text, w, ST, committed)
+    out.extend(plain(s.stable))
+    out.extend(plain(markdown.render_from(text, w, ST, s.committed)))
+    return out
+}
+
+test "markdown: streaming at every chunking equals the one-shot render" {
+    let texts = [
+        "Hello there\n#1 priority is speed\n\nBye",
+        "Hello there\n***Note:*** careful\n\nBye",
+        "Hello there\n---x more\nend",
+        "Intro\n\n- a\n  more a\n- b\n\n> q1\n> q2\n\n```py\nx\n```\ndone",
+        "| a | b |\n|---|---|\n| 1 | 2 |\n\nafter\ntext",
+        "# T\npara\nx | y\n--|--\n1 | 2\n",
+    ]
+    for t in texts {
+        let all = plain(markdown.render(t, 40, ST))
+        let n = t.len()
+        let mut i = 0
+        while i <= n {
+            assert_eq(stream_all(t, [i], 40), all)
+            let mut j = i
+            while j <= n {
+                assert_eq(stream_all(t, [i, j], 40), all)
+                j += 3
+            }
+            i += 1
+        }
+    }
+}
+
+// ---- transcript ---------------------------------------------------------------------------
+
+fn tools_of(items: List[transcript.Item], i: int) -> List[transcript.ToolRec] {
+    return match items[i] {
+        Tools(t) => t
+        _        => []
+    }
+}
+
+test "grouping: consecutive tools form one group, text and steer close it" {
+    let live = transcript.Live.new()
+    let all: List[transcript.Item] = []
+    let add = fn(xs: List[transcript.Item]) {
+        for x in xs {
+            all.push(x)
+        }
+    }
+    add(transcript.apply(live, events.Event.AgentStart, 0.0))
+    add(
+        run_tool(
+            live,
+            "1",
+            "read",
+            r#"{"path":"a.colibri"}"#,
+            tool.ToolResult.text("1:aaa|x\n2:bbb|y\n3:ccc|z"),
+            1.0,
+        ),
+    )
+    add(
+        run_tool(
+            live,
+            "2",
+            "read",
+            r#"{"path":"b.colibri"}"#,
+            tool.ToolResult.text("1:aaa|x"),
+            2.0,
+        ),
+    )
+    add(
+        run_tool(
+            live,
+            "3",
+            "bash",
+            r#"{"command":"cargo test"}"#,
+            tool.ToolResult.error("error: boom\n[exit code 1]"),
+            3.0,
+        ),
+    )
+    assert_eq(all.len(), 0)
+    assert_eq(live.group.len(), 3)
+    add(transcript.apply(live, events.Event.TextDelta(text: "Fixed it."), 4.0))
+    assert_eq(all.len(), 1)
+    assert_eq(tools_of(all, 0).len(), 3)
+    add(
+        transcript.apply(
+            live,
+            events.Event.TurnEnd(msg: types.AssistantMessage {}, usage: types.Usage {}),
+            4.5,
+        ),
+    )
+    assert_eq(all.len(), 2)
+    // a new group after the text, closed by a steer message
+    add(
+        run_tool(
+            live,
+            "4",
+            "grep",
+            r#"{"pattern":"foo"}"#,
+            tool.ToolResult.text("a:1:foo\nb:2:foo"),
+            5.0,
+        ),
+    )
+    add(transcript.push_steer(live, "also lexer", 6.0))
+    assert_eq(all.len(), 4)
+    assert_eq(tools_of(all, 2).len(), 1)
+    // user message closes an open group too
+    add(run_tool(live, "5", "ls", r#"{"path":"."}"#, tool.ToolResult.text("a\nb"), 7.0))
+    add(transcript.push_user(live, "next", 8.0))
+    assert_eq(all.len(), 6)
+    // thinking closes the group and is committed as one item
+    add(run_tool(live, "6", "ls", r#"{"path":"."}"#, tool.ToolResult.text("a"), 9.0))
+    add(transcript.apply(live, events.Event.ThinkingDelta(text: "hmm"), 10.0))
+    assert_eq(all.len(), 7)
+    add(transcript.apply(live, events.Event.ThinkingDelta(text: " ok"), 11.0))
+    add(transcript.apply(live, events.Event.TextDelta(text: "done"), 12.0))
+    assert_eq(all.len(), 8)
+    add(transcript.apply(live, outcome(types.StopReason.Stop, none), 13.0))
+    assert_eq(all.len(), 9)
+    assert(!live.running)
+}
+
+test "summaries per tool kind and failed counts" {
+    assert_eq(transcript.summarize("read", "{{}}", "1:a|x\n2:b|y\n", false), "2 lines")
+    assert_eq(transcript.summarize("read", "{{}}", "(empty file)", false), "empty")
+    assert_eq(transcript.summarize("bash", "{{}}", "ok", false), "exit 0")
+    assert_eq(
+        transcript.summarize(
+            "bash",
+            "{{}}",
+            "compiling\nerror: bad thing\nmore\n[exit code 2]",
+            true,
+        ),
+        "exit 2 · error: bad thing",
+    )
+    assert_eq(transcript.summarize("bash", "{{}}", "[aborted]", true), "aborted")
+    assert_eq(
+        transcript.summarize(
+            "edit",
+            r#"{"old_string":"a\nb","new_string":"c"}"#,
+            "Edited x",
+            false,
+        ),
+        "+1 -2",
+    )
+    assert_eq(transcript.summarize("write", r#"{"content":"hello"}"#, "Wrote", false), "+1 lines")
+    let hl = r#"{"path":"a.txt","edits":[{"op":"replace","start":"3:abc","end":"5:def","text":"x\ny"},{"op":"insert_after","start":"9:123","text":"z"},{"op":"delete","start":"12:aaa"}]}"#
+    assert_eq(transcript.summarize("hashline_edit", hl, "Edited a.txt", false), "+3 -4")
+    assert_eq(
+        transcript.summarize("grep", "{{}}", "a:1:x\nb:2:x\n[3 more matches not shown]", false),
+        "2 matches",
+    )
+    assert_eq(transcript.summarize("grep", "{{}}", "No matches for `x`.", false), "0 matches")
+    assert_eq(transcript.summarize("find", "{{}}", "a\nb\nc", false), "3 files")
+    assert_eq(
+        transcript.summarize("task", r#"{"agent":"explore"}"#, "report", false),
+        "explore done",
+    )
+    assert_eq(
+        transcript.summarize("read", "{{}}", "Cannot read `x`: nope", true),
+        "Cannot read `x`: nope",
+    )
+
+    let live = transcript.Live.new()
+    let _ = run_tool(live, "1", "read", r#"{"path":"a"}"#, tool.ToolResult.text("1:a|x"), 0.0)
+    let _ = run_tool(
+        live,
+        "2",
+        "bash",
+        r#"{"command":"false"}"#,
+        tool.ToolResult.error("[exit code 1]"),
+        1.0,
+    )
+    let _ = run_tool(live, "3", "read", r#"{"path":"b"}"#, tool.ToolResult.text("1:a|x"), 2.0)
+    let items = transcript.apply(live, outcome(types.StopReason.Stop, none), 3.0)
+    let line = plain(transcript.render_item(items[0], 80, ST))
+    assert_eq(line, ["▸ 3 tools  read ×2 · bash   ✗ 1 failed   ✓ 2 ok"])
+}
+
+test "collapsed single tool, collapsed vs expanded group" {
+    let live = transcript.Live.new()
+    let _ = run_tool(
+        live,
+        "1",
+        "read",
+        r#"{"path":"ai/parser.colibri"}"#,
+        tool.ToolResult.text("a\nb\nc"),
+        0.0,
+    )
+    let single = transcript.apply(live, outcome(types.StopReason.Stop, none), 1.0)
+    assert_eq(
+        plain(transcript.render_item(single[0], 80, ST)),
+        ["▸ read ai/parser.colibri   ✓ 3 lines"],
+    )
+
+    let _ = run_tool(
+        live,
+        "2",
+        "edit",
+        r#"{"path":"p.colibri","old_string":"a","new_string":"b\nc"}"#,
+        tool.ToolResult.text("Edited"),
+        2.0,
+    )
+    let _ = run_tool(
+        live,
+        "3",
+        "bash",
+        r#"{"command":"make"}"#,
+        tool.ToolResult.error("error: x\nline2\n[exit code 1]"),
+        3.0,
+    )
+    let items = transcript.apply(live, outcome(types.StopReason.Stop, none), 4.0)
+    let col = transcript.render_item(items[0], 80, ST)
+    assert_eq(col.len(), 1)
+    let exp = plain(transcript.render_expanded(tools_of(items, 0), 80, ST))
+    assert(exp[0].starts_with("▾ 2 tools"))
+    assert(exp.any(fn(l) => l.contains("● ") || l.contains("✓ edit p.colibri")))
+    assert(exp.contains("      - a"))
+    assert(exp.contains("      + b"))
+    assert(exp.contains("      + c"))
+    assert(exp.contains("      error: x"))
+    assert_fits(transcript.render_expanded(tools_of(items, 0), 20, ST), 20)
+    // diff capped at 12 lines
+    let big = "x\n".repeat(30)
+    let live2 = transcript.Live.new()
+    let _ = run_tool(
+        live2,
+        "1",
+        "write",
+        "{{\"path\":\"f\",\"content\":{json_str(big)}}}",
+        tool.ToolResult.text("Wrote"),
+        0.0,
+    )
+    let it2 = transcript.apply(live2, outcome(types.StopReason.Stop, none), 1.0)
+    let e2 = plain(transcript.render_expanded(tools_of(it2, 0), 60, ST))
+    assert(e2.contains("      … 18 more"))
+}
+
+fn json_str(s: str) -> str => "\"{s.replace("\n", "\\n")}\""
+
+test "thinking: collapsed line and expanded text" {
+    let live = transcript.Live.new()
+    let _ = transcript.apply(live, events.Event.ThinkingDelta(text: "let me think"), 10.0)
+    let items = transcript.apply(live, events.Event.TextDelta(text: "answer"), 12.0)
+    assert_eq(
+        plain(transcript.render_item(items[0], 60, ST)),
+        ["✻ thought for 2s · Ctrl+T to show"],
+    )
+    live.show_thinking = true
+    let _ = transcript.apply(
+        live,
+        events.Event.ThinkingDelta(text: "second thought\nline two"),
+        20.0,
+    )
+    let it2 = transcript.apply(live, events.Event.ToolCallStart(id: "x", name: "ls"), 21.0)
+    let e = plain(transcript.render_item(it2[0], 60, ST))
+    assert_eq(e, ["✻ thought for 1s", "  second thought", "  line two"])
+}
+
+test "live area: running group, subagents, thinking and answer tail" {
+    let live = transcript.Live.new()
+    let _ = transcript.apply(live, events.Event.AgentStart, 0.0)
+    let _ = run_tool(live, "1", "read", r#"{"path":"a"}"#, tool.ToolResult.text("x"), 1.0)
+    let _ = transcript.apply(
+        live,
+        events.Event.ToolStart(call: call("2", "bash", r#"{"command":"sleep 5"}"#)),
+        2.0,
+    )
+    let _ = transcript.apply(
+        live,
+        events.Event.ToolStart(call: call("3", "edit", r#"{"path":"ai/parser.colibri"}"#)),
+        2.0,
+    )
+    transcript.set_tail(live, "2", "building\nerror: nope\nfine")
+    let ls = plain(transcript.render_live(live, 80, ST, 0, 2.4))
+    assert_eq(ls[0], "⠋ 3 tools  read  now: bash sleep 5 0.4s (+1)")
+    assert_eq(ls[1], "    building")
+    assert_eq(ls[2], "    error: nope")
+
+    let sub = events.Event.Subagent(
+        task_id: "t1",
+        agent: "explore",
+        event: events.Event.ToolStart(call: call("s", "grep", r#"{"pattern":"foo"}"#)),
+    )
+    let _ = transcript.apply(live, sub, 3.0)
+    let l2 = plain(transcript.render_live(live, 80, ST, 1, 3.0))
+    assert(l2.contains("  ↳ task#t1 explore: grep foo"))
+    let end = events.Event.Subagent(
+        task_id: "t1",
+        agent: "explore",
+        event: outcome(types.StopReason.Stop, none),
+    )
+    let _ = transcript.apply(live, end, 4.0)
+    assert_eq(live.subs.len(), 0)
+
+    let l3 = transcript.Live.new()
+    let _ = transcript.apply(l3, events.Event.ThinkingDelta(text: "pondering"), 0.0)
+    assert_eq(plain(transcript.render_live(l3, 40, ST, 0, 1.0)), ["✻ pondering"])
+    let l4 = transcript.Live.new()
+    let _ = transcript.apply(l4, events.Event.TextDelta(text: "Para one.\n\nPara two\n"), 0.0)
+    let d = transcript.drain_stable(l4, 40, ST)
+    assert_eq(plain(d), ["Para one."])
+    assert_eq(transcript.drain_stable(l4, 40, ST), [])
+    assert_eq(plain(transcript.render_live(l4, 40, ST, 0, 1.0)), ["", "Para two▍"])
+    // closing the answer emits only what was not committed
+    let items = transcript.apply(
+        l4,
+        events.Event.TurnEnd(msg: types.AssistantMessage {}, usage: types.Usage {}),
+        1.0,
+    )
+    assert_eq(plain(transcript.render_item(items[0], 40, ST)), ["", "Para two"])
+}
+
+test "notices: compaction, retry, rule, errors" {
+    let live = transcript.Live.new()
+    let show = fn(xs: List[transcript.Item]) -> List[str] {
+        let out: List[str] = []
+        for x in xs {
+            for l in plain(transcript.render_item(x, 50, ST)) {
+                out.push(l)
+            }
+        }
+        return out
+    }
+    assert_eq(
+        show(
+            transcript.apply(
+                live,
+                events.Event.Compaction(
+                    reason: "threshold",
+                    tokens_before: 18200,
+                    tokens_after: 3100,
+                    summary: "s",
+                    error: none,
+                ),
+                0.0,
+            ),
+        ),
+        ["· Compacted 18.2k → 3.1k tokens"],
+    )
+    assert_eq(
+        show(
+            transcript.apply(
+                live,
+                events.Event.Retry(model: "p/m", attempt: 2, delay: 1.5, reason: "HTTP 529"),
+                0.0,
+            ),
+        ),
+        ["· retry 2 with p/m in 1.5s: HTTP 529"],
+    )
+    assert_eq(
+        show(transcript.apply(live, events.Event.RuleTriggered(name: "no-yes"), 0.0)),
+        ["· rule `no-yes` matched, trying again"],
+    )
+    assert_eq(
+        show(transcript.apply(live, outcome(types.StopReason.Error, some("HTTP 400")), 0.0)),
+        ["· error: HTTP 400"],
+    )
+    assert_eq(
+        show(transcript.apply(live, outcome(types.StopReason.Aborted, none), 0.0)),
+        ["· aborted"],
+    )
+    assert_eq(
+        show(transcript.apply(live, outcome(types.StopReason.Length, some("max_steps")), 0.0)),
+        ["· stopped: max_steps"],
+    )
+    assert(
+        show(transcript.apply(live, events.Event.Advice(text: "try x"), 0.0))[0].contains(
+            "advisor",
+        ),
+    )
+}
+
+test "every rendered line fits the width (CJK, emoji)" {
+    let live = transcript.Live.new()
+    let _ = run_tool(
+        live,
+        "1",
+        "bash",
+        "{{\"command\":\"echo 日本語日本語日本語日本語 🎉🎉🎉 and a very long command line indeed\"}}",
+        tool.ToolResult.error("日本語エラー: 失敗しました 🎉\n[exit code 1]"),
+        0.0,
+    )
+    let _ = run_tool(
+        live,
+        "2",
+        "read",
+        r#"{"path":"some/very/long/path/to/a/file/with/日本語/name.colibri"}"#,
+        tool.ToolResult.text("x"),
+        1.0,
+    )
+    let _ = transcript.apply(
+        live,
+        events.Event.ToolStart(call: call("3", "edit", r#"{"path":"日本語日本語日本語日本語日本語.colibri"}"#)),
+        2.0,
+    )
+    let live_lines = transcript.render_live(live, 24, ST, 3, 2.5)
+    assert_fits(live_lines, 24)
+    let items = transcript.apply(
+        live,
+        outcome(types.StopReason.Error, some("失敗 🎉 very long reason that wraps")),
+        3.0,
+    )
+    for w in [10, 24, 50] {
+        for it in items {
+            assert_fits(transcript.render_item(it, w, ST), w)
+        }
+        assert_fits(transcript.render_expanded(tools_of(items, 0), w, ST), w)
+        assert_fits(
+            transcript.render_item(transcript.Item.User(text: "日本語 🎉 hello world\nsecond"), w, ST),
+            w,
+        )
+        assert_fits(
+            transcript.render_item(transcript.Item.Steer(text: "日本語 🎉 hello world"), w, ST),
+            w,
+        )
+        assert_fits(
+            transcript.render_item(
+                transcript.Item.Banner(
+                    text: "mora 0.1 · / for commands · @ for files · ! for shell",
+                ),
+                w,
+                ST,
+            ),
+            w,
+        )
+    }
+    let td = [
+        todo.Item { id: "1", content: "日本語 task 🎉 with text", status: todo.Status.Done },
+        todo.Item { id: "2", content: "next", status: todo.Status.InProgress },
+    ]
+    let tl = plain(transcript.render_item(transcript.Item.Todos(items: td), 30, ST))
+    assert_eq(tl[0], "todo 1/2")
+    assert_fits(tl, 30)
+}
+
+test "an aborted run commits the partly streamed answer before the notice" {
+    let live = transcript.Live.new()
+    let _ = transcript.apply(live, events.Event.AgentStart, 0.0)
+    let _ = transcript.apply(live, events.Event.TextDelta(text: "partial"), 0.1)
+    let items = transcript.apply(live, outcome(types.StopReason.Aborted, none), 0.2)
+    let ls = plain(items.flat_map(fn(it) => transcript.render_item(it, 40, ST)))
+    assert_eq(ls, ["partial", "· aborted"])
+    let live2 = transcript.Live.new()
+    let _ = transcript.apply(live2, events.Event.TextDelta(text: "cut off"), 0.1)
+    let stopped = plain(
+        transcript.stop_now(live2, 0.2).flat_map(fn(it) => transcript.render_item(it, 40, ST)),
+    )
+    assert_eq(stopped, ["cut off", "· stopped"])
+}
+
+test "hashline_edit shows +a -b and a diff in the expanded group" {
+    let live = transcript.Live.new()
+    let _ = run_tool(
+        live,
+        "1",
+        "hashline_edit",
+        r#"{"path":"p.txt","edits":[{"op":"replace","start":"3:abc","end":"4:def","text":"new one\nnew two\nnew three"}]}"#,
+        tool.ToolResult.text("Edited p.txt (1 edit(s))."),
+        0.0,
+    )
+    let items = transcript.apply(live, outcome(types.StopReason.Stop, none), 1.0)
+    assert_eq(
+        plain(transcript.render_item(items[0], 80, ST)),
+        ["▸ hashline_edit p.txt   ✓ +3 -2"],
+    )
+    let exp = plain(transcript.render_expanded(tools_of(items, 0), 80, ST))
+    assert(exp.any(fn(l) => l.contains("- 2 line(s) at 3:abc")))
+    assert(exp.any(fn(l) => l.contains("+ new two")))
+}
+
+test "cap_rows cuts to the rows available and says how many were left out" {
+    let st = viewkit.Style { color: false }
+    let ls = ["1", "2", "3", "4", "5"]
+    assert_eq(viewkit.cap_rows(ls, 5, st), ls)
+    let c = viewkit.cap_rows(ls, 3, st)
+    assert_eq(c.len(), 3)
+    assert_eq(c[0], "1")
+    assert(c[2].contains("… 3 more lines"))
+}

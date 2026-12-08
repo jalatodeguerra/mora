@@ -1,0 +1,124 @@
+import tui.text
+
+fn widths_ok(lines: List[str], w: int) -> bool {
+    for l in lines {
+        if text.visible_width(l) > w {
+            return false
+        }
+    }
+    return true
+}
+
+test "wrap breaks at spaces and drops the space at the break" {
+    assert_eq(text.wrap("hello brave new world", 11), ["hello brave", "new world"])
+    assert_eq(text.wrap("aaa bbb ccc", 7), ["aaa bbb", "ccc"])
+}
+
+test "a line that fits is returned unchanged, styles and all" {
+    let l = "\u{1b}[1mbold\u{1b}[22m plain"
+    assert_eq(text.wrap(l, 20), [l])
+    assert_eq(text.wrap("", 10), [""])
+    assert_eq(text.wrap("a\nb", 10), ["a", "b"])
+}
+
+test "long words are hard broken" {
+    assert_eq(text.wrap("abcdefghij", 4), ["abcd", "efgh", "ij"])
+    assert_eq(text.wrap("ab abcdefgh", 4), ["ab", "abcd", "efgh"])
+}
+
+test "indentation is kept on the first row only" {
+    assert_eq(text.wrap("  one two three", 9), ["  one two", "three"])
+}
+
+test "CJK never split inside a character and widths hold" {
+    let r = text.wrap("日本語のテキスト", 5)
+    assert_eq(r, ["日本", "語の", "テキ", "スト"])
+    assert(widths_ok(r, 5))
+    let odd = text.wrap("日本語", 1)
+    assert_eq(odd, ["日", "本", "語"])
+}
+
+test "emoji and combining marks stay whole" {
+    let fam = "👨‍👩‍👧"
+    let r = text.wrap("{fam}{fam}{fam}", 2)
+    assert_eq(r.len(), 3)
+    for l in r {
+        assert_eq(l, fam)
+    }
+    let e = "e\u{301}"
+    let r2 = text.wrap("{e}{e}{e}{e}{e}", 2)
+    assert_eq(r2, ["{e}{e}", "{e}{e}", e])
+    let flag = "🇪🇸"
+    assert_eq(text.wrap("{flag}{flag}", 2), [flag, flag])
+}
+
+test "style is carried across wrapped rows and closed at row end" {
+    let l = "\u{1b}[1;31mred bold words\u{1b}[0m end"
+    let r = text.wrap(l, 8)
+    assert_eq(r[0], "\u{1b}[1;31mred bold\u{1b}[0m")
+    assert_eq(r[1], "\u{1b}[1;31mwords\u{1b}[0m")
+    assert_eq(r[2], "end")
+    assert(widths_ok(r, 8))
+}
+
+test "escape sequences are never split by a hard break" {
+    let l = "\u{1b}[38;2;1;2;3mabcdefgh\u{1b}[39m"
+    let r = text.wrap(l, 3)
+    assert_eq(
+        r,
+        [
+            "\u{1b}[38;2;1;2;3mabc\u{1b}[0m",
+            "\u{1b}[38;2;1;2;3mdef\u{1b}[0m",
+            "\u{1b}[38;2;1;2;3mgh\u{1b}[39m",
+        ],
+    )
+}
+
+test "off codes clear only their attribute" {
+    let l = "\u{1b}[1m\u{1b}[3mab\u{1b}[22m cd ef\u{1b}[23m"
+    let r = text.wrap(l, 4)
+    assert_eq(r[0], "\u{1b}[1m\u{1b}[3mab\u{1b}[22m\u{1b}[0m")
+    assert_eq(r[1], "\u{1b}[3mcd\u{1b}[0m")
+    assert_eq(r[2], "\u{1b}[3mef\u{1b}[23m")
+}
+
+test "hyperlinks are closed and reopened" {
+    let l = "\u{1b}]8;;http://x\u{1b}\\one two\u{1b}]8;;\u{1b}\\"
+    let r = text.wrap(l, 3)
+    assert_eq(r[0], "\u{1b}]8;;http://x\u{1b}\\one\u{1b}]8;;\u{1b}\\")
+    assert_eq(r[1], "\u{1b}]8;;http://x\u{1b}\\two\u{1b}]8;;\u{1b}\\")
+}
+
+test "truncate keeps what fits and ends with an ellipsis" {
+    assert_eq(text.truncate("hello world", 8), "hello w…")
+    assert_eq(text.truncate("hello", 8), "hello")
+    assert_eq(text.truncate("hello", 0), "")
+    assert_eq(text.truncate("hello world", 8, ellipsis: ""), "hello wo")
+}
+
+test "truncate is ANSI and width aware" {
+    let l = "\u{1b}[1mhello world\u{1b}[22m"
+    let t = text.truncate(l, 6)
+    assert_eq(t, "\u{1b}[1mhello…\u{1b}[0m")
+    assert_eq(text.truncate("日本語", 4), "日…")
+    assert_eq(text.truncate("日本語", 5), "日本…")
+    assert_eq(text.truncate("e\u{301}e\u{301}e\u{301}", 2), "e\u{301}…")
+}
+
+test "pad_to and fit" {
+    assert_eq(text.pad_to("ab", 4), "ab  ")
+    assert_eq(text.pad_to("日", 4), "日  ")
+    assert_eq(text.pad_to("\u{1b}[1mab\u{1b}[22m", 3), "\u{1b}[1mab\u{1b}[22m ")
+    assert_eq(text.pad_to("abcdef", 3), "abcdef")
+    assert_eq(text.pad_left_to("ab", 4), "  ab")
+    assert_eq(text.fit("abcdef", 4), "abc…")
+    assert_eq(text.fit("ab", 4), "ab  ")
+}
+
+test "wrap_spans soft wraps for cursor mapping" {
+    assert_eq(text.wrap_spans([], 5), [(0, 0)])
+    assert_eq(text.wrap_spans("ab cd ef".graphemes(), 5), [(0, 5), (5, 8)])
+    assert_eq(text.wrap_spans("ab cd ef".graphemes(), 6), [(0, 6), (6, 8)])
+    assert_eq(text.wrap_spans("abcdefg".graphemes(), 3), [(0, 3), (3, 6), (6, 7)])
+    assert_eq(text.wrap_spans("日本語".graphemes(), 4), [(0, 2), (2, 3)])
+}

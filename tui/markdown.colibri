@@ -1,0 +1,606 @@
+/// Markdown for assistant text: blocks to styled, width-bounded lines, plus the split of a
+/// streaming text into committed (stable) blocks and a re-rendered tail.
+import tui.viewkit
+
+/// What a block is.
+pub enum Kind {
+    Para
+    Heading
+    Code
+    Quote
+    Item
+    Rule
+    Table
+}
+
+/// One block of the source. `lines` are raw source lines (a heading and an item keep only their
+/// text in `lines[0]`, a quote its lines without `>`).
+pub struct Block {
+    pub kind: Kind
+    pub lines: List[str]
+    /// A code fence that has seen its closing fence (always true for other kinds).
+    pub closed: bool = true
+    /// Heading level, or list nesting depth.
+    pub level: int = 0
+    /// Code language, or the list marker (`-`, `1.`).
+    pub label: str = ""
+}
+
+/// Result of `split_stream`.
+pub struct Stream {
+    /// Lines of the blocks that completed since `committed` blocks were handed out: print once.
+    pub stable: List[str]
+    /// Blocks handed out so far including these; pass it to the next call.
+    pub committed: int
+    /// The last, incomplete block (with its leading blank separator), re-render every frame.
+    pub tail: List[str]
+}
+
+fn is_word(g: str) -> bool {
+    for c in g.chars() {
+        return c.is_alphanumeric()
+    }
+    return false
+}
+
+fn is_space(g: str) -> bool => g.trim().is_empty()
+
+// ---- inline -------------------------------------------------------------------------------
+
+struct Fmt {
+    bold: bool = false
+    italic: bool = false
+    code: bool = false
+    link: bool = false
+}
+
+fn open(st: viewkit.Style, f: Fmt) -> str {
+    let mut codes = ""
+    if f.bold {
+        codes = "{codes};1"
+    }
+    if f.italic {
+        codes = "{codes};3"
+    }
+    if f.code {
+        let c = viewkit.sgr(st, viewkit.Tone.Accent)
+        if !c.is_empty() {
+            codes = "{codes};{c}"
+        }
+    }
+    if f.link {
+        let c = viewkit.sgr(st, viewkit.Tone.Accent)
+        codes = "{codes};4"
+        if !c.is_empty() {
+            codes = "{codes};{c}"
+        }
+    }
+    if codes.is_empty() {
+        return viewkit.RESET
+    }
+    return "{viewkit.ESC}[0{codes}m"
+}
+
+fn run_len(g: List[str], i: int, end: int, ch: str) -> int {
+    let mut n = 0
+    while i + n < end && g[i + n] == ch {
+        n += 1
+    }
+    return n
+}
+
+fn find_close(g: List[str], from: int, end: int, ch: str, n: int, code: bool) -> int? {
+    let mut j = from
+    while j < end {
+        if !code && g[j] == "\\" {
+            j += 2
+            continue
+        }
+        if g[j] == ch {
+            let m = run_len(g, j, end, ch)
+            if m == n && j > from && (code || !is_space(g[j - 1])) {
+                if code || ch != "_" || j + m >= end || !is_word(g[j + m]) {
+                    return some(j)
+                }
+            }
+            j += m
+        } else {
+            j += 1
+        }
+    }
+    return none
+}
+
+fn find_text(g: List[str], from: int, end: int, ch: str) -> int? {
+    let mut j = from
+    while j < end {
+        if g[j] == ch {
+            return some(j)
+        }
+        j += 1
+    }
+    return none
+}
+
+fn inline_range(
+    g: List[str],
+    from: int,
+    end: int,
+    f: Fmt,
+    st: viewkit.Style,
+    out: StrBuilder,
+) {
+    let mut i = from
+    while i < end {
+        let c = g[i]
+        if c == "\\" && i + 1 < end && !is_word(g[i + 1]) && !is_space(g[i + 1]) {
+            out.push(g[i + 1])
+            i += 2
+            continue
+        }
+        if c == "`" {
+            let n = run_len(g, i, end, "`")
+            if let some(cl) = find_close(g, i + n, end, "`", n, true) {
+                let inner = Fmt { bold: f.bold, italic: f.italic, code: true, link: f.link }
+                out.push(open(st, inner))
+                let mut k = i + n
+                let mut body = ""
+                while k < cl {
+                    body = "{body}{g[k]}"
+                    k += 1
+                }
+                out.push(body.trim())
+                out.push(open(st, f))
+                i = cl + n
+                continue
+            }
+            out.push(c.repeat(n))
+            i += n
+            continue
+        }
+        if c == "*" || c == "_" {
+            let n = run_len(g, i, end, c)
+            let after_ok = i + n < end && !is_space(g[i + n])
+            let before_ok = c == "*" || i == from || !is_word(g[i - 1])
+            if n <= 3 && after_ok && before_ok {
+                if let some(cl) = find_close(g, i + n, end, c, n, false) {
+                    let nf = Fmt {
+                        bold: f.bold || n >= 2,
+                        italic: f.italic || n == 1 || n == 3,
+                        code: f.code,
+                        link: f.link,
+                    }
+                    out.push(open(st, nf))
+                    inline_range(g, i + n, cl, nf, st, out)
+                    out.push(open(st, f))
+                    i = cl + n
+                    continue
+                }
+            }
+            out.push(c.repeat(n))
+            i += n
+            continue
+        }
+        if c == "[" {
+            if let some(rb) = find_text(g, i + 1, end, "]") {
+                if rb + 1 < end && g[rb + 1] == "(" {
+                    if let some(rp) = find_text(g, rb + 2, end, ")") {
+                        let mut url = ""
+                        let mut k = rb + 2
+                        while k < rp {
+                            url = "{url}{g[k]}"
+                            k += 1
+                        }
+                        let nf = Fmt { bold: f.bold, italic: f.italic, code: f.code, link: true }
+                        out.push("{viewkit.ESC}]8;;{url.trim()}{viewkit.ESC}\\")
+                        out.push(open(st, nf))
+                        inline_range(g, i + 1, rb, nf, st, out)
+                        out.push(open(st, f))
+                        out.push("{viewkit.ESC}]8;;{viewkit.ESC}\\")
+                        i = rp + 1
+                        continue
+                    }
+                }
+            }
+        }
+        out.push(c)
+        i += 1
+    }
+}
+
+/// Inline markdown (`**bold**`, `*italic*`, `` `code` ``, `[text](url)` as an OSC 8 link) to a
+/// single styled string, not wrapped.
+pub fn inline(src: str, st: viewkit.Style) -> str {
+    let g = src.graphemes()
+    let out = StrBuilder()
+    inline_range(g, 0, g.len(), Fmt {}, st, out)
+    return out.to_str()
+}
+
+// ---- blocks -------------------------------------------------------------------------------
+
+fn indent_of(line: str) -> int {
+    let mut n = 0
+    for c in line.chars() {
+        if c == ' ' {
+            n += 1
+        } else if c == '\t' {
+            n += 4
+        } else {
+            break
+        }
+    }
+    return n
+}
+
+/// (marker, text) when `line` starts a list item.
+fn item_marker(line: str) -> (str, str)? {
+    let t = line.trim_start()
+    for m in ["- ", "* ", "+ "] {
+        if t.starts_with(m) {
+            return some((m.trim(), t[2..t.len()].trim()))
+        }
+    }
+    let mut k = 0
+    for c in t.chars() {
+        if c.is_digit() {
+            k += 1
+        } else {
+            break
+        }
+    }
+    if k > 0 && k <= 9 && t.len() > k + 1 {
+        let d = t[k..(k + 1)]
+        if (d == "." || d == ")") && t[(k + 1)..(k + 2)] == " " {
+            return some((t[0..(k + 1)], t[(k + 2)..t.len()].trim()))
+        }
+    }
+    return none
+}
+
+fn fence_of(line: str) -> str? {
+    let t = line.trim()
+    if t.starts_with("```") {
+        return some("```")
+    }
+    if t.starts_with("~~~") {
+        return some("~~~")
+    }
+    return none
+}
+
+fn heading_of(line: str) -> (int, str)? {
+    let t = line.trim_start()
+    let mut k = 0
+    for c in t.chars() {
+        if c == '#' {
+            k += 1
+        } else {
+            break
+        }
+    }
+    if k == 0 || k > 6 {
+        return none
+    }
+    if t.len() == k {
+        return some((k, ""))
+    }
+    if t[k..(k + 1)] != " " {
+        return none
+    }
+    return some((k, t[k..t.len()].trim().trim_end_matches("#").trim()))
+}
+
+fn is_rule(line: str) -> bool {
+    let t = line.replace(" ", "")
+    if t.len() < 3 {
+        return false
+    }
+    for ch in ["-", "*", "_"] {
+        if t == ch.repeat(t.len()) {
+            return true
+        }
+    }
+    return false
+}
+
+fn is_table_sep(line: str) -> bool {
+    let t = line.trim()
+    if !t.contains("-") || !t.contains("|") && !t.contains(":") {
+        return false
+    }
+    for c in t.chars() {
+        if c != '|' && c != '-' && c != ':' && c != ' ' {
+            return false
+        }
+    }
+    return true
+}
+
+/// Whether line `i` begins something other than a paragraph continuation.
+fn starts_block(lines: List[str], i: int) -> bool {
+    let l = lines[i]
+    if fence_of(l).is_some() || heading_of(l).is_some() || l.trim().starts_with(">") {
+        return true
+    }
+    if is_rule(l) {
+        return true
+    }
+    if item_marker(l).is_some() {
+        return true
+    }
+    if l.contains("|") && i + 1 < lines.len() && is_table_sep(lines[i + 1]) {
+        return true
+    }
+    return false
+}
+
+fn table_row_line(l: str) -> bool => l.contains("|") && !l.trim().is_empty()
+
+/// Splits markdown source into blocks.
+pub fn parse(src: str) -> List[Block] {
+    let lines = src.lines()
+    let out: List[Block] = []
+    let mut i = 0
+    while i < lines.len() {
+        let line = lines[i]
+        if line.trim().is_empty() {
+            i += 1
+            continue
+        }
+        if let some(fence) = fence_of(line) {
+            let lang = line.trim().trim_start_matches(fence).trim()
+            let body: List[str] = []
+            let mut closed = false
+            i += 1
+            while i < lines.len() {
+                let t = lines[i].trim()
+                if t.starts_with(fence) && t.trim_start_matches(fence).trim().is_empty() {
+                    closed = true
+                    i += 1
+                    break
+                }
+                body.push(lines[i])
+                i += 1
+            }
+            out.push(Block { kind: Kind.Code, lines: body, closed: closed, label: lang })
+            continue
+        }
+        if let some((lv, text)) = heading_of(line) {
+            out.push(Block { kind: Kind.Heading, lines: [text], level: lv })
+            i += 1
+            continue
+        }
+        if is_rule(line) {
+            out.push(Block { kind: Kind.Rule, lines: [] })
+            i += 1
+            continue
+        }
+        if line.trim().starts_with(">") {
+            let body: List[str] = []
+            while i < lines.len() && lines[i].trim().starts_with(">") {
+                let t = lines[i].trim_start()
+                let r = t[1..t.len()]
+                body.push(if r.starts_with(" ") { r[1..r.len()] } else { r })
+                i += 1
+            }
+            out.push(Block { kind: Kind.Quote, lines: body })
+            continue
+        }
+        if let some((m, text)) = item_marker(line) {
+            let ind = indent_of(line)
+            let mut t = text
+            i += 1
+            while i < lines.len() && !lines[i].trim().is_empty() && !starts_block(lines, i) {
+                t = "{t} {lines[i].trim()}"
+                i += 1
+            }
+            let depth = (ind + 1) / 2
+            out.push(Block { kind: Kind.Item, lines: [t], level: depth, label: m })
+            continue
+        }
+        if line.contains("|") && i + 1 < lines.len() && is_table_sep(lines[i + 1]) {
+            let rows: List[str] = [line]
+            i += 2
+            while i < lines.len() && table_row_line(lines[i]) {
+                rows.push(lines[i])
+                i += 1
+            }
+            out.push(Block { kind: Kind.Table, lines: rows })
+            continue
+        }
+        let body: List[str] = [line.trim()]
+        i += 1
+        while i < lines.len() && !lines[i].trim().is_empty() && !starts_block(lines, i) {
+            body.push(lines[i].trim())
+            i += 1
+        }
+        out.push(Block { kind: Kind.Para, lines: body })
+    }
+    return out
+}
+
+fn cells(row: str) -> List[str] {
+    let mut t = row.trim()
+    if t.starts_with("|") {
+        t = t[1..t.len()]
+    }
+    if t.ends_with("|") {
+        t = t[0..(t.len() - 1)]
+    }
+    return t.split("|").map(fn(c) => c.trim())
+}
+
+fn render_table(b: Block, w: int, st: viewkit.Style) -> List[str] {
+    let rows = b.lines.map(fn(r) => cells(r).map(fn(c) => inline(c, st)))
+    let mut ncols = 0
+    for r in rows {
+        ncols = ncols.max(r.len())
+    }
+    let widths: List[int] = []
+    for c in 0..ncols {
+        let mut m = 1
+        for r in rows {
+            if c < r.len() {
+                m = m.max(viewkit.width(r[c]))
+            }
+        }
+        widths.push(m)
+    }
+    // shrink the widest columns until the row fits: " │ " between columns
+    let gaps = 3 * (ncols - 1)
+    let mut total = gaps
+    for x in widths {
+        total += x
+    }
+    while total > w {
+        let mut wi = 0
+        for c in 0..ncols {
+            if widths[c] > widths[wi] {
+                wi = c
+            }
+        }
+        if widths[wi] <= 3 {
+            break
+        }
+        widths[wi] = widths[wi] - 1
+        total -= 1
+    }
+    let out: List[str] = []
+    let mut ri = 0
+    for r in rows {
+        let parts: List[str] = []
+        for c in 0..ncols {
+            let cell = if c < r.len() { r[c] } else { "" }
+            let cut = viewkit.pad_to(viewkit.fit(cell, widths[c]), widths[c])
+            parts.push(if ri == 0 { viewkit.paint(st, viewkit.Tone.Bold, cut) } else { cut })
+        }
+        let bar = viewkit.paint(st, viewkit.Tone.Dim, " │ ")
+        out.push(viewkit.fit(parts.join(bar), w))
+        if ri == 0 {
+            let segs = widths.map(fn(x) => "─".repeat(x))
+            out.push(
+                viewkit.fit(viewkit.paint(st, viewkit.Tone.Dim, segs.join("─┼─")), w),
+            )
+        }
+        ri += 1
+    }
+    return out
+}
+
+fn render_code(b: Block, w: int, st: viewkit.Style) -> List[str] {
+    let dim = fn(s: str) => viewkit.paint(st, viewkit.Tone.Dim, s)
+    let out: List[str] = []
+    let head = if b.label.is_empty() { "╭─" } else { "╭─ {b.label}" }
+    out.push(viewkit.fit(dim(head), w))
+    for l in b.lines {
+        out.push("{dim("│ ")}{viewkit.fit(l.replace("\t", "    ").trim_end(), w - 2)}")
+    }
+    if b.closed {
+        out.push(dim("╰─"))
+    }
+    return out
+}
+
+/// Lines of one block (no separating blank line).
+pub fn render_block(b: Block, w: int, st: viewkit.Style) -> List[str] {
+    let tone = viewkit.Tone.Dim
+    return match b.kind {
+        Para => {
+            let text = inline(b.lines.join(" "), st)
+            viewkit.wrap(text, w)
+        }
+        Heading => {
+            let body = inline(b.lines[0], st)
+            let mark = viewkit.paint(st, viewkit.Tone.AccentBold, "{"#".repeat(b.level)} ")
+            let wrapped = viewkit.wrap(
+                "{viewkit.ESC}[1m{body}{viewkit.RESET}",
+                w - viewkit.width(mark),
+            )
+            let res: List[str] = []
+            let mut k = 0
+            for l in wrapped {
+                let pre = if k == 0 { mark } else { viewkit.spaces(viewkit.width(mark)) }
+                res.push("{pre}{l}")
+                k += 1
+            }
+            res
+        }
+        Code => render_code(b, w, st)
+        Quote => {
+            let inner = render(b.lines.join("\n"), w - 2, st)
+            inner.map(fn(l) => "{viewkit.paint(st, tone, "│ ")}{l}")
+        }
+        Item => {
+            let nest = b.level
+            let numbered = b.label.len() > 1
+            let glyph = if numbered {
+                b.label
+            } else if nest == 0 {
+                "•"
+            } else {
+                "◦"
+            }
+            let lead = "{viewkit.spaces(nest * 2)}{viewkit.paint(st, tone, glyph)} "
+            let rest = viewkit.spaces(viewkit.width(lead))
+            viewkit.wrap_prefixed(inline(b.lines[0], st), w, lead, rest)
+        }
+        Rule  => [viewkit.paint(st, tone, "─".repeat(w.min(60)))]
+        Table => render_table(b, w, st)
+    }
+}
+
+fn separated(blocks: List[Block], i: int) -> bool {
+    if i == 0 {
+        return false
+    }
+    return !(blocks[i].kind == Kind.Item && blocks[i - 1].kind == Kind.Item)
+}
+
+fn render_range(blocks: List[Block], from: int, to: int, w: int, st: viewkit.Style) -> List[str] {
+    let out: List[str] = []
+    let mut i = from
+    while i < to {
+        if separated(blocks, i) {
+            out.push("")
+        }
+        for l in render_block(blocks[i], w, st) {
+            out.push(viewkit.fit(l, w))
+        }
+        i += 1
+    }
+    return out
+}
+
+/// Whole text as lines of at most `w` columns, blocks separated by a blank line.
+pub fn render(text: str, w: int, st: viewkit.Style) -> List[str] {
+    let blocks = parse(text)
+    return render_range(blocks, 0, blocks.len(), w, st)
+}
+
+/// Like `render` but skipping the first `from` blocks (already committed); a blank separator
+/// still precedes the first rendered block when `from > 0`. Safety net: if the text now has
+/// fewer blocks than were committed (a later delta merged into an already printed block), the
+/// last block is rendered again rather than dropping text.
+pub fn render_from(text: str, w: int, st: viewkit.Style, from: int) -> List[str] {
+    let blocks = parse(text)
+    let f = if from > blocks.len() { (blocks.len() - 1).max(0) } else { from }
+    return render_range(blocks, f, blocks.len(), w, st)
+}
+
+/// Streaming split. A block is stable only when a later *complete* line has started another
+/// block, so the decision looks at the text up to the last newline: a half-received line (`#`
+/// that becomes `#1 priority`, `---` that becomes `---x`) can never change what was handed
+/// out. Stable lines are handed out once: pass back `committed` next time. The rest (the last
+/// block and the unfinished line) is the `tail`, rendered from the whole text.
+pub fn split_stream(text: str, w: int, st: viewkit.Style, committed: int) -> Stream {
+    let cut = if let some(k) = text.rfind("\n") { k + 1 } else { 0 }
+    let done = parse(text[0..cut])
+    let n_stable = if done.len() > 1 { done.len() - 1 } else { 0 }
+    let blocks = parse(text)
+    let n_stable2 = n_stable.min(blocks.len())
+    let from = committed.min(n_stable2)
+    let stable = render_range(blocks, from, n_stable2, w, st)
+    let tail = render_range(blocks, n_stable2, blocks.len(), w, st)
+    return Stream { stable: stable, committed: committed.max(n_stable2), tail: tail }
+}

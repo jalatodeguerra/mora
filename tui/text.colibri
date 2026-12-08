@@ -1,0 +1,386 @@
+/// ANSI-aware text layout for the TUI: measuring, wrapping, truncating and padding lines that
+/// carry SGR styles and OSC 8 hyperlinks.
+///
+/// All functions measure with `strip_ansi().display_width()` and never split a grapheme cluster or
+/// an escape sequence. A rendered line is a `str` of at most `width` columns.
+import str
+
+const ESC_CH = '\u{1b}'
+
+/// The columns `s` takes on a terminal, ignoring escape sequences.
+pub fn visible_width(s: str) -> int => s.strip_ansi().display_width()
+
+/// One piece of a line: a grapheme cluster or a whole escape sequence (width 0).
+pub struct Tok {
+    /// The text of the piece.
+    pub text: str
+    /// Its columns (0 for an escape sequence).
+    pub width: int
+    /// Whether it is an escape sequence.
+    pub esc: bool
+}
+
+fn is_final_byte(c: char) -> bool {
+    let n = str.ord(c)
+    return n >= 0x40 && n <= 0x7E
+}
+
+/// End index (exclusive) of the escape sequence that starts at `cs[i]` (an ESC).
+fn escape_end(cs: List[char], i: int) -> int {
+    let n = cs.len()
+    if i + 1 >= n {
+        return n
+    }
+    let kind = cs[i + 1]
+    if kind == '[' {
+        let mut j = i + 2
+        while j < n && !is_final_byte(cs[j]) {
+            j += 1
+        }
+        return (j + 1).min(n)
+    }
+    if kind == ']' {
+        let mut j = i + 2
+        while j < n {
+            if cs[j] == '\u{7}' {
+                return j + 1
+            }
+            if cs[j] == ESC_CH && j + 1 < n && cs[j + 1] == '\\' {
+                return j + 2
+            }
+            j += 1
+        }
+        return n
+    }
+    return i + 2
+}
+
+fn push_run(run: StrBuilder, out: List[Tok]) {
+    if run.is_empty() {
+        return
+    }
+    for g in run.to_str().graphemes() {
+        if g == "\t" {
+            for _ in 0..4 {
+                out.push(Tok { text: " ", width: 1, esc: false })
+            }
+        } else {
+            out.push(Tok { text: g, width: g.display_width(), esc: false })
+        }
+    }
+    run.clear()
+}
+
+/// Splits a line into graphemes and escape sequences. Tabs become four spaces.
+pub fn tokens(line: str) -> List[Tok] {
+    let out: List[Tok] = []
+    let cs = line.chars().to_list()
+    let run = StrBuilder()
+    let mut i = 0
+    while i < cs.len() {
+        if cs[i] == ESC_CH {
+            push_run(run, out)
+            let end = escape_end(cs, i)
+            out.push(Tok { text: cs[i..end].join(""), width: 0, esc: true })
+            i = end
+        } else {
+            run.push_char(cs[i])
+            i += 1
+        }
+    }
+    push_run(run, out)
+    return out
+}
+
+/// The SGR / hyperlink state that is active at some point of a line, so that a wrapped or cut
+/// line can be closed and the next one reopened.
+class SgrState {
+    attrs: Map[str, str] = {:}
+    link: str = ""
+}
+
+impl SgrState {
+    fn new() -> SgrState => SgrState {}
+
+    fn apply(self, seq: str) {
+        if seq.starts_with("\u{1b}]8;") {
+            let body = seq[4..]
+            let body2 = body.strip_suffix("\u{7}") or (body.strip_suffix("\u{1b}\\") or body)
+            // body2 is "params;url"
+            let url = (body2.split_once(";") or ("", "")).1
+            self.link = if url.is_empty() { "" } else { seq }
+            return
+        }
+        if !seq.starts_with("\u{1b}[") || !seq.ends_with("m") {
+            return
+        }
+        let params = seq[2..seq.len() - 1]
+        if params.is_empty() {
+            self.attrs.clear()
+            return
+        }
+        let ps = params.split(";")
+        let mut i = 0
+        while i < ps.len() {
+            let code = str.parse_int(ps[i]) or 0
+            i += 1
+            if code == 0 {
+                self.attrs.clear()
+            } else if code == 38 || code == 48 || code == 58 {
+                let key = if code == 38 { "fg" } else if code == 48 { "bg" } else { "ul" }
+                let mode = if i < ps.len() { ps[i] } else { "" }
+                let extra = if mode == "5" { 2 } else if mode == "2" { 4 } else { 0 }
+                let hi = (i + extra).min(ps.len())
+                let parts = [ps[i - 1]]
+                for k in i..hi {
+                    parts.push(ps[k])
+                }
+                self.attrs[key] = parts.join(";")
+                i = hi
+            } else if code == 22 {
+                self.attrs.remove("1")
+                self.attrs.remove("2")
+            } else if code == 39 {
+                self.attrs.remove("fg")
+            } else if code == 49 {
+                self.attrs.remove("bg")
+            } else if code == 59 {
+                self.attrs.remove("ul")
+            } else if code >= 23 && code <= 29 {
+                self.attrs.remove("{code - 20}")
+            } else if (code >= 30 && code <= 37) || (code >= 90 && code <= 97) {
+                self.attrs["fg"] = "{code}"
+            } else if (code >= 40 && code <= 47) || (code >= 100 && code <= 107) {
+                self.attrs["bg"] = "{code}"
+            } else {
+                self.attrs["{code}"] = "{code}"
+            }
+        }
+    }
+
+    /// The sequences that reproduce the state at the start of a new row.
+    fn prefix(self) -> str {
+        let b = StrBuilder()
+        if !self.attrs.is_empty() {
+            b.push("\u{1b}[{self.attrs.values().join(";")}m")
+        }
+        b.push(self.link)
+        return b.to_str()
+    }
+
+    /// The sequences that close the state at the end of a row.
+    fn suffix(self) -> str {
+        let b = StrBuilder()
+        if !self.link.is_empty() {
+            b.push("\u{1b}]8;;\u{1b}\\")
+        }
+        if !self.attrs.is_empty() {
+            b.push("\u{1b}[0m")
+        }
+        return b.to_str()
+    }
+}
+
+/// Builds the rows of one wrapped line.
+class Rows {
+    width: int
+    out: List[str]
+    state: SgrState
+    sb: StrBuilder
+    w: int = 0
+    open: bool = false
+    n: int = 0
+}
+
+impl Rows {
+    fn emit(self, t: Tok) {
+        if !self.open {
+            self.sb.clear()
+            self.sb.push(self.state.prefix())
+            self.open = true
+        }
+        self.sb.push(t.text)
+        self.w += t.width
+        if t.esc {
+            self.state.apply(t.text)
+        }
+    }
+
+    fn finish(self) {
+        if self.open {
+            self.sb.push(self.state.suffix())
+            self.out.push(self.sb.to_str())
+        } else {
+            self.out.push("")
+        }
+        self.open = false
+        self.w = 0
+        self.n += 1
+    }
+
+    /// Emits a grapheme, starting a new row first when it does not fit.
+    fn emit_breaking(self, t: Tok) {
+        if !t.esc && self.w > 0 && self.w + t.width > self.width {
+            self.finish()
+        }
+        self.emit(t)
+    }
+}
+
+fn is_space(t: Tok) -> bool => !t.esc && t.text == " "
+
+fn wrap_line(logical: str, width: int, out: List[str]) {
+    let toks = tokens(logical)
+    let total = toks.fold(0, fn(a, t) => a + t.width)
+    if total <= width {
+        out.push(logical)
+        return
+    }
+    let rows = Rows { width: width, out: out, state: SgrState.new(), sb: StrBuilder() }
+    let word: List[Tok] = []
+    let spaces: List[Tok] = []
+    let flush_word = fn() {
+        if word.is_empty() {
+            return
+        }
+        let ww = word.fold(0, fn(a, t) => a + t.width)
+        let mut keep = true
+        if rows.w == 0 {
+            if rows.n > 0 {
+                keep = false
+            }
+        } else if rows.w + spaces.len() + ww > width {
+            rows.finish()
+            keep = false
+        }
+        if keep {
+            for s in spaces {
+                rows.emit(s)
+            }
+        }
+        spaces.clear()
+        for t in word {
+            rows.emit_breaking(t)
+        }
+        word.clear()
+    }
+    for t in toks {
+        if is_space(t) {
+            flush_word()
+            spaces.push(t)
+        } else {
+            word.push(t)
+        }
+    }
+    flush_word()
+    // trailing spaces are kept when they fit
+    if rows.w + spaces.len() <= width {
+        for s in spaces {
+            rows.emit(s)
+        }
+    }
+    rows.finish()
+}
+
+/// Word-wraps `text` to `width` columns. A `\n` in `text` starts a new line. Words longer than
+/// the width are broken between graphemes. The SGR state (bold, colours, ...) and an open
+/// OSC 8 hyperlink are closed at the end of each row and reopened at the start of the next, so
+/// every returned line is self-contained. Leading spaces of a line are kept on its first row;
+/// the spaces at a wrap point are dropped. A line that already fits is returned unchanged.
+pub fn wrap(text: str, width: int) -> List[str] {
+    let w = width.max(1)
+    let out: List[str] = []
+    for logical in text.split("\n") {
+        wrap_line(logical, w, out)
+    }
+    return out
+}
+
+/// Cuts `line` to at most `width` columns. When something is cut, `ellipsis` ends the line (it
+/// counts in the width) and open styles are closed. A line that fits is returned unchanged.
+pub fn truncate(line: str, width: int, ellipsis: str = "…") -> str {
+    if width <= 0 {
+        return ""
+    }
+    if visible_width(line) <= width {
+        return line
+    }
+    let ew = ellipsis.display_width()
+    let (budget, tail) = if ew <= width { (width - ew, ellipsis) } else { (width, "") }
+    let state = SgrState.new()
+    let b = StrBuilder()
+    let mut w = 0
+    for t in tokens(line) {
+        if t.esc {
+            b.push(t.text)
+            state.apply(t.text)
+        } else {
+            if w + t.width > budget {
+                break
+            }
+            b.push(t.text)
+            w += t.width
+        }
+    }
+    b.push(tail)
+    b.push(state.suffix())
+    return b.to_str()
+}
+
+/// `line` followed by spaces up to `width` columns (unchanged when it is already that wide).
+pub fn pad_to(line: str, width: int) -> str {
+    let w = visible_width(line)
+    if w >= width {
+        return line
+    }
+    return line + " ".repeat(width - w)
+}
+
+/// `line` preceded by spaces up to `width` columns.
+pub fn pad_left_to(line: str, width: int) -> str {
+    let w = visible_width(line)
+    if w >= width {
+        return line
+    }
+    return " ".repeat(width - w) + line
+}
+
+/// `line` cut with `truncate` then padded with `pad_to`: exactly `width` columns.
+pub fn fit(line: str, width: int) -> str => pad_to(truncate(line, width), width)
+
+/// Splits the graphemes `gs` (plain text, no newline) into rows of at most `width` columns for
+/// soft-wrapping with a cursor: returns `(start, end)` grapheme index ranges, each row ending
+/// after a run of spaces where a word did not fit, or between graphemes inside a word longer
+/// than a row. The ranges are contiguous and cover every grapheme; an empty `gs` gives one
+/// empty row.
+pub fn wrap_spans(gs: List[str], width: int) -> List[(int, int)] {
+    let w = width.max(1)
+    let rows: List[(int, int)] = []
+    let mut start = 0
+    let mut rw = 0
+    let mut last_break = 0
+    for i in 0..gs.len() {
+        let g = gs[i]
+        let gw = g.display_width()
+        if rw + gw > w && i > start {
+            if g != " " && last_break > start {
+                rows.push((start, last_break))
+                start = last_break
+                rw = 0
+                for k in start..i {
+                    rw += gs[k].display_width()
+                }
+            } else {
+                rows.push((start, i))
+                start = i
+                rw = 0
+            }
+        }
+        rw += gw
+        if g == " " {
+            last_break = i + 1
+        }
+    }
+    rows.push((start, gs.len()))
+    return rows
+}

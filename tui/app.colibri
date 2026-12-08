@@ -1,0 +1,1246 @@
+/// The interactive UI: raw terminal, one event loop over a channel that the terminal reader, the
+/// agent coroutine, a timer and the signal watcher all feed. State changes happen only in
+/// `Ui.handle`; `Ui.draw` turns the state into one frame (commit finished lines, redraw the live
+/// area) through `tui.screen`.
+import io
+import os
+import term
+import time
+import agent.events
+import agent.loop
+import agent.store
+import agent.tool
+import ai.providers
+import ai.types
+import cli.app as cli_app
+import cli.config
+import resources.templates
+import session.jsonl
+import tools.bash
+import tui.ansi
+import tui.commands
+import tui.editor
+import tui.history
+import tui.screen
+import tui.sources
+import tui.transcript
+import tui.viewkit
+import util.abort
+import util.jsonx
+import util.platform
+
+/// Everything the loop waits for.
+pub enum Msg {
+    /// A key, paste or resize from the terminal.
+    Term(ev: term.Event)
+    /// Standard input ended.
+    Eof
+    /// An event of the agent or of one of its subagents.
+    Agent(ev: events.Event)
+    /// `Agent.run` returned.
+    Done(outcome: events.Outcome)
+    /// Animation tick (only sent while something animates).
+    Tick
+    /// 150 ms passed since resize number `seq`; the repaint runs when it was the last one.
+    Settled(seq: int)
+    /// SIGINT / SIGTERM.
+    Signal(terminate: bool)
+    /// The model catalogs were fetched.
+    Models(items: List[commands.MenuItem], windows: Map[str, int])
+    /// A `/compact` finished (`error` set when it failed).
+    CompactDone(error: str?)
+    /// A `!cmd` finished.
+    ShellDone(cmd: str, send: bool, output: str, failed: bool)
+    /// The `@` file list is ready.
+    Files(files: List[str])
+    /// A warning from a background job that must not write to the terminal itself.
+    Warn(text: str)
+}
+
+/// Seconds the second Ctrl+C has to come within to exit.
+const CTRL_C_WINDOW = 0.5
+
+class Ui {
+    b: cli_app.Built
+    agent: loop.Agent
+    ch: Channel[Msg]
+    scr: screen.Screen
+    ed: editor.Editor
+    hist: history.History
+    live: transcript.Live
+    q: commands.Queue
+    st: viewkit.Style
+    theme: ansi.Theme
+    w: int
+    h: int
+    running: bool = false
+    /// `compact` or `shell` while one of those jobs runs, else empty.
+    busy: str = ""
+    menu: commands.Menu? = none
+    frame: int = 0
+    tick_pending: bool = false
+    quit: bool = false
+    /// 130 / 143 after SIGINT / SIGTERM.
+    exit_code: int = 0
+    last_ctrl_c: float = -10.0
+    hint: str = ""
+    hint_until: float = 0.0
+    last_group: List[transcript.ToolRec] = []
+    /// The Ctrl+O panel (the last tool group expanded) is open in the live area.
+    expanded: bool = false
+    last_answer: str = ""
+    /// Tokens of finished runs and of the run in progress.
+    tok_in: int = 0
+    tok_out: int = 0
+    cache_read: int = 0
+    run_in: int = 0
+    run_out: int = 0
+    run_cache: int = 0
+    ctx_tokens: int = 0
+    ctx_window: int = 0
+    model_name: str = ""
+    /// Model picked with `/model`; `/new` and `/resume` build their agent with it.
+    model_ref: types.ModelRef? = none
+    branch: str = ""
+    home_dir: str = ""
+    files: List[str] = []
+    /// `@` file list: loading it runs in a coroutine, the menu opens when it is ready.
+    files_loaded: bool = false
+    files_loading: bool = false
+    slash_rows: List[commands.MenuItem] = []
+    model_rows: List[commands.MenuItem] = []
+    windows: Map[str, int] = Map[str, int]()
+    shell_abort: abort.Abort? = none
+    compact_events: bool = false
+    pending: List[str] = []
+    session_path: str = ""
+    /// The committed items of this session (the last `HISTORY_CAP`), kept so that a resize can
+    /// re-render them at the new width. Assistant items are stored whole (`skip: 0`).
+    history: List[transcript.Item] = []
+    /// Number of Resize events so far; a `Settled` message only counts for the last one.
+    resize_seq: int = 0
+    /// A resize is waiting to settle: no frames are drawn meanwhile.
+    resizing: bool = false
+    /// The next frame repaints the whole screen from `history`.
+    repaint: bool = false
+}
+
+/// Committed items kept for repaints.
+const HISTORY_CAP = 300
+
+/// Quiet time after the last Resize event before the screen is repainted.
+const RESIZE_SETTLE = 0.15
+
+// ---- background jobs --------------------------------------------------------------------------
+
+fn read_terminal(ch: Channel[Msg]) {
+    while true {
+        match term.read_event() {
+            ok(e) => ch.send(Msg.Term(ev: e))
+            err(_) => {
+                ch.send(Msg.Eof)
+                return
+            }
+        }
+    }
+}
+
+fn run_agent(agent: loop.Agent, prompt: str, ch: Channel[Msg]) {
+    let o = agent.run(prompt)
+    ch.send(Msg.Done(outcome: o))
+}
+
+fn watch_signals(sig: Channel[str], ch: Channel[Msg]) {
+    for kind in sig {
+        ch.send(Msg.Signal(terminate: kind == "terminate"))
+    }
+}
+
+fn ticker(ui: Ui) {
+    while true {
+        wait(0.1)
+        if ui.animating() && !ui.tick_pending {
+            ui.tick_pending = true
+            ui.ch.send(Msg.Tick)
+        }
+    }
+}
+
+fn settle_after(seq: int, ch: Channel[Msg]) {
+    wait(RESIZE_SETTLE)
+    ch.send(Msg.Settled(seq: seq))
+}
+
+fn compact_job(agent: loop.Agent, focus: str, ch: Channel[Msg]) {
+    match agent.compact(focus) {
+        ok(_)  => ch.send(Msg.CompactDone(error: none))
+        err(e) => ch.send(Msg.CompactDone(error: some("{e}")))
+    }
+}
+
+fn load_models(reg: providers.Registry, ch: Channel[Msg]) {
+    let windows = Map[str, int]()
+    let items = sources.model_items(reg, windows)
+    ch.send(Msg.Models(items: items.clone(), windows: windows.clone()))
+}
+
+fn files_job(cwd: str, ch: Channel[Msg]) {
+    ch.send(Msg.Files(files: sources.project_files(cwd).clone()))
+}
+
+fn shell_job(cwd: str, cmd: str, send: bool, ab: abort.Abort, ch: Channel[Msg]) {
+    let o = jsonx.obj()
+    o.str("command", cmd)
+    let ctx = tool.ToolContext { cwd: cwd, abort: ab }
+    let tl = bash.BashTool {}
+    match tl.run(o.build(), ctx) {
+        ok(r) => ch.send(
+            Msg.ShellDone(cmd: cmd, send: send, output: r.content, failed: r.is_error),
+        )
+        err(e) => ch.send(Msg.ShellDone(cmd: cmd, send: send, output: "{e}", failed: true))
+    }
+}
+
+// ---- helpers ----------------------------------------------------------------------------------
+
+fn clip(s: str, n: int) -> str {
+    if s.len() <= n {
+        return s
+    }
+    let mut cut = n
+    while cut > 0 && !s.is_char_boundary(cut) {
+        cut -= 1
+    }
+    return "{s.get(0..cut) or ""}…"
+}
+
+fn banner_text() -> str {
+    return "mora {providers.VERSION} · / for commands · @ for files · ! for shell"
+}
+
+impl Ui {
+    fn animating(self) -> bool {
+        return self.running
+            || !self.busy.is_empty()
+            || !self.live.compacting.is_empty()
+            || (!self.hint.is_empty() && self.hint_until > 0.0)
+    }
+
+    fn notice(self, level: transcript.Level, text: str) {
+        self.commit_items([transcript.Item.Notice(level: level, text: text)])
+    }
+
+    fn commit_items(self, items: List[transcript.Item]) {
+        for it in items {
+            if let some(tools) = tools_of(it) {
+                self.last_group = tools
+            }
+            self.history.push(match it {
+                Assistant(text, _) => transcript.Item.Assistant(text: text, skip: 0)
+                _                  => it
+            })
+            if self.history.len() > HISTORY_CAP {
+                self.history = self.history[self.history.len() - HISTORY_CAP..]
+            }
+            for l in transcript.render_item(it, self.w, self.st) {
+                self.pending.push(l)
+            }
+        }
+    }
+
+    fn set_hint(self, text: str, secs: float) {
+        self.hint = text
+        self.hint_until = time.now() + secs
+    }
+
+    fn refresh_ctx(self) {
+        self.ctx_tokens = self.agent.context_tokens()
+    }
+
+    // ---- frame ----
+
+    fn footer(self) -> commands.Footer {
+        let (d, n) = transcript.todo_progress(self.live.todos)
+        return commands.Footer {
+            cwd: commands.short_cwd(self.b.cwd, self.home_dir),
+            branch: self.branch,
+            model: self.model_name,
+            working: self.running || !self.busy.is_empty(),
+            frame: self.frame,
+            ctx_tokens: self.ctx_tokens,
+            ctx_window: self.ctx_window,
+            tok_in: self.tok_in + self.run_in,
+            tok_out: self.tok_out + self.run_out,
+            cache_read: self.cache_read + self.run_cache,
+            todo_done: d,
+            todo_total: n,
+            subagents: self.live.subs.len(),
+            hint: self.hint,
+        }
+    }
+
+    fn draw(self) {
+        if self.resizing {
+            // the geometry is changing: draw nothing until the resize settles
+            return
+        }
+        if !self.hint.is_empty() && self.hint_until > 0.0 && time.now() >= self.hint_until {
+            self.hint = ""
+            self.hint_until = 0.0
+        }
+        if self.repaint {
+            self.repaint = false
+            self.pending = []
+            // blocks of the streaming answer committed at the old width are committed again
+            self.live.committed = 0
+            let (lines, cursor) = self.live_frame()
+            let budget = (self.h - lines.len()).max(0)
+            let mut tail: List[str] = []
+            let mut i = self.history.len()
+            while i > 0 && tail.len() < budget {
+                i -= 1
+                let rows = transcript.render_item(self.history[i], self.w, self.st)
+                rows.extend(tail)
+                tail = rows
+            }
+            self.scr.repaint(tail, lines, cursor)
+            return
+        }
+        let commit: List[str] = []
+        for l in self.pending {
+            commit.push(l)
+        }
+        self.pending = []
+        for l in transcript.drain_stable(self.live, self.w, self.st) {
+            commit.push(l)
+        }
+        let (lines, cursor) = self.live_frame()
+        self.scr.commit_and_draw(commit, lines, cursor)
+    }
+
+    /// The live area (streaming text, queue, menu, editor box, footer) and the cursor in it.
+    fn live_frame(self) -> (List[str], (int, int)?) {
+        let now = time.now()
+        let lines: List[str] = transcript.render_live(self.live, self.w, self.st, self.frame, now)
+        let below: List[str] = self.q.render(self.w, self.st)
+        if let some(m) = self.menu {
+            for l in m.render(self.w, self.st) {
+                below.push(l)
+            }
+        }
+        let border = if self.running || !self.busy.is_empty() {
+            ansi.WARN_SGR
+        } else {
+            ansi.GREY_SGR
+        }
+        let view = self.ed.render(self.w, self.theme, border, placeholder: "Message mora")
+        let panel = self.expanded_panel(lines.len() + below.len() + view.lines.len() + 1)
+        for l in panel {
+            lines.push(l)
+        }
+        for l in below {
+            lines.push(l)
+        }
+        let top = lines.len()
+        for l in view.lines {
+            lines.push(l)
+        }
+        lines.push(commands.footer_line(self.footer(), self.w, self.st))
+        return (lines, some((top + view.cursor_row, view.cursor_col)))
+    }
+
+    /// The Ctrl+O panel: the last tool group expanded, cut to the rows the terminal has left
+    /// (at least 3) with a dim `… N more lines` at the end. `used` is the number of other live
+    /// rows. Empty when the panel is closed.
+    fn expanded_panel(self, used: int) -> List[str] {
+        if !self.expanded || self.last_group.is_empty() {
+            return []
+        }
+        let all = transcript.render_expanded(self.last_group, self.w, self.st)
+        return viewkit.cap_rows(all, (self.h - used).max(3), self.st)
+    }
+
+    // ---- messages ----
+
+    fn handle(self, m: Msg) {
+        match m {
+            Term(ev)  => self.on_term(ev)
+            Eof       => self.quit = true
+            Agent(ev) => self.on_agent(ev)
+            Done(o)   => self.on_done(o)
+            Tick => {
+                self.tick_pending = false
+                self.frame += 1
+            }
+            Settled(seq) => {
+                if seq == self.resize_seq {
+                    self.resizing = false
+                    self.repaint = true
+                }
+            }
+            Signal(terminate) => {
+                self.quit = true
+                self.exit_code = if terminate { 143 } else { 130 }
+            }
+            Files(files) => {
+                self.files = files
+                self.files_loaded = true
+                self.update_menu()
+            }
+            Warn(text) => self.notice(transcript.Level.Warn, text)
+            Models(items, windows) => {
+                self.model_rows = items
+                for (k, v) in windows {
+                    self.windows[k] = v
+                }
+                if let some(menu) = self.menu {
+                    if menu.kind == commands.MenuKind.Model {
+                        self.open_model_menu(menu.query)
+                    }
+                }
+            }
+            CompactDone(error) => {
+                self.busy = ""
+                if let some(e) = error {
+                    if !self.compact_events {
+                        self.notice(transcript.Level.Error, "compaction failed: {e}")
+                    }
+                }
+                self.refresh_ctx()
+                self.after_idle()
+            }
+            ShellDone(cmd, send, output, failed) => self.on_shell_done(cmd, send, output, failed)
+        }
+    }
+
+    fn on_term(self, ev: term.Event) {
+        match ev {
+            Key(k) => self.on_key(k)
+            Paste(t) => {
+                self.ed.paste(t)
+                self.hist.reset()
+                self.update_menu()
+            }
+            Resize(c, r) => {
+                self.w = c
+                self.h = r
+                self.scr.resize(c, r)
+                self.resize_seq += 1
+                self.resizing = true
+                let _ = go settle_after(self.resize_seq, self.ch.clone())
+            }
+            Focus(_) => {}
+        }
+    }
+
+    fn on_agent(self, ev: events.Event) {
+        let now = time.now()
+        let items = transcript.apply(self.live, ev, now)
+        self.commit_items(items)
+        match ev {
+            SteeringInjected(texts) => {
+                for s in self.q.delivered(texts.len()) {
+                    self.commit_items(transcript.push_steer(self.live, s, now))
+                }
+            }
+            TurnEnd(msg, usage) => {
+                self.run_in += usage.input
+                self.run_out += usage.output
+                self.run_cache += usage.cache_read
+                if !msg.text.trim().is_empty() {
+                    self.last_answer = msg.text
+                }
+                self.refresh_ctx()
+            }
+            Compaction(_, _, _, _, _) => {
+                self.compact_events = true
+                self.refresh_ctx()
+            }
+            AgentEnd(o) => {
+                self.tok_in += o.usage.input
+                self.tok_out += o.usage.output
+                self.cache_read += o.usage.cache_read
+                self.run_in = 0
+                self.run_out = 0
+                self.run_cache = 0
+                self.refresh_ctx()
+            }
+            _ => {}
+        }
+    }
+
+    fn on_done(self, o: events.Outcome) {
+        self.running = false
+        // steering that arrived too late for this run is sent as the next message
+        let late = self.q.steer.clone()
+        if !late.is_empty() {
+            self.q.steer = []
+            let _ = self.agent.take_steering()
+            let mut i = late.len()
+            while i > 0 {
+                i -= 1
+                self.q.follow.insert(0, late[i])
+            }
+        }
+        if o.stop == types.StopReason.Aborted {
+            return
+        }
+        self.after_idle()
+    }
+
+    /// Runs the next queued follow-up when nothing is going on.
+    fn after_idle(self) {
+        if self.quit || self.running || !self.busy.is_empty() {
+            return
+        }
+        if let some(next) = self.q.pop_follow() {
+            self.start_run(next, next)
+        }
+    }
+
+    // ---- keys ----
+
+    fn on_key(self, k: term.Key) {
+        if self.on_menu_key(k) {
+            return
+        }
+        if self.expanded && k.code == .Esc {
+            self.expanded = false
+            if !self.running && self.busy.is_empty() {
+                return
+            }
+        }
+        let act = self.ed.handle_key(k)
+        match act {
+            None => {}
+            Edited => {
+                self.hist.reset()
+                self.update_menu()
+            }
+            Submit    => self.submit(false)
+            SubmitAlt => self.submit(true)
+            Abort => {
+                if self.running || !self.busy.is_empty() {
+                    self.abort_run()
+                }
+            }
+            CtrlC => self.ctrl_c()
+            CtrlD => self.quit = true
+            HistoryPrev => {
+                if let some(t) = self.hist.prev(self.ed.text()) {
+                    self.ed.set_text(t)
+                    // a recalled `/cmd` or `@file` must not open a menu that would take Up/Down
+                    self.menu = none
+                }
+            }
+            HistoryNext => {
+                if let some(t) = self.hist.next() {
+                    self.ed.set_text(t)
+                    self.menu = none
+                }
+            }
+            Tab => {}
+            ToggleThinking => {
+                self.live.show_thinking = !self.live.show_thinking
+                self.set_hint(
+                    if self.live.show_thinking { "thinking: shown" } else { "thinking: hidden" },
+                    2.0,
+                )
+            }
+            ExpandTools => {
+                if self.expanded {
+                    self.expanded = false
+                } else if self.last_group.is_empty() {
+                    self.set_hint("no tool group yet", 2.0)
+                } else {
+                    self.expanded = true
+                }
+            }
+            PullQueue => self.pull_queue()
+        }
+    }
+
+    fn ctrl_c(self) {
+        let now = time.now()
+        if !self.ed.is_empty() {
+            self.ed.clear()
+            self.hist.reset()
+            self.menu = none
+            return
+        }
+        if now - self.last_ctrl_c < CTRL_C_WINDOW {
+            self.quit = true
+            return
+        }
+        self.last_ctrl_c = now
+        if self.running || !self.busy.is_empty() {
+            self.abort_run()
+        } else {
+            self.set_hint("press Ctrl+C again to exit", 1.5)
+        }
+    }
+
+    fn pull_queue(self) {
+        if self.q.is_empty() {
+            return
+        }
+        let _ = self.agent.take_steering()
+        self.give_back(self.q.take_all())
+    }
+
+    /// Puts `text` in front of what is in the editor.
+    fn give_back(self, text: str) {
+        if text.is_empty() {
+            return
+        }
+        let cur = self.ed.text()
+        self.ed.set_text(if cur.is_empty() { text } else { "{text}\n\n{cur}" })
+    }
+
+    /// Quitting: aborts a run, a `/compact` or a `!cmd`, lets the run wind down (so subprocesses
+    /// are killed) while its events still reach the transcript, and prints what was streamed.
+    fn shutdown(self) {
+        self.q.follow = []
+        let _ = self.agent.take_steering()
+        if self.running || self.busy == "compact" {
+            self.agent.abort()
+        }
+        if let some(a) = self.shell_abort {
+            a.abort()
+        }
+        let mut waited = 0.0
+        while (self.running || !self.busy.is_empty()) && waited < 3.0 {
+            match task.select([self.ch], timeout: 0.1) {
+                some((_, some(m))) => {
+                    match m {
+                        Agent(_) | Done(_) | CompactDone(_) | ShellDone(_, _, _, _) => self.handle(
+                            m,
+                        )
+                        _ => {}
+                    }
+                }
+                _ => waited += 0.1
+            }
+        }
+        if self.running || !self.busy.is_empty() {
+            self.commit_items(transcript.stop_now(self.live, time.now()))
+        }
+        self.draw()
+    }
+
+    fn abort_run(self) {
+        let _ = self.agent.take_steering()
+        self.give_back(self.q.take_all())
+        if self.running || self.busy == "compact" {
+            self.agent.abort()
+        }
+        if let some(a) = self.shell_abort {
+            a.abort()
+        }
+    }
+
+    // ---- menus ----
+
+    /// Handles the keys a menu takes (Up/Down/Tab/Enter/Esc); `true` when consumed.
+    fn on_menu_key(self, k: term.Key) -> bool {
+        let menu = self.menu or return false
+        let plain = !k.alt && !k.ctrl && !k.shift
+        match k.code {
+            .Esc => {
+                self.menu = none
+                if menu.kind == commands.MenuKind.Model || menu.kind == commands.MenuKind.Session {
+                    self.ed.clear()
+                }
+                return true
+            }
+            .Up => {
+                if plain {
+                    menu.up()
+                    return true
+                }
+            }
+            .Down => {
+                if plain {
+                    menu.down()
+                    return true
+                }
+            }
+            .Tab => {
+                self.accept_menu(menu, false)
+                return true
+            }
+            .Enter => {
+                if plain {
+                    self.accept_menu(menu, true)
+                    return true
+                }
+            }
+            _ => {}
+        }
+        return false
+    }
+
+    fn accept_menu(self, menu: commands.Menu, enter: bool) {
+        let sel = menu.selected()
+        match menu.kind {
+            Slash => {
+                let it = sel or return
+                if enter {
+                    self.menu = none
+                    self.ed.set_text(it.value)
+                    self.submit(false)
+                } else {
+                    self.ed.set_text("{it.value} ")
+                    self.update_menu()
+                }
+            }
+            File => {
+                let it = sel or return
+                let token = self.ed.token_before_cursor()
+                let before = self.ed.cursor_prefix()
+                // replace the token by `@path `: delete it, then insert
+                self.ed.delete_back(token.graphemes().len())
+                self.ed.insert("@{it.value} ")
+                let _ = before
+                self.update_menu()
+            }
+            Model => {
+                let typed = self.ed.text().trim()
+                let value = if let some(it) = sel { it.value } else { typed }
+                self.menu = none
+                self.ed.clear()
+                self.switch_model(value)
+            }
+            Session => {
+                let it = sel or return
+                self.menu = none
+                self.ed.clear()
+                self.resume_session(it.value)
+            }
+        }
+    }
+
+    /// Opens, updates or closes the slash / file menu to match the editor text. Pickers (model,
+    /// session) filter by the editor text instead.
+    fn update_menu(self) {
+        if let some(m) = self.menu {
+            if m.kind == commands.MenuKind.Model || m.kind == commands.MenuKind.Session {
+                m.set_query(self.ed.text().trim())
+                return
+            }
+        }
+        let text = self.ed.text()
+        if let some(q) = commands.slash_query(text) {
+            if self.slash_rows.is_empty() {
+                self.slash_rows = sources.slash_items(self.b.templates, self.b.skills)
+            }
+            let keep = if let some(m) = self.menu {
+                m.kind == commands.MenuKind.Slash
+            } else {
+                false
+            }
+            if !keep {
+                self.menu = some(commands.Menu.new(commands.MenuKind.Slash, "", self.slash_rows))
+            }
+            if let some(m) = self.menu {
+                m.set_query(q)
+            }
+            return
+        }
+        if self.ed.line_count() == 1 || true {
+            if let some(q) = commands.file_query(self.ed.token_before_cursor()) {
+                if !self.files_loaded {
+                    if !self.files_loading {
+                        self.files_loading = true
+                        let _ = go files_job(self.b.cwd, self.ch)
+                    }
+                    return
+                }
+                let keep = if let some(m) = self.menu {
+                    m.kind == commands.MenuKind.File
+                } else {
+                    false
+                }
+                if !keep {
+                    self.menu = some(
+                        commands.Menu.new(
+                            commands.MenuKind.File,
+                            "",
+                            sources.file_items(self.files),
+                        ),
+                    )
+                }
+                if let some(m) = self.menu {
+                    m.set_query(q)
+                }
+                return
+            }
+        }
+        self.menu = none
+    }
+
+    fn open_model_menu(self, query: str) {
+        let rows: List[commands.MenuItem] = []
+        let seen = Set[str]()
+        for m in self.model_rows {
+            rows.push(m)
+            seen.add(m.value)
+        }
+        for ref in self.b.models {
+            let v = ref.to_str()
+            if !seen.contains(v) {
+                rows.insert(0, commands.MenuItem { value: v, label: v, desc: "current" })
+            }
+        }
+        let m = commands.Menu.new(
+            commands.MenuKind.Model,
+            "model (type to filter, provider/model to enter one)",
+            rows,
+        )
+        m.set_query(query)
+        self.menu = some(m)
+    }
+
+    // ---- submit and commands ----
+
+    fn submit(self, alt: bool) {
+        let text = self.ed.submit_text()
+        self.menu = none
+        match commands.parse_input(text) {
+            Empty => {}
+            Shell(cmd, send) => {
+                self.hist.add(text)
+                self.ed.clear()
+                self.run_shell(cmd, send)
+            }
+            Slash(name, args) => {
+                if self.run_command(name, args, text) {
+                    self.hist.add(text)
+                    if self.menu.is_none() {
+                        self.ed.clear()
+                    }
+                } else {
+                    self.send_text(text, text, alt)
+                }
+            }
+            Text(t) => self.send_text(t, t, alt)
+        }
+    }
+
+    /// Sends `shown` (what the transcript prints) as the prompt `prompt` to the agent, or queues
+    /// it when a run is going.
+    fn send_text(self, shown: str, prompt: str, alt: bool) {
+        self.hist.add(shown)
+        self.ed.clear()
+        if self.running {
+            if alt {
+                self.q.add_follow(prompt)
+            } else {
+                self.agent.steer(prompt)
+                self.q.add_steer(prompt)
+            }
+            return
+        }
+        if !self.busy.is_empty() {
+            self.q.add_follow(prompt)
+            return
+        }
+        self.start_run(shown, prompt)
+    }
+
+    fn start_run(self, shown: str, prompt: str) {
+        self.commit_items(transcript.push_user(self.live, shown, time.now()))
+        self.running = true
+        self.live.running = true
+        let _ = go run_agent(self.agent, prompt, self.ch)
+    }
+
+    fn need_idle(self, what: str) -> bool {
+        if self.running || !self.busy.is_empty() {
+            self.set_hint("{what}: wait for the current run (Esc aborts)", 2.5)
+            return false
+        }
+        return true
+    }
+
+    /// Runs a slash command; `false` when `name` is not one (the text is then a prompt).
+    fn run_command(self, name: str, args: str, raw: str) -> bool {
+        match name {
+            "quit" | "exit" => self.quit = true
+            "hotkeys" => {
+                let items: List[transcript.Item] = []
+                for l in commands.hotkeys_text() {
+                    items.push(transcript.Item.Banner(text: l))
+                }
+                self.commit_items(items)
+            }
+            "todo" => {
+                if self.live.todos.is_empty() {
+                    self.notice(transcript.Level.Dim, "no todos")
+                } else {
+                    self.commit_items([transcript.Item.Todos(items: self.live.todos)])
+                }
+            }
+            "copy" => {
+                if self.last_answer.is_empty() {
+                    self.notice(transcript.Level.Warn, "nothing to copy yet")
+                } else {
+                    io.write(ansi.clipboard_copy(self.last_answer))
+                    io.flush()
+                    self.notice(
+                        transcript.Level.Dim,
+                        "copied {self.last_answer.len()} characters to the clipboard",
+                    )
+                }
+            }
+            "new" => {
+                if self.need_idle("/new") {
+                    self.new_session()
+                }
+            }
+            "resume" => {
+                if self.need_idle("/resume") {
+                    self.open_session_menu()
+                }
+            }
+            "compact" => {
+                if self.need_idle("/compact") {
+                    self.busy = "compact"
+                    self.compact_events = false
+                    let _ = go compact_job(self.agent, args, self.ch)
+                }
+            }
+            "model" => {
+                if args.is_empty() {
+                    if self.model_rows.is_empty() {
+                        let _ = go load_models(self.b.registry, self.ch)
+                    }
+                    self.ed.clear()
+                    self.open_model_menu("")
+                } else {
+                    self.switch_model(args)
+                }
+            }
+            _ => {
+                if name.starts_with("skill:") {
+                    let sk = name.get(6..name.len()) or ""
+                    for s in self.b.skills {
+                        if s.name == sk {
+                            let ask = if args.is_empty() { "" } else { " {args}" }
+                            self.send_text(
+                                raw,
+                                "Use the `{sk}` skill (read {s.path} first).{ask}",
+                                false,
+                            )
+                            return true
+                        }
+                    }
+                    return false
+                }
+                if let some(p) = templates.expand_prompt(raw, self.b.templates) {
+                    self.send_text(raw, p, false)
+                    return true
+                }
+                return false
+            }
+        }
+        return true
+    }
+
+    fn switch_model(self, spec: str) {
+        match types.ModelRef.parse(spec) {
+            ok(ref) => {
+                self.agent.set_models([ref])
+                self.model_ref = some(ref)
+                self.model_name = ref.model
+                let full = ref.to_str()
+                self.ctx_window = self.windows.get(full)
+                    or config.context_window_for(self.b.cfg, full)
+                self.refresh_ctx()
+                self.notice(transcript.Level.Dim, "model: {full}")
+            }
+            err(e) => self.notice(transcript.Level.Error, "{e}")
+        }
+    }
+
+    /// A new agent for `/new` and `/resume` that keeps the model chosen with `/model`.
+    fn fresh_agent(self, st: store.SessionStore, sid: str) -> loop.Agent {
+        let a = self.b.fresh_agent(st, sid)
+        if let some(ref) = self.model_ref {
+            a.set_models([ref])
+        }
+        return a
+    }
+
+    /// `!cmd` output waits in the agent's steering queue for the next message; a new or resumed
+    /// session would silently lose it, so say so.
+    fn drop_shell_output(self) {
+        if !self.agent.take_steering().is_empty() {
+            self.notice(transcript.Level.Dim, "shell output not sent (new session)")
+        }
+    }
+
+    fn new_session(self) {
+        let mut sid = cli_app.ephemeral_session_id()
+        let mut path = ""
+        let st: store.SessionStore = if self.b.no_session {
+            store.MemoryStore.new()
+        } else {
+            match jsonl.JsonlStore.create_lazy(self.b.home, self.b.cwd) {
+                ok(s) => {
+                    sid = s.id
+                    path = s.path
+                    s
+                }
+                err(e) => {
+                    self.notice(transcript.Level.Error, "cannot create a session: {e}")
+                    return
+                }
+            }
+        }
+        self.drop_shell_output()
+        self.agent = self.fresh_agent(st, sid)
+        self.session_path = path
+        self.reset_conversation()
+        self.fresh_screen()
+        self.notice(transcript.Level.Dim, "new session")
+    }
+
+    /// Pushes the old screen up into the scrollback and starts a clean one with the banner.
+    fn fresh_screen(self) {
+        if !self.pending.is_empty() {
+            self.scr.commit(self.pending)
+            self.pending = []
+        }
+        self.scr.reset()
+        self.history = []
+        self.commit_items([transcript.Item.Banner(text: banner_text())])
+    }
+
+    fn reset_conversation(self) {
+        let keep = self.live.show_thinking
+        self.live = transcript.Live.new()
+        self.live.show_thinking = keep
+        self.last_group = []
+        self.expanded = false
+        self.last_answer = ""
+        self.tok_in = 0
+        self.tok_out = 0
+        self.cache_read = 0
+        self.q = commands.Queue.new()
+        self.refresh_ctx()
+    }
+
+    fn open_session_menu(self) {
+        let rows = sources.session_items(self.b.home, self.b.cwd, self.session_path, 40)
+        if rows.is_empty() {
+            self.notice(transcript.Level.Dim, "no earlier sessions in this directory")
+            return
+        }
+        self.ed.clear()
+        self.menu = some(
+            commands.Menu.new(commands.MenuKind.Session, "resume a session (type to filter)", rows),
+        )
+    }
+
+    fn resume_session(self, path: str) {
+        let js = match jsonl.JsonlStore.open_file(path) {
+            ok(s) => s
+            err(e) => {
+                self.notice(transcript.Level.Error, "cannot open the session: {e}")
+                return
+            }
+        }
+        let a = self.fresh_agent(js, js.id)
+        let n = match a.resume() {
+            ok(n) => n
+            err(e) => {
+                self.notice(transcript.Level.Error, "cannot load the session: {e}")
+                return
+            }
+        }
+        self.drop_shell_output()
+        self.agent = a
+        self.session_path = js.path
+        self.reset_conversation()
+        self.fresh_screen()
+        self.replay(a.messages(), 12)
+        self.notice(transcript.Level.Dim, "resumed a session of {n} messages")
+    }
+
+    /// Prints the last `max` user and assistant messages of a resumed conversation.
+    fn replay(self, msgs: List[types.Message], max: int) {
+        let items: List[transcript.Item] = []
+        for m in msgs {
+            match m {
+                User(t) => {
+                    if !t.trim().starts_with("<system-reminder>") {
+                        items.push(transcript.Item.User(text: t))
+                    }
+                }
+                Assistant(a) => {
+                    if !a.text.trim().is_empty() {
+                        items.push(transcript.Item.Assistant(text: a.text, skip: 0))
+                        self.last_answer = a.text
+                    }
+                }
+                _ => {}
+            }
+        }
+        let from = if items.len() > max { items.len() - max } else { 0 }
+        self.commit_items(items[from..items.len()])
+    }
+
+    // ---- !cmd ----
+
+    fn run_shell(self, cmd: str, send: bool) {
+        if !self.need_idle("!cmd") {
+            return
+        }
+        self.busy = "shell"
+        let ab = abort.Abort.new()
+        self.shell_abort = some(ab)
+        self.pending.push(
+            viewkit.paint(self.st, viewkit.Tone.AccentBold, "$ {cmd}"),
+        )
+        let _ = go shell_job(self.b.cwd, cmd, send, ab, self.ch)
+    }
+
+    fn on_shell_done(self, cmd: str, send: bool, output: str, failed: bool) {
+        self.busy = ""
+        self.shell_abort = none
+        let lines = output.lines()
+        let shown: List[str] = []
+        for l in lines.iter().take(20) {
+            shown.push(
+                "  {viewkit.paint(self.st, if failed { viewkit.Tone.Err } else { viewkit.Tone.Dim }, viewkit.fit(l.trim_end(), self.w - 2))}",
+            )
+        }
+        if lines.len() > 20 {
+            shown.push(
+                viewkit.paint(self.st, viewkit.Tone.Dim, "  … {lines.len() - 20} more lines"),
+            )
+        }
+        for l in shown {
+            self.pending.push(l)
+        }
+        if send {
+            let body = if output.len() > 8000 {
+                "…{output.get(output.len() - 8000..output.len()) or output}"
+            } else {
+                output
+            }
+            self.agent.steer("I ran `{cmd}` in the shell. Output:\n\n{body}")
+            self.notice(
+                transcript.Level.Dim,
+                "output added to the conversation (sent with your next message)",
+            )
+        }
+        self.after_idle()
+    }
+}
+
+fn tools_of(it: transcript.Item) -> List[transcript.ToolRec]? {
+    return match it {
+        Tools(tools) => some(tools)
+        _            => none
+    }
+}
+
+// ---- entry ------------------------------------------------------------------------------------
+
+/// The interactive UI: wires the agent (its events go to the loop's channel) and runs until the
+/// user quits. Returns the exit code.
+pub fn launch(wr: cli_app.Wiring) -> int {
+    let ch = Channel[Msg]()
+    let built = match cli_app.build(
+        wr.parsed,
+        wr.home,
+        wr.cfg,
+        wr.registry,
+        wr.models,
+        wr.tool_list,
+        fn(e) { ch.send(Msg.Agent(ev: e.clone())) },
+        wr.parsed.flag("continue"),
+    ) {
+        ok(b) => b
+        err(e) => {
+            io.eprintln("mora: {e}")
+            return 1
+        }
+    }
+    let code = run(built, ch)
+    built.close()
+    // A background job blocked in a request (the model catalog) would keep the program waiting
+    // after the UI is gone; leave at once. The terminal is already restored.
+    os.exit(code)
+}
+
+fn run(b: cli_app.Built, ch: Channel[Msg]) -> int {
+    let raw = match term.raw() {
+        ok(r) => r
+        err(e) => {
+            io.eprintln("mora: cannot use the terminal: {e}")
+            return 1
+        }
+    }
+    let _ = term.enable_paste()
+    let _ = term.enable_kitty_keys()
+    let (w, h) = term.size() or (80, 24)
+    // nothing may write to stderr while the screen is in use: catalog warnings become notices
+    let warn_ch = ch.clone()
+    b.registry.set_warn_sink(fn(m: str) { warn_ch.send(Msg.Warn(text: m)) })
+    let ui = Ui {
+        b: b,
+        agent: b.agent,
+        ch: ch,
+        scr: screen.Screen.stdout(w, h),
+        ed: editor.Editor.new(),
+        hist: history.History.load("{b.home}/history.jsonl"),
+        live: transcript.Live.new(),
+        q: commands.Queue.new(),
+        st: viewkit.detect(),
+        theme: ansi.Theme.detect(),
+        w: w,
+        h: h,
+        model_name: b.models[0].model,
+        ctx_window: b.settings.context_window,
+        home_dir: platform.user_home(),
+        branch: sources.git_branch(b.cwd),
+        session_path: b.session_path,
+    }
+    defer {
+        ui.scr.clear_live()
+    }
+    ui.refresh_ctx()
+    let sig = os.interrupted()
+    let _ = go watch_signals(sig, ch)
+    let reader = go read_terminal(ch)
+    let timer = go ticker(ui)
+
+    ui.commit_items([transcript.Item.Banner(text: banner_text())])
+    if !b.agent.messages().is_empty() {
+        ui.replay(b.agent.messages(), 12)
+        ui.notice(transcript.Level.Dim, "resumed {b.agent.messages().len()} messages")
+    }
+    ui.draw()
+
+    while !ui.quit {
+        let m = ch.recv() or break
+        ui.handle(m)
+        while !ui.quit {
+            let more = ch.try_recv() or break
+            ui.handle(more)
+        }
+        ui.draw()
+        if ui.running {
+            wait(0.016)
+        }
+    }
+
+    ui.shutdown()
+    timer.cancel()
+    reader.cancel()
+    raw.restore()
+    return ui.exit_code
+}

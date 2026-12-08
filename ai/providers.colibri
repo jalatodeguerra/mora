@@ -456,6 +456,8 @@ pub class Registry {
     working: Map[str, str]
     /// Forces a wire for every call (set from `--wire`).
     pub wire_override: Wire? = none
+    /// Where catalog warnings go; `none` is stderr (the interactive UI installs its own).
+    warn_sink: (fn(str))? = none
 }
 
 impl Registry {
@@ -470,6 +472,19 @@ impl Registry {
             r.specs[s.id] = s
         }
         return r
+    }
+
+    /// Sends the warnings of catalog fetches to `f` instead of stderr.
+    pub fn set_warn_sink(self, f: fn(str)) {
+        self.warn_sink = some(f)
+    }
+
+    fn warn(self, m: str) {
+        if let some(f) = self.warn_sink {
+            f(m)
+        } else {
+            io.eprintln(m)
+        }
     }
 
     /// Adds or replaces a provider.
@@ -515,7 +530,7 @@ impl Registry {
         if let some(c) = self.catalogs.get(spec.id) {
             return ok(c)
         }
-        let c = fetch_models(spec)?
+        let c = fetch_models_with(spec, resolve_api_keys(spec), http_get, fn(m) { self.warn(m) })?
         self.catalogs[spec.id] = c
         return ok(c)
     }
@@ -531,6 +546,14 @@ impl Registry {
         }
         return pick_wire(spec, model, self.catalogs.get(spec.id) or [])
     }
+}
+
+test "registry: warnings go to the installed sink instead of stderr" {
+    let got: List[str] = []
+    let r = Registry.new()
+    r.set_warn_sink(fn(m: str) { got.push(m) })
+    r.warn("careful")
+    assert_eq(got, ["careful"])
 }
 
 test "routing: an override replaces the per-session id, even for children and empty ids" {
