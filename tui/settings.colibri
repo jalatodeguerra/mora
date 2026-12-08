@@ -356,9 +356,13 @@ pub struct Change {
     pub next: bool = false
 }
 
+/// Smallest context window the number editor accepts.
+const MIN_WINDOW = 1024
+
 /// `text` as a positive whole number, `none` when empty (unset the key). `window` is the context
-/// window in effect: the reserve and the kept tokens must stay below it.
-pub fn parse_number(key: str, text: str, window: int) -> Result[int?] {
+/// window in effect: the reserve and the kept tokens must stay below it, and a new window must
+/// leave room for the effective `reserve` plus `keep` (and be at least 1024).
+pub fn parse_number(key: str, text: str, window: int, reserve: int, keep: int) -> Result[int?] {
     let t = text.trim()
     if t.is_empty() {
         return ok(none)
@@ -378,6 +382,16 @@ pub fn parse_number(key: str, text: str, window: int) -> Result[int?] {
     if (key == "compaction.reserve_tokens" || key == "compaction.keep_recent_tokens")
         && n >= window {
         return err("must stay below the context window ({window} tokens)")
+    }
+    if key == "context_window" {
+        if n < MIN_WINDOW {
+            return err("the context window must be at least {MIN_WINDOW} tokens")
+        }
+        if n <= reserve + keep {
+            return err(
+                "the context window must exceed reserve_tokens + keep_recent_tokens ({reserve + keep})",
+            )
+        }
     }
     return ok(some(n))
 }
@@ -404,9 +418,16 @@ fn set_str(path: List[str], v: str, next: bool) -> Change {
 }
 
 /// Validates `text` for the setting `key` and says what to write. `window` is the context window
-/// in effect and `ids` the known provider ids. Empty text unsets numbers, `shell` and the advisor
+/// in effect, `reserve` and `keep` the effective compaction reserve and kept tokens, and `ids` the known provider ids. Empty text unsets numbers, `shell` and the advisor
 /// model (`off` too).
-pub fn change_for(key: str, text: str, window: int, ids: List[str]) -> Result[Change] {
+pub fn change_for(
+    key: str,
+    text: str,
+    window: int,
+    reserve: int,
+    keep: int,
+    ids: List[str],
+) -> Result[Change] {
     let t = text.trim()
     match key {
         "edit_mode" => return ok(set_str(["edit_mode"], one_of(t, ["hashline", "replace"])?, true))
@@ -426,7 +447,7 @@ pub fn change_for(key: str, text: str, window: int, ids: List[str]) -> Result[Ch
             )
         }
         "compaction.reserve_tokens" | "compaction.keep_recent_tokens" | "context_window" => {
-            let n = parse_number(key, t, window)?
+            let n = parse_number(key, t, window, reserve, keep)?
             return ok(
                 Change {
                     path: key.split("."),
@@ -527,54 +548,61 @@ test "selection skips the info rows and wraps" {
 }
 
 test "number editor takes positive whole numbers, empty unsets, reserve stays below the window" {
-    assert_eq(parse_number("context_window", " 64000 ", 128000).expect("ok"), some(64000))
-    assert_eq(parse_number("context_window", "", 128000).expect("ok"), none)
-    assert(parse_number("context_window", "0", 128000).is_err())
-    assert(parse_number("context_window", "-5", 128000).is_err())
-    assert(parse_number("context_window", "12k", 128000).is_err())
-    assert(parse_number("context_window", "1.5", 128000).is_err())
-    assert(parse_number("context_window", "99999999999", 128000).is_err())
-    assert(parse_number("compaction.reserve_tokens", "128000", 128000).is_err())
-    assert(parse_number("compaction.keep_recent_tokens", "127999", 128000).is_ok())
+    assert_eq(
+        parse_number("context_window", " 64000 ", 128000, 1000, 1000).expect("ok"),
+        some(64000),
+    )
+    assert_eq(parse_number("context_window", "", 128000, 1000, 1000).expect("ok"), none)
+    assert(parse_number("context_window", "0", 128000, 1000, 1000).is_err())
+    assert(parse_number("context_window", "-5", 128000, 1000, 1000).is_err())
+    assert(parse_number("context_window", "12k", 128000, 1000, 1000).is_err())
+    assert(parse_number("context_window", "1.5", 128000, 1000, 1000).is_err())
+    assert(parse_number("context_window", "99999999999", 128000, 1000, 1000).is_err())
+    assert(parse_number("compaction.reserve_tokens", "128000", 128000, 1000, 1000).is_err())
+    assert(parse_number("compaction.keep_recent_tokens", "127999", 128000, 1000, 1000).is_ok())
+    assert(parse_number("context_window", "1000", 128000, 10, 10).is_err())
+    assert(parse_number("context_window", "1024", 128000, 10, 10).is_ok())
+    assert(parse_number("context_window", "36384", 128000, 16384, 20000).is_err())
+    assert(parse_number("context_window", "36385", 128000, 16384, 20000).is_ok())
 }
 
 test "change_for validates each editor and builds nested paths" {
     let ids = ["opencode-go", "local"]
-    assert(change_for("edit_mode", "hashline", 1000, ids).is_ok())
-    assert(change_for("edit_mode", "patch", 1000, ids).is_err())
-    assert(change_for("routing", "global", 1000, ids).is_err())
-    let c = change_for("advisor.every", "tool_batch", 1000, ids).expect("ok")
+    assert(change_for("edit_mode", "hashline", 1000, 100, 100, ids).is_ok())
+    assert(change_for("edit_mode", "patch", 1000, 100, 100, ids).is_err())
+    assert(change_for("routing", "global", 1000, 100, 100, ids).is_err())
+    let c = change_for("advisor.every", "tool_batch", 1000, 100, 100, ids).expect("ok")
     assert_eq(c.path, ["advisor", "every"])
     assert(c.next)
-    assert(change_for("advisor.every", "never", 1000, ids).is_err())
-    let t = change_for("tui.show_thinking", "on", 1000, ids).expect("ok")
+    assert(change_for("advisor.every", "never", 1000, 100, 100, ids).is_err())
+    let t = change_for("tui.show_thinking", "on", 1000, 100, 100, ids).expect("ok")
     assert_eq(t.path, ["tui", "show_thinking"])
     assert_eq(t.val, some(json.Value.bool(true)))
     assert(!t.next)
-    assert(change_for("compaction.enabled", "maybe", 1000, ids).is_err())
-    let n = change_for("compaction.reserve_tokens", "500", 1000, ids).expect("ok")
+    assert(change_for("compaction.enabled", "maybe", 1000, 100, 100, ids).is_err())
+    let n = change_for("compaction.reserve_tokens", "500", 1000, 100, 100, ids).expect("ok")
     assert_eq(n.path, ["compaction", "reserve_tokens"])
     assert_eq(n.val, some(json.Value.int(500)))
-    assert(change_for("compaction.reserve_tokens", "1000", 1000, ids).is_err())
-    let u = change_for("context_window", "", 1000, ids).expect("ok")
+    assert(change_for("compaction.reserve_tokens", "1000", 1000, 100, 100, ids).is_err())
+    let u = change_for("context_window", "", 1000, 100, 100, ids).expect("ok")
     assert(u.val.is_none())
     assert_eq(u.shown, "default")
-    assert(change_for("shell", "a\nb", 1000, ids).is_err())
-    assert(change_for("shell", "", 1000, ids).expect("ok").val.is_none())
-    assert_eq(change_for("shell", " /bin/zsh ", 1000, ids).expect("ok").shown, "/bin/zsh")
-    assert(change_for("advisor.model", "off", 1000, ids).expect("ok").val.is_none())
-    assert(change_for("advisor.model", "nomodel", 1000, ids).is_err())
-    assert(change_for("advisor.model", "ghost/x", 1000, ids).is_err())
+    assert(change_for("shell", "a\nb", 1000, 100, 100, ids).is_err())
+    assert(change_for("shell", "", 1000, 100, 100, ids).expect("ok").val.is_none())
+    assert_eq(change_for("shell", " /bin/zsh ", 1000, 100, 100, ids).expect("ok").shown, "/bin/zsh")
+    assert(change_for("advisor.model", "off", 1000, 100, 100, ids).expect("ok").val.is_none())
+    assert(change_for("advisor.model", "nomodel", 1000, 100, 100, ids).is_err())
+    assert(change_for("advisor.model", "ghost/x", 1000, 100, 100, ids).is_err())
     assert_eq(
-        change_for("advisor.model", "local/qwen", 1000, ids).expect("ok").val,
+        change_for("advisor.model", "local/qwen", 1000, 100, 100, ids).expect("ok").val,
         some(json.Value.str("local/qwen")),
     )
-    assert(change_for("lsp", "x", 1000, ids).is_err())
+    assert(change_for("lsp", "x", 1000, 100, 100, ids).is_err())
 }
 
 test "changes written through with_path keep unknown keys" {
     let v = json.parse(r#"{"theme":{"a":1},"advisor":{"prompt":"P"}}"#).expect("p")
-    let c = change_for("advisor.every", "tool_batch", 1000, []).expect("ok")
+    let c = change_for("advisor.every", "tool_batch", 1000, 100, 100, []).expect("ok")
     let w = config.with_path(v, c.path, c.val).expect("w")
     assert(w.get("theme").is_some())
     assert_eq(jsonx.get_str(w.get("advisor").expect("a"), "prompt"), some("P"))
