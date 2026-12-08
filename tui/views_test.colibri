@@ -147,7 +147,7 @@ test "markdown: streaming split keeps an open fence in the tail" {
     assert_eq(s2.stable, [])
     assert_eq(s2.committed, 1)
     // closed: the code block becomes stable, the new paragraph is the tail
-    let t3 = "{t1}print(2)\n```\n\nnext paragraph"
+    let t3 = "{t1}print(2)\n```\n\nnext paragraph\n"
     let s3 = markdown.split_stream(t3, w, ST, s2.committed)
     assert_eq(s3.committed, 2)
     let p3 = plain(s3.stable)
@@ -167,9 +167,49 @@ test "markdown: streaming split keeps an open fence in the tail" {
 }
 
 test "markdown: list items commit one by one" {
+    // an item may still get a continuation line, so it is stable once the next item is complete
     let s = markdown.split_stream("- a\n- b\n- c", 30, ST, 0)
-    assert_eq(plain(s.stable), ["• a", "• b"])
-    assert_eq(plain(s.tail), ["• c"])
+    assert_eq(plain(s.stable), ["• a"])
+    assert_eq(plain(s.tail), ["• b", "• c"])
+}
+
+fn stream_all(text: str, cuts: List[int], w: int) -> List[str] {
+    let out: List[str] = []
+    let mut committed = 0
+    for k in cuts {
+        let s = markdown.split_stream(text[0..k], w, ST, committed)
+        committed = s.committed
+        out.extend(plain(s.stable))
+    }
+    let s = markdown.split_stream(text, w, ST, committed)
+    out.extend(plain(s.stable))
+    out.extend(plain(markdown.render_from(text, w, ST, s.committed)))
+    return out
+}
+
+test "markdown: streaming at every chunking equals the one-shot render" {
+    let texts = [
+        "Hello there\n#1 priority is speed\n\nBye",
+        "Hello there\n***Note:*** careful\n\nBye",
+        "Hello there\n---x more\nend",
+        "Intro\n\n- a\n  more a\n- b\n\n> q1\n> q2\n\n```py\nx\n```\ndone",
+        "| a | b |\n|---|---|\n| 1 | 2 |\n\nafter\ntext",
+        "# T\npara\nx | y\n--|--\n1 | 2\n",
+    ]
+    for t in texts {
+        let all = plain(markdown.render(t, 40, ST))
+        let n = t.len()
+        let mut i = 0
+        while i <= n {
+            assert_eq(stream_all(t, [i], 40), all)
+            let mut j = i
+            while j <= n {
+                assert_eq(stream_all(t, [i, j], 40), all)
+                j += 3
+            }
+            i += 1
+        }
+    }
 }
 
 // ---- transcript ---------------------------------------------------------------------------
@@ -438,7 +478,7 @@ test "live area: running group, subagents, thinking and answer tail" {
     let _ = transcript.apply(l3, events.Event.ThinkingDelta(text: "pondering"), 0.0)
     assert_eq(plain(transcript.render_live(l3, 40, ST, 0, 1.0)), ["✻ pondering"])
     let l4 = transcript.Live.new()
-    let _ = transcript.apply(l4, events.Event.TextDelta(text: "Para one.\n\nPara two"), 0.0)
+    let _ = transcript.apply(l4, events.Event.TextDelta(text: "Para one.\n\nPara two\n"), 0.0)
     let d = transcript.drain_stable(l4, 40, ST)
     assert_eq(plain(d), ["Para one."])
     assert_eq(transcript.drain_stable(l4, 40, ST), [])

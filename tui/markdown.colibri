@@ -579,20 +579,28 @@ pub fn render(text: str, w: int, st: viewkit.Style) -> List[str] {
 }
 
 /// Like `render` but skipping the first `from` blocks (already committed); a blank separator
-/// still precedes the first rendered block when `from > 0`.
+/// still precedes the first rendered block when `from > 0`. Safety net: if the text now has
+/// fewer blocks than were committed (a later delta merged into an already printed block), the
+/// last block is rendered again rather than dropping text.
 pub fn render_from(text: str, w: int, st: viewkit.Style, from: int) -> List[str] {
     let blocks = parse(text)
-    return render_range(blocks, from.min(blocks.len()), blocks.len(), w, st)
+    let f = if from > blocks.len() { (blocks.len() - 1).max(0) } else { from }
+    return render_range(blocks, f, blocks.len(), w, st)
 }
 
-/// Streaming split. Every block but the last is complete (a fence only counts as a block that
-/// is not last once something follows its closing fence), so those are `stable` lines, handed
-/// out once: pass back `committed` next time. The last block is the `tail`.
+/// Streaming split. A block is stable only when a later *complete* line has started another
+/// block, so the decision looks at the text up to the last newline: a half-received line (`#`
+/// that becomes `#1 priority`, `---` that becomes `---x`) can never change what was handed
+/// out. Stable lines are handed out once: pass back `committed` next time. The rest (the last
+/// block and the unfinished line) is the `tail`, rendered from the whole text.
 pub fn split_stream(text: str, w: int, st: viewkit.Style, committed: int) -> Stream {
+    let cut = if let some(k) = text.rfind("\n") { k + 1 } else { 0 }
+    let done = parse(text[0..cut])
+    let n_stable = if done.len() > 1 { done.len() - 1 } else { 0 }
     let blocks = parse(text)
-    let n_stable = if blocks.len() > 1 { blocks.len() - 1 } else { 0 }
-    let from = committed.min(n_stable)
-    let stable = render_range(blocks, from, n_stable, w, st)
-    let tail = render_range(blocks, n_stable, blocks.len(), w, st)
-    return Stream { stable: stable, committed: committed.max(n_stable), tail: tail }
+    let n_stable2 = n_stable.min(blocks.len())
+    let from = committed.min(n_stable2)
+    let stable = render_range(blocks, from, n_stable2, w, st)
+    let tail = render_range(blocks, n_stable2, blocks.len(), w, st)
+    return Stream { stable: stable, committed: committed.max(n_stable2), tail: tail }
 }
