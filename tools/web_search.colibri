@@ -1,0 +1,403 @@
+/// `web_search`: search the web and return a numbered list of title, URL and snippet. Backends:
+/// the Brave Search API (`BRAVE_API_KEY`), Exa (`EXA_API_KEY`) and keyless DuckDuckGo HTML.
+/// Complements `web_fetch`, which reads a result page.
+///
+/// Configured in `$MORA_HOME/config.json`:
+///
+/// ```json
+/// {"web_search": {"enabled": true, "provider": "auto"}}
+/// ```
+///
+/// `provider` is `auto` (Brave with a key, else Exa with a key, else DuckDuckGo), `brave`, `exa`
+/// or `duckduckgo`.
+import http
+import json
+import os
+import regex
+import url
+import agent.tool
+import tools.html
+import tools.support
+import util.jsonx
+
+/// Results returned when the model gives no `limit`, and the most it may ask for.
+pub const DEFAULT_LIMIT = 8
+pub const MAX_LIMIT = 20
+/// Seconds one search may take.
+pub const TIMEOUT = 20.0
+/// Snippets are cut to this many characters.
+pub const MAX_SNIPPET = 400
+
+/// Brave Search API endpoint.
+pub const BRAVE_URL = "https://api.search.brave.com/res/v1/web/search"
+/// Exa search endpoint.
+pub const EXA_URL = "https://api.exa.ai/search"
+/// DuckDuckGo's HTML (no JavaScript) search page.
+pub const DDG_URL = "https://html.duckduckgo.com/html/"
+
+/// Values `web_search.provider` may take.
+pub const PROVIDERS = ["auto", "brave", "exa", "duckduckgo"]
+
+/// Searches the web.
+pub class WebSearchTool {
+    /// `auto`, `brave`, `exa` or `duckduckgo`.
+    pub provider: str = "auto"
+    /// API keys; `none` reads `BRAVE_API_KEY` / `EXA_API_KEY` when a search runs.
+    pub brave_key: str? = none
+    pub exa_key: str? = none
+    /// Endpoints (replaced by a local server in tests).
+    pub brave_url: str = BRAVE_URL
+    pub exa_url: str = EXA_URL
+    pub ddg_url: str = DDG_URL
+}
+
+/// One search result.
+pub struct Hit {
+    pub title: str
+    pub url: str
+    pub snippet: str = ""
+}
+
+fn tags_re() -> regex.Regex => regex.compile(r"(?s)<[^>]*>").expect("tag pattern")
+
+/// Text of an HTML fragment: tags removed, entities decoded, whitespace collapsed.
+pub fn plain(fragment: str) -> str {
+    let no_tags = tags_re().replace_all(fragment, "")
+    return html
+        .decode_entities(no_tags)
+        .replace("\n", " ")
+        .replace("\r", " ")
+        .replace("\t", " ")
+        .split(" ")
+        .filter(fn(w) => !w.is_empty())
+        .join(" ")
+}
+
+fn clip(s: str) -> str => support.keep_head(plain(s), MAX_SNIPPET)
+
+/// Parses a Brave response: `{"web": {"results": [{title, url, description}]}}`.
+pub fn parse_brave(text: str) -> Result[List[Hit]] {
+    let v = json.parse(text)?
+    let web = v.get("web") or jsonx.empty_obj()
+    let out: List[Hit] = []
+    for r in jsonx.get_list(web, "results") or [] {
+        let u = jsonx.get_str(r, "url") or continue
+        out.push(
+            Hit {
+                title: plain(jsonx.get_str(r, "title") or u),
+                url: u,
+                snippet: clip(jsonx.get_str(r, "description") or ""),
+            },
+        )
+    }
+    return ok(out)
+}
+
+/// Parses an Exa response: `{"results": [{title, url, highlights?, text?, summary?}]}`.
+pub fn parse_exa(text: str) -> Result[List[Hit]] {
+    let v = json.parse(text)?
+    let out: List[Hit] = []
+    for r in jsonx.get_list(v, "results") or [] {
+        let u = jsonx.get_str(r, "url") or continue
+        let lights = (jsonx.get_list(r, "highlights") or []).filter_map(fn(h) => h.as_str())
+        let body = if !lights.is_empty() {
+            lights.join(" ... ")
+        } else {
+            jsonx.get_str(r, "text") or (jsonx.get_str(r, "summary") or "")
+        }
+        out.push(
+            Hit {
+                title: plain(jsonx.get_str(r, "title") or u),
+                url: u,
+                snippet: clip(body),
+            },
+        )
+    }
+    return ok(out)
+}
+
+/// The real target of a DuckDuckGo result link: `//duckduckgo.com/l/?uddg=<encoded>&rut=...`
+/// gives the decoded `uddg`; a plain `http(s)` link is kept; anything else (relative links, ads
+/// going through `y.js`) is `none`.
+pub fn ddg_target(href: str) -> str? {
+    let h = html.decode_entities(href).trim()
+    if let some(i) = h.find("uddg=") {
+        let rest = h[i + 5..h.len()]
+        let enc = match rest.find("&") {
+            some(j) => rest[0..j]
+            none    => rest
+        }
+        let dec = url.decode(enc) or return none
+        if dec.starts_with("http://") || dec.starts_with("https://") {
+            return some(dec)
+        }
+        return none
+    }
+    if h.contains("duckduckgo.com/y.js") {
+        return none
+    }
+    if h.starts_with("http://") || h.starts_with("https://") {
+        return some(h)
+    }
+    return none
+}
+
+fn attr_href(tag: str) -> str {
+    let re = regex.compile(r#"href\s*=\s*"([^"]*)""#).expect("href pattern")
+    let caps = re.captures(tag) or return ""
+    return caps.get(1) or ""
+}
+
+/// Parses DuckDuckGo's HTML results page: `<a class="result__a" href=...>title</a>` followed by
+/// `<a class="result__snippet" ...>snippet</a>`.
+pub fn parse_ddg(page: str) -> List[Hit] {
+    let title_re = regex.compile(
+        r#"(?is)<a\b[^>]*class="[^"]*\bresult__a\b[^"]*"[^>]*>.*?</a>"#,
+    )
+        .expect("title pattern")
+    let snip_re = regex.compile(
+        r#"(?is)<(a|td|div)\b[^>]*class="[^"]*\bresult__snippet\b[^"]*"[^>]*>.*?</(a|td|div)>"#,
+    )
+        .expect("snippet pattern")
+    let titles = title_re.find_all(page)
+    let snips = snip_re.find_all(page)
+    let out: List[Hit] = []
+    for (i, t) in titles.iter().enumerate() {
+        let limit = if i + 1 < titles.len() { titles[i + 1].start } else { page.len() }
+        let target = ddg_target(attr_href(t.text)) or continue
+        let mut snippet = ""
+        for s in snips {
+            if s.start >= t.end && s.start < limit {
+                snippet = clip(s.text)
+                break
+            }
+        }
+        out.push(Hit { title: plain(t.text), url: target, snippet: snippet })
+    }
+    return out
+}
+
+/// The numbered list the model sees.
+pub fn format_hits(query: str, backend: str, hits: List[Hit]) -> str {
+    if hits.is_empty() {
+        return "No results for `{query}` ({backend})."
+    }
+    let sb = StrBuilder()
+    sb.push("Search results for `{query}` ({backend}):\n")
+    for (i, h) in hits.iter().enumerate() {
+        sb.push("\n{i + 1}. {h.title}\n   {h.url}\n")
+        if !h.snippet.is_empty() {
+            sb.push("   {h.snippet}\n")
+        }
+    }
+    return sb.to_str()
+}
+
+/// Which backend a search uses: `auto` is Brave with a key, else Exa with a key, else
+/// DuckDuckGo; a named provider that needs a key and has none is an error.
+pub fn pick_backend(provider: str, brave_key: str?, exa_key: str?) -> Result[str] {
+    let has_brave = !(brave_key or "").trim().is_empty()
+    let has_exa = !(exa_key or "").trim().is_empty()
+    return match provider {
+        "auto" => ok(if has_brave { "brave" } else if has_exa { "exa" } else { "duckduckgo" })
+        "brave" => if has_brave {
+            ok("brave")
+        } else {
+            err("web_search provider `brave` needs BRAVE_API_KEY")
+        }
+        "exa" => if has_exa {
+            ok("exa")
+        } else {
+            err("web_search provider `exa` needs EXA_API_KEY")
+        }
+        "duckduckgo" => ok("duckduckgo")
+        _ => err(
+            "unknown web_search provider `{provider}` (use auto, brave, exa or duckduckgo)",
+        )
+    }
+}
+
+/// Clamps the model's `limit` to 1..`MAX_LIMIT`.
+pub fn clamp_limit(n: int?) -> int {
+    let v = n or DEFAULT_LIMIT
+    if v < 1 {
+        return 1
+    }
+    if v > MAX_LIMIT {
+        return MAX_LIMIT
+    }
+    return v
+}
+
+/// Settings from the `web_search` section of `config.json`: whether the tool is on, and the
+/// provider. An unknown provider is an error.
+pub fn parse_settings(v: json.Value?) -> Result[(bool, str)] {
+    let section = v or jsonx.empty_obj()
+    let provider = (jsonx.get_str(section, "provider") or "auto").to_lower()
+    if !PROVIDERS.contains(provider) {
+        return err(
+            "`web_search.provider` must be one of {PROVIDERS.join(", ")}, not \"{provider}\"",
+        )
+    }
+    return ok((jsonx.get_bool(section, "enabled") or true, provider))
+}
+
+/// `tools` with `web_search` removed (`enabled: false`) or set to the configured provider.
+pub fn configure(tools: List[tool.Tool], section: json.Value?) -> List[tool.Tool] {
+    let (enabled, provider) = parse_settings(section) or |_| {
+        return tools
+    }
+    let out: List[tool.Tool] = []
+    for t in tools {
+        if t.name() != "web_search" {
+            out.push(t)
+        } else if enabled {
+            out.push(WebSearchTool { provider: provider })
+        }
+    }
+    return out
+}
+
+fn call(
+    method: str,
+    u: str,
+    headers: Map[str, str],
+    body: str,
+    timeout: float,
+) -> Result[http.Response] {
+    let client = http.client()
+    client.set_timeout(timeout)
+    client.set_max_redirects(5)
+    client.set_max_bytes(4000000)
+    let mut opts = http.options()
+    for (k, v) in headers {
+        opts.headers[k] = v
+    }
+    opts.body = body
+    return client.request(method, u, opts)
+}
+
+fn failure(backend: str, r: http.Response) -> str {
+    return "{backend} search failed: HTTP {r.status}: {support.keep_head(plain(r.body), 300)}"
+}
+
+impl WebSearchTool {
+    fn key(self, given: str?, env: str) -> str? {
+        let k = (given or (os.env(env) or "")).trim()
+        return if k.is_empty() { none } else { some(k) }
+    }
+
+    /// Runs one search against `backend`; the error text is for the model.
+    fn search(self, backend: str, query: str, limit: int) -> Result[List[Hit]] {
+        let ua = "Mozilla/5.0 (compatible; mora-web-search/0.1)"
+        if backend == "brave" {
+            let key = self.key(self.brave_key, "BRAVE_API_KEY") or return err("no Brave key")
+            let h = Map[str, str]()
+            h["X-Subscription-Token"] = key
+            h["Accept"] = "application/json"
+            h["User-Agent"] = ua
+            let q = url.format_query([("q", query), ("count", "{limit}")])
+            let r = call("GET", "{self.brave_url}?{q}", h, "", TIMEOUT)?
+            if r.status < 200 || r.status >= 300 {
+                return err(failure("Brave", r))
+            }
+            return parse_brave(r.body)
+        }
+        if backend == "exa" {
+            let key = self.key(self.exa_key, "EXA_API_KEY") or return err("no Exa key")
+            let h = Map[str, str]()
+            h["x-api-key"] = key
+            h["Content-Type"] = "application/json"
+            h["Accept"] = "application/json"
+            let text_opts = jsonx.obj()
+            text_opts.int("maxCharacters", MAX_SNIPPET)
+            let contents = jsonx.obj()
+            contents.val("text", text_opts.build())
+            let body = jsonx.obj()
+            body.str("query", query)
+            body.int("numResults", limit)
+            body.val("contents", contents.build())
+            let r = call("POST", self.exa_url, h, body.to_json(), TIMEOUT)?
+            if r.status < 200 || r.status >= 300 {
+                return err(failure("Exa", r))
+            }
+            return parse_exa(r.body)
+        }
+        let h = Map[str, str]()
+        h["User-Agent"] = ua
+        h["Accept"] = "text/html"
+        let r = call("GET", "{self.ddg_url}?{url.format_query([("q", query)])}", h, "", TIMEOUT)?
+        if r.status == 202 || r.status == 429 {
+            return err(
+                "DuckDuckGo is rate limiting or asking for a captcha (HTTP {r.status}); set BRAVE_API_KEY or EXA_API_KEY for a reliable backend",
+            )
+        }
+        if r.status < 200 || r.status >= 300 {
+            return err(failure("DuckDuckGo", r))
+        }
+        let hits = parse_ddg(r.body)
+        let cut: List[Hit] = []
+        for h2 in hits {
+            if cut.len() < limit {
+                cut.push(h2)
+            }
+        }
+        return ok(cut)
+    }
+}
+
+impl tool.Tool for WebSearchTool {
+    fn name(self) -> str => "web_search"
+
+    fn description(self) -> str {
+        return "Search the web and return a numbered list of results (title, URL, snippet). Use it to find documentation, error explanations or current information, then read a promising page with web_fetch. Returns up to `limit` results (default {DEFAULT_LIMIT}, at most {MAX_LIMIT})."
+    }
+
+    fn schema(self) -> json.Value {
+        return support.object_schema(
+            [
+                support.req("query", "string", "What to search for"),
+                support.opt(
+                    "limit",
+                    "integer",
+                    "Number of results (default {DEFAULT_LIMIT}, at most {MAX_LIMIT})",
+                ),
+            ],
+        )
+    }
+
+    fn run(self, args: json.Value, ctx: tool.ToolContext) -> Result[tool.ToolResult] {
+        let query = support.arg_str(args, "query") or |r| {
+            return ok(r)
+        }
+        if query.trim().is_empty() {
+            return ok(tool.ToolResult.error("`query` is empty."))
+        }
+        let limit = clamp_limit(support.arg_int(args, "limit"))
+        let backend = pick_backend(
+            self.provider,
+            self.key(self.brave_key, "BRAVE_API_KEY"),
+            self.key(self.exa_key, "EXA_API_KEY"),
+        ) or |e| {
+            return ok(tool.ToolResult.error(e.message()))
+        }
+        if ctx.abort.is_aborted() {
+            return ok(tool.ToolResult.error("[aborted]"))
+        }
+        let job = go self.search(backend, query.trim(), limit)
+        let token = ctx.abort.on_abort(fn() { job.cancel() })
+        defer ctx.abort.remove(token)
+        let joined = job.join_result()
+        if ctx.abort.is_aborted() {
+            return ok(tool.ToolResult.error("[aborted]"))
+        }
+        let res = match joined {
+            ok(r)  => r
+            err(e) => return ok(tool.ToolResult.error("Search failed: {e.message()}"))
+        }
+        return match res {
+            ok(hits) => ok(tool.ToolResult.text(format_hits(query.trim(), backend, hits)))
+            err(e)   => ok(tool.ToolResult.error("Search failed: {e.message()}"))
+        }
+    }
+}
