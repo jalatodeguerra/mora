@@ -49,6 +49,8 @@ pub enum Msg {
     CompactDone(error: str?)
     /// A `!cmd` finished.
     ShellDone(cmd: str, send: bool, output: str, failed: bool)
+    /// A warning from a background job that must not write to the terminal itself.
+    Warn(text: str)
 }
 
 /// Seconds the second Ctrl+C has to come within to exit.
@@ -286,6 +288,7 @@ impl Ui {
                 self.frame += 1
             }
             Signal => self.quit = true
+            Warn(text) => self.notice(transcript.Level.Warn, text)
             Models(items, windows) => {
                 self.model_rows = items
                 for (k, v) in windows {
@@ -1016,6 +1019,9 @@ fn run(b: cli_app.Built, ch: Channel[Msg]) -> int {
     let _ = term.enable_paste()
     let _ = term.enable_kitty_keys()
     let (w, h) = term.size() or (80, 24)
+    // nothing may write to stderr while the screen is in use: catalog warnings become notices
+    let warn_ch = ch.clone()
+    b.registry.set_warn_sink(fn(m: str) { warn_ch.send(Msg.Warn(text: m)) })
     let ui = Ui {
         b: b,
         agent: b.agent,
