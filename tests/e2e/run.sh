@@ -74,7 +74,7 @@ contains "$(cat "$WORK/err1")" "[read] hello.txt" && ok "tool activity on stderr
 [ "$(req_query 'len(posts)')" = 2 ] && ok "two model calls" || bad "two model calls"
 [ "$(req_query 'posts[0]["headers"]["authorization"]')" = "Bearer secret-key" ] && ok "bearer auth" || bad "bearer auth"
 [ "$(req_query 'posts[0]["body"]["stream_options"]')" = "{'include_usage': True}" ] && ok "stream_options.include_usage" || bad "stream_options"
-[ "$(req_query '[t["function"]["name"] for t in posts[0]["body"]["tools"]]')" = "['bash', 'edit', 'find', 'grep', 'ls', 'read', 'task', 'todo', 'web_fetch', 'write']" ] && ok "tools sent sorted by name" || bad "tools sorted"
+[ "$(req_query '[t["function"]["name"] for t in posts[0]["body"]["tools"]]')" = "['bash', 'bash_kill', 'bash_output', 'edit', 'find', 'grep', 'ls', 'read', 'task', 'todo', 'web_fetch', 'write']" ] && ok "tools sent sorted by name" || bad "tools sorted"
 [ "$(req_query '"ask_user" in [t["function"]["name"] for t in posts[0]["body"]["tools"]]')" = "False" ] && ok "print mode has no ask_user tool" || bad "print mode ask_user"
 [ "$(req_query 'posts[1]["body"]["messages"][-1]["role"]')" = "tool" ] && ok "tool result sent back" || bad "tool result sent back"
 [ "$(req_query 'posts[1]["body"]["messages"][-2].get("reasoning_content")')" = "I should read the file." ] && ok "reasoning replayed" || bad "reasoning replayed"
@@ -171,7 +171,7 @@ printf -- '---\ndescription: Summarise\n---\nSummarise the repo.\n' > "$PROJ/.cl
 : > "$WORK/requests.jsonl"
 OUT="$(EDIT_MODE=hashline mora -p "Read hello.txt" --model mock/default --no-session 2>/dev/null)"
 contains "$OUT" "1:cf9|hello from mora" && ok "read shows LINE:HASH anchors in hashline mode" || bad "hashline read: $OUT"
-[ "$(req_query '[t["function"]["name"] for t in posts[0]["body"]["tools"]]')" = "['bash', 'find', 'grep', 'hashline_edit', 'ls', 'read', 'task', 'todo', 'web_fetch', 'write']" ] && ok "hashline_edit replaces edit" || bad "hashline tool set"
+[ "$(req_query '[t["function"]["name"] for t in posts[0]["body"]["tools"]]')" = "['bash', 'bash_kill', 'bash_output', 'find', 'grep', 'hashline_edit', 'ls', 'read', 'task', 'todo', 'web_fetch', 'write']" ] && ok "hashline_edit replaces edit" || bad "hashline tool set"
 SYS="$(req_query 'posts[0]["body"]["messages"][0]["content"]')"
 contains "$SYS" "<name>demo</name>" && contains "$SYS" "Demo skill for tests" && contains "$SYS" ".mora/skills/demo/SKILL.md" && ok "skills listed in the system prompt" || bad "skills in system prompt"
 contains "$SYS" "Claude-only project rules" && ok "CLAUDE.md used when AGENTS.md is absent" || bad "CLAUDE.md fallback"
@@ -381,6 +381,20 @@ if [ "$(uname -s 2>/dev/null)" = Linux ]; then
 else
   echo "  skip interactive UI: the pty test needs Linux"
 fi
+
+echo "== hooks: PreToolUse hook from .mora/hooks.json"
+mkdir -p "$PROJ/.mora"
+cat > "$PROJ/.mora/hooks.json" <<'HOOKS'
+{"hooks": {"PreToolUse": [{"matcher": "Read", "hooks": [{"type": "command", "command": "echo 'reads are off' >&2; exit 2"}]}]}}
+HOOKS
+last_tool_msg() { req_query 'posts[-1]["body"]["messages"][-1]["content"]'; }
+MORA_TRUST_ALL=1 mora -p "Read hello.txt and tell me what it says" --model mock/default --no-session >/dev/null 2>&1
+contains "$(last_tool_msg)" "reads are off" && ok "hook denied the call and the model saw the reason" || bad "hook deny reason (got: $(last_tool_msg))"
+mora -p "Read hello.txt and tell me what it says" --model mock/default --no-session >/dev/null 2>&1
+contains "$(last_tool_msg)" "hello from mora" && ok "project hooks do not run without trust" || bad "untrusted project hooks"
+MORA_TRUST_ALL=1 mora -p "Read hello.txt and tell me what it says" --model mock/default --no-session --no-hooks >/dev/null 2>&1
+contains "$(last_tool_msg)" "hello from mora" && ok "--no-hooks" || bad "--no-hooks"
+rm -rf "$PROJ/.mora"
 
 echo
 echo "e2e: $PASS passed, $FAIL failed"

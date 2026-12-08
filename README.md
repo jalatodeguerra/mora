@@ -2,7 +2,7 @@
 
 A minimal coding-agent harness in pure Colibri, inspired by
 [Pi](https://github.com/badlogic/pi-mono). It streams a model's answer, runs the tools the model
-asks for (read, write, edit, bash, grep, find, ls, todo, web_fetch, plus MCP tools and subagents), feeds the results back, and repeats until the
+asks for (read, write, edit, bash, bash_output, bash_kill, grep, find, ls, todo, web_fetch, plus MCP tools and subagents), feeds the results back, and repeats until the
 model is done.
 
 **Status: early (0.1.0).** Print mode (one prompt in, the assistant's text on stdout) and an
@@ -467,6 +467,30 @@ says so, because there is no prompt to route to), `permissionDecisionReason`,
 `systemMessage`. For code, `hooks.Hooks` has the matching default methods (`on_prompt`, `on_stop`,
 `on_session_start`, `on_session_end`, `on_pre_compact`, `bind`) and `ToolDecision.AllowWith(arguments)`.
 
+### Background commands and live output (`bash`)
+
+`bash` takes `background: true`: the command starts in its own process group and the call returns
+at once with a job id (`j1`, `j2`, ...) and whatever the command printed in its first second. Two more
+tools manage the jobs (`tools/jobs`, `tools/bash_jobs`):
+
+- `bash_output {id?, wait?}` returns the output produced since the last read plus the status
+  (`[running]`, `[exited N]` or `[killed]`). `wait` (seconds, at most 300) waits until the job exits or
+  new output arrives. Without `id` it lists the jobs. Only the last 1 MB of a job's output is kept; a
+  reader that fell behind is told how many bytes were dropped.
+- `bash_kill {id}` kills the job's whole process group and returns its last unread output.
+
+At most 16 jobs run at once. Every job is killed when the session ends: print mode finishes, the TUI
+quits, an ACP session is closed (tools have a `close()` hook; `Built.close` and the ACP session close
+call it, the `task` tool forwards it to its children's tools). An aborted run (Ctrl-C, `session/cancel`)
+stops the running tool call but leaves background jobs alone.
+
+Foreground commands report their output while they run: the agent emits `ToolProgress(call_id, text)`
+events (at most about ten per second; a tool reports through `ToolContext.on_progress`). The TUI shows
+the last five lines under the running tool, `--json` prints `{"type":"tool_progress","id":...,"text":...}`
+and ACP sends a `tool_call_update` with status `in_progress` and the latest chunk. A foreground command
+that exits while a program it started still holds its output pipes returns 0.3 s later and that group is
+ended.
+
 ### Parallel tools
 
 When the model returns several tool calls they run concurrently (coroutines), with Pi's semantics:
@@ -709,7 +733,7 @@ agent/                  the loop: tool (Tool interface), hooks, hookcfg/hookrun/
                         events, provider (ModelBackend interface), loop (Agent), compaction, todo, ask (Asker interface),
                         rules (stream rules), advisor
 memory/                 store.colibri: the memory JSONL files, search, prompt section
-tools/                  read write edit hashline bash grep find ls todo ask_user web_fetch html, support (schemas, globs), all
+tools/                  read write edit hashline bash (jobs, bash_jobs: background commands) grep find ls todo ask_user web_fetch html, support (schemas, globs), all
 resources/              frontmatter, skills, context (AGENTS.md/CLAUDE.md), templates (slash commands)
 session/                jsonl.colibri: SessionStore on JSONL files
 util/                   abort (cancellation), jsonx (deterministic JSON)
@@ -754,7 +778,7 @@ $ tests/e2e/run.sh       # end-to-end against the mock provider (needs python3)
 
 ## Not done yet
 
-In the interactive UI: live output of a running `bash` command (events carry none; the live area shows a timer only), linking a `task` call to its subagent, Ctrl+Z and an external editor (Colibri #224/#225). A session tree UI (entries carry `parent_id` but only one linear branch is
+In the interactive UI: linking a `task` call to its subagent, Ctrl+Z and an external editor (Colibri #224/#225). A session tree UI (entries carry `parent_id` but only one linear branch is
 written), image input, extended-thinking signatures on the Anthropic wire (thinking is not requested,
 so none are needed), model-catalog lookup of context windows (windows come from flags and
 `config.json`), splitting a single huge turn when compacting, token streaming to stdout (line-granular because Colibri cannot flush partial lines, see
