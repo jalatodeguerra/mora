@@ -120,6 +120,8 @@ pub class Agent {
     /// Session entry id of each message of `history` (the compaction entry's id for the summary).
     history_ids: List[str] = []
     steering: List[str] = []
+    /// Images attached to the prompt of the run being started (`run_with_images`).
+    prompt_images: List[types.Image] = []
     current: abort.Abort = abort.Abort.new()
     /// Assistant usage before this index describes a context that was since compacted.
     usage_from: int = 0
@@ -265,6 +267,12 @@ impl Agent {
         let outcome = self.drive(prompt, st)
         self.emit(events.Event.AgentEnd(outcome: outcome))
         return outcome
+    }
+
+    /// Like `run`, with images attached to the prompt message.
+    pub fn run_with_images(self, prompt: str, images: List[types.Image]) -> events.Outcome {
+        self.prompt_images = images
+        return self.run(prompt)
     }
 
     fn emit(self, ev: events.Event) {
@@ -476,7 +484,9 @@ impl Agent {
                 return self.finish(st, types.StopReason.Error, some("cannot save message: {e}"))
             }
         }
-        self.record(types.Message.user(prompt)) or |e| {
+        let images = self.prompt_images
+        self.prompt_images = []
+        self.record(types.Message.user_with(prompt, images)) or |e| {
             return self.finish(st, types.StopReason.Error, some("cannot save message: {e}"))
         }
         if let some(o) = self.cfg.orchestrator {
@@ -821,7 +831,7 @@ impl Agent {
         // reminder), so the advisor can check a final answer against earlier reads
         let mut start = self.history.len() - 1
         while start > 0 {
-            if let User(t) = self.history[start] {
+            if let User(t, _) = self.history[start] {
                 if !t.starts_with("<system-reminder>") {
                     break
                 }
@@ -1127,6 +1137,7 @@ impl Agent {
                     name: slot.call.name,
                     content: r.content,
                     is_error: r.is_error,
+                    images: r.images,
                 ),
             )?
             k += 1

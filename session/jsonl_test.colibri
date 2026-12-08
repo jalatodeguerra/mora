@@ -129,3 +129,24 @@ test "a lazily created session leaves no file until the first assistant message"
     let found = jsonl.JsonlStore.latest(home, "/work/lazy").expect("latest").expect("some")
     assert_eq(found.load().expect("load").len(), 2)
 }
+
+test "images in user messages and tool results survive the session file" {
+    let home = fs.make_temp_dir("mora-home-").expect("tmp")
+    defer fs.remove_tree(home)
+    let s = jsonl.JsonlStore.create(home, "/work/img").expect("create")
+    let im = types.Image { media_type: "image/png", data: "iVBORw0KGgo=", name: "shot.png" }
+    let user = types.Message.user_with("what is this?", [im])
+    let result = types.Message.ToolResult(
+        call_id: "c1",
+        name: "read",
+        content: "[image shot.png, 1 KB]",
+        is_error: false,
+        images: [im],
+    )
+    let id1 = s.append(store.Entry { id: "", parent_id: none, message: user }).expect("append")
+    let _ = s.append(store.Entry { id: "", parent_id: some(id1), message: result }).expect("append")
+    let loaded = s.load().expect("load")
+    assert_eq(loaded.len(), 2)
+    assert_eq(loaded[0].message, user)
+    assert_eq(loaded[1].message, result)
+}

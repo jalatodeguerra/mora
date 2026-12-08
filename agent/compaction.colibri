@@ -51,7 +51,7 @@ pub fn estimate_text(s: str) -> int => (s.len() + 3) / 4
 /// Rough token count of one message.
 pub fn estimate_message(m: types.Message) -> int {
     return match m {
-        User(text) => estimate_text(text)
+        User(text, images) => estimate_text(text) + images.len() * types.IMAGE_TOKENS
         Assistant(a) => {
             let mut n = estimate_text(a.text) + estimate_text(a.thinking)
             for c in a.tool_calls {
@@ -59,7 +59,9 @@ pub fn estimate_message(m: types.Message) -> int {
             }
             n
         }
-        ToolResult(_, name, content, _) => estimate_text(name) + estimate_text(content)
+        ToolResult(_, name, content, _, images) => {
+            estimate_text(name) + estimate_text(content) + images.len() * types.IMAGE_TOKENS
+        }
     }
 }
 
@@ -98,16 +100,16 @@ pub fn should_compact(tokens: int, s: Settings) -> bool {
 
 fn is_tool_result(m: types.Message) -> bool {
     return match m {
-        ToolResult(_, _, _, _) => true
-        _                      => false
+        ToolResult(_, _, _, _, _) => true
+        _                         => false
     }
 }
 
 /// Whether `m` is the summary message left by a previous compaction.
 pub fn is_summary(m: types.Message) -> bool {
     return match m {
-        User(t) => t.starts_with(SUMMARY_HEADER)
-        _       => false
+        User(t, _) => t.starts_with(SUMMARY_HEADER)
+        _          => false
     }
 }
 
@@ -169,12 +171,22 @@ fn clip(s: str, max: int) -> str {
     return "{head}... [{s.len() - head.len()} more bytes]"
 }
 
+/// What stands in for images in text sent to the summarizer: one placeholder line per image (the
+/// bytes are never sent), or nothing.
+pub fn image_note(images: List[types.Image]) -> str {
+    let sb = StrBuilder()
+    for im in images {
+        sb.push("\n[image omitted: {im.label()}]")
+    }
+    return sb.to_str()
+}
+
 /// The conversation as plain text for the summarizer. Tool results and long texts are clipped.
 pub fn serialize(messages: List[types.Message]) -> str {
     let sb = StrBuilder()
     for m in messages {
         match m {
-            User(t) => sb.push("[User]\n{clip(t, 6000)}\n\n")
+            User(t, images) => sb.push("[User]\n{clip(t, 6000)}{image_note(images)}\n\n")
             Assistant(a) => {
                 if !a.text.is_empty() {
                     sb.push("[Assistant]\n{clip(a.text, 6000)}\n\n")
@@ -183,9 +195,9 @@ pub fn serialize(messages: List[types.Message]) -> str {
                     sb.push("[Assistant called {c.name}]\n{clip(c.arguments, 1500)}\n\n")
                 }
             }
-            ToolResult(_, name, content, is_error) => {
+            ToolResult(_, name, content, is_error, images) => {
                 let tag = if is_error { "Tool error" } else { "Tool result" }
-                sb.push("[{tag}: {name}]\n{clip(content, 2000)}\n\n")
+                sb.push("[{tag}: {name}]\n{clip(content, 2000)}{image_note(images)}\n\n")
             }
         }
     }
@@ -343,7 +355,7 @@ pub fn summarize(
     let mut prev_modified = s.prev_modified
     let mut body = messages
     if !messages.is_empty() && is_summary(messages[0]) {
-        if let User(t) = messages[0] {
+        if let User(t, _) = messages[0] {
             let (text, r, m) = split_files(t[SUMMARY_HEADER.len()..t.len()].trim())
             previous = some(text.trim())
             if prev_read.is_empty() && prev_modified.is_empty() {
@@ -453,11 +465,12 @@ pub fn trim_text(content: str, cap: int) -> str {
 pub fn trim_results(messages: List[types.Message], cap: int) -> List[types.Message] {
     return messages.map(
         fn(m) => match m {
-            ToolResult(id, name, content, is_error) => types.Message.ToolResult(
+            ToolResult(id, name, content, is_error, images) => types.Message.ToolResult(
                 call_id: id,
                 name: name,
                 content: trim_text(content, cap),
                 is_error: is_error,
+                images: images,
             )
             _ => m
         },
@@ -684,6 +697,7 @@ fn result(id: str, size: int) -> types.Message {
         name: "read",
         content: "y".repeat(size),
         is_error: false,
+        images: [],
     )
 }
 

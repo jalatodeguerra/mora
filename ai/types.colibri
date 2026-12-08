@@ -160,23 +160,98 @@ pub struct AssistantMessage {
     pub error: str? = none
 }
 
-/// One entry of the conversation.
+/// An image attached to a user message or a tool result. The bytes are stored base64-encoded in
+/// the message itself, so a session file stays self-contained.
+pub struct Image {
+    /// `image/png`, `image/jpeg`, `image/gif` or `image/webp`.
+    pub media_type: str
+    /// Standard base64 of the file's bytes.
+    pub data: str
+    /// File name for display (`shot.png`); may be empty.
+    pub name: str = ""
+}
+
+/// Tokens counted for one image when estimating the context size (providers charge by pixels, not
+/// by the length of the base64).
+pub const IMAGE_TOKENS = 1500
+
+impl Image {
+    /// Approximate size of the original file in bytes (from the base64 length).
+    pub fn byte_size(self) -> int => (self.data.len() * 3) / 4
+
+    /// `[image name, N KB]`: the one-line description shown to models and in transcripts.
+    pub fn label(self) -> str {
+        let kb = (self.byte_size() + 1023) / 1024
+        if self.name.is_empty() {
+            return "[image, {kb} KB]"
+        }
+        return "[image {self.name}, {kb} KB]"
+    }
+
+    /// JSON object form (session files).
+    pub fn to_value(self) -> json.Value {
+        let o = jsonx.obj()
+        o.str("media_type", self.media_type)
+        o.str("data", self.data)
+        if !self.name.is_empty() {
+            o.str("name", self.name)
+        }
+        return o.build()
+    }
+
+    /// Reads the form written by `to_value`.
+    pub fn from_value(v: json.Value) -> Result[Image] {
+        let data = jsonx.get_str(v, "data") or return err("image without data")
+        return ok(
+            Image {
+                media_type: jsonx.get_str(v, "media_type") or "image/png",
+                data: data,
+                name: jsonx.get_str(v, "name") or "",
+            },
+        )
+    }
+}
+
+fn images_to_value(images: List[Image]) -> List[json.Value] {
+    let out: List[json.Value] = []
+    for im in images {
+        out.push(im.to_value())
+    }
+    return out
+}
+
+fn images_from_value(v: json.Value) -> List[Image] {
+    let out: List[Image] = []
+    for x in jsonx.get_list(v, "images") or [] {
+        if let ok(im) = Image.from_value(x) {
+            out.push(im)
+        }
+    }
+    return out
+}
+
+/// One entry of the conversation. `User` and `ToolResult` can carry images next to their text.
 pub enum Message {
-    User(text: str)
+    User(text: str, images: List[Image])
     Assistant(msg: AssistantMessage)
-    ToolResult(call_id: str, name: str, content: str, is_error: bool)
+    ToolResult(call_id: str, name: str, content: str, is_error: bool, images: List[Image])
 }
 
 impl Message {
     /// A user message.
-    pub fn user(text: str) -> Message => Message.User(text: text)
+    pub fn user(text: str) -> Message => Message.User(text: text, images: [])
+
+    /// A user message with images.
+    pub fn user_with(text: str, images: List[Image]) -> Message {
+        return Message.User(text: text, images: images)
+    }
 
     /// Role name: `user`, `assistant` or `tool_result`.
     pub fn role(self) -> str {
         return match self {
-            User(_)                => "user"
-            Assistant(_)           => "assistant"
-            ToolResult(_, _, _, _) => "tool_result"
+            User(_, _)                => "user"
+            Assistant(_)              => "assistant"
+            ToolResult(_, _, _, _, _) => "tool_result"
         }
     }
 
@@ -184,9 +259,12 @@ impl Message {
     pub fn to_value(self) -> json.Value {
         let o = jsonx.obj()
         match self {
-            User(text) => {
+            User(text, images) => {
                 o.str("role", "user")
                 o.str("text", text)
+                if !images.is_empty() {
+                    o.list("images", images_to_value(images))
+                }
             }
             Assistant(m) => {
                 o.str("role", "assistant")
@@ -206,8 +284,11 @@ impl Message {
                 }
                 o.list("tool_calls", calls)
             }
-            ToolResult(id, name, content, is_error) => {
+            ToolResult(id, name, content, is_error, images) => {
                 o.str("role", "tool_result")
+                if !images.is_empty() {
+                    o.list("images", images_to_value(images))
+                }
                 o.str("call_id", id)
                 o.str("name", name)
                 o.str("content", content)
@@ -221,13 +302,16 @@ impl Message {
     pub fn from_value(v: json.Value) -> Result[Message] {
         let role = jsonx.get_str(v, "role") or return err("message without a role")
         return match role {
-            "user" => ok(Message.User(text: jsonx.get_str(v, "text") or ""))
+            "user" => ok(
+                Message.User(text: jsonx.get_str(v, "text") or "", images: images_from_value(v)),
+            )
             "tool_result" => ok(
                 Message.ToolResult(
                     call_id: jsonx.get_str(v, "call_id") or "",
                     name: jsonx.get_str(v, "name") or "",
                     content: jsonx.get_str(v, "content") or "",
                     is_error: jsonx.get_bool(v, "is_error") or false,
+                    images: images_from_value(v),
                 ),
             )
             "assistant" => {
@@ -292,8 +376,38 @@ test "messages round trip through JSON" {
     let text = m.to_value().to_json().expect("encodes")
     let back = Message.from_value(json.parse(text).expect("parses")).expect("decodes")
     assert_eq(back, m)
-    let r = Message.ToolResult(call_id: "c1", name: "read", content: "x", is_error: true)
+    let r = Message.ToolResult(
+        call_id: "c1",
+        name: "read",
+        content: "x",
+        is_error: true,
+        images: [],
+    )
     assert_eq(Message.from_value(r.to_value()).expect("decodes"), r)
+}
+
+test "images round trip through JSON in user messages and tool results" {
+    let im = Image { media_type: "image/png", data: "QUJD", name: "a.png" }
+    let u = Message.user_with("look", [im])
+    let text = u.to_value().to_json().expect("encodes")
+    assert_eq(Message.from_value(json.parse(text).expect("parses")).expect("decodes"), u)
+    let r = Message.ToolResult(
+        call_id: "c1",
+        name: "read",
+        content: "x",
+        is_error: false,
+        images: [im],
+    )
+    assert_eq(Message.from_value(r.to_value()).expect("decodes"), r)
+    // a message without images has no `images` key (old session files stay valid)
+    assert(Message.user("hi").to_value().get("images").is_none())
+}
+
+test "image label shows name and size" {
+    let im = Image { media_type: "image/png", data: "QUJD", name: "a.png" }
+    assert_eq(im.label(), "[image a.png, 1 KB]")
+    assert_eq(im.byte_size(), 3)
+    assert_eq(Image { media_type: "image/png", data: "QUJD" }.label(), "[image, 1 KB]")
 }
 
 test "usage: hit rate is cache_read over the whole prompt, input being uncached" {

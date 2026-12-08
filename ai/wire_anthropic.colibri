@@ -23,6 +23,17 @@ fn text_block(text: str) -> jsonx.Obj {
     return b
 }
 
+fn image_block(im: types.Image) -> jsonx.Obj {
+    let src = jsonx.obj()
+    src.str("type", "base64")
+    src.str("media_type", im.media_type)
+    src.str("data", im.data)
+    let b = jsonx.obj()
+    b.str("type", "image")
+    b.val("source", src.build())
+    return b
+}
+
 class OutMsg {
     role: str
     blocks: List[jsonx.Obj]
@@ -66,15 +77,24 @@ pub fn build_request(req: request.Request) -> str {
     let out: List[OutMsg] = []
     for m in req.messages {
         match m {
-            User(text) => {
-                let t = if text.is_empty() { "(empty message)" } else { text }
+            User(text, images) => {
+                // Images go before the text, as the vision guide recommends.
+                let blocks: List[jsonx.Obj] = []
+                for im in images {
+                    blocks.push(image_block(im))
+                }
+                if !text.is_empty() || images.is_empty() {
+                    blocks.push(text_block(if text.is_empty() { "(empty message)" } else { text }))
+                }
                 let n = out.len()
                 // Consecutive user turns (e.g. a steering message right after tool results)
                 // become one message with several blocks.
                 if n > 0 && out[n - 1].role == "user" {
-                    out[n - 1].blocks.push(text_block(t))
+                    for b in blocks {
+                        out[n - 1].blocks.push(b)
+                    }
                 } else {
-                    out.push(OutMsg { role: "user", blocks: [text_block(t)], tool_results: false })
+                    out.push(OutMsg { role: "user", blocks: blocks, tool_results: false })
                 }
             }
             Assistant(a) => {
@@ -96,11 +116,21 @@ pub fn build_request(req: request.Request) -> str {
                 }
                 out.push(OutMsg { role: "assistant", blocks: blocks, tool_results: false })
             }
-            ToolResult(id, _, content, is_error) => {
+            ToolResult(id, _, content, is_error, images) => {
                 let b = jsonx.obj()
                 b.str("type", "tool_result")
                 b.str("tool_use_id", id)
-                b.str("content", if content.is_empty() { "(no output)" } else { content })
+                let shown = if content.is_empty() { "(no output)" } else { content }
+                if images.is_empty() {
+                    b.str("content", shown)
+                } else {
+                    // Text plus images: the content becomes a list of blocks.
+                    let parts: List[json.Value] = [text_block(shown).build()]
+                    for im in images {
+                        parts.push(image_block(im).build())
+                    }
+                    b.list("content", parts)
+                }
                 if is_error {
                     b.bool("is_error", true)
                 }

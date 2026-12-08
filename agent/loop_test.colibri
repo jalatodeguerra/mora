@@ -122,7 +122,7 @@ fn make_agent(
 fn tool_result_contents(a: loop.Agent) -> List[str] {
     let out: List[str] = []
     for m in a.messages() {
-        if let ToolResult(_, _, c, _) = m {
+        if let ToolResult(_, _, c, _, _) = m {
             out.push(c)
         }
     }
@@ -526,7 +526,7 @@ fn every_call_is_answered(msgs: List[types.Message]) -> bool {
             let ids: List[str] = []
             let mut j = i + 1
             while j < msgs.len() {
-                if let ToolResult(id, _, _, _) = msgs[j] {
+                if let ToolResult(id, _, _, _, _) = msgs[j] {
                     ids.push(id)
                     j += 1
                 } else {
@@ -591,6 +591,7 @@ test "orphan tool calls in a resumed session are answered in the next request" {
                 name: "echo",
                 content: "echo: a",
                 is_error: false,
+                images: [],
             ),
         },
     )
@@ -604,4 +605,53 @@ test "orphan tool calls in a resumed session are answered in the next request" {
     assert(every_call_is_answered(sent))
     assert_eq(sent[3].role(), "tool_result")
     assert_eq(sent[4], types.Message.user("continue"))
+}
+
+/// A tool that returns text and an image.
+class Shot {}
+
+impl tool.Tool for Shot {
+    fn name(self) -> str => "shot"
+
+    fn description(self) -> str => "returns an image"
+
+    fn schema(self) -> json.Value => jsonx.empty_obj()
+
+    fn run(self, args: json.Value, ctx: tool.ToolContext) -> Result[tool.ToolResult] {
+        return ok(
+            tool.ToolResult.with_images(
+                "[image s.png, 1 KB]",
+                [types.Image { media_type: "image/png", data: "QUJD", name: "s.png" }],
+            ),
+        )
+    }
+}
+
+test "prompt images and tool result images are recorded in the history and sent on" {
+    let b = Scripted {
+        steps: [
+            Step.Reply(
+                msg: call_msg([types.ToolCall { id: "c1", name: "shot", arguments: "{{}}" }]),
+            ),
+            Step.Reply(msg: reply("done")),
+        ],
+    }
+    let a = make_agent(b, store.MemoryStore.new(), [Shot {}])
+    let im = types.Image { media_type: "image/png", data: "REVG", name: "p.png" }
+    let out = a.run_with_images("look", [im])
+    assert_eq(out.stop, types.StopReason.Stop)
+    let ms = a.messages()
+    assert_eq(ms[0], types.Message.user_with("look", [im]))
+    if let ToolResult(_, _, _, _, imgs) = ms[2] {
+        assert_eq(imgs.len(), 1)
+        assert_eq(imgs[0].data, "QUJD")
+    } else {
+        assert(false)
+    }
+    // the second request carries both images
+    assert_eq(b.requests[1].messages[0], ms[0])
+    assert_eq(b.requests[1].messages[2], ms[2])
+    // the next prompt has none
+    let _ = a.run("again")
+    assert_eq(a.messages()[4], types.Message.user("again"))
 }

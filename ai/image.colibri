@@ -1,0 +1,108 @@
+/// Image files: detection by magic bytes, size limit and loading into `types.Image`.
+import base64
+import fs
+import path
+import ai.types
+
+/// Largest image file accepted (5 MiB). Providers reject bigger ones, and the base64 text is stored
+/// in every message of the session.
+pub const MAX_BYTES = 5242880
+
+/// The media type of `data` judged by its first bytes: PNG, JPEG, GIF or WebP; `none` for anything
+/// else (including text files with an image extension).
+pub fn detect(data: Bytes) -> str? {
+    if data.starts_with(Bytes([137, 80, 78, 71, 13, 10, 26, 10])) {
+        return some("image/png")
+    }
+    if data.starts_with(Bytes([255, 216, 255])) {
+        return some("image/jpeg")
+    }
+    if data.starts_with("GIF87a".to_bytes()) || data.starts_with("GIF89a".to_bytes()) {
+        return some("image/gif")
+    }
+    if data.len() >= 12 && data.starts_with("RIFF".to_bytes()) && data[8..12] == "WEBP".to_bytes() {
+        return some("image/webp")
+    }
+    return none
+}
+
+/// `true` when the file name has an image extension (`png`, `jpg`, `jpeg`, `gif`, `webp`; any
+/// case). A cheap check before `load` looks at the content.
+pub fn has_image_extension(p: str) -> bool {
+    let ext = (path.ext(p) or "").to_lower()
+    return ext == "png" || ext == "jpg" || ext == "jpeg" || ext == "gif" || ext == "webp"
+}
+
+/// Builds an image from file bytes: checks the size limit and the magic bytes.
+pub fn from_bytes(data: Bytes, name: str) -> Result[types.Image] {
+    if data.len() > MAX_BYTES {
+        return err(
+            "image `{name}` is {(data.len() + 1048575) / 1048576} MB; the limit is {MAX_BYTES / 1048576} MB",
+        )
+    }
+    let mt = detect(data) or {
+        return err("`{name}` is not a PNG, JPEG, GIF or WebP image")
+    }
+    return ok(types.Image { media_type: mt, data: base64.encode(data), name: name })
+}
+
+/// Reads the file at `full` as an image. The error text is ready to show the user or the model.
+pub fn load(full: str) -> Result[types.Image] {
+    let name = path.file_name(full) or full
+    let st = fs.stat(full) or |e| {
+        return err("cannot read `{full}`: {e.message()}")
+    }
+    if st.size > MAX_BYTES {
+        return err(
+            "image `{name}` is {(st.size + 1048575) / 1048576} MB; the limit is {MAX_BYTES / 1048576} MB",
+        )
+    }
+    let data = fs.read_bytes(full) or |e| {
+        return err("cannot read `{full}`: {e.message()}")
+    }
+    return from_bytes(data, name)
+}
+
+/// A valid 1x1 PNG, for tests.
+pub fn tiny_png() -> Bytes {
+    return Bytes(
+        [
+            137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8,
+            6, 0, 0, 0, 31, 21, 196, 137, 0, 0, 0, 13, 73, 68, 65, 84, 120, 156, 99, 248, 255, 255,
+            63, 0, 5, 254, 2, 254, 167, 53, 129, 132, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+        ],
+    )
+}
+
+test "detect recognises the four formats by magic bytes" {
+    assert_eq(detect(tiny_png()), some("image/png"))
+    assert_eq(detect(Bytes([255, 216, 255, 224, 0, 16])), some("image/jpeg"))
+    assert_eq(detect("GIF89a....".to_bytes()), some("image/gif"))
+    assert_eq(detect("GIF87a....".to_bytes()), some("image/gif"))
+    assert_eq(detect("RIFF\u{0}\u{0}\u{0}\u{0}WEBPVP8 ".to_bytes()), some("image/webp"))
+    assert_eq(detect("RIFF\u{0}\u{0}\u{0}\u{0}WAVEfmt ".to_bytes()), none)
+    assert_eq(detect("hello".to_bytes()), none)
+    assert_eq(detect(Bytes([])), none)
+}
+
+test "extensions" {
+    assert(has_image_extension("a/b.PNG"))
+    assert(has_image_extension("x.jpeg"))
+    assert(!has_image_extension("x.txt"))
+    assert(!has_image_extension("png"))
+}
+
+test "from_bytes encodes, names and limits" {
+    let im = from_bytes(tiny_png(), "t.png").expect("a png")
+    assert_eq(im.media_type, "image/png")
+    assert_eq(im.name, "t.png")
+    assert_eq(base64.decode(im.data).expect("valid base64"), tiny_png())
+    assert(from_bytes("not an image".to_bytes(), "x.png").is_err())
+    let big = BytesBuilder()
+    big.push_bytes(tiny_png())
+    for _ in 0..(MAX_BYTES + 1) {
+        big.push(0)
+    }
+    let e = from_bytes(big.to_bytes(), "big.png").err().expect("too big")
+    assert(e.message().contains("limit is 5 MB"))
+}

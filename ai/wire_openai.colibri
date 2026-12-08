@@ -18,6 +18,36 @@ fn text_block(text: str, cache: bool) -> json.Value {
     return b.build()
 }
 
+fn image_part(im: types.Image) -> json.Value {
+    let u = jsonx.obj()
+    u.str("url", "data:{im.media_type};base64,{im.data}")
+    let b = jsonx.obj()
+    b.str("type", "image_url")
+    b.val("image_url", u.build())
+    return b.build()
+}
+
+/// Images returned by the tool calls of one batch. A chat-completions `tool` message holds text
+/// only, so the images follow the batch in one user message, each group labeled with its call.
+class PendingImages {
+    labels: List[str]
+    images: List[List[types.Image]]
+}
+
+fn images_message(p: PendingImages) -> json.Value {
+    let parts: List[json.Value] = []
+    for (i, label) in p.labels.iter().enumerate() {
+        parts.push(text_block(label, false))
+        for im in p.images[i] {
+            parts.push(image_part(im))
+        }
+    }
+    let o = jsonx.obj()
+    o.str("role", "user")
+    o.list("content", parts)
+    return o.build()
+}
+
 fn ephemeral() -> json.Value {
     let c = jsonx.obj()
     c.str("type", "ephemeral")
@@ -58,9 +88,9 @@ pub fn build_request(req: request.Request) -> str {
     if req.cache_control {
         for (i, m) in req.messages.iter().enumerate() {
             let has_text = match m {
-                User(t)                => !t.is_empty()
-                Assistant(a)           => !a.text.is_empty()
-                ToolResult(_, _, c, _) => !c.is_empty()
+                User(t, _)                => !t.is_empty()
+                Assistant(a)              => !a.text.is_empty()
+                ToolResult(_, _, c, _, _) => !c.is_empty()
             }
             if has_text {
                 cache_idx = i
@@ -79,13 +109,28 @@ pub fn build_request(req: request.Request) -> str {
         }
         msgs.push(o.build())
     }
+    let pending = PendingImages { labels: [], images: [] }
     for (i, m) in req.messages.iter().enumerate() {
         let cache = i == cache_idx
         let o = jsonx.obj()
+        if !pending.labels.is_empty() && m.role() != "tool_result" {
+            msgs.push(images_message(pending))
+            pending.labels = []
+            pending.images = []
+        }
         match m {
-            User(text) => {
+            User(text, images) => {
                 o.str("role", "user")
-                if cache {
+                if !images.is_empty() {
+                    let parts: List[json.Value] = []
+                    if !text.is_empty() {
+                        parts.push(text_block(text, cache))
+                    }
+                    for im in images {
+                        parts.push(image_part(im))
+                    }
+                    o.list("content", parts)
+                } else if cache {
                     o.list("content", [text_block(text, true)])
                 } else {
                     o.str("content", text)
@@ -116,7 +161,14 @@ pub fn build_request(req: request.Request) -> str {
                     o.list("tool_calls", calls)
                 }
             }
-            ToolResult(id, _, content, is_error) => {
+            ToolResult(id, name, content, is_error, images) => {
+                if !images.is_empty() {
+                    let n = images.len()
+                    pending.labels.push(
+                        "Image{if n == 1 { "" } else { "s" }} returned by tool call {id} ({name}):",
+                    )
+                    pending.images.push(images)
+                }
                 o.str("role", "tool")
                 o.str("tool_call_id", id)
                 let shown = if is_error { "Error: {content}" } else { content }
@@ -128,6 +180,9 @@ pub fn build_request(req: request.Request) -> str {
             }
         }
         msgs.push(o.build())
+    }
+    if !pending.labels.is_empty() {
+        msgs.push(images_message(pending))
     }
     root.list("messages", msgs)
     return jsonx.stable_encode_first(root.build(), request.BODY_ORDER)
