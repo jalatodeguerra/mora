@@ -8,6 +8,7 @@ import agent.compaction
 import agent.events
 import agent.hooks
 import agent.loop
+import agent.orchestrator
 import agent.provider
 import agent.rules
 import agent.store
@@ -159,9 +160,15 @@ pub fn make_agent(
     settings: compaction.Settings = compaction.Settings {},
     rule_list: List[rules.Rule] = [],
     adv: advisor.Settings? = none,
+    orch: orchestrator.Settings? = none,
     max_steps: int? = none,
     memories: str = "",
 ) -> loop.Agent {
+    if let some(o) = orch {
+        for t in o.tools() {
+            tools.push(t)
+        }
+    }
     return loop.Agent.new(
         loop.AgentConfig {
             system: "sys",
@@ -175,6 +182,7 @@ pub fn make_agent(
             compaction: settings,
             rules: rule_list,
             advisor: adv,
+            orchestrator: orch,
             max_steps: max_steps,
             memories: memories,
         },
@@ -204,6 +212,7 @@ pub fn event_names(evs: List[events.Event]) -> List[str] {
             RuleTriggered(n)    => "rule:{n}"
             Advice(_)           => "advice"
             AdvisorError(_)     => "advisor_error"
+            Phase(p, r, _)      => "phase:{p}:{r}"
             SteeringInjected(t) => "steer{t.len()}"
             AgentEnd(_)         => "end"
             Subagent(_, _, _)   => "sub"

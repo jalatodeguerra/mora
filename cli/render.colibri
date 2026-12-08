@@ -2,6 +2,7 @@
 import io
 import json
 import agent.events
+import agent.orchestrator
 import ai.types
 import util.jsonx
 import util.text
@@ -180,6 +181,12 @@ pub fn event_to_json(ev: events.Event) -> json.Value {
             o.str("type", "advisor_error")
             o.str("error", error)
         }
+        Phase(phase, reason, model) => {
+            o.str("type", "phase")
+            o.str("phase", phase)
+            o.str("reason", reason)
+            o.str("model", model)
+        }
         SteeringInjected(texts) => {
             o.str("type", "steering_injected")
             o.val("texts", json.Value.list(texts.map(fn(t) => json.Value.str(t))))
@@ -197,6 +204,9 @@ pub fn event_to_json(ev: events.Event) -> json.Value {
             o.val("usage", usage_json(out.usage))
             if out.advisor.total() > 0 {
                 o.val("advisor_usage", out.advisor.to_value())
+            }
+            if out.planner.total() > 0 {
+                o.val("planner_usage", out.planner.to_value())
             }
             o.int("steps", out.steps)
             o.str_opt("reason", out.reason)
@@ -415,6 +425,9 @@ impl Renderer {
             )
             AdvisorError(e)                 => self.eline("[advisor] failed: {shorten(e, 200)}")
             SteeringInjected(_)             => {}
+            Phase(phase, reason, model)     => self.eline(
+                orchestrator.phase_line(phase, reason, model),
+            )
             Subagent(task_id, agent, inner) => self.show_subagent(task_id, agent, inner)
             AgentEnd(out) => {
                 if !self.at_line_start {
@@ -442,6 +455,9 @@ pub fn done_line(out: events.Outcome) -> str {
     }
     if out.advisor.total() > 0 {
         line = "{line} (incl. advisor in={out.advisor.input} out={out.advisor.output})"
+    }
+    if out.planner.total() > 0 {
+        line = "{line} (incl. planner in={out.planner.input} out={out.planner.output})"
     }
     return line
 }

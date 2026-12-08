@@ -9,6 +9,7 @@ import agent.advisor
 import agent.compaction
 import agent.events
 import agent.hooks
+import agent.orchestrator
 import agent.loop
 import agent.provider
 import agent.rules
@@ -108,6 +109,19 @@ pub fn make_parser() -> args.Parser {
         help: "provider/model of an advisor that reviews each turn and injects guidance (config.json: advisor.model)",
     )
     p.option("advisor-every", help: "When the advisor looks: turn (default) or tool_batch")
+    p.flag(
+        "orchestrator",
+        help: "Orchestrator mode: a planner model explores and reviews, an executor model edits (config.json: orchestrator)",
+    )
+    p.flag("no-orchestrator", help: "Turn orchestrator mode off even if config.json enables it")
+    p.option(
+        "planner",
+        help: "provider/model[,fallback] of the orchestrator's planner (implies --orchestrator; default: --model)",
+    )
+    p.option(
+        "executor",
+        help: "provider/model[,fallback] of the orchestrator's executor (implies --orchestrator; default: --model)",
+    )
     p.flag("all", help: "With `models`: also list embedding models")
     p.flag("version", help: "Print the version")
     return p
@@ -281,6 +295,13 @@ pub fn run(front: fn(Wiring) -> int) -> int {
             ok(a)  => a
             err(e) => return fail("{e}")
         }
+        let orch = match orchestrator_settings(parsed, cfg, models) {
+            ok(o)  => o
+            err(e) => return fail("{e}")
+        }
+        if orch.is_some() && advisor_cfg.is_some() {
+            io.eprintln("mora: warning: the advisor is ignored in orchestrator mode")
+        }
         let settings = match compaction_settings(parsed, cfg, models[0]) {
             ok(x)  => x
             err(e) => return fail("{e}")
@@ -303,6 +324,7 @@ pub fn run(front: fn(Wiring) -> int) -> int {
                 no_rules: parsed.flag("no-rules"),
                 lsp: cfg.lsp,
                 advisor: advisor_cfg,
+                orchestrator: orch,
             },
         )
     }
@@ -463,6 +485,10 @@ pub fn build(
         d.rules
     }
     let advisor_cfg = advisor_settings(parsed, cfg)?
+    let orch = orchestrator_settings(parsed, cfg, models)?
+    if orch.is_some() && advisor_cfg.is_some() {
+        io.eprintln("mora: warning: the advisor is ignored in orchestrator mode")
+    }
     let mut memory_section = ""
     let mut memory_notes = ""
     if !parsed.flag("no-memory") {
@@ -501,7 +527,7 @@ pub fn build(
         parsed,
         home,
         cwd,
-        models,
+        if let some(o) = orch { o.executor } else { models },
         provider.RegistryBackend { registry: reg },
         files,
         found_skills,
@@ -512,6 +538,12 @@ pub fn build(
         memory_notes,
         lsp_setup.hooks,
     )
+    if let some(o) = orch {
+        // after the `task` tool took its copy of the tools: subagents never orchestrate
+        for t in o.tools() {
+            tool_list.push(t)
+        }
+    }
     let agent_cfg = loop.AgentConfig {
         system: "{prompt.build_with(tool_list, cwd, files, found_skills)}{memory_section}",
         models: models,
@@ -526,6 +558,7 @@ pub fn build(
         hooks: lsp_setup.hooks,
         rules: found_rules,
         advisor: advisor_cfg,
+        orchestrator: orch,
         memories: memory_notes,
     }
     let agent = loop.Agent.new(agent_cfg)
@@ -574,6 +607,53 @@ pub fn advisor_settings(parsed: args.Parsed, cfg: config.Config) -> Result[advis
     }
     return ok(
         some(advisor.Settings { model: model, every: every, prompt: cfg.advisor_prompt or "" }),
+    )
+}
+
+/// The orchestrator from `--orchestrator`, `--planner`, `--executor` and `--no-orchestrator`, then
+/// the `orchestrator` section of `config.json`; none when it is off. A missing planner or executor
+/// is the main model chain (`models`).
+pub fn orchestrator_settings(
+    parsed: args.Parsed,
+    cfg: config.Config,
+    models: List[types.ModelRef],
+) -> Result[orchestrator.Settings?] {
+    if parsed.flag("no-orchestrator") {
+        return ok(none)
+    }
+    let planner_spec = parsed.option("planner")
+    let executor_spec = parsed.option("executor")
+    let on = parsed.flag("orchestrator")
+        || planner_spec.is_some()
+        || executor_spec.is_some()
+        || cfg.orchestrator_enabled
+    if !on {
+        return ok(none)
+    }
+    let planner = match planner_spec or cfg.orchestrator_planner {
+        some(spec) => parse_models(spec).map_err(
+            fn(e) => error("orchestrator planner: {e.message()}"),
+        )?
+        none => models
+    }
+    let executor = match executor_spec or cfg.orchestrator_executor {
+        some(spec) => parse_models(spec).map_err(
+            fn(e) => error("orchestrator executor: {e.message()}"),
+        )?
+        none => models
+    }
+    let base = orchestrator.Settings { planner: planner, executor: executor }
+    return ok(
+        some(
+            orchestrator.Settings {
+                review: cfg.orchestrator_review or base.review,
+                max_reviews: cfg.orchestrator_max_reviews or base.max_reviews,
+                check_every: cfg.orchestrator_check_every or base.check_every,
+                escalate_after: cfg.orchestrator_escalate_after or base.escalate_after,
+                planner_tools: cfg.orchestrator_planner_tools or base.planner_tools,
+                ..base,
+            },
+        ),
     )
 }
 
@@ -746,4 +826,47 @@ test "advisor settings: flag beats config, schedule is checked" {
         ).is_err(),
     )
     assert(advisor_settings(none_given, config.Config {}).expect("ok").is_none())
+}
+
+test "orchestrator settings: flags and config, defaults to the main models" {
+    let p = make_parser()
+    let main = parse_models("m/main").expect("parses")
+    let off = p.parse(["mora"]).expect("parses")
+    assert(orchestrator_settings(off, config.Config {}, main).expect("ok").is_none())
+    let cfg = config.parse(
+        r#"{"orchestrator":{"enabled":true,"planner":"a/big","review":false,"max_reviews":5,"check_every":0,"planner_tools":["read"]}}"#,
+    )
+        .expect("parses")
+    let s = orchestrator_settings(off, cfg, main).expect("ok").expect("some")
+    assert_eq(s.planner[0].to_str(), "a/big")
+    // no executor named: the main chain
+    assert_eq(s.executor[0].to_str(), "m/main")
+    assert(!s.review)
+    assert_eq(s.max_reviews, 5)
+    assert_eq(s.check_every, 0)
+    assert_eq(s.escalate_after, 2)
+    assert_eq(s.planner_tools, ["read"])
+    // flags win, and --executor alone turns the mode on
+    let flagged = p.parse(["mora", "--executor", "x/y,x/z", "--planner", "q/r"]).expect("parses")
+    let f = orchestrator_settings(flagged, cfg, main).expect("ok").expect("some")
+    assert_eq(f.planner[0].to_str(), "q/r")
+    assert_eq(f.executor.len(), 2)
+    let only_exec = p.parse(["mora", "--executor", "x/y"]).expect("parses")
+    let o = orchestrator_settings(only_exec, config.Config {}, main).expect("ok").expect("some")
+    assert_eq(o.planner[0].to_str(), "m/main")
+    assert_eq(o.check_every, 15)
+    assert_eq(o.planner_tools, orchestrator.DEFAULT_PLANNER_TOOLS)
+    // --orchestrator uses the config, --no-orchestrator wins over everything
+    let plain = p.parse(["mora", "--orchestrator"]).expect("parses")
+    assert(orchestrator_settings(plain, config.Config {}, main).expect("ok").is_some())
+    let no = p.parse(["mora", "--no-orchestrator", "--planner", "a/b"]).expect("parses")
+    assert(orchestrator_settings(no, cfg, main).expect("ok").is_none())
+    // bad model names are errors
+    let bad = p.parse(["mora", "--planner", "nomodel"]).expect("parses")
+    assert(orchestrator_settings(bad, cfg, main).is_err())
+    // every call makes its own state: sessions do not share phases
+    let a = orchestrator_settings(plain, cfg, main).expect("ok").expect("some")
+    let b = orchestrator_settings(plain, cfg, main).expect("ok").expect("some")
+    a.state.phase = orchestrator.Phase.Execute
+    assert_eq(b.state.phase, orchestrator.Phase.Plan)
 }

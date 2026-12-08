@@ -8,6 +8,7 @@ import agent.advisor
 import agent.compaction
 import agent.events
 import agent.hooks
+import agent.orchestrator
 import agent.provider
 import agent.rules
 import agent.store
@@ -47,6 +48,9 @@ pub struct AgentConfig {
     pub max_rule_retries: int = 3
     /// The advisor model (see `agent.advisor`), if any.
     pub advisor: advisor.Settings? = none
+    /// Orchestrator mode (see `agent.orchestrator`): planner and executor models take turns. When
+    /// set, the advisor is not used.
+    pub orchestrator: orchestrator.Settings? = none
     /// The session's memory notes (`memory.store.notes_block`), a `<system-reminder>` user message
     /// recorded before the first prompt of a new session. Never part of `system`.
     pub memories: str = ""
@@ -69,6 +73,14 @@ class RunState {
     advisor_usage: types.Usage = types.Usage {}
     /// Extra turns the advisor asked for after a final answer.
     final_advice: int = 0
+    /// Tokens spent in the plan phase (also part of `usage`).
+    planner_usage: types.Usage = types.Usage {}
+    /// Planner reviews of a "done" executor so far.
+    reviews: int = 0
+    /// Consecutive executor tool batches with an error result.
+    fail_streak: int = 0
+    /// Executor tool batches since the last handoff.
+    exec_steps: int = 0
 }
 
 /// Most extra turns the advisor can cause by objecting to a final answer, per run.
@@ -403,6 +415,7 @@ impl Agent {
             usage: st.usage + self.child_usage,
             children: self.child_usage,
             advisor: st.advisor_usage,
+            planner: st.planner_usage,
             steps: st.steps,
             reason: reason,
         }
@@ -416,6 +429,13 @@ impl Agent {
         }
         self.record(types.Message.user(prompt)) or |e| {
             return self.finish(st, types.StopReason.Error, some("cannot save message: {e}"))
+        }
+        if let some(o) = self.cfg.orchestrator {
+            o.state.pending = none
+            self.record(types.Message.user(orchestrator.start_text())) or |e| {
+                return self.finish(st, types.StopReason.Error, some("cannot save message: {e}"))
+            }
+            self.enter(o, orchestrator.Phase.Plan, "start")
         }
         // True when the loop goes round again for the same turn (a rule fired, the context was
         // shrunk): the turn is not counted again against `max_steps` and starts only once.
@@ -438,6 +458,22 @@ impl Agent {
                     injected.push(s)
                 }
                 self.emit(events.Event.SteeringInjected(texts: injected))
+                if let some(o) = self.cfg.orchestrator {
+                    if o.state.phase == orchestrator.Phase.Execute {
+                        self.hand_to_planner(
+                            st,
+                            o,
+                            "steering",
+                            orchestrator.steering_text(),
+                        ) or |e| {
+                            return self.finish(
+                                st,
+                                types.StopReason.Error,
+                                some("cannot save message: {e}"),
+                            )
+                        }
+                    }
+                }
             }
             if let some(limit) = self.cfg.max_steps {
                 if st.steps >= limit && !redo {
@@ -501,7 +537,7 @@ impl Agent {
                 // The model broke a rule mid-stream: the partial message is dropped, the rule is
                 // told to it, and the same turn is asked again.
                 self.rule_hit = none
-                st.usage = st.usage + msg.usage
+                self.add_usage(st, msg.usage)
                 st.rule_retries += 1
                 redo = true
                 self.inject_rule(rule) or |e| {
@@ -510,7 +546,7 @@ impl Agent {
                 continue
             }
             st.rule_retries = 0
-            st.usage = st.usage + msg.usage
+            self.add_usage(st, msg.usage)
             st.text = msg.text
             // A partial message (aborted or failed stream) keeps its text but not its tool calls,
             // which never ran and may be cut off mid-JSON; one with nothing left is not recorded.
@@ -542,6 +578,15 @@ impl Agent {
                 if self.advise(st, msg, true) {
                     continue
                 }
+                if self.review_done(st) or |e| {
+                    return self.finish(
+                        st,
+                        types.StopReason.Error,
+                        some("cannot save message: {e}"),
+                    )
+                } {
+                    continue
+                }
                 return self.finish(st, msg.stop, none)
             }
             let stopped = match self.run_tools(msg) {
@@ -556,7 +601,94 @@ impl Agent {
                 return self.finish(st, types.StopReason.Stop, some(reason))
             }
             let _ = self.advise(st, msg, false)
+            self.after_batch(st, msg) or |e| {
+                return self.finish(st, types.StopReason.Error, some("cannot save message: {e}"))
+            }
         }
+    }
+
+    /// Adds the tokens of a model call to the run, and to the planner's when it is planning.
+    fn add_usage(self, st: RunState, u: types.Usage) {
+        st.usage = st.usage + u
+        if let some(o) = self.cfg.orchestrator {
+            if o.state.phase == orchestrator.Phase.Plan {
+                st.planner_usage = st.planner_usage + u
+            }
+        }
+    }
+
+    /// Makes `phase` the current one and tells listeners which model answers from now on.
+    fn enter(self, o: orchestrator.Settings, phase: orchestrator.Phase, reason: str) {
+        o.state.phase = phase
+        o.state.pending = none
+        let models = o.models_for(phase)
+        let model = match models.first() {
+            some(m) => m.to_str()
+            none    => ""
+        }
+        self.emit(events.Event.Phase(phase: phase.to_str(), reason: reason, model: model))
+    }
+
+    /// Records `text` (a reminder for the planner) and gives control to the planner.
+    fn hand_to_planner(
+        self,
+        st: RunState,
+        o: orchestrator.Settings,
+        reason: str,
+        text: str,
+    ) -> Result[()] {
+        self.record(types.Message.user(text))?
+        st.fail_streak = 0
+        st.exec_steps = 0
+        self.enter(o, orchestrator.Phase.Plan, reason)
+        return ok(())
+    }
+
+    /// After the executor's final answer: asks the planner to verify the work, when reviews are
+    /// on and not used up. `true` when control went to the planner.
+    fn review_done(self, st: RunState) -> Result[bool] {
+        let o = self.cfg.orchestrator or return ok(false)
+        if o.state.phase != orchestrator.Phase.Execute || !o.review || st.reviews >= o.max_reviews {
+            return ok(false)
+        }
+        st.reviews += 1
+        self.hand_to_planner(st, o, "review", orchestrator.review_text())?
+        return ok(true)
+    }
+
+    /// Orchestrator bookkeeping after a tool batch: applies the switch a tool asked for, else
+    /// counts executor failures and steps and hands back to the planner when due.
+    fn after_batch(self, st: RunState, msg: types.AssistantMessage) -> Result[()] {
+        let o = self.cfg.orchestrator or return ok(())
+        if let some(sw) = o.state.pending {
+            st.fail_streak = 0
+            st.exec_steps = 0
+            match sw {
+                ToExecute => self.enter(o, orchestrator.Phase.Execute, "handoff")
+                ToPlan    => self.enter(o, orchestrator.Phase.Plan, "ask_planner")
+            }
+            return ok(())
+        }
+        if o.state.phase != orchestrator.Phase.Execute {
+            return ok(())
+        }
+        st.exec_steps += 1
+        let mut failed = false
+        let n = msg.tool_calls.len()
+        for i in (self.history.len() - n)..self.history.len() {
+            if let ToolResult(_, _, _, is_error) = self.history[i] {
+                if is_error {
+                    failed = true
+                }
+            }
+        }
+        st.fail_streak = if failed { st.fail_streak + 1 } else { 0 }
+        if o.escalate_after > 0 && st.fail_streak >= o.escalate_after {
+            self.hand_to_planner(st, o, "errors", orchestrator.errors_text(st.fail_streak))?
+        } else if o.check_every > 0 && st.exec_steps >= o.check_every {
+            self.hand_to_planner(st, o, "check", orchestrator.check_text(st.exec_steps))?
+        }
+        return ok(())
     }
 
     /// The session header value of this agent's model calls.
@@ -631,6 +763,9 @@ impl Agent {
     /// Lets the advisor look at the turn that just ended (`msg` and the tool results that follow
     /// it in the history). Returns true when it gave guidance that was injected.
     fn advise(self, st: RunState, msg: types.AssistantMessage, is_final: bool) -> bool {
+        if self.cfg.orchestrator.is_some() {
+            return false
+        }
         let s = self.cfg.advisor or return false
         if is_final && (s.every == advisor.Every.ToolBatch || st.final_advice >= MAX_FINAL_ADVICE) {
             return false
@@ -693,7 +828,11 @@ impl Agent {
         let messages = self.cfg.hooks.transform_context(history.repair(self.history))
         let defs = self.tool_defs()
         let mut last: Error = error("no model configured")
-        for model in self.cfg.models {
+        let chain = match self.cfg.orchestrator {
+            some(o) => o.models_for(o.state.phase)
+            none    => self.cfg.models
+        }
+        for model in chain {
             let mut attempt = 0
             while true {
                 let req = request.Request {
@@ -811,6 +950,14 @@ impl Agent {
                 continue
             }
             self.emit(events.Event.ToolStart(call: slot.call))
+            if let some(o) = self.cfg.orchestrator {
+                if o.state.phase == orchestrator.Phase.Plan {
+                    if let some(why) = orchestrator.plan_denial(o, slot.call) {
+                        slot.result = some(tool.ToolResult.error(why))
+                        continue
+                    }
+                }
+            }
             match self.cfg.hooks.before_tool(slot.call) {
                 Deny(reason) => {
                     slot.result = some(tool.ToolResult.error("Tool call denied: {reason}"))
