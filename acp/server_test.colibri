@@ -82,7 +82,6 @@ class Rig {
 fn rig(
     backend: provider.ModelBackend,
     tools: List[tool.Tool],
-    concurrent: bool = true,
     max_steps: int = 20,
     extra: hooks.Hooks = hooks.NoHooks {},
     rule_list: List[rules.Rule] = [],
@@ -108,7 +107,7 @@ fn rig(
             }
         },
     }
-    let srv = server.Server.new(env, fn(l) { lines.push(l) }, fn() => inbox.recv(), concurrent)
+    let srv = server.Server.new(env, fn(l) { lines.push(l) }, fn() => inbox.recv())
     let done = go srv.run()
     return Rig { srv: srv, lines: lines, inbox: inbox, done: done }
 }
@@ -592,22 +591,6 @@ test "client file access: read and write go through the client when it offers th
             && jsonx.get_str(u, "status") == some("completed"),
     )
     assert(read_result[0].to_json().expect("json").contains("buffer text"))
-    finish(r)
-}
-
-test "a transport that blocks reads the client's answers inline (sequential mode)" {
-    let dir = fs.make_temp_dir("mora-acp-s-").expect("tmp")
-    defer fs.remove_tree(dir)
-    let r = rig(write_script("{dir}/out.txt"), [write.WriteTool {}], concurrent: false)
-    // everything the client will say is queued up front: the permission request gets id 1
-    req(r, 1, "initialize", "\{\"protocolVersion\":1\}")
-    req(r, 2, "session/new", "\{\"cwd\":\"{dir}\",\"mcpServers\":[]\}")
-    let sid_res = response(r, 2)
-    let sid = jsonx.get_str(sid_res.get("result") or jsonx.empty_obj(), "sessionId") or ""
-    prompt(r, 3, sid, "write")
-    send(r, "\{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{selected("allow_once")}\}")
-    assert_eq(stop_reason(response(r, 3)), "end_turn")
-    assert_eq(fs.read("{dir}/out.txt").expect("written"), "hi")
     finish(r)
 }
 

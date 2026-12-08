@@ -2,10 +2,8 @@
 ///
 /// Every request is handled in its own coroutine, so a running prompt does not stop the server
 /// from reading `session/cancel` or the client's answers to the requests the agent sends
-/// (`session/request_permission`, `fs/read_text_file`, `fs/write_text_file`). On a transport that
-/// cannot be read without blocking everything (`concurrent: false`) requests run one at a time
-/// and the agent reads the client's answers itself while it waits for them; `session/cancel`
-/// then only takes effect between those waits.
+/// (`session/request_permission`, `fs/read_text_file`, `fs/write_text_file`). The line source
+/// must suspend only its own coroutine, as `io.read_line` does.
 import fs
 import io
 import json
@@ -224,12 +222,11 @@ impl tool.Tool for ClientWriteTool {
 }
 
 /// The server. `source` yields the next incoming line (`none` at the end of the input), `out`
-/// writes one outgoing line. `concurrent` says whether `source` suspends only its coroutine.
+/// writes one outgoing line.
 pub class Server {
     env: Env
     out: fn(str)
     source: fn() -> str?
-    concurrent: bool
     sessions: Map[str, Session] = Map[str, Session]()
     pending: Map[str, Channel[Reply]] = Map[str, Channel[Reply]]()
     tasks: List[Coroutine[()]] = []
@@ -271,8 +268,8 @@ fn random_hex() -> str {
 }
 
 impl Server {
-    pub fn new(env: Env, out: fn(str), source: fn() -> str?, concurrent: bool) -> Server {
-        return Server { env: env, out: out, source: source, concurrent: concurrent }
+    pub fn new(env: Env, out: fn(str), source: fn() -> str?) -> Server {
+        return Server { env: env, out: out, source: source }
     }
 
     fn send(self, line: str) {
@@ -332,11 +329,7 @@ impl Server {
     pub fn handle_line(self, line: str) {
         match proto.parse_incoming(line) {
             Request(id, method, params) => {
-                if self.concurrent {
-                    self.tasks.push(go self.handle_request(id, method, params))
-                } else {
-                    self.handle_request(id, method, params)
-                }
+                self.tasks.push(go self.handle_request(id, method, params))
             }
             Notification(method, params) => self.handle_notification(method, params)
             Response(id, res, e)         => self.handle_response(id, res, e)
@@ -739,26 +732,7 @@ impl Server {
             x.waiting.push(key)
         }
         self.send(proto.request(rid, method, params))
-        let mut reply = failed_reply("no answer")
-        if self.concurrent {
-            reply = ch.recv() or failed_reply("the client closed the connection")
-        } else {
-            // Nothing else can run while the line source blocks: read the client's lines here.
-            while true {
-                if let some(r) = ch.try_recv() {
-                    reply = r
-                    break
-                }
-                let f = self.source
-                let line = f() or {
-                    reply = failed_reply("the client closed the connection")
-                    break
-                }
-                if !line.trim().is_empty() {
-                    self.handle_line(line)
-                }
-            }
-        }
+        let reply = ch.recv() or failed_reply("the client closed the connection")
         let _ = self.pending.remove(key)
         if let some(x) = s {
             x.waiting = x.waiting.filter(fn(k) => k != key)
