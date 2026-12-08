@@ -1,0 +1,551 @@
+/// Agent Client Protocol wire format and message mapping (https://agentclientprotocol.com).
+///
+/// Newline-delimited JSON-RPC 2.0. This module is pure: it builds and parses messages and maps
+/// mora's events, tool calls and sessions onto ACP's shapes. `acp.server` does the talking.
+import json
+import agent.compaction
+import agent.events
+import agent.todo
+import ai.types
+import mcp.config
+import tools.support
+import util.jsonx
+import util.text
+
+/// The (only) protocol version mora speaks.
+pub const PROTOCOL_VERSION = 1
+
+/// Standard JSON-RPC error codes.
+pub const PARSE_ERROR = -32700
+pub const INVALID_REQUEST = -32600
+pub const METHOD_NOT_FOUND = -32601
+pub const INVALID_PARAMS = -32602
+pub const INTERNAL_ERROR = -32603
+/// ACP: a resource (here: a session) does not exist.
+pub const RESOURCE_NOT_FOUND = -32002
+
+/// A parsed incoming line.
+pub enum Incoming {
+    Request(id: json.Value, method: str, params: json.Value)
+    Notification(method: str, params: json.Value)
+    Response(id: json.Value, result: json.Value?, error: json.Value?)
+    Invalid(reason: str)
+}
+
+/// Parses one line of the stream.
+pub fn parse_incoming(line: str) -> Incoming {
+    let v = json.parse(line) or |e| {
+        return Incoming.Invalid(reason: "parse error: {e.message()}")
+    }
+    if v.as_map().is_none() {
+        return Incoming.Invalid(reason: "not a JSON object")
+    }
+    let params = v.get("params") or jsonx.empty_obj()
+    if let some(m) = jsonx.get_str(v, "method") {
+        if let some(id) = v.get("id") {
+            return Incoming.Request(id: id, method: m, params: params)
+        }
+        return Incoming.Notification(method: m, params: params)
+    }
+    if let some(id) = v.get("id") {
+        if v.get("result").is_some() || v.get("error").is_some() {
+            return Incoming.Response(id: id, result: v.get("result"), error: v.get("error"))
+        }
+    }
+    return Incoming.Invalid(reason: "neither a request, a notification nor a response")
+}
+
+/// A key for an id (numbers and strings never collide).
+pub fn id_key(id: json.Value) -> str {
+    if let some(i) = id.as_int() {
+        return "n:{i}"
+    }
+    if let some(s) = id.as_str() {
+        return "s:{s}"
+    }
+    return "null"
+}
+
+fn envelope() -> jsonx.Obj {
+    let o = jsonx.obj()
+    o.str("jsonrpc", "2.0")
+    return o
+}
+
+/// A request line (without the newline).
+pub fn request(id: int, method: str, params: json.Value) -> str {
+    let o = envelope()
+    o.int("id", id)
+    o.str("method", method)
+    o.val("params", params)
+    return o.to_json()
+}
+
+/// A notification line.
+pub fn notification(method: str, params: json.Value) -> str {
+    let o = envelope()
+    o.str("method", method)
+    o.val("params", params)
+    return o.to_json()
+}
+
+/// A success response to the request `id` (echoed as it came).
+pub fn result(id: json.Value, value: json.Value) -> str {
+    let o = envelope()
+    o.val("id", id)
+    o.val("result", value)
+    return o.to_json()
+}
+
+/// An error response; `id` is null when the request could not be read.
+pub fn error_response(id: json.Value?, code: int, message: str) -> str {
+    let o = envelope()
+    o.val("id", id or json.Value.null())
+    let e = jsonx.obj()
+    e.int("code", code)
+    e.str("message", message)
+    o.val("error", e.build())
+    return o.to_json()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tool calls
+
+/// ACP tool kind for one of mora's tools (`read`, `edit`, `search`, `execute`, `fetch`, `think`,
+/// `other`).
+pub fn tool_kind(name: str) -> str {
+    return match name {
+        "read"                             => "read"
+        "write" | "edit" | "hashline_edit" => "edit"
+        "bash"                             => "execute"
+        "grep" | "find" | "ls"             => "search"
+        "web_fetch"                        => "fetch"
+        "todo"                             => "think"
+        _                                  => "other"
+    }
+}
+
+/// Tools that ask the client for permission, and the group an "always" answer applies to.
+pub fn permission_group(name: str) -> str? {
+    return match name {
+        "write" | "edit" | "hashline_edit" => some("edit")
+        "bash"                             => some("execute")
+        _                                  => none
+    }
+}
+
+fn args_of(call: types.ToolCall) -> json.Value {
+    let raw = if call.arguments.trim().is_empty() { "{{}}" } else { call.arguments }
+    return json.parse(raw) or jsonx.empty_obj()
+}
+
+fn arg(a: json.Value, key: str) -> str => jsonx.get_str(a, key) or ""
+
+fn clip(s: str, max: int) -> str {
+    let one = s.replace("\n", " ")
+    if one.len() <= max {
+        return one
+    }
+    return "{text.truncate_bytes(one, max - 3)}..."
+}
+
+/// The title shown for a call.
+pub fn tool_title(call: types.ToolCall) -> str {
+    let a = args_of(call)
+    return match call.name {
+        "read"          => "Read {arg(a, "path")}"
+        "write"         => "Write {arg(a, "path")}"
+        "edit"          => "Edit {arg(a, "path")}"
+        "hashline_edit" => "Edit {arg(a, "path")}"
+        "bash"          => "Run: {clip(arg(a, "command"), 100)}"
+        "grep"          => "Search for {clip(arg(a, "pattern"), 60)}"
+        "find"          => "Find {clip(arg(a, "pattern"), 60)}"
+        "ls"            => "List {arg(a, "path")}"
+        "web_fetch"     => "Fetch {arg(a, "url")}"
+        "todo"          => "Update the todo list"
+        "task"          => "Subagent: {clip(jsonx.get_str(a, "description") or arg(a, "prompt"), 80)}"
+        _               => call.name
+    }
+}
+
+/// Files a call touches (absolute, resolved against `cwd`), for the client's "follow along".
+pub fn tool_locations(call: types.ToolCall, cwd: str) -> List[json.Value] {
+    let a = args_of(call)
+    let out: List[json.Value] = []
+    if call.name == "read"
+        || call.name == "write"
+        || call.name == "edit"
+        || call.name == "hashline_edit" {
+        if let some(p) = jsonx.get_str(a, "path") {
+            let o = jsonx.obj()
+            o.str("path", support.resolve(cwd, p))
+            if call.name == "read" {
+                if let some(n) = support.arg_int(a, "offset") {
+                    o.int("line", if n > 0 { n - 1 } else { 0 })
+                }
+            }
+            out.push(o.build())
+        }
+    }
+    return out
+}
+
+/// A `diff` content item for the file-changing calls we can describe up front: `write` (the new
+/// file, `old_text` being what is on disk now) and `edit` (the replaced fragment). `none` otherwise.
+pub fn tool_diff(call: types.ToolCall, cwd: str, old_text: str?) -> json.Value? {
+    let a = args_of(call)
+    let p = jsonx.get_str(a, "path") or return none
+    let o = jsonx.obj()
+    o.str("type", "diff")
+    o.str("path", support.resolve(cwd, p))
+    if call.name == "write" {
+        o.str("newText", jsonx.get_str(a, "content") or "")
+        o.str_opt("oldText", old_text)
+        return some(o.build())
+    }
+    if call.name == "edit" {
+        o.str("newText", jsonx.get_str(a, "new_string") or "")
+        o.str("oldText", jsonx.get_str(a, "old_string") or "")
+        return some(o.build())
+    }
+    return none
+}
+
+/// The raw input of a call: the parsed arguments, or the text when it is not JSON.
+pub fn raw_input(call: types.ToolCall) -> json.Value {
+    let raw = if call.arguments.trim().is_empty() { "{{}}" } else { call.arguments }
+    return json.parse(raw) or json.Value.str(call.arguments)
+}
+
+/// A `content` item with text.
+pub fn text_content(t: str) -> json.Value {
+    let inner = jsonx.obj()
+    inner.str("type", "text")
+    inner.str("text", t)
+    let o = jsonx.obj()
+    o.str("type", "content")
+    o.val("content", inner.build())
+    return o.build()
+}
+
+/// Most text of a tool result sent to the client.
+pub const MAX_RESULT_CHARS = 30000
+
+fn limited(t: str) -> str {
+    if t.len() <= MAX_RESULT_CHARS {
+        return t
+    }
+    return "{text.truncate_bytes(t, MAX_RESULT_CHARS)}\n[truncated: {t.len()} bytes in total]"
+}
+
+/// The `tool_call` update announcing a call (status `pending`).
+pub fn tool_call_update(
+    id: str,
+    title: str,
+    call: types.ToolCall,
+    cwd: str,
+    diff: json.Value?,
+) -> json.Value {
+    let o = jsonx.obj()
+    o.str("sessionUpdate", "tool_call")
+    o.str("toolCallId", id)
+    o.str("title", title)
+    o.str("kind", tool_kind(call.name))
+    o.str("status", "pending")
+    o.val("rawInput", raw_input(call))
+    o.list("locations", tool_locations(call, cwd))
+    if let some(d) = diff {
+        o.list("content", [d])
+    }
+    return o.build()
+}
+
+/// A `tool_call_update` that only changes the status.
+pub fn tool_status_update(id: str, status: str) -> json.Value {
+    let o = jsonx.obj()
+    o.str("sessionUpdate", "tool_call_update")
+    o.str("toolCallId", id)
+    o.str("status", status)
+    return o.build()
+}
+
+/// The final `tool_call_update` of a call. `diff` (if the call had one) is kept in the content.
+pub fn tool_result_update(
+    id: str,
+    result_text: str,
+    is_error: bool,
+    diff: json.Value?,
+) -> json.Value {
+    let o = jsonx.obj()
+    o.str("sessionUpdate", "tool_call_update")
+    o.str("toolCallId", id)
+    o.str("status", if is_error { "failed" } else { "completed" })
+    let content: List[json.Value] = []
+    if let some(d) = diff {
+        content.push(d)
+    }
+    if diff.is_none() || is_error {
+        content.push(text_content(limited(result_text)))
+    }
+    o.list("content", content)
+    let raw = jsonx.obj()
+    raw.str("output", limited(result_text))
+    o.val("rawOutput", raw.build())
+    return o.build()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Other updates
+
+/// A chunk of `kind` (`agent_message_chunk`, `agent_thought_chunk` or `user_message_chunk`).
+pub fn text_chunk(kind: str, t: str) -> json.Value {
+    let inner = jsonx.obj()
+    inner.str("type", "text")
+    inner.str("text", t)
+    let o = jsonx.obj()
+    o.str("sessionUpdate", kind)
+    o.val("content", inner.build())
+    return o.build()
+}
+
+/// The `plan` update for a todo list.
+pub fn plan_update(items: List[todo.Item]) -> json.Value {
+    let entries: List[json.Value] = []
+    for it in items {
+        let e = jsonx.obj()
+        e.str("content", it.content)
+        e.str("priority", "medium")
+        e.str(
+            "status",
+            match it.status {
+                Pending    => "pending"
+                InProgress => "in_progress"
+                Done       => "completed"
+            },
+        )
+        entries.push(e.build())
+    }
+    let o = jsonx.obj()
+    o.str("sessionUpdate", "plan")
+    o.list("entries", entries)
+    return o.build()
+}
+
+/// A `session/update` notification line.
+pub fn session_update(session_id: str, update: json.Value) -> str {
+    let p = jsonx.obj()
+    p.str("sessionId", session_id)
+    p.val("update", update)
+    return notification("session/update", p.build())
+}
+
+/// The ACP stop reason of a finished run, or `none` when the run failed (an error response is
+/// the right answer then).
+pub fn stop_reason(out: events.Outcome) -> str? {
+    return match out.stop {
+        Aborted => some("cancelled")
+        Error   => none
+        Length => {
+            let why = out.reason or ""
+            if why.starts_with("max_steps") {
+                some("max_turn_requests")
+            } else {
+                some("max_tokens")
+            }
+        }
+        _ => some("end_turn")
+    }
+}
+
+/// The permission options offered for a gated call. Option ids equal their kinds.
+pub fn permission_options() -> List[json.Value] {
+    let out: List[json.Value] = []
+    for (id, name) in [
+        ("allow_once", "Allow once"),
+        ("allow_always", "Always allow"),
+        ("reject_once", "Reject"),
+        ("reject_always", "Always reject"),
+    ] {
+        let o = jsonx.obj()
+        o.str("optionId", id)
+        o.str("name", name)
+        o.str("kind", id)
+        out.push(o.build())
+    }
+    return out
+}
+
+/// What the client answered to `session/request_permission`: one of `allow_once`, `allow_always`,
+/// `reject_once`, `reject_always`, or `cancelled`. Unknown option ids count as `reject_once`.
+pub fn permission_choice(result_value: json.Value, options: List[json.Value]) -> str {
+    let outcome = result_value.get("outcome") or return "cancelled"
+    let kind = jsonx.get_str(outcome, "outcome") or return "cancelled"
+    if kind != "selected" {
+        return "cancelled"
+    }
+    let picked = jsonx.get_str(outcome, "optionId") or return "reject_once"
+    for o in options {
+        if jsonx.get_str(o, "optionId") == some(picked) {
+            return jsonx.get_str(o, "kind") or "reject_once"
+        }
+    }
+    return "reject_once"
+}
+
+// ---------------------------------------------------------------------------------------------
+// Prompts and sessions
+
+/// Text of a prompt: text blocks as they are, links and embedded resources as references the
+/// model can act on. Images and audio are not supported and are noted as omitted.
+pub fn prompt_text(blocks: List[json.Value]) -> str {
+    let parts: List[str] = []
+    for b in blocks {
+        let kind = jsonx.get_str(b, "type") or ""
+        if kind == "text" {
+            parts.push(jsonx.get_str(b, "text") or "")
+        } else if kind == "resource_link" {
+            let uri = jsonx.get_str(b, "uri") or ""
+            let name = jsonx.get_str(b, "name") or uri
+            parts.push("[Attached: {name}]({uri})")
+        } else if kind == "resource" {
+            let r = b.get("resource") or jsonx.empty_obj()
+            let uri = jsonx.get_str(r, "uri") or ""
+            if let some(t) = jsonx.get_str(r, "text") {
+                parts.push("<attachment uri=\"{uri}\">\n{t}\n</attachment>")
+            } else {
+                parts.push("[Attached binary resource: {uri}]")
+            }
+        } else if kind == "image" || kind == "audio" {
+            parts.push("[{kind} attachment omitted: not supported]")
+        }
+    }
+    return parts.join("\n\n")
+}
+
+/// `file://` URIs and plain paths to a path.
+pub fn uri_to_path(uri: str) -> str {
+    if !uri.starts_with("file://") {
+        return uri
+    }
+    let rest = uri[7..uri.len()]
+    // file:///C:/x on Windows: drop the slash before the drive letter.
+    if rest.len() >= 3
+        && rest.starts_with("/")
+        && rest.is_char_boundary(2)
+        && rest.is_char_boundary(3)
+        && rest[2..3] == ":" {
+        return rest[1..rest.len()]
+    }
+    return rest
+}
+
+fn pairs(v: json.Value?) -> Map[str, str] {
+    let out = Map[str, str]()
+    for item in (v or jsonx.empty_obj()).as_list() or [] {
+        if let some(n) = jsonx.get_str(item, "name") {
+            out[n] = jsonx.get_str(item, "value") or ""
+        }
+    }
+    return out
+}
+
+/// MCP servers from a `session/new` request, as mora's client configuration. Entries that mora
+/// cannot use (SSE, malformed) are reported in the second list.
+pub fn parse_mcp_servers(servers: List[json.Value]) -> (List[config.ServerConfig], List[str]) {
+    let out: List[config.ServerConfig] = []
+    let warnings: List[str] = []
+    for s in servers {
+        let name = jsonx.get_str(s, "name") or ""
+        let kind = jsonx.get_str(s, "type") or "stdio"
+        if name.is_empty() {
+            warnings.push("an MCP server without a name was skipped")
+        } else if kind == "stdio" {
+            let command = jsonx.get_str(s, "command") or ""
+            if command.is_empty() {
+                warnings.push("MCP server `{name}` has no command")
+                continue
+            }
+            let args: List[str] = []
+            for a in jsonx.get_list(s, "args") or [] {
+                args.push(a.as_str() or "")
+            }
+            out.push(
+                config.ServerConfig {
+                    name: name,
+                    transport: config.Transport.Stdio(
+                        command: command,
+                        args: args,
+                        env: pairs(s.get("env")),
+                        cwd: none,
+                    ),
+                },
+            )
+        } else if kind == "http" {
+            let url = jsonx.get_str(s, "url") or ""
+            if url.is_empty() {
+                warnings.push("MCP server `{name}` has no url")
+                continue
+            }
+            out.push(
+                config.ServerConfig {
+                    name: name,
+                    transport: config.Transport.Http(url: url, headers: pairs(s.get("headers"))),
+                },
+            )
+        } else {
+            warnings.push("MCP server `{name}`: transport `{kind}` is not supported")
+        }
+    }
+    return (out, warnings)
+}
+
+/// Whether a stored user message was written by mora itself (a rule reminder, advisor guidance,
+/// the summary a compaction left), not by the user. They are all `<system-reminder>` messages
+/// or the compaction summary; session files carry no separate flag.
+pub fn is_internal_user(m: types.Message) -> bool {
+    return match m {
+        User(t) => t.starts_with("<system-reminder>") || compaction.is_summary(m)
+        _       => false
+    }
+}
+
+/// `session/update` payloads that replay a stored conversation (for `session/load`). Messages
+/// mora wrote itself come back as thoughts, never as something the user said.
+pub fn replay_updates(messages: List[types.Message], cwd: str) -> List[json.Value] {
+    let results = Map[str, types.Message]()
+    for m in messages {
+        if let ToolResult(id, _, _, _) = m {
+            results[id] = m
+        }
+    }
+    let out: List[json.Value] = []
+    for m in messages {
+        match m {
+            User(t) => {
+                let kind = if is_internal_user(m) {
+                    "agent_thought_chunk"
+                } else {
+                    "user_message_chunk"
+                }
+                out.push(text_chunk(kind, t))
+            }
+            Assistant(msg) => {
+                if !msg.thinking.is_empty() {
+                    out.push(text_chunk("agent_thought_chunk", msg.thinking))
+                }
+                if !msg.text.is_empty() {
+                    out.push(text_chunk("agent_message_chunk", msg.text))
+                }
+                for c in msg.tool_calls {
+                    let start = tool_call_update(c.id, tool_title(c), c, cwd, none)
+                    out.push(start)
+                    if let some(ToolResult(_, _, content, is_err)) = results.get(c.id) {
+                        out.push(tool_result_update(c.id, content, is_err, none))
+                    }
+                }
+            }
+            ToolResult(_, _, _, _) => {}
+        }
+    }
+    return out
+}

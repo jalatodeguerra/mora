@@ -6,6 +6,7 @@
 /// description: Reviews a diff for bugs. Use after finishing a change.
 /// tools: read, grep, find, ls
 /// model: opencode-go/deepseek-v4.1-flash
+/// isolation: worktree        (optional: run in a git worktree of its own)
 /// ---
 /// You are a careful code reviewer. ...
 /// ```
@@ -26,6 +27,9 @@ pub struct AgentDef {
     pub model: str? = none
     /// The system prompt; empty means the default mora prompt.
     pub prompt: str = ""
+    /// `none` or `worktree`: whether the agent runs in its own git worktree (the `task` call can
+    /// override it).
+    pub isolation: str = "none"
     /// Where it was loaded from (`built-in` for `general`).
     pub source: str = "built-in"
 }
@@ -113,6 +117,13 @@ pub fn parse(text: str, fallback_name: str, source: str) -> Result[AgentDef] {
             } else if key == "model" {
                 if !val.is_empty() && val != "inherit" {
                     def.model = some(unquote(val))
+                }
+            } else if key == "isolation" {
+                let v = unquote(val).to_lower()
+                if v == "worktree" || v == "none" {
+                    def.isolation = v
+                } else if !v.is_empty() {
+                    return err("unknown isolation `{v}` (use none or worktree)")
                 }
             } else if key == "tools" {
                 list_key = "tools"

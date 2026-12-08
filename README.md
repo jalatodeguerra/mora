@@ -46,6 +46,10 @@ $ colibri build . -o mora && ./mora -p "..."                      # one executab
 | `--keep-recent-tokens N` | recent tokens kept verbatim when compacting (default 20000) |
 | `--no-compact` | never compact |
 | `--no-mcp` | do not connect to MCP servers |
+| `--no-lsp` | no language servers: no `lsp` tool, no diagnostics after edits |
+| `--no-rules` | do not load stream rules (`.mora/rules`) |
+| `--no-memory` | no memory tools and no Memories section in the system prompt |
+| `--advisor P/M`, `--advisor-every turn\|tool_batch` | second model that reviews turns and injects guidance (also `advisor` in `config.json`) |
 | `--subagent-depth N` | levels of subagents the `task` tool allows (default 1; 0 removes the tool) |
 | `--base-url URL --wire openai\|anthropic --api-key-env VAR` | define the `--model` provider as any compatible endpoint (local servers, mocks) |
 
@@ -84,6 +88,65 @@ atomically, bottom-up. CRLF files stay CRLF, a missing or present final newline 
 successful edit the result shows the changed region with its new anchors. `--edit-mode replace` gives the
 classic `edit` tool (exact `old_string` -> `new_string`) and plain numbered `read` output.
 
+### Language servers (LSP)
+
+mora talks to language servers the way an editor does (`lsp/`: JSON-RPC with `Content-Length` framing over
+a piped child process). Servers start lazily on first use, one per language and project root (the nearest
+directory with a marker file such as `Cargo.toml`, `go.mod`, `package.json`, `pyproject.toml`,
+`compile_commands.json`, `colibri.toml`, searched up to the working directory; else the working directory),
+and stop when the run ends. Only servers found on `PATH` are used (`.exe`/`.cmd` too on Windows); if none
+is installed nothing changes and the `lsp` tool is not offered.
+
+| Extensions | Server |
+| --- | --- |
+| `.rs` | `rust-analyzer` |
+| `.go` | `gopls` |
+| `.ts .tsx .js .jsx .mjs .cjs` | `typescript-language-server --stdio` |
+| `.py` | `pyright-langserver --stdio`, else `pylsp` |
+| `.c .h .cc .cpp .cxx .hpp .hh` | `clangd` |
+| `.colibri` | `colibri lsp` |
+
+Two things come out of it:
+
+- **Diagnostics after edits.** When `write`, `edit` or `hashline_edit` succeed on a file that has a server,
+  mora syncs the new text (`didOpen` / full-text `didChange`), waits up to 1.5 s for the server to publish
+  diagnostics (3x that when the server was just started) and appends up to 20 errors and warnings to the
+  tool result, so the model sees what it broke straight away:
+
+  ```text
+  LSP diagnostics after edit (pyright): 1 error, 0 warnings
+    src/a.py:2:10 error: Type "Literal['s']" is not assignable to declared type "int" [Pyright reportAssignmentType]
+  ```
+
+  It is an `after_tool` hook that wraps whatever hooks are installed (they run first and keep working).
+- **The `lsp` tool**, with `op`: `diagnostics(path)`, `definition|references|hover(path, line, col)`,
+  `symbols(path)` (outline) and `rename(path, line, col, new_name)`. Lines and columns are 1-based for the
+  model (columns count characters); mora converts to the server's 0-based UTF-16 columns and back, so lines
+  with accents or emoji are right. `rename` applies the server's `WorkspaceEdit` (both `documentChanges` and
+  `changes`, plus create/rename/delete operations) to the files all-or-nothing and lists the changed files.
+
+Configuration in `$MORA_HOME/config.json`; a configured server replaces a built-in one of the same name and
+wins for its extensions:
+
+```json
+{"lsp": {
+  "enabled": true,
+  "diagnostics_timeout": 1.5,
+  "diagnostics_settle": 0.25,
+  "max_diagnostics": 20,
+  "startup_timeout": 10,
+  "request_timeout": 15,
+  "servers": {
+    "my-ruff": {"command": "ruff", "args": ["server"], "extensions": [".py"],
+                "root_markers": ["pyproject.toml"], "env": {}, "language_id": "python"}
+  }
+}}
+```
+
+`"enabled": false` or `--no-lsp` turns it all off. A server that fails to start is remembered and skipped
+quietly for the rest of the run. Tests use a small fake server (`tests/fixtures/lsp_server.py`); real
+pyright and `colibri lsp` were also tried by hand, rust-analyzer and the others only through their config.
+
 ### Skills
 
 Agent Skills: a directory with a `SKILL.md` whose frontmatter has `name` and `description`. mora looks in
@@ -120,6 +183,12 @@ an unknown `/name` is sent unchanged. `mora config` lists everything that was di
 }
 ```
 
+Prompt-cache routing: providers such as OpenCode Go key their prompt cache on a session header
+(`x-opencode-session`). By default mora sends a stable id for the project, the first 32 hex digits of
+the SHA-256 of the working directory, so every run there (and every subagent, worktree children
+included) reuses the cached prompt prefix. `"routing": "session"` in `config.json` sends a fresh
+id per session instead. `$MORA_SESSION_HEADER` overrides the value for every request of a run.
+
 `"shell": "<program>"` (or `$MORA_SHELL`) picks the shell of the `bash` tool.
 
 Context windows and compaction can also be set in `config.json`: `"context_window": 200000`,
@@ -152,6 +221,66 @@ the earlier summary together with the newer messages. Events: `CompactionStart(r
 or `manual`). From code: `agent.compact(instructions)` compacts now; `agent.context_tokens()` reports
 the size. The summary request uses the primary model and `--max-tokens` limits; a failed automatic
 compaction is reported and not retried during that run.
+
+### Stream rules (TTSR)
+
+Rules are markdown files in `<cwd>/.mora/rules/` and `$MORA_HOME/rules/` (project first, first name
+wins; `--no-rules` turns them off). They follow oh-my-pi's "time-traveling stream rules": the rule costs
+nothing until the model actually does the thing it forbids.
+
+```markdown
+---
+name: no-unwrap
+description: Avoid unwrap in library code
+match:                       # a regex or a list (Rust syntax, no look-around); any match triggers
+  - '\.unwrap\(\)'
+  - 'panic!\('
+scope: text                  # text (default) | thinking | tool_args | all
+tools: write, edit           # optional, for tool_args: only calls of these tools (`prefix*` allowed)
+---
+Do not use unwrap or panic in library code; return a Result instead.
+```
+
+While the model streams, its text, thinking and tool-call arguments (per `scope`) are matched against
+every rule that has not fired yet. On the first match mora closes the stream at once, throws the partial
+assistant message away (it is never recorded, a half-written tool call never runs), appends
+`<system-reminder>Rule "no-unwrap": ...</system-reminder>` as a user message and calls the model again.
+Each rule fires **at most once per session**: it is stored as a `custom` session entry
+(`custom_type: "rule"`), so `--continue` does not fire it again, and the reminder message is carried over
+every compaction (it stays right after the summary). At most 3 rule retries happen per model turn
+(`max_rule_retries`); after that the turn streams unchecked. Events: `RuleTriggered(name)` (`--json`:
+`rule_triggered`; text mode prints `[rule] ...` on stderr). Matching looks at the newest ~256 bytes plus
+each delta while streaming and at the whole message once it is complete, so a short reply that arrives in
+one piece is still caught; anchors (`^`, `$`) are therefore not meaningful. So that nothing of a
+discarded answer is ever shown (terminal, `--json`, ACP client), the stream of a call is held back while a
+rule is armed and shown when the call ended without a hit: with rules loaded the text appears per model call
+instead of token by token (once every rule has fired, or the retry cap is reached, streaming is live again).
+A rule retry is the same turn: one `TurnStart`/`TurnEnd`, and it does not count against `max_steps`. Rules apply to the main agent, not to subagents. `.claude/rules` is not read: in Claude Code it
+holds always-on instructions, not triggers.
+
+### Advisor
+
+`--advisor provider/model` (or `"advisor": {"model", "every", "prompt"}` in `config.json`) adds a second
+model that reviews the agent's work. After a turn (`every: "turn"`, default) or after each batch of tool
+calls (`"tool_batch"`) it is shown the task, the assistant's last message and its tool calls with clipped
+results, and answers `OK` or brief guidance. Guidance becomes a user message
+`<system-reminder>Advisor: ...</system-reminder>` before the next model call (event `Advice(text)`); with
+`turn`, guidance on a *final* answer makes the agent take another turn (at most 2 per run). The advisor
+uses its own system prompt (replaceable with `prompt`), no tools and at most 400 output tokens, runs on the
+same backend (so its provider must be known to mora), and never blocks the run: a failure becomes an
+`AdvisorError(error)` event and the run goes on. Its tokens are part of `Outcome.usage` and also reported
+as `Outcome.advisor` (`--json` `agent_end.advisor_usage`, `-v` done line).
+
+### Memory
+
+Three tools keep notes across sessions: `memory_save {content, tags?, scope?, pinned?}`,
+`memory_search {query, limit?}` (ranked by word overlap: exact word 3, tag 2, part of a word 1, whole phrase
++4, pinned +1; newest first among equals; default 5 results, max 20) and `memory_forget {id}`. Notes are
+JSONL lines (`id`, `ts`, `scope`, `content`, `tags`, `pinned`) in `<project>/.mora/memory.jsonl` (scope
+`project`, the default) and `$MORA_HOME/memory.jsonl` (scope `global`). At session start the system prompt
+gets a short `# Memories` section: a hint that `memory_search` exists and the pinned, then newest, notes
+that fit in about 400 tokens (built once, so the prompt stays cache-stable). `--no-memory` removes the
+tools and the section. Subagents get the tools and the section too.
 
 ### Parallel tools
 
@@ -233,10 +362,62 @@ model: opencode-go/deepseek-v4.1-flash
 You are a careful code reviewer. Report concrete bugs with file and line.
 ```
 
+### Worktree isolation
+
+`task {..., isolation: "worktree"}` (or `isolation: worktree` in an agent type's frontmatter; the call
+overrides the type) runs the child in its own git worktree, so a subagent that edits files cannot
+step on the parent or on other concurrent children. The worktree is
+`<repo>/.mora/worktrees/<task-id>` on a new branch `mora/<session>-<task-id>` started from `HEAD`; the
+directory is added to `.git/info/exclude` (no tracked file changes). The child's tools run with that
+directory as the working directory (the parent's offset inside the repo is kept). When the child ends
+mora commits anything it left uncommitted onto the branch (`mora task <id>: <description>`) and the
+tool result reports the branch, path, base commit, whether it had to commit, and `git diff --stat`.
+Nothing is merged for you. A child that changed nothing leaves nothing behind: worktree and branch are
+removed. Concurrent tasks get separate worktrees (creation is serialized, git's lock files race
+otherwise). Outside a git repository (or in one without commits) the call is an error result that
+says isolation needs git.
+
 `tools` limits the child's tools (exact names, case-insensitive, `prefix*`; Claude Code's `Read`, `Glob`,
 `Bash` ... are mapped), `model` is `provider/model[,fallbacks]` or a bare id on the parent's provider
 (`inherit` = parent's), and the body replaces the default system prompt. A `model` argument of the
 `task` call overrides all of that.
+
+## ACP server (`mora acp`)
+
+`mora acp` speaks the [Agent Client Protocol](https://agentclientprotocol.com) as the *agent* over
+stdio (newline-delimited JSON-RPC 2.0), so an editor or another host can drive mora. Model and
+other flags go before `acp` (`mora --model p/m --no-session acp`); logs go to stderr, never to the stream.
+
+| ACP | mora |
+| --- | --- |
+| `initialize` | protocol version 1; `loadSession`, `promptCapabilities.embeddedContext`, `mcpCapabilities.http`; no auth methods (`authenticate` is a no-op) |
+| `session/new {cwd, mcpServers}` | a session in `cwd` with the built-in tools, mora's own `mcp.json` servers plus the client's (stdio and http), the `task` tool; session files as usual |
+| `session/load` | reopens the stored session, replays it as `session/update`s (user, thought and message chunks, tool calls with their results), then continues with its context |
+| `session/prompt` | runs the agent; text, `resource_link` and embedded `resource` blocks become the prompt; streams `agent_message_chunk`, `agent_thought_chunk`, `tool_call` (kind `read`/`edit`/`execute`/`search`/`fetch`/`think`/`other`, title, `pending`), `tool_call_update` (`in_progress`, `completed`/`failed` with content; `write` and `edit` carry a `diff`) and `plan` (from the `todo` tool); stop reasons `end_turn`, `max_turn_requests` (`--max-steps`), `max_tokens`, `cancelled`; a failing model call is a JSON-RPC error |
+| `session/cancel` | aborts the stream and running tools, releases pending permission requests, the turn ends `cancelled` |
+| `session/set_mode` | `ask` (default) and `auto` (no permission requests) |
+| `session/request_permission` | sent before `write`, `edit`, `hashline_edit` and `bash` (options allow once / always, reject once / always; *always* is remembered per group, edit or execute, for the session); a reject or a cancelled outcome denies the call and the model is told. Also applies to subagents' calls |
+| `fs/read_text_file`, `fs/write_text_file` | used for `read` and `write` when the client advertises them (editor buffers win over disk); on a client error mora falls back to the local file |
+
+Subagent tool calls show up as `tool_call`s with ids `<task>:<call id>` and titles prefixed `[agent]`;
+their text is not streamed. Not implemented: terminals (`bash` runs locally), `session/list`, images and
+audio in prompts, slash commands, config options.
+
+A session gets the same setup as the CLI: memory tools and the Memories prompt section (`--no-memory`),
+the `lsp` tool and diagnostics appended to edit results (`--no-lsp`, `lsp` in `config.json`), stream rules
+(`--no-rules`), the advisor (`--advisor`, `advisor` in `config.json`). Hooks are chained: the permission
+prompt runs first, then the LSP hook, and a denial or stop from either wins. Rule and advisor events
+(`RuleTriggered`, `Advice`) are sent as `agent_thought_chunk`s (`[rule name]`, `[advisor] ...`); advisor
+failures and subagents' rule/advisor events are not sent. Subagents get the memory and `lsp` tools too.
+Not carried over: prompt templates (`/name`).
+
+Stdin is read with `io.read_line`, which suspends only the reading coroutine (Colibri #210), so cancel and
+answers arrive while a turn runs, on every platform.
+
+Tests: `acp/proto_test.colibri` (mapping), `acp/server_test.colibri` (the server in-process with a scripted model, a
+`Channel` as the transport) and `tests/fixtures/acp_client.py`, a real
+ACP client that spawns `mora acp` against the e2e mock provider (initialize, turns, permissions, cancel, load,
+client fs, MCP); `acp/client_test.colibri` and `tests/e2e/run.sh` both run it.
 
 ## Providers
 
@@ -281,15 +462,18 @@ ai/                     provider layer (imports only util): types, request, sse,
                         errors, stream (the entry point: prepare + stream)
 mcp/                    MCP client: jsonrpc (framing, SSE, result flattening), config, client (stdio + HTTP),
                         tools (McpTool, connect_all)
-subagent/               the task tool: agents (types, discovery), sessions (linked child sessions), task_tool
+subagent/               the task tool: agents (types, discovery), sessions (linked child sessions), worktree (git isolation), task_tool
+acp/                    ACP server: proto (wire format and mapping), server (sessions, permissions, client fs); cli/acp_cmd wires it
 agent/                  the loop: tool (Tool interface), hooks, store (SessionStore, MemoryStore),
-                        events, provider (ModelBackend interface), loop (Agent), compaction, todo
+                        events, provider (ModelBackend interface), loop (Agent), compaction, todo,
+                        rules (stream rules), advisor
+memory/                 store.colibri: the memory JSONL files, search, prompt section
 tools/                  read write edit hashline bash grep find ls todo web_fetch html, support (schemas, globs), all
 resources/              frontmatter, skills, context (AGENTS.md/CLAUDE.md), templates (slash commands)
 session/                jsonl.colibri: SessionStore on JSONL files
 util/                   abort (cancellation), jsonx (deterministic JSON)
 tests/e2e/              run.sh + mock_server.py: the real CLI against a mock provider
-tests/fixtures/         mcp_server.py: a tiny MCP server (stdio and HTTP) used by the tests
+tests/fixtures/         mcp_server.py (a tiny MCP server) and acp_client.py (an ACP test client) used by the tests
 *_test.colibri          unit tests next to the code
 NOTES-colibri-gaps.md   Colibri problems found while building this
 ```

@@ -4,13 +4,18 @@ import io
 import os
 import rand
 import str
+import agent.advisor
 import agent.compaction
+import agent.hooks
 import agent.loop
 import agent.provider
+import agent.rules
 import agent.tool
 import agent.store
 import ai.providers
 import ai.types
+import lsp.setup
+import cli.acp_cmd
 import cli.config
 import cli.listing
 import cli.prompt
@@ -18,6 +23,7 @@ import cli.render
 import resources.context
 import resources.skills
 import resources.templates
+import memory.store as memstore
 import mcp.client as mcp_client
 import mcp.config as mcp_config
 import mcp.tools as mcp_tools
@@ -25,6 +31,7 @@ import session.jsonl
 import subagent.agents
 import subagent.task_tool
 import tools.all
+import tools.memory as memtools
 import util.platform
 
 /// Model run in print mode when nothing else is configured: see `config.DEFAULT_MODEL`.
@@ -34,7 +41,7 @@ pub const MAX_STEPS_DEFAULT = 50
 pub fn make_parser() -> args.Parser {
     let p = args.parser(
         "mora",
-        about: "A minimal coding agent. Usage: mora [-p PROMPT | PROMPT...] | mora models [PROVIDER]",
+        about: "A minimal coding agent. Usage: mora [-p PROMPT | PROMPT...] | mora models [PROVIDER] | mora acp",
     )
     p.option("prompt", short: "p", help: "Prompt to run in print mode")
     p.option(
@@ -80,11 +87,25 @@ pub fn make_parser() -> args.Parser {
     p.flag("no-skills", help: "Do not discover or list skills")
     p.flag("list-resources", help: "List context files, skills and prompt templates, then exit")
     p.flag("no-mcp", help: "Do not connect to MCP servers (mcp.json / .mcp.json)")
+    p.flag(
+        "no-lsp",
+        help: "Do not start language servers (no lsp tool, no diagnostics after edits)",
+    )
     p.int_option(
         "subagent-depth",
         default: 1,
         help: "Levels of subagents the `task` tool allows (0 disables the tool)",
     )
+    p.flag("no-rules", help: "Do not load stream rules (.mora/rules)")
+    p.flag(
+        "no-memory",
+        help: "No long-term memory: no memory tools, no Memories section in the prompt",
+    )
+    p.option(
+        "advisor",
+        help: "provider/model of an advisor that reviews each turn and injects guidance (config.json: advisor.model)",
+    )
+    p.option("advisor-every", help: "When the advisor looks: turn (default) or tool_batch")
     p.flag("all", help: "With `models`: also list embedding models")
     p.flag("version", help: "Print the version")
     return p
@@ -239,6 +260,37 @@ pub fn run() -> int {
         return list_models(reg, name, parsed.flag("all"), parsed.flag("verbose"))
     }
 
+    if positional.first() == some("acp") {
+        let advisor_cfg = match advisor_settings(parsed, cfg) {
+            ok(a)  => a
+            err(e) => return fail("{e}")
+        }
+        let settings = match compaction_settings(parsed, cfg, models[0]) {
+            ok(x)  => x
+            err(e) => return fail("{e}")
+        }
+        return acp_cmd.run(
+            acp_cmd.Options {
+                home: home,
+                models: models,
+                registry: reg,
+                edit_mode: edit_mode,
+                settings: settings,
+                max_steps: parsed.int_option("max-steps") or MAX_STEPS_DEFAULT,
+                no_session: parsed.flag("no-session"),
+                no_mcp: parsed.flag("no-mcp"),
+                no_skills: parsed.flag("no-skills"),
+                subagent_depth: parsed.int_option("subagent-depth") or 1,
+                verbose: parsed.flag("verbose"),
+                no_lsp: parsed.flag("no-lsp"),
+                no_memory: parsed.flag("no-memory"),
+                no_rules: parsed.flag("no-rules"),
+                lsp: cfg.lsp,
+                advisor: advisor_cfg,
+            },
+        )
+    }
+
     let prompt_text = match parsed.option("prompt") {
         some(p) => p
         none    => positional.join(" ")
@@ -252,6 +304,10 @@ pub fn run() -> int {
     let cwd = match parsed.option("cwd") {
         some(c) => c
         none    => os.cwd() or "."
+    }
+    if cfg.routing != some("session") && os.env(providers.SESSION_OVERRIDE_ENV) == none {
+        // One routing key for every session of this project (and its subagents).
+        os.set_env(providers.SESSION_OVERRIDE_ENV, providers.project_routing_id(cwd))
     }
     let verbose = parsed.flag("verbose")
     let files = prompt.load_context_files(home, cwd)
@@ -269,6 +325,30 @@ pub fn run() -> int {
             }
         }
         d.skills
+    }
+    let found_rules: List[rules.Rule] = if parsed.flag("no-rules") {
+        []
+    } else {
+        let d = rules.discover(home, cwd)
+        for w in d.warnings {
+            io.eprintln("mora: warning: rule {w}")
+        }
+        if verbose && !d.rules.is_empty() {
+            io.eprintln("[rules] {d.rules.map(fn(r) => r.name).join(", ")}")
+        }
+        d.rules
+    }
+    let advisor_cfg = match advisor_settings(parsed, cfg) {
+        ok(a)  => a
+        err(e) => return fail("{e}")
+    }
+    let mut memory_section = ""
+    if !parsed.flag("no-memory") {
+        let mp = memstore.paths(home, cwd)
+        for t in memtools.tools_for(mp) {
+            tool_list.push(t)
+        }
+        memory_section = memstore.prompt_section(memstore.load_all(mp), MEMORY_PROMPT_TOKENS)
     }
     let templates_found = templates.discover(home, context.user_home(), cwd)
     let final_prompt = templates.expand_prompt(prompt_text, templates_found) or prompt_text
@@ -295,6 +375,16 @@ pub fn run() -> int {
         err(e) => return fail("{e}")
     }
     let renderer = render.Renderer.new(render.Style { json: parsed.flag("json"), verbose: verbose })
+    let lsp_setup = match setup.install(
+        tool_list,
+        cfg.lsp,
+        cwd,
+        parsed.flag("no-lsp"),
+        hooks.NoHooks {},
+    ) {
+        ok(i)  => i
+        err(e) => return fail("{e}")
+    }
     let mcp_clients = add_ecosystem_tools(
         tool_list,
         parsed,
@@ -307,10 +397,12 @@ pub fn run() -> int {
         settings,
         renderer,
         verbose,
+        memory_section,
+        lsp_setup.hooks,
     )
     let agent = loop.Agent.new(
         loop.AgentConfig {
-            system: prompt.build_with(tool_list, cwd, files, found_skills),
+            system: "{prompt.build_with(tool_list, cwd, files, found_skills)}{memory_section}",
             models: models,
             backend: provider.RegistryBackend { registry: reg },
             store: st,
@@ -320,6 +412,9 @@ pub fn run() -> int {
             cwd: cwd,
             session_id: session_id,
             compaction: settings,
+            hooks: lsp_setup.hooks,
+            rules: found_rules,
+            advisor: advisor_cfg,
         },
     )
     if parsed.flag("continue") {
@@ -327,6 +422,7 @@ pub fn run() -> int {
             ok(n) => n
             err(e) => {
                 mcp_tools.close_all(mcp_clients)
+                setup.close(lsp_setup)
                 return fail("cannot load session: {e}")
             }
         }
@@ -341,6 +437,7 @@ pub fn run() -> int {
     let outcome = agent.run(final_prompt)
     watcher.cancel()
     mcp_tools.close_all(mcp_clients)
+    setup.close(lsp_setup)
 
     return match outcome.stop {
         Aborted => 130
@@ -355,6 +452,22 @@ pub fn run() -> int {
             0
         }
     }
+}
+
+/// Token budget of the Memories section of the system prompt.
+pub const MEMORY_PROMPT_TOKENS = acp_cmd.MEMORY_PROMPT_TOKENS
+
+/// The advisor from `--advisor` / `--advisor-every`, then `config.json`; none when no model is named.
+pub fn advisor_settings(parsed: args.Parsed, cfg: config.Config) -> Result[advisor.Settings?] {
+    let spec = parsed.option("advisor") or cfg.advisor_model or return ok(none)
+    let model = types.ModelRef.parse(spec).map_err(fn(e) => error("--advisor: {e.message()}"))?
+    let every_name = parsed.option("advisor-every") or (cfg.advisor_every or "turn")
+    let every = advisor.Every.parse(every_name) or {
+        return err("unknown advisor schedule `{every_name}` (use turn or tool_batch)")
+    }
+    return ok(
+        some(advisor.Settings { model: model, every: every, prompt: cfg.advisor_prompt or "" }),
+    )
 }
 
 fn int_flag(parsed: args.Parsed, name: str) -> Result[int?] {
@@ -406,6 +519,8 @@ fn add_ecosystem_tools(
     settings: compaction.Settings,
     renderer: render.Renderer,
     verbose: bool,
+    memory_section: str,
+    child_hooks: hooks.Hooks,
 ) -> List[mcp_client.Client] {
     let clients: List[mcp_client.Client] = []
     if !parsed.flag("no-mcp") {
@@ -444,9 +559,12 @@ fn add_ecosystem_tools(
                     backend: backend,
                     models: models,
                     tools: base,
-                    base_system: fn(ts) => prompt.build_with(ts, cwd, files, found_skills),
+                    base_system: fn(
+                        ts,
+                    ) => "{prompt.build_with(ts, cwd, files, found_skills)}{memory_section}",
                     agents: found.agents,
                     on_event: fn(e) { renderer.show(e) },
+                    hooks: child_hooks,
                     home: if parsed.flag("no-session") { none } else { some(home) },
                     max_depth: depth,
                     max_steps: parsed.int_option("max-steps") or MAX_STEPS_DEFAULT,
@@ -496,4 +614,27 @@ test "runs without a session file still get a session id for the provider header
     assert(a != ephemeral_session_id())
     let h = providers.build_headers(providers.opencode_go(), providers.Wire.OpenAi, some("k"), a)
     assert_eq(h["x-opencode-session"], a)
+}
+
+test "advisor settings: flag beats config, schedule is checked" {
+    let cfg = config.parse(r#"{"advisor":{"model":"a/b","every":"tool_batch"}}"#).expect("parses")
+    let p = make_parser()
+    let none_given = p.parse(["mora"]).expect("parses")
+    let from_cfg = advisor_settings(none_given, cfg).expect("ok").expect("some")
+    assert_eq(from_cfg.model.model, "b")
+    assert_eq(from_cfg.every, advisor.Every.ToolBatch)
+    let flagged = p.parse(["mora", "--advisor", "x/y", "--advisor-every", "turn"]).expect("parses")
+    let s = advisor_settings(flagged, cfg).expect("ok").expect("some")
+    assert_eq(s.model.to_str(), "x/y")
+    assert_eq(s.every, advisor.Every.Turn)
+    assert(
+        advisor_settings(p.parse(["mora", "--advisor", "nomodel"]).expect("parses"), cfg).is_err(),
+    )
+    assert(
+        advisor_settings(
+            p.parse(["mora", "--advisor", "a/b", "--advisor-every", "never"]).expect("parses"),
+            cfg,
+        ).is_err(),
+    )
+    assert(advisor_settings(none_given, config.Config {}).expect("ok").is_none())
 }

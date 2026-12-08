@@ -1,0 +1,390 @@
+/// Applying LSP text edits and `WorkspaceEdit`s to files: all edits of all files are checked
+/// first, nothing is written unless every file can be changed, and a write that fails half way
+/// puts the files already changed back.
+import fs
+import json
+import path
+import lsp.uri
+import util.jsonx
+import util.platform
+
+/// One `TextEdit`: a range in LSP coordinates (0-based lines, UTF-16 columns) and its new text.
+pub struct TextEdit {
+    pub start_line: int
+    pub start_col: int
+    pub end_line: int
+    pub end_col: int
+    pub new_text: str
+}
+
+fn position_of(v: json.Value, key: str) -> Result[(int, int), str] {
+    let p = v.get(key) or return err("text edit without `{key}`")
+    let line = jsonx.get_int(p, "line") or return err("position without a line")
+    let ch = jsonx.get_int(p, "character") or return err("position without a character")
+    return ok((line, ch))
+}
+
+/// Parses an array of `TextEdit` / `AnnotatedTextEdit` objects.
+pub fn parse_edits(items: List[json.Value]) -> Result[List[TextEdit], str] {
+    let out: List[TextEdit] = []
+    for it in items {
+        let range = it.get("range") or return err("text edit without a range")
+        let (sl, sc) = position_of(range, "start")?
+        let (el, ec) = position_of(range, "end")?
+        out.push(
+            TextEdit {
+                start_line: sl,
+                start_col: sc,
+                end_line: el,
+                end_col: ec,
+                new_text: jsonx.get_str(it, "newText") or "",
+            },
+        )
+    }
+    return ok(out)
+}
+
+/// Byte offset of the start of every line (always at least one entry).
+fn line_starts(text: str) -> List[int] {
+    let out = [0]
+    let mut from = 0
+    while true {
+        let nl = text.find_from("\n", from) or break
+        out.push(nl + 1)
+        from = nl + 1
+    }
+    return out
+}
+
+fn offset_of(text: str, starts: List[int], line: int, col: int) -> int {
+    if line < 0 {
+        return 0
+    }
+    if line >= starts.len() {
+        return text.len()
+    }
+    let s = starts[line]
+    let mut e = if line + 1 < starts.len() { starts[line + 1] - 1 } else { text.len() }
+    if e > s && line + 1 < starts.len() && text[s..e].ends_with("\r") {
+        e -= 1
+    }
+    return s + uri.byte_of_utf16(text[s..e], col)
+}
+
+/// Applies `edits` (all relative to `text`) and returns the new text. Inserts at one position
+/// keep the order of the list; overlapping ranges are an error.
+pub fn apply_edits(text: str, edits: List[TextEdit]) -> Result[str, str] {
+    let starts = line_starts(text)
+    let spans: List[(int, int, int, str)] = []
+    for (i, e) in edits.iter().enumerate() {
+        let a = offset_of(text, starts, e.start_line, e.start_col)
+        let b = offset_of(text, starts, e.end_line, e.end_col)
+        if b < a {
+            return err("text edit {i + 1} has its end before its start")
+        }
+        spans.push((a, b, i, e.new_text))
+    }
+    spans.sort()
+    let sb = StrBuilder()
+    let mut cursor = 0
+    for (a, b, _, new_text) in spans {
+        if a < cursor {
+            return err("overlapping text edits")
+        }
+        sb.push(text[cursor..a])
+        sb.push(new_text)
+        cursor = b
+    }
+    sb.push(text[cursor..text.len()])
+    return ok(sb.to_str())
+}
+
+/// The state of one file after a `WorkspaceEdit`: `after` is `none` for a deleted file.
+pub struct FileChange {
+    pub path: str
+    pub before: str?
+    pub after: str?
+}
+
+/// Works out what a `WorkspaceEdit` (both `documentChanges` and `changes` forms, including
+/// create/rename/delete operations) does to the files, without writing anything.
+/// `synced` gives the version of a document mora last told the server about (`none` for a file
+/// the server has not got open): a versioned edit for another version was computed from text
+/// that is not the text on disk and is rejected.
+pub fn plan(
+    edit: json.Value,
+    windows: bool,
+    synced: fn(str) -> int?,
+) -> Result[List[FileChange], str] {
+    let before = Map[str, str?]()
+    let after = Map[str, str?]()
+    let order: List[str] = []
+    let load = fn(p: str) -> str? {
+        if after.contains_key(p) {
+            return after[p]
+        }
+        if fs.is_file(p) {
+            return fs.read(p).ok()
+        }
+        return none
+    }
+    let touch = fn(p: str) {
+        if !before.contains_key(p) {
+            before[p] = if fs.is_file(p) { fs.read(p).ok() } else { none }
+            order.push(p)
+        }
+    }
+    let edit_file = fn(u: str, items: List[json.Value], version: int?) -> Result[(), str] {
+        let p = uri.uri_to_path_for(u, windows) or return err("unsupported URI `{u}`")
+        if let some(v) = version {
+            if let some(cur) = synced(p) {
+                if v != cur {
+                    return err(
+                        "stale edit for `{p}`: the server worked on version {v}, mora synced version {cur}",
+                    )
+                }
+            }
+        }
+        let text = load(p) or return err("cannot read `{p}`")
+        let parsed = parse_edits(items)?
+        let next = apply_edits(text, parsed).map_err(fn(m) => "`{p}`: {m}")?
+        touch(p)
+        after[p] = some(next)
+        return ok(())
+    }
+    if let some(dc) = jsonx.get_list(edit, "documentChanges") {
+        for ch in dc {
+            match jsonx.get_str(ch, "kind") {
+                some("create") => {
+                    let u = jsonx.get_str(ch, "uri") or return err("create without a uri")
+                    let p = uri.uri_to_path_for(u, windows) or return err("unsupported URI `{u}`")
+                    touch(p)
+                    if load(p).is_none() {
+                        after[p] = some("")
+                    }
+                }
+                some("delete") => {
+                    let u = jsonx.get_str(ch, "uri") or return err("delete without a uri")
+                    let p = uri.uri_to_path_for(u, windows) or return err("unsupported URI `{u}`")
+                    touch(p)
+                    after[p] = none
+                }
+                some("rename") => {
+                    let o = jsonx.get_str(ch, "oldUri") or return err("rename without oldUri")
+                    let n = jsonx.get_str(ch, "newUri") or return err("rename without newUri")
+                    let po = uri.uri_to_path_for(o, windows) or return err("unsupported URI `{o}`")
+                    let pn = uri.uri_to_path_for(n, windows) or return err("unsupported URI `{n}`")
+                    let text = load(po) or return err("cannot rename `{po}`: not a file")
+                    touch(po)
+                    touch(pn)
+                    after[po] = none
+                    after[pn] = some(text)
+                }
+                some(other) => return err("unsupported resource operation `{other}`")
+                none => {
+                    let td = ch.get("textDocument") or return err(
+                        "document change without textDocument",
+                    )
+                    let u = jsonx.get_str(td, "uri") or return err("textDocument without a uri")
+                    edit_file(u, jsonx.get_list(ch, "edits") or [], jsonx.get_int(td, "version"))?
+                }
+            }
+        }
+    } else if let some(changes) = edit.get("changes") {
+        for u in changes.keys() {
+            edit_file(u, jsonx.get_list(changes, u) or [], none)?
+        }
+    }
+    let out: List[FileChange] = []
+    for p in order {
+        let b = before[p]
+        let a = after[p]
+        if a != b {
+            out.push(FileChange { path: p, before: b, after: a })
+        }
+    }
+    return ok(out)
+}
+
+fn write_file(p: str, text: str) -> Result[()] {
+    if let some(dir) = path.parent(p) {
+        if !dir.is_empty() && !fs.exists(dir) {
+            fs.create_dir(dir)?
+        }
+    }
+    let tmp = "{p}.mora-lsp.tmp"
+    fs.write(tmp, text)?
+    if let err(e) = fs.rename(tmp, p) {
+        let _ = fs.remove(tmp)
+        return err(e)
+    }
+    return ok(())
+}
+
+fn restore(c: FileChange) {
+    match c.before {
+        some(t) => {
+            let _ = write_file(c.path, t)
+        }
+        none => {
+            let _ = fs.remove(c.path)
+        }
+    }
+}
+
+/// Writes the planned changes. On the first failure the files already written are put back.
+pub fn commit(changes: List[FileChange]) -> Result[(), str] {
+    let done: List[FileChange] = []
+    for c in changes {
+        let r = match c.after {
+            some(t) => write_file(c.path, t)
+            none    => if fs.exists(c.path) { fs.remove(c.path) } else { ok(()) }
+        }
+        if let err(e) = r {
+            let mut k = done.len()
+            while k > 0 {
+                k -= 1
+                restore(done[k])
+            }
+            restore(c)
+            return err("cannot write `{c.path}`: {e.message()}; earlier changes were undone")
+        }
+        done.push(c)
+    }
+    return ok(())
+}
+
+/// `plan` then `commit`: the changed files, or an error with nothing changed.
+pub fn apply_workspace_edit(
+    edit: json.Value,
+    synced: fn(str) -> int?,
+) -> Result[List[FileChange], str] {
+    let changes = plan(edit, platform.is_windows(), synced)?
+    commit(changes)?
+    return ok(changes)
+}
+
+fn at(l: int, c: int) -> json.Value {
+    let o = jsonx.obj()
+    o.int("line", l)
+    o.int("character", c)
+    return o.build()
+}
+
+fn te(sl: int, sc: int, el: int, ec: int, text: str) -> json.Value {
+    let r = jsonx.obj()
+    r.val("start", at(sl, sc))
+    r.val("end", at(el, ec))
+    let o = jsonx.obj()
+    o.val("range", r.build())
+    o.str("newText", text)
+    return o.build()
+}
+
+fn edits_of(vs: List[json.Value]) -> List[TextEdit] => parse_edits(vs).expect("edits")
+
+test "edits are applied by range, in any order" {
+    let text = "let a = 1\nlet b = 2\n"
+    let r = apply_edits(
+        text,
+        edits_of([te(1, 4, 1, 5, "beta"), te(0, 4, 0, 5, "alpha")]),
+    )
+    assert_eq(r, ok("let alpha = 1\nlet beta = 2\n"))
+}
+
+test "inserts at one position keep list order and overlaps are rejected" {
+    let ins = apply_edits("ab", edits_of([te(0, 1, 0, 1, "X"), te(0, 1, 0, 1, "Y")]))
+    assert_eq(ins, ok("aXYb"))
+    let over = apply_edits("abcdef", edits_of([te(0, 1, 0, 4, ""), te(0, 3, 0, 5, "")]))
+    assert(over.is_err())
+}
+
+test "columns are UTF-16 units, CRLF is kept and ends past the line clamp" {
+    // "é😀x": the emoji is two units, so `x` is at column 3
+    let r = apply_edits("é😀x\r\nline2", edits_of([te(0, 3, 0, 4, "y")]))
+    assert_eq(r, ok("é😀y\r\nline2"))
+    // end column far past the line end stays on the line; a line past the end appends
+    assert_eq(apply_edits("ab\ncd", edits_of([te(0, 1, 0, 99, "Z")])), ok("aZ\ncd"))
+    assert_eq(apply_edits("ab", edits_of([te(5, 0, 5, 0, "!")])), ok("ab!"))
+    // a multi-line range
+    assert_eq(apply_edits("a\nb\nc", edits_of([te(0, 1, 2, 0, "-")])), ok("a-c"))
+}
+
+test "a line ending in a multi-byte character does not panic" {
+    assert_eq(apply_edits("aé\nb", edits_of([te(0, 0, 0, 5, "X")])), ok("X\nb"))
+    assert_eq(apply_edits("a日\r\nb", edits_of([te(0, 1, 0, 5, "X")])), ok("aX\r\nb"))
+}
+
+fn uri_of(p: str) -> str => uri.path_to_uri_for(p, platform.is_windows())
+
+fn make_dir() -> str => platform.normalize(fs.make_temp_dir("mora-lsp-edit-").expect("tmp"))
+
+test "workspace edit: the changes form" {
+    let dir = make_dir()
+    defer fs.remove_tree(dir)
+    fs.write("{dir}/a.txt", "one\ntwo\n").expect("write")
+    fs.write("{dir}/b.txt", "xx\n").expect("write")
+    let changes = jsonx.obj()
+    changes.list("{uri_of("{dir}/a.txt")}", [te(1, 0, 1, 3, "TWO")])
+    changes.list("{uri_of("{dir}/b.txt")}", [te(0, 0, 0, 2, "yy")])
+    let we = jsonx.obj()
+    we.val("changes", changes.build())
+    let done = apply_workspace_edit(we.build(), fn(p) => none).expect("applied")
+    assert_eq(done.len(), 2)
+    assert_eq(fs.read("{dir}/a.txt").expect("read"), "one\nTWO\n")
+    assert_eq(fs.read("{dir}/b.txt").expect("read"), "yy\n")
+}
+
+test "workspace edit: documentChanges with a rename and a failed file changes nothing" {
+    let dir = make_dir()
+    defer fs.remove_tree(dir)
+    fs.write("{dir}/a.txt", "hello\n").expect("write")
+    let td = jsonx.obj()
+    td.str("uri", uri_of("{dir}/a.txt"))
+    let ch1 = jsonx.obj()
+    ch1.val("textDocument", td.build())
+    ch1.list("edits", [te(0, 0, 0, 5, "bye")])
+    let rn = jsonx.obj()
+    rn.str("kind", "rename")
+    rn.str("oldUri", uri_of("{dir}/a.txt"))
+    rn.str("newUri", uri_of("{dir}/sub/c.txt"))
+    let we = jsonx.obj()
+    we.list("documentChanges", [ch1.build(), rn.build()])
+    let done = apply_workspace_edit(we.build(), fn(p) => none).expect("applied")
+    assert_eq(done.len(), 2)
+    assert(!fs.exists("{dir}/a.txt"))
+    assert_eq(fs.read("{dir}/sub/c.txt").expect("read"), "bye\n")
+
+    // overlapping edits in the second file: the first file must stay untouched
+    fs.write("{dir}/p.txt", "p\n").expect("write")
+    fs.write("{dir}/q.txt", "abc\n").expect("write")
+    let c = jsonx.obj()
+    c.list("{uri_of("{dir}/p.txt")}", [te(0, 0, 0, 1, "P")])
+    c.list("{uri_of("{dir}/q.txt")}", [te(0, 0, 0, 2, "x"), te(0, 1, 0, 3, "y")])
+    let bad = jsonx.obj()
+    bad.val("changes", c.build())
+    assert(apply_workspace_edit(bad.build(), fn(p) => none).is_err())
+    assert_eq(fs.read("{dir}/p.txt").expect("read"), "p\n")
+}
+
+test "workspace edit: a versioned edit for another version than the synced one is rejected" {
+    let dir = make_dir()
+    defer fs.remove_tree(dir)
+    fs.write("{dir}/a.txt", "hello\n").expect("write")
+    let td = jsonx.obj()
+    td.str("uri", uri_of("{dir}/a.txt"))
+    td.int("version", 3)
+    let ch = jsonx.obj()
+    ch.val("textDocument", td.build())
+    ch.list("edits", [te(0, 0, 0, 5, "bye")])
+    let we = jsonx.obj()
+    we.list("documentChanges", [ch.build()])
+    let stale = apply_workspace_edit(we.build(), fn(p) => some(4))
+    assert(stale.is_err())
+    assert((stale.err() or "").contains("stale edit"))
+    assert_eq(fs.read("{dir}/a.txt").expect("read"), "hello\n")
+    // same version, or a file the server has not got open: applied
+    assert(apply_workspace_edit(we.build(), fn(p) => none).is_ok())
+    fs.write("{dir}/a.txt", "hello\n").expect("write")
+    assert(apply_workspace_edit(we.build(), fn(p) => some(3)).is_ok())
+}

@@ -1,0 +1,21 @@
+/// The ACP test client (tests/fixtures/acp_client.py) against the real `mora acp` process and the
+/// e2e mock provider: initialize, prompt turns, permissions, cancel, load, client fs, MCP.
+/// The same script also runs from tests/e2e/run.sh against the shared mock server.
+import os
+import process
+
+fn python() -> str => "python3"
+
+test "the ACP client scenarios pass against a real mora acp process" {
+    let probe = process.run(python(), ["-I", "-c", "print(1)"])
+    if probe.is_err() {
+        print("SKIPPED: python3 is not on PATH")
+        return
+    }
+    let root = os.cwd().expect("cwd")
+    let exe = os.exe_path().expect("exe")
+    let script = "{root}/tests/fixtures/acp_client.py"
+    let r = process.run(python(), ["-I", "-X", "utf8", script, exe, root]).expect("python runs")
+    assert(r.status == 0, "acp client failed:\n{r.stdout}\n{r.stderr}")
+    assert(r.stdout.contains("0 failed"), r.stdout)
+}

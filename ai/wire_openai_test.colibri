@@ -136,6 +136,34 @@ test "openai stream: text, thinking and tool-call deltas split across chunks" {
     assert_eq(starts.len(), 2)
 }
 
+test "openai stream: a call without an id gets one that is unique per stream" {
+    let raw = "data: " +
+        r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"ls","arguments":"{}"}}]}}]}"# +
+        "\n\ndata: [DONE]\n\n"
+    let ids: List[str] = []
+    for _ in 0..3 {
+        let events: List[types.StreamEvent] = []
+        let p = wire_openai.Parser.new("p/m", fn(e) { events.push(e) })
+        let _ = feed_text(p, raw).expect("parses")
+        let msg = p.finish()
+        assert_eq(msg.tool_calls.len(), 1)
+        let id = msg.tool_calls[0].id
+        assert(id.starts_with("call_"))
+        // the id announced while streaming is the id of the final message
+        let starts = events.filter(
+            fn(e) => match e {
+                ToolCallStart(_, _, _) => true
+                _                      => false
+            },
+        )
+        assert_eq(starts, [types.StreamEvent.ToolCallStart(index: 0, id: id, name: "ls")])
+        ids.push(id)
+    }
+    // three streams, three different ids (a random part per stream; 24 bits, so collisions of
+    // all three are practically impossible, two are tolerated)
+    assert(ids[0] != ids[1] || ids[1] != ids[2])
+}
+
 test "openai stream: plain text, stop, deepseek cache usage" {
     let p = wire_openai.Parser.new("p/m", fn(e) {})
     let raw = r#"data: {"choices":[{"delta":{"content":"Hel"}}]}

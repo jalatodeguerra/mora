@@ -1,0 +1,115 @@
+/// `Content-Length` framing of LSP messages: `Content-Length: N\r\n\r\n` and N bytes of JSON.
+/// Pure and incremental, so it is unit-tested without a process.
+import str
+
+/// Header block plus body, ready to write to a server's stdin. The length counts bytes, not
+/// characters.
+pub fn encode(body: str) -> Bytes {
+    let out = BytesBuilder()
+    out.push_str("Content-Length: {body.len()}\r\n\r\n")
+    out.push_str(body)
+    return out.to_bytes()
+}
+
+/// The `Content-Length` of a header block (`Content-Type` and others are ignored; names are
+/// case-insensitive). An error when it is missing or not a number.
+pub fn content_length(header: str) -> Result[int, str] {
+    for line in header.split("\n") {
+        let l = line.trim()
+        let colon = l.find(":") or continue
+        if l[0..colon].trim().to_lower() == "content-length" {
+            let v = l[colon + 1..l.len()].trim()
+            let n = str.parse_int(v) or return err("bad Content-Length `{v}`")
+            if n < 0 {
+                return err("negative Content-Length")
+            }
+            return ok(n)
+        }
+    }
+    return err("header without Content-Length")
+}
+
+/// Reassembles messages from whatever chunks a pipe delivers.
+pub class Decoder {
+    buf: Bytes = Bytes([])
+    /// Body length of the header already parsed, or -1 while a header is expected.
+    need: int = -1
+}
+
+impl Decoder {
+    pub fn new() -> Decoder => Decoder {}
+
+    /// Adds a chunk and returns every message it completed (text of the JSON bodies, in order).
+    /// An unparsable header or a body that is not UTF-8 is skipped; `err` only when the header
+    /// block can no longer be resynchronised.
+    pub fn push(self, chunk: Bytes) -> Result[List[str], str] {
+        let all = BytesBuilder()
+        all.push_bytes(self.buf)
+        all.push_bytes(chunk)
+        let mut buf = all.to_bytes()
+        let out: List[str] = []
+        let delim = "\r\n\r\n".to_bytes()
+        while true {
+            if self.need < 0 {
+                let at = buf.find(delim) or break
+                let header = buf[0..at].to_str_lossy()
+                buf = buf[at + 4..buf.len()]
+                match content_length(header) {
+                    ok(n) => self.need = n
+                    err(e) => {
+                        self.buf = buf
+                        return err(e)
+                    }
+                }
+            }
+            if buf.len() < self.need {
+                break
+            }
+            let body = buf[0..self.need]
+            buf = buf[self.need..buf.len()]
+            self.need = -1
+            if let ok(text) = body.to_str() {
+                out.push(text)
+            }
+        }
+        self.buf = buf
+        return ok(out)
+    }
+}
+
+test "encode counts bytes" {
+    let b = encode("{{\"a\":\"é\"}}")
+    assert_eq(b.to_str_lossy(), "Content-Length: 10\r\n\r\n\{\"a\":\"é\"\}")
+}
+
+test "content length header parsing" {
+    assert_eq(content_length("Content-Length: 12\r\nContent-Type: x"), ok(12))
+    assert_eq(content_length("content-length:7"), ok(7))
+    assert(content_length("Content-Type: x").is_err())
+    assert(content_length("Content-Length: x").is_err())
+}
+
+test "decoder splits and joins chunks" {
+    let d = Decoder.new()
+    let wire = BytesBuilder()
+    wire.push_bytes(encode("one"))
+    wire.push_bytes(encode("zwei ü"))
+    wire.push_bytes(encode(""))
+    let all = wire.to_bytes()
+    // two messages at once
+    let first = d.push(all[0..all.len()]).expect("push")
+    assert_eq(first, ["one", "zwei ü", ""])
+    // byte by byte, including a split inside the two-byte character
+    let got: List[str] = []
+    for i in 0..all.len() {
+        for m in d.push(all[i..i + 1]).expect("push") {
+            got.push(m)
+        }
+    }
+    assert_eq(got, ["one", "zwei ü", ""])
+}
+
+test "decoder reports a header without a length" {
+    let d = Decoder.new()
+    assert(d.push("Foo: bar\r\n\r\nxx".to_bytes()).is_err())
+}

@@ -11,8 +11,19 @@ streaming SSE, plus GET /v1/models. The model name picks a behaviour:
   overflowy  first normal request answers 400 "prompt is too long", then behaves like `default`
 
   mcp      (openai wire) calls the MCP tool mcp__fx__echo, then quotes its result
-  delegate (openai wire) calls the `task` tool; the subagent (a request without a `task` tool)
+  lspedit  (openai wire) writes sample.fx (a line containing BAD), then quotes the tool result
+           (which carries the LSP diagnostics when a language server is configured for .fx)
+  acpwrite (openai wire) calls `write` (acp_out.txt), then quotes the tool result
+  wtwrite  (openai wire) like delegate, but the task runs with isolation "worktree" and the
+           subagent writes child_file.txt
+  delegate (openai wire) calls the `task` tool; the subagent (a request whose system prompt says "You are a subagent")
            answers "child report"; the parent then quotes the task result
+
+  rule     streams "FORBIDDEN" in the text, slowly; once a request carries a stream-rule reminder
+           it answers "Followed the rule." (logs an ABORT line when the client closed the stream)
+  advised  calls `read`; once a request carries an "Advisor:" reminder it answers "Heeded advice."
+  reviewer an advisor model: guidance "Run the tests." unless it sees the final "Heeded advice." answer (then "OK")
+  remember calls `memory_save`, then answers "Saved."
 
 Any model answers a compaction request (system prompt "You compress the transcript ...") with the
 text "E2E SUMMARY".
@@ -118,7 +129,42 @@ class Handler(BaseHTTPRequestHandler):
         if model == "flaky" and count == 1:
             return self.send_json(503, {"error": {"message": "upstream busy"}})
         tool_text = last_tool_text(body["messages"], wire)
-        if model in ("mcp", "delegate"):
+        dump = json.dumps(body["messages"])
+        if model == "reviewer":
+            self.sse_start()
+            self.emit_text(wire, ["OK" if "Heeded advice." in dump else "Run the tests."], usage=True)
+            return self.sse_end()
+        if model == "advised":
+            self.sse_start()
+            if "Advisor:" in dump:
+                self.emit_text(wire, ["Heeded advice."], usage=True)
+            else:
+                self.emit_tool_call(wire)
+            return self.sse_end()
+        if model == "remember":
+            self.sse_start()
+            if tool_text is None:
+                self.emit_named_call("memory_save", '{"content": "E2E fact", "tags": "e2e", "pinned": true}')
+            else:
+                self.emit_text(wire, ["Saved."], usage=True)
+            return self.sse_end()
+        if model == "rule":
+            self.sse_start()
+            if "<system-reminder>Rule" in dump:
+                self.emit_text(wire, ["Followed the rule."], usage=True)
+                return self.sse_end()
+            try:
+                for piece in ["I will use ", "FORBIDDEN", " and ", "keep ", "going ", "for ", "a ", "while ", "longer"]:
+                    self.sse({"choices": [{"delta": {"content": piece}}]})
+                    time.sleep(0.2)
+                self.sse({"choices": [{"delta": {}, "finish_reason": "stop"}]})
+                self.sse("[DONE]")
+                self.sse_end()
+                log({"method": "COMPLETE"})
+            except (BrokenPipeError, ConnectionResetError):
+                log({"method": "ABORT"})
+            return
+        if model in ("mcp", "delegate", "lspedit", "acpwrite", "wtwrite"):
             return self.scripted(body, wire, model, tool_text)
         self.sse_start()
         if model == "hang":
@@ -134,9 +180,29 @@ class Handler(BaseHTTPRequestHandler):
 
     def scripted(self, body, wire, model, tool_text):
         names = [t["function"]["name"] for t in body.get("tools", [])]
+        # a subagent has the same tools as its parent (`task` included); its first user message says so
+        if "You are a subagent" in json.dumps(body.get("messages", [])[:2]):
+            names = [n for n in names if n != "task"]
         self.sse_start()
-        if tool_text is not None:
-            self.emit_text(wire, [("mcp said: " if model == "mcp" else "delegate finished: ") + tool_text.split("\n")[0]])
+        if model == "lspedit":
+            if tool_text is not None:
+                self.emit_text(wire, ["lsp said: " + tool_text])
+            else:
+                self.emit_named_call("write", json.dumps({"path": "sample.fx", "content": "ok line\nBAD line\n"}))
+        elif tool_text is not None:
+            prefix = {"mcp": "mcp said: ", "acpwrite": "write finished: "}.get(model, "delegate finished: ")
+            if model == "wtwrite" and "task" not in names:
+                self.emit_text(wire, ["child report"])
+            else:
+                self.emit_text(wire, [prefix + tool_text.split("\n")[0]])
+        elif model == "wtwrite":
+            # parent: task with a worktree; child: writes a file in its own checkout
+            if "task" in names:
+                self.emit_named_call("task", '{"prompt": "make a file", "description": "make file", "isolation": "worktree"}')
+            else:
+                self.emit_named_call("write", '{"path": "child_file.txt", "content": "from the child\\n"}')
+        elif model == "acpwrite":
+            self.emit_named_call("write", '{"path": "acp_out.txt", "content": "from acp\\n"}')
         elif model == "mcp":
             self.emit_named_call("mcp__fx__echo", '{"text": "via mcp"}')
         elif "task" in names:

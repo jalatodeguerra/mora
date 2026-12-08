@@ -1,0 +1,256 @@
+/// The request prefix (tools + system prompt) must be byte-identical between runs in the same
+/// project, whatever the session id, clock or random ids, so provider prompt caches stay valid.
+import fs
+import agent.testkit
+import agent.tool
+import ai.request
+import ai.types
+import ai.wire_anthropic
+import ai.wire_openai
+import cli.prompt
+import memory.store as memstore
+import json
+import resources.skills
+import subagent.agents
+import subagent.task_tool
+import subagent.worktree
+import tools.all
+import tools.memory as memtools
+
+/// What a run sends: the tool list, the system prompt, and the child's version of both.
+struct Setup {
+    tools: List[tool.Tool]
+    system: str
+    child_tools: List[tool.Tool]
+    child_system: str
+}
+
+/// The setup `cli.app` builds for a project: hashline tools, memory tools, the `task` tool,
+/// context files, skills, and the memory section last.
+fn setup(home: str, cwd: str) -> Setup {
+    let tool_list = all.tools_for("hashline").expect("tools")
+    let mp = memstore.paths(home, cwd)
+    for t in memtools.tools_for(mp) {
+        tool_list.push(t)
+    }
+    let memory_section = memstore.prompt_section(memstore.load_all(mp), 1000)
+    let files = prompt.load_context_files(home, cwd)
+    let found = skills.discover(home, "{home}/nouser", cwd).skills
+    let base = tool_list.clone()
+    let tt = task_tool.TaskTool.new(
+        task_tool.TaskConfig {
+            backend: testkit.Scripted { steps: [] },
+            models: [types.ModelRef.parse("p/m").expect("model")],
+            tools: base,
+            base_system: fn(
+                ts: List[tool.Tool],
+            ) => "{prompt.build_with(ts, cwd, files, found)}{memory_section}",
+            agents: [agents.general()],
+        },
+    )
+    tool_list.push(tt)
+    let child_tools = tt.child_tools(agents.general(), fn(e) {})
+    return Setup {
+        tools: tool_list,
+        system: "{prompt.build_with(tool_list, cwd, files, found)}{memory_section}",
+        child_tools: child_tools,
+        child_system: "{prompt.build_with(child_tools, cwd, files, found)}{memory_section}",
+    }
+}
+
+fn defs(ts: List[tool.Tool]) -> List[types.ToolDef] {
+    return ts.map(
+        fn(t) => types.ToolDef {
+            name: t.name(),
+            description: t.description(),
+            input_schema: t.schema(),
+        },
+    )
+}
+
+fn bodies(s: Setup, session: str) -> (str, str) {
+    let req = request.Request {
+        model: types.ModelRef.parse("opencode-go/deepseek-v4.1-flash").expect("model"),
+        system: s.system,
+        messages: [types.Message.User(text: "hello")],
+        tools: defs(s.tools),
+        session_id: session,
+        cache_control: true,
+    }
+    return (wire_openai.build_request(req), wire_anthropic.build_request(req))
+}
+
+fn project(root: str) -> (str, str) {
+    let home = "{root}/home"
+    let cwd = "{root}/proj"
+    fs.create_dir(home).expect("home")
+    fs.create_dir(cwd).expect("cwd")
+    fs.create_dir("{cwd}/.mora").expect("d")
+    fs.create_dir("{cwd}/.mora/skills").expect("d")
+    fs.create_dir("{cwd}/.mora/skills/demo").expect("d")
+    fs.write("{cwd}/AGENTS.md", "Project rules: be nice.\n").expect("agents")
+    fs.write(
+        "{cwd}/.mora/skills/demo/SKILL.md",
+        "---\nname: demo\ndescription: Demo skill\n---\n# Demo\n",
+    )
+        .expect("skill")
+    let mp = memstore.paths(home, cwd)
+    memstore.save(mp, "Use tabs.", ["style"], "project", true).expect("save")
+    memstore.save(mp, "Prefers short answers.", [], "global", false).expect("save")
+    return (home, cwd)
+}
+
+/// Length of the common prefix of `a` and `b` in bytes.
+fn common_prefix(a: str, b: str) -> int {
+    let n = a.len().min(b.len())
+    let mut i = 0
+    while i < n && a[i..i + 1] == b[i..i + 1] {
+        i += 1
+    }
+    return i
+}
+
+test "prefix: two runs in one project build byte-identical request bodies" {
+    let root = fs.make_temp_dir("mora-prefix-").expect("tmp")
+    defer fs.remove_tree(root)
+    let (home, cwd) = project(root)
+    let a = setup(home, cwd)
+    let (oa, aa) = bodies(a, "session-one")
+    wait(0.05)
+    let b = setup(home, cwd)
+    let (ob, ab) = bodies(b, "session-two-0123456789")
+    assert_eq(a.system, b.system)
+    assert_eq(oa, ob)
+    assert_eq(aa, ab)
+    assert(a.system.contains("Project rules: be nice."))
+    assert(a.system.contains("<name>demo</name>"))
+    assert(a.system.contains("Use tabs."))
+}
+
+test "prefix: memories come last, so a new note only changes the tail of the system prompt" {
+    let root = fs.make_temp_dir("mora-prefix-mem-").expect("tmp")
+    defer fs.remove_tree(root)
+    let (home, cwd) = project(root)
+    let a = setup(home, cwd)
+    memstore.save(memstore.paths(home, cwd), "A new fact.", [], "project", false).expect("save")
+    let b = setup(home, cwd)
+    assert(a.system != b.system)
+    let cut = a.system.find("\n# Memories\n").expect("memory section")
+    // everything before the memory section is shared, and nothing but memories follows it
+    assert_eq(a.system[0..cut], b.system[0..cut])
+    assert(common_prefix(a.system, b.system) >= cut)
+    assert(!a.system[0..cut].contains("Use tabs."))
+    assert(a.system.find("# Project context").expect("ctx") < cut)
+    assert(a.system.find("# Skills").expect("skills") < cut)
+    // the tool definitions do not depend on the memories at all
+    let (oa, _) = bodies(a, "s")
+    let (ob, _) = bodies(b, "s")
+    assert(oa != ob)
+    let ta = wire_openai.build_request(
+        request.Request {
+            model: types.ModelRef.parse("p/m").expect("m"),
+            system: "",
+            messages: [],
+            tools: defs(a.tools),
+        },
+    )
+    let tb = wire_openai.build_request(
+        request.Request {
+            model: types.ModelRef.parse("p/m").expect("m"),
+            system: "",
+            messages: [],
+            tools: defs(b.tools),
+        },
+    )
+    assert_eq(ta, tb)
+}
+
+/// The request body for `system` with the given tools and one user message.
+fn body_with(system: str, ts: List[tool.Tool], wire: str, user: str = "hello") -> str {
+    let req = request.Request {
+        model: types.ModelRef.parse("opencode-go/deepseek-v4.1-flash").expect("model"),
+        system: system,
+        messages: [types.Message.User(text: user)],
+        tools: defs(ts),
+        session_id: "s",
+        cache_control: true,
+    }
+    return if wire == "openai" {
+        wire_openai.build_request(req)
+    } else {
+        wire_anthropic.build_request(req)
+    }
+}
+
+/// `s` as it appears inside a JSON string (without the quotes).
+fn escaped(s: str) -> str {
+    let q = json.Value.str(s).to_json().expect("json")
+    return q[1..q.len() - 1]
+}
+
+test "prefix: a default child has the parent's tools and system prompt, and differs only after them" {
+    let root = fs.make_temp_dir("mora-prefix-child-").expect("tmp")
+    defer fs.remove_tree(root)
+    let (home, cwd) = project(root)
+    let s = setup(home, cwd)
+    // same tool definitions, `task` included, and the very same system prompt
+    assert(s.child_tools.any(fn(t) => t.name() == "task"))
+    assert_eq(s.child_tools.len(), s.tools.len())
+    assert_eq(s.child_system, s.system)
+    let def = agents.general()
+    let task = task_tool.task_text(def, none, "find the answer")
+    // the subagent note leads the child's first user message, the task follows it
+    assert(task.starts_with(task_tool.CHILD_NOTE))
+    assert(task.ends_with("find the answer"))
+    for wire in ["openai", "anthropic"] {
+        let parent = body_with(s.system, s.tools, wire)
+        let child = body_with(s.child_system, s.child_tools, wire, task)
+        // the tool JSON itself is byte-identical
+        assert_eq(body_with("", s.tools, wire), body_with("", s.child_tools, wire))
+        let d = common_prefix(parent, child)
+        assert(d < parent.len() && d < child.len(), "{wire}: bodies differ")
+        let shared = parent[0..d]
+        // the shared prefix holds the whole system prompt and every tool definition ...
+        assert(shared.contains(escaped(s.system)), "{wire}: the system prompt is cut short")
+        for t in s.tools {
+            assert(
+                shared.contains(escaped(t.description())),
+                "{wire}: tool {t.name()} is not in the prefix",
+            )
+            assert(shared.contains("\"{t.name()}\""), "{wire}: tool {t.name()} missing")
+        }
+        // ... and the first difference is the conversation, which is serialized last
+        let conv = parent.find("\"messages\":").expect("messages key")
+        assert(d > conv, "{wire}: the bodies differ before the messages")
+        let sys_end = parent.find(escaped(s.system)).expect("system") + escaped(s.system).len()
+        let tools_end = parent.find(escaped(s.tools.last().expect("tool").description()))
+            .expect("t")
+        assert(d >= sys_end && d >= tools_end)
+        // the other request parameters come before all of it
+        assert(parent.find("\"model\"").expect("m") < parent.find("\"tools\"").expect("t"))
+    }
+}
+
+test "prefix: a worktree child changes the user message only, the system prompt stays the parent's" {
+    let root = fs.make_temp_dir("mora-prefix-wt-").expect("tmp")
+    defer fs.remove_tree(root)
+    let (home, cwd) = project(root)
+    let s = setup(home, cwd)
+    let wt = worktree.Worktree {
+        repo: "/w",
+        path: "/w/wt",
+        cwd: "/w/wt",
+        branch: "mora/x",
+        base: "abc",
+        task_id: "t1",
+    }
+    let plain = task_tool.task_text(agents.general(), none, "go")
+    let with_wt = task_tool.task_text(agents.general(), some(wt), "go")
+    assert(with_wt.contains("/w/wt") && with_wt.starts_with(task_tool.CHILD_NOTE))
+    assert(with_wt != plain)
+    for wire in ["openai", "anthropic"] {
+        let a = body_with(s.child_system, s.child_tools, wire, plain)
+        let b = body_with(s.child_system, s.child_tools, wire, with_wt)
+        assert(common_prefix(a, b) >= a.find(escaped(task_tool.CHILD_NOTE)).expect("note"))
+    }
+}

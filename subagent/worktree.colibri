@@ -1,0 +1,372 @@
+/// Worktree isolation for subagents: a child works in its own `git worktree` on its own branch,
+/// so concurrent children cannot step on each other's files and the parent can review (and merge)
+/// the result. The worktree lives under `<repo>/.mora/worktrees/<task-id>`; that directory is added
+/// to `.git/info/exclude` so it never shows up as an untracked file of the main checkout.
+import fs
+import path
+import process
+import util.text
+
+/// Serializes the git commands that change repository metadata (`worktree add`, branch
+/// creation): concurrent `git worktree add` calls race on git's lock files. One gate is shared by
+/// all `task` tools of a run.
+pub class Gate {
+    busy: bool = false
+}
+
+impl Gate {
+    pub fn new() -> Gate => Gate {}
+
+    /// Waits (only this coroutine) until the gate is free, then takes it.
+    pub fn acquire(self) {
+        while self.busy {
+            wait(0.01)
+        }
+        self.busy = true
+    }
+
+    pub fn release(self) {
+        self.busy = false
+    }
+}
+
+/// A created worktree.
+pub struct Worktree {
+    /// Root of the main checkout.
+    pub repo: str
+    /// Root of the new worktree.
+    pub path: str
+    /// Working directory for the child: `path`, plus the parent's offset inside the repo.
+    pub cwd: str
+    pub branch: str
+    /// Commit the worktree started from.
+    pub base: str
+    pub task_id: str
+}
+
+/// What is left of a worktree once the child is done.
+pub struct Finished {
+    /// The branch has commits beyond `base` (and the worktree was kept).
+    pub kept: bool
+    /// Uncommitted changes were committed on the branch.
+    pub committed: bool
+    pub commit: str
+    pub stat: str
+    /// Problems worth showing the model (a commit that failed, a removal that failed).
+    pub notes: List[str] = []
+}
+
+/// Result of one git call: the exit status and the trimmed output.
+pub struct Git {
+    pub status: int
+    pub out: str
+    pub err: str
+}
+
+impl Git {
+    pub fn success(self) -> bool => self.status == 0
+}
+
+fn git_options(dir: str, extra_env: Map[str, str]) -> process.Options {
+    let mut o = process.options()
+    o.cwd = some(dir)
+    o.env["GIT_TERMINAL_PROMPT"] = "0"
+    for k in extra_env.keys() {
+        o.env[k] = extra_env.get(k) or ""
+    }
+    return o
+}
+
+/// Runs `git args...` in `dir`. `err` only when git cannot be started at all.
+pub fn git_env(dir: str, args: List[str], env: Map[str, str]) -> Result[Git] {
+    let o = process.run_with("git", args, git_options(dir, env))?
+    return ok(Git { status: o.status, out: o.stdout.trim(), err: o.stderr.trim() })
+}
+
+/// `git_env` without extra environment.
+pub fn git(dir: str, args: List[str]) -> Result[Git] => git_env(dir, args, Map[str, str]())
+
+/// The repository root containing `cwd`, or an error that says why isolation is impossible.
+pub fn repo_root(cwd: str) -> Result[str] {
+    let r = match git(cwd, ["rev-parse", "--show-toplevel"]) {
+        ok(g) => g
+        err(e) => return err(
+            "worktree isolation needs git, which could not be run ({e.message()}). Install git or use isolation \"none\".",
+        )
+    }
+    if !r.success() || r.out.is_empty() {
+        return err(
+            "worktree isolation needs a git repository, and `{cwd}` is not inside one. Use isolation \"none\" or run `git init` first.",
+        )
+    }
+    return ok(r.out)
+}
+
+/// Where `cwd` sits below `root` ("" when they are the same directory).
+fn offset_in(root: str, cwd: str) -> str {
+    let r = git(cwd, ["rev-parse", "--show-prefix"]) or return ""
+    if !r.success() {
+        return ""
+    }
+    return r.out.trim_matches("/")
+}
+
+/// Makes sure `.mora/worktrees/` is ignored by git, through the repository's private
+/// `info/exclude` (no tracked file is touched).
+pub fn ensure_excluded(root: str) -> Result[()] {
+    let r = git(root, ["rev-parse", "--git-path", "info/exclude"]) or |e| {
+        return err(e.message())
+    }
+    if !r.success() || r.out.is_empty() {
+        return err("cannot locate .git/info/exclude: {r.err}")
+    }
+    let file = if path.is_absolute(r.out) { r.out } else { path.join(root, r.out) }
+    let line = ".mora/worktrees/"
+    let existing = if fs.is_file(file) { fs.read(file)? } else { "" }
+    for l in existing.lines() {
+        if l.trim() == line || l.trim() == "/{line}" {
+            return ok(())
+        }
+    }
+    if let some(dir) = path.parent(file) {
+        fs.create_dir(dir)?
+    }
+    let sep = if existing.is_empty() || existing.ends_with("\n") { "" } else { "\n" }
+    fs.write(file, "{existing}{sep}{line}\n")?
+    return ok(())
+}
+
+fn short(s: str) -> str => text.truncate_bytes(s, 8)
+
+/// A directory name under `.mora/worktrees` that does not exist yet.
+fn free_dir(base: str, task_id: str, session: str) -> str {
+    let mut name = task_id
+    if fs.exists("{base}/{name}") && !session.is_empty() {
+        name = "{short(session)}-{task_id}"
+    }
+    let mut n = 2
+    let stem = name
+    while fs.exists("{base}/{name}") {
+        name = "{stem}-{n}"
+        n += 1
+    }
+    return name
+}
+
+/// Creates `<repo>/.mora/worktrees/<task-id>` on a new branch `mora/<session>-<task-id>` at HEAD.
+/// `gate` serializes concurrent creations.
+pub fn create(cwd: str, session: str, task_id: str, gate: Gate) -> Result[Worktree] {
+    let root = repo_root(cwd)?
+    let head = git(root, ["rev-parse", "--verify", "-q", "HEAD"]) or |e| {
+        return err(e.message())
+    }
+    if !head.success() {
+        return err(
+            "worktree isolation needs a commit to start from, and this repository has none yet. Make an initial commit or use isolation \"none\".",
+        )
+    }
+    gate.acquire()
+    defer gate.release()
+    ensure_excluded(root) or |e| {
+        return err("cannot ignore .mora/worktrees: {e.message()}")
+    }
+    let base_dir = "{root}/.mora/worktrees"
+    fs.create_dir("{root}/.mora") or |e| {
+        return err("cannot create .mora: {e.message()}")
+    }
+    fs.create_dir(base_dir) or |e| {
+        return err("cannot create {base_dir}: {e.message()}")
+    }
+    let dir_name = free_dir(base_dir, task_id, session)
+    let target = "{base_dir}/{dir_name}"
+    let sess = if session.is_empty() { "x" } else { short(session) }
+    let mut branch = "mora/{sess}-{task_id}"
+    let mut n = 2
+    while true {
+        let exists = git(root, ["show-ref", "--verify", "--quiet", "refs/heads/{branch}"]) or |e| {
+            return err(e.message())
+        }
+        if !exists.success() {
+            break
+        }
+        branch = "mora/{sess}-{task_id}-{n}"
+        n += 1
+    }
+    let add = git(root, ["worktree", "add", target, "-b", branch, "HEAD"]) or |e| {
+        return err(e.message())
+    }
+    if !add.success() {
+        return err("git worktree add failed: {add.err}")
+    }
+    let off = offset_in(root, cwd)
+    let child_cwd = if off.is_empty() { target } else { "{target}/{off}" }
+    return ok(
+        Worktree {
+            repo: root,
+            path: target,
+            cwd: if fs.is_dir(child_cwd) { child_cwd } else { target },
+            branch: branch,
+            base: head.out,
+            task_id: task_id,
+        },
+    )
+}
+
+/// Identity for the automatic commit when the user has none configured.
+fn identity_env(dir: str) -> Map[str, str] {
+    let env = Map[str, str]()
+    let name = git(dir, ["config", "user.name"]) or return env
+    let mail = git(dir, ["config", "user.email"]) or return env
+    if name.out.is_empty() || mail.out.is_empty() {
+        env["GIT_AUTHOR_NAME"] = "mora"
+        env["GIT_AUTHOR_EMAIL"] = "mora@localhost"
+        env["GIT_COMMITTER_NAME"] = "mora"
+        env["GIT_COMMITTER_EMAIL"] = "mora@localhost"
+    }
+    return env
+}
+
+/// One-line label for commit messages and branch listings.
+fn one_line(s: str) -> str {
+    let l = (s.lines().first() or "").trim()
+    return if l.is_empty() { "task" } else { l }
+}
+
+/// `git status --porcelain --ignored` of `dir`: the entries to commit and the ignored paths, or
+/// why git could not say (a failed status must never be read as "clean").
+fn status_of(dir: str) -> Result[(List[str], List[str]), str] {
+    let g = git(dir, ["status", "--porcelain", "--ignored"]).map_err(fn(e) => e.message())?
+    if !g.success() {
+        return err("git status exited with {g.status}: {g.err}")
+    }
+    let dirty: List[str] = []
+    let ignored: List[str] = []
+    for l in g.out.lines() {
+        if l.starts_with("!! ") {
+            ignored.push(l[3..l.len()].trim())
+        } else if !l.trim().is_empty() {
+            dirty.push(l)
+        }
+    }
+    return ok((dirty, ignored))
+}
+
+fn kept_with_note(note: str, committed: bool, commit: str) -> Finished {
+    return Finished { kept: true, committed: committed, commit: commit, stat: "", notes: [note] }
+}
+
+/// Wraps up a worktree after its child ended: commits uncommitted changes onto the branch with
+/// `mora task <id>: <description>`, reports the diff against the base, and removes worktree and
+/// branch when the child changed nothing. The worktree is kept whenever git cannot say that it
+/// is clean, and when it holds ignored files (they cannot be committed, and may be the child's
+/// work). `gate` serializes this with other creations and removals.
+pub fn finish(wt: Worktree, description: str, gate: Gate) -> Finished {
+    gate.acquire()
+    defer gate.release()
+    let notes: List[str] = []
+    let mut committed = false
+    let first = status_of(wt.path) or |e| {
+        return kept_with_note("{e}; the worktree was left as it is", false, "")
+    }
+    if !first.0.is_empty() {
+        let add = git(wt.path, ["add", "-A"])
+        let msg = "mora task {wt.task_id}: {one_line(description)}"
+        let env = identity_env(wt.path)
+        let c = git_env(
+            wt.path,
+            ["-c", "commit.gpgsign=false", "commit", "--no-verify", "-q", "-m", msg],
+            env,
+        )
+        let added = match add {
+            ok(a)  => a.success()
+            err(_) => false
+        }
+        match c {
+            ok(g) => {
+                if g.success() && added {
+                    committed = true
+                } else {
+                    notes.push("automatic commit failed: {g.err}{g.out}")
+                }
+            }
+            err(e) => notes.push("automatic commit failed: {e.message()}")
+        }
+    }
+    let head = match git(wt.path, ["rev-parse", "HEAD"]) {
+        ok(g)  => g.out
+        err(_) => ""
+    }
+    let changed = !head.is_empty() && head != wt.base
+    let second = match status_of(wt.path) {
+        ok(st) => st
+        err(e) => {
+            notes.push("{e}; the worktree was left as it is")
+            return Finished {
+                kept: true,
+                committed: committed,
+                commit: head,
+                stat: "",
+                notes: notes,
+            }
+        }
+    }
+    if !second.1.is_empty() {
+        let shown = second.1[0..(if second.1.len() > 5 { 5 } else { second.1.len() })]
+        let more = if second.1.len() > 5 { ", ..." } else { "" }
+        notes.push(
+            "ignored files are not committed and were kept in the worktree: {shown.join(", ")}{more}",
+        )
+    }
+    if head.is_empty() {
+        notes.push("cannot read the worktree's HEAD; it was left as it is")
+    }
+    if !changed && second.0.is_empty() && second.1.is_empty() && !head.is_empty() {
+        // Clean: no --force, so git itself refuses if it disagrees.
+        let rm = git(wt.repo, ["worktree", "remove", wt.path])
+        let mut removed = false
+        if let ok(g) = rm {
+            removed = g.success()
+        }
+        if removed {
+            let _ = git(wt.repo, ["branch", "-D", wt.branch])
+            return Finished { kept: false, committed: false, commit: "", stat: "", notes: notes }
+        }
+        notes.push("could not remove the unchanged worktree")
+    }
+    let stat = match git(wt.path, ["diff", "--stat", wt.base, "HEAD"]) {
+        ok(g)  => g.out
+        err(_) => ""
+    }
+    return Finished { kept: true, committed: committed, commit: head, stat: stat, notes: notes }
+}
+
+/// The text appended to the `task` result.
+pub fn report(wt: Worktree, f: Finished) -> str {
+    let sb = StrBuilder()
+    if !f.kept {
+        sb.push(
+            "[worktree {wt.task_id}: the subagent changed nothing; worktree and branch {wt.branch} were removed]",
+        )
+        for n in f.notes {
+            sb.push("\n[worktree] {n}")
+        }
+        return sb.to_str()
+    }
+    sb.push("[worktree {wt.task_id}]\nbranch: {wt.branch}\npath: {wt.path}\nbase: {short(wt.base)}")
+    if f.committed {
+        sb.push(
+            "\nuncommitted changes: yes, committed automatically as {short(f.commit)} (mora task {wt.task_id})",
+        )
+    } else {
+        sb.push("\nuncommitted changes: none")
+    }
+    sb.push("\ngit diff --stat {short(wt.base)}..{wt.branch}:\n")
+    sb.push(if f.stat.is_empty() { "(no differences)" } else { f.stat })
+    for n in f.notes {
+        sb.push("\nwarning: {n}")
+    }
+    sb.push(
+        "\nNothing was merged. Review with `git diff {short(wt.base)}..{wt.branch}` and merge with `git merge {wt.branch}`; remove with `git worktree remove {wt.path}`.",
+    )
+    return sb.to_str()
+}

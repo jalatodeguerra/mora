@@ -1,0 +1,378 @@
+/// The manager, the `lsp` tool, the edit hook and the CLI setup, against tests/fixtures/lsp_server.py
+/// registered as the server for `.fx` files.
+import fs
+import json
+import os
+import agent.hooks
+import agent.tool
+import ai.types
+import lsp.conn
+import lsp.lsptool
+import lsp.manager
+import lsp.posthook
+import lsp.report
+import lsp.servers
+import lsp.setup
+import util.abort
+import util.jsonx
+import util.platform
+
+fn fixture() -> str => "{os.cwd().expect("cwd")}/tests/fixtures/lsp_server.py"
+
+fn sandbox() -> str => platform.normalize(fs.make_temp_dir("mora-lsp-tool-").expect("tmp"))
+
+/// The `lsp` config section that registers the fixture for `.fx` files.
+fn lsp_config(extra: List[(str, json.Value)] = []) -> json.Value {
+    let srv = jsonx.obj()
+    srv.str("command", "python3")
+    srv.list(
+        "args",
+        ["-I", "-X", "utf8", fixture()].map(fn(a) => json.Value.str(a)),
+    )
+    srv.list("extensions", [json.Value.str("fx")])
+    let servers = jsonx.obj()
+    servers.val("fake", srv.build())
+    let o = jsonx.obj()
+    o.val("servers", servers.build())
+    o.int("startup_timeout", if platform.is_windows() { 30 } else { 10 })
+    for (k, v) in extra {
+        o.val(k, v)
+    }
+    return o.build()
+}
+
+fn new_manager(dir: str, extra: List[(str, json.Value)] = []) -> manager.Manager {
+    let s = servers.parse_settings(lsp_config(extra)).expect("settings")
+    // every command "exists": only the fixture matters for `.fx`
+    return manager.Manager.with_lookup(s, dir, fn(c) => some(c))
+}
+
+fn ctx(dir: str) -> tool.ToolContext {
+    return tool.ToolContext { cwd: dir, abort: abort.Abort.new() }
+}
+
+fn call(t: tool.Tool, dir: str, pairs: List[(str, json.Value)]) -> tool.ToolResult {
+    let o = jsonx.obj()
+    for (k, v) in pairs {
+        o.val(k, v)
+    }
+    return t.run(o.build(), ctx(dir)).expect("run")
+}
+
+fn s(v: str) -> json.Value => json.Value.str(v)
+
+fn n(v: int) -> json.Value => json.Value.int(v)
+
+test "positions: 1-based characters become 0-based UTF-16" {
+    let lines = report.lines_of("ab\n😀 x\n")
+    assert_eq(lsptool.to_position(lines, 1, 1), ok((0, 0)))
+    assert_eq(lsptool.to_position(lines, 1, 3), ok((0, 2)))
+    assert_eq(lsptool.to_position(lines, 2, 3), ok((1, 3)))
+    assert(lsptool.to_position(lines, 9, 1).is_err())
+    assert(lsptool.to_position(lines, 1, 4).is_err())
+    assert(lsptool.to_position(lines, 0, 1).is_err())
+}
+
+test "diagnostics are listed worst first, capped, with character columns" {
+    let items = [
+        conn.Diagnostic { line: 5, col: 2, end_line: 5, end_col: 3, severity: 2, message: "w" },
+        conn.Diagnostic {
+            line: 1,
+            col: 3,
+            end_line: 1,
+            end_col: 4,
+            severity: 1,
+            message: "e\nsecond line",
+            source: "rustc",
+            code: "E1",
+        },
+        conn.Diagnostic { line: 0, col: 0, end_line: 0, end_col: 1, severity: 4, message: "hint" },
+    ]
+    let lines = ["x", "😀é BAD", "", "", "", "ww"]
+    let out = report.format_diagnostics("a.fx", items, lines, 20, false).expect("some")
+    assert_eq(
+        out,
+        "1 error, 1 warning\n  a.fx:2:3 error: e second line [rustc E1]\n  a.fx:6:3 warning: w\n",
+    )
+    let capped = report.format_diagnostics("a.fx", items, lines, 1, true).expect("some")
+    assert(capped.contains("... 2 more not shown"))
+    assert(report.format_diagnostics("a.fx", [items[2]], lines, 20, false).is_none())
+}
+
+test "the lsp tool answers questions with 1-based positions" {
+    let dir = sandbox()
+    defer fs.remove_tree(dir)
+    let mgr = new_manager(dir)
+    defer mgr.close_all()
+    let t = lsptool.LspTool { manager: mgr }
+    fs.write("{dir}/s.fx", "def héllo\n😀 héllo call\nclass K\n    def m\nBAD thing\n")
+        .expect("write")
+
+    let hover = call(
+        t,
+        dir,
+        [("op", s("hover")), ("path", s("s.fx")), ("line", n(2)), ("col", n(3))],
+    )
+    assert(!hover.is_error, hover.content)
+    // 😀 is two UTF-16 units: character column 3 is UTF-16 column 3
+    assert_eq(hover.content, "**héllo** at 1:3")
+
+    let def = call(
+        t,
+        dir,
+        [("op", s("definition")), ("path", s("s.fx")), ("line", n(2)), ("col", n(4))],
+    )
+    assert_eq(def.content, "s.fx:1:5  def héllo")
+
+    let refs = call(
+        t,
+        dir,
+        [("op", s("references")), ("path", s("s.fx")), ("line", n(1)), ("col", n(6))],
+    )
+    assert(refs.content.contains("2 reference(s):"), refs.content)
+    assert(refs.content.contains("s.fx:1:5  def héllo"), refs.content)
+    assert(refs.content.contains("s.fx:2:3  😀 héllo call"), refs.content)
+
+    let syms = call(t, dir, [("op", s("symbols")), ("path", s("s.fx"))])
+    assert_eq(
+        syms.content,
+        "function héllo (line 1)\nclass K (line 3)\n  function m (line 4)",
+    )
+
+    let diag = call(t, dir, [("op", s("diagnostics")), ("path", s("s.fx"))])
+    assert(diag.content.contains("1 error, 0 warnings"), diag.content)
+    assert(diag.content.contains("s.fx:5:1 error: found BAD [fake]"), diag.content)
+}
+
+test "the lsp tool reports bad input without failing the run" {
+    let dir = sandbox()
+    defer fs.remove_tree(dir)
+    let mgr = new_manager(dir)
+    defer mgr.close_all()
+    let t = lsptool.LspTool { manager: mgr }
+    fs.write("{dir}/a.fx", "one\n").expect("write")
+    fs.write("{dir}/b.zzz", "one\n").expect("write")
+    assert(call(t, dir, [("op", s("hover")), ("path", s("nope.fx"))]).is_error)
+    assert(call(t, dir, [("op", s("fly")), ("path", s("a.fx"))]).is_error)
+    let no_pos = call(t, dir, [("op", s("hover")), ("path", s("a.fx"))])
+    assert(no_pos.content.contains("needs `line`"))
+    let off = call(t, dir, [("op", s("hover")), ("path", s("a.fx")), ("line", n(4)), ("col", n(1))])
+    assert(off.content.contains("outside the file"))
+    let unknown = call(t, dir, [("op", s("symbols")), ("path", s("b.zzz"))])
+    assert(unknown.is_error)
+    assert(unknown.content.contains("No language server is configured for `.zzz`"), unknown.content)
+    let nothing = call(
+        t,
+        dir,
+        [("op", s("definition")), ("path", s("a.fx")), ("line", n(1)), ("col", n(1))],
+    )
+    assert_eq(nothing.content, "No definition found at a.fx:1:1.")
+}
+
+test "rename applies both WorkspaceEdit forms and keeps the server in sync" {
+    let dir = sandbox()
+    defer fs.remove_tree(dir)
+    let mgr = new_manager(dir)
+    defer mgr.close_all()
+    let t = lsptool.LspTool { manager: mgr }
+    fs.write("{dir}/r.fx", "def old\nold old\n").expect("write")
+    let r = call(
+        t,
+        dir,
+        [
+            ("op", s("rename")),
+            ("path", s("r.fx")),
+            ("line", n(1)),
+            ("col", n(6)),
+            ("new_name", s("fresh")),
+        ],
+    )
+    assert(!r.is_error, r.content)
+    assert(r.content.contains("changed 1 file(s)"), r.content)
+    assert_eq(fs.read("{dir}/r.fx").expect("read"), "def fresh\nfresh fresh\n")
+    // the second rename uses the `changes` form and sees the updated text on the server
+    let r2 = call(
+        t,
+        dir,
+        [
+            ("op", s("rename")),
+            ("path", s("r.fx")),
+            ("line", n(2)),
+            ("col", n(1)),
+            ("new_name", s("c_third")),
+        ],
+    )
+    assert(!r2.is_error, r2.content)
+    assert_eq(fs.read("{dir}/r.fx").expect("read"), "def c_third\nc_third c_third\n")
+    // nothing under the cursor: the server's error comes back as an error result
+    fs.write("{dir}/r.fx", "a  b\n").expect("write")
+    let bad = call(
+        t,
+        dir,
+        [
+            ("op", s("rename")),
+            ("path", s("r.fx")),
+            ("line", n(1)),
+            ("col", n(3)),
+            ("new_name", s("x")),
+        ],
+    )
+    assert(bad.is_error)
+}
+
+test "rename re-syncs the other open documents from disk first" {
+    let dir = sandbox()
+    defer fs.remove_tree(dir)
+    let mgr = new_manager(dir)
+    defer mgr.close_all()
+    let t = lsptool.LspTool { manager: mgr }
+    fs.write("{dir}/a.fx", "def old\n").expect("write")
+    fs.write("{dir}/b.fx", "old\n").expect("write")
+    // the server opens b.fx with its old text
+    let d = call(t, dir, [("op", s("diagnostics")), ("path", s("b.fx"))])
+    assert(!d.is_error, d.content)
+    // b.fx changes behind the server's back: a line is inserted before the use
+    fs.write("{dir}/b.fx", "x\nold\n").expect("write")
+    let r = call(
+        t,
+        dir,
+        [
+            ("op", s("rename")),
+            ("path", s("a.fx")),
+            ("line", n(1)),
+            ("col", n(6)),
+            ("new_name", s("fresh")),
+        ],
+    )
+    assert(!r.is_error, r.content)
+    assert_eq(fs.read("{dir}/a.fx").expect("read"), "def fresh\n")
+    assert_eq(fs.read("{dir}/b.fx").expect("read"), "x\nfresh\n")
+}
+
+class Tagging {}
+
+impl hooks.Hooks for Tagging {
+    fn after_tool(self, call: types.ToolCall, result: tool.ToolResult) -> hooks.AfterTool {
+        return hooks.AfterTool.Replace(tool.ToolResult.text("{result.content} [tagged]"))
+    }
+}
+
+class Stopper {}
+
+impl hooks.Hooks for Stopper {
+    fn after_tool(self, call: types.ToolCall, result: tool.ToolResult) -> hooks.AfterTool {
+        return hooks.AfterTool.Stop("enough")
+    }
+}
+
+fn tool_call(name: str, path: str) -> types.ToolCall {
+    let o = jsonx.obj()
+    o.str("path", path)
+    return types.ToolCall { id: "c1", name: name, arguments: o.to_json() }
+}
+
+fn after(h: hooks.Hooks, c: types.ToolCall, r: tool.ToolResult) -> tool.ToolResult? {
+    return match h.after_tool(c, r) {
+        Keep         => none
+        Replace(nr)  => some(nr)
+        Stop(reason) => some(tool.ToolResult.error("stop: {reason}"))
+    }
+}
+
+test "the edit hook appends diagnostics, chains user hooks and leaves other results alone" {
+    let dir = sandbox()
+    defer fs.remove_tree(dir)
+    let mgr = new_manager(dir)
+    defer mgr.close_all()
+    let h = posthook.LspHooks { inner: hooks.NoHooks {}, manager: mgr }
+    fs.write("{dir}/e.fx", "fine\nBAD line\nWARN line\n").expect("write")
+
+    let done = after(h, tool_call("write", "e.fx"), tool.ToolResult.text("Wrote 24 bytes to e.fx"))
+    let text = done.expect("replaced").content
+    assert(
+        text.starts_with(
+            "Wrote 24 bytes to e.fx\n\nLSP diagnostics after edit (fake): 1 error, 1 warning\n",
+        ),
+        text,
+    )
+    assert(text.contains("  e.fx:2:1 error: found BAD [fake]"), text)
+    assert(text.contains("  e.fx:3:1 warning: found WARN [fake]"), text)
+
+    // the second edit fixes the file: nothing is appended
+    fs.write("{dir}/e.fx", "fine\nall good\n").expect("write")
+    assert(after(h, tool_call("hashline_edit", "e.fx"), tool.ToolResult.text("ok")).is_none())
+
+    // not an edit tool, an error result, a file without a server
+    fs.write("{dir}/e.fx", "BAD\n").expect("write")
+    assert(after(h, tool_call("read", "e.fx"), tool.ToolResult.text("x")).is_none())
+    assert(after(h, tool_call("write", "e.fx"), tool.ToolResult.error("failed")).is_none())
+    fs.write("{dir}/plain.zzz", "BAD\n").expect("write")
+    assert(after(h, tool_call("write", "plain.zzz"), tool.ToolResult.text("ok")).is_none())
+
+    // a user hook runs first and its result is the one that gets the diagnostics
+    let chained = posthook.LspHooks { inner: Tagging {}, manager: mgr }
+    let both = after(chained, tool_call("write", "e.fx"), tool.ToolResult.text("Wrote"))
+    let c = both.expect("replaced").content
+    assert(c.starts_with("Wrote [tagged]\n\nLSP diagnostics after edit"), c)
+    // a Stop from the user hook is passed on untouched
+    let stopping = posthook.LspHooks { inner: Stopper {}, manager: mgr }
+    assert_eq(
+        after(stopping, tool_call("write", "e.fx"), tool.ToolResult.text("Wrote")).expect(
+            "stop",
+        ).content,
+        "stop: enough",
+    )
+}
+
+test "a configured server that is not installed or fails to start is skipped quietly" {
+    let dir = sandbox()
+    defer fs.remove_tree(dir)
+    let s2 = servers.parse_settings(lsp_config()).expect("settings")
+    let missing = manager.Manager.with_lookup(s2, dir, fn(c) => none)
+    assert(missing.choose("{dir}/a.fx").is_none())
+    assert(missing.available_servers().is_empty())
+    assert(missing.connection_for("{dir}/a.fx").expect("ok").is_none())
+
+    let broken = servers.parse_settings(
+        json.parse(
+            r#"{"servers": {"bad": {"command": "python3", "args": ["-I", "-c", "import sys; sys.exit(3)"], "extensions": ["fx"]}}, "startup_timeout": 8}"#,
+        )
+            .expect("json"),
+    )
+        .expect("settings")
+    let m = manager.Manager.with_lookup(broken, dir, fn(c) => some(c))
+    defer m.close_all()
+    fs.write("{dir}/a.fx", "BAD\n").expect("write")
+    let first = m.connection_for("{dir}/a.fx")
+    assert(first.is_err())
+    // remembered: the second call fails at once with the same message
+    assert_eq(m.connection_for("{dir}/a.fx").err(), first.err())
+    let h = posthook.LspHooks { inner: hooks.NoHooks {}, manager: m }
+    assert(after(h, tool_call("write", "a.fx"), tool.ToolResult.text("ok")).is_none())
+}
+
+test "setup adds the tool and hooks only when LSP is on and a server exists" {
+    let dir = sandbox()
+    defer fs.remove_tree(dir)
+    let names = fn(ts: List[tool.Tool]) -> List[str] => ts.map(fn(t) => t.name())
+
+    let on: List[tool.Tool] = []
+    let i = setup.install(on, some(lsp_config()), dir, false, hooks.NoHooks {}).expect("install")
+    assert_eq(names(on), ["lsp"])
+    assert(i.manager.is_some())
+    setup.close(i)
+
+    let off_flag: List[tool.Tool] = []
+    let j = setup.install(off_flag, some(lsp_config()), dir, true, hooks.NoHooks {})
+        .expect("install")
+    assert(off_flag.is_empty() && j.manager.is_none())
+
+    let off_cfg: List[tool.Tool] = []
+    let disabled = json.parse(r#"{"enabled": false}"#).expect("json")
+    let k = setup.install(off_cfg, some(disabled), dir, false, hooks.NoHooks {}).expect("install")
+    assert(off_cfg.is_empty() && k.manager.is_none())
+
+    let bad: List[tool.Tool] = []
+    let broken = json.parse(r#"{"servers": {"x": {"command": "c"}}}"#).expect("json")
+    assert(setup.install(bad, some(broken), dir, false, hooks.NoHooks {}).is_err())
+}

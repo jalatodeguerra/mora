@@ -15,6 +15,7 @@ import agent.tool
 import ai.types
 import subagent.agents
 import subagent.sessions
+import subagent.worktree
 import tools.support
 import util.jsonx
 
@@ -26,7 +27,7 @@ pub struct TaskConfig {
     pub backend: provider.ModelBackend
     /// Parent models; children use them unless the agent type or the call overrides.
     pub models: List[types.ModelRef]
-    /// The tools a child may be given (must not contain `task`; it is added when depth allows).
+    /// The tools a child may be given (must not contain `task`; children get a nested one).
     pub tools: List[tool.Tool]
     /// The default system prompt for a child with these tools.
     pub base_system: fn(List[tool.Tool]) -> str
@@ -51,18 +52,21 @@ pub class TaskTool {
     cfg: TaskConfig
     depth: int = 0
     counter: List[int] = [0]
+    /// Serializes worktree creation across concurrent and nested tasks.
+    gate: worktree.Gate = worktree.Gate.new()
 }
 
 impl TaskTool {
     /// The top-level instance.
-    pub fn new(cfg: TaskConfig) -> TaskTool => TaskTool { cfg: cfg }
+    pub fn new(cfg: TaskConfig) -> TaskTool => TaskTool { cfg: cfg, gate: worktree.Gate.new() }
 
     fn find_agent(self, name: str) -> agents.AgentDef? {
         return self.cfg.agents.find(fn(a) => a.name == name)
     }
 
     /// The tools given to a child of type `def`: the allow-list applied to `cfg.tools`, plus a
-    /// nested `task` tool when the depth limit permits.
+    /// nested `task` tool when the depth limit permits (or always, for the default allow-list,
+    /// so the definitions match the parent's; the nested tool then refuses at the limit).
     ///
     /// `forward` receives the nested tool's wrapped events, so grandchildren's events are wrapped
     /// once per level.
@@ -81,12 +85,15 @@ impl TaskTool {
             }
         }
         let wants_task = def.tools.is_empty() || agents.allows(def.tools, "task")
-        if wants_task && self.depth + 1 < self.cfg.max_depth {
+        // A default (all tools) child always gets the `task` definition, so its tools JSON is
+        // identical to the parent's (prompt-cache prefix); at the depth limit `run` refuses.
+        if wants_task && (def.tools.is_empty() || self.depth + 1 < self.cfg.max_depth) {
             out.push(
                 TaskTool {
                     cfg: TaskConfig { on_event: forward, ..self.cfg },
                     depth: self.depth + 1,
                     counter: self.counter,
+                    gate: self.gate,
                 },
             )
         }
@@ -114,9 +121,13 @@ impl TaskTool {
         return ok(out)
     }
 
+    /// The child's system prompt. A default child gets the parent's, byte for byte: everything
+    /// that is specific to the child (see `task_text`) goes into its first user message, because
+    /// providers render the tool definitions next to the system prompt, in either order, and the
+    /// prompt cache is only reused up to the first token that differs.
     fn system_for(self, def: agents.AgentDef, tools: List[tool.Tool], cwd: str) -> str {
         if def.prompt.is_empty() {
-            return "{self.cfg.base_system(tools)}\n\n{CHILD_NOTE}\n"
+            return self.cfg.base_system(tools)
         }
         return "{def.prompt}\n\n{CHILD_NOTE}\n\nCurrent working directory: {cwd}\n"
     }
@@ -127,10 +138,30 @@ impl TaskTool {
     }
 }
 
+/// The child's first user message: for a default child the subagent note (and the worktree note)
+/// followed by the task; for an agent type with its own prompt, just the task (its system prompt
+/// already carries the note).
+pub fn task_text(def: agents.AgentDef, wt: worktree.Worktree?, prompt: str) -> str {
+    if !def.prompt.is_empty() {
+        return "{prompt}{worktree_note(wt)}"
+    }
+    return "{CHILD_NOTE}\n{worktree_note(wt)}\n# Task\n\n{prompt}"
+}
+
+/// Told to a worktree child.
+fn worktree_note(wt: worktree.Worktree?) -> str {
+    return match wt {
+        some(w) => "\nYou work in an isolated git worktree ({w.path}) on branch {w.branch}; this is your working directory, whatever the system prompt says. Your changes there do not touch the main checkout; they are committed on the branch when you finish. The worktree starts from the last commit (HEAD): uncommitted edits of the parent are not in it. Use paths relative to your working directory, not absolute paths into the main checkout.\n"
+        none    => ""
+    }
+}
+
 fn fail(msg: str) -> Result[tool.ToolResult] => ok(tool.ToolResult.error(msg))
 
 impl tool.Tool for TaskTool {
     fn name(self) -> str => "task"
+
+    fn cleans_up_on_abort(self) -> bool => true
 
     fn description(self) -> str {
         return "Delegate a self-contained task to a fresh subagent with its own context and tools, and get back its final report. Use it for research or multi-step work whose details you do not need in your own context; give it everything it needs in `prompt` (it cannot see this conversation). Several task calls in one turn run concurrently. Agent types:\n{self.catalog()}"
@@ -147,11 +178,21 @@ impl tool.Tool for TaskTool {
                     "string",
                     "Model override: provider/model, or a model id on the current provider",
                 ),
+                support.opt(
+                    "isolation",
+                    "string",
+                    "\"none\" (default: share the working directory) or \"worktree\": run in a new git worktree on its own branch (needs a git repository). Use worktree when the subagent edits files, especially several in parallel; the result names the branch, path and diff. Nothing is merged for you. The child starts from HEAD, so your uncommitted edits are not visible to it (commit first if it needs them), and it must use paths relative to its working directory.",
+                ),
             ],
         )
     }
 
     fn run(self, args: json.Value, ctx: tool.ToolContext) -> Result[tool.ToolResult] {
+        if self.depth >= self.cfg.max_depth {
+            return fail(
+                "subagents cannot delegate further: do the task yourself with your other tools.",
+            )
+        }
         let prompt = support.arg_str(args, "prompt") or |r| {
             return ok(r)
         }
@@ -174,12 +215,28 @@ impl tool.Tool for TaskTool {
                 err(e) => return fail("Bad model `{model_spec}`: {e.message()}")
             }
         }
+        let isolation = (jsonx.get_str(args, "isolation") or def.isolation).to_lower()
+        if isolation != "none" && isolation != "worktree" {
+            return fail("Unknown isolation `{isolation}`. Use \"none\" or \"worktree\".")
+        }
         if ctx.abort.is_aborted() {
             return fail("[aborted]")
         }
         self.counter[0] += 1
         let n = self.counter[0]
         let task_id = "t{n}"
+        let description = jsonx.get_str(args, "description") or (def.name)
+        let mut wt: worktree.Worktree? = none
+        let mut child_cwd = ctx.cwd
+        if isolation == "worktree" {
+            match worktree.create(ctx.cwd, ctx.session_id, task_id, self.gate) {
+                ok(w) => {
+                    wt = some(w)
+                    child_cwd = w.cwd
+                }
+                err(e) => return fail("Cannot isolate the subagent: {e.message()}")
+            }
+        }
         let parent_forward = self.cfg.on_event
         let forward = fn(e: events.Event) {
             parent_forward(events.Event.Subagent(task_id: task_id, agent: def.name, event: e))
@@ -194,7 +251,7 @@ impl tool.Tool for TaskTool {
         )
         let child = loop.Agent.new(
             loop.AgentConfig {
-                system: self.system_for(def, tools, ctx.cwd),
+                system: self.system_for(def, tools, child_cwd),
                 models: models,
                 backend: self.cfg.backend,
                 store: st,
@@ -202,12 +259,14 @@ impl tool.Tool for TaskTool {
                 hooks: self.cfg.hooks,
                 max_steps: some(self.cfg.max_steps),
                 on_event: forward,
-                cwd: ctx.cwd,
+                cwd: child_cwd,
                 session_id: if ctx.session_id.is_empty() {
                     ""
                 } else {
                     "{ctx.session_id}.{task_id}"
                 },
+                // the parent's cache routing key, also for worktree children
+                routing_id: if ctx.routing_id.is_empty() { ctx.session_id } else { ctx.routing_id },
                 max_tokens: self.cfg.max_tokens,
                 max_retries: self.cfg.max_retries,
                 retry_base_delay: self.cfg.retry_base_delay,
@@ -215,10 +274,27 @@ impl tool.Tool for TaskTool {
             },
         )
         let token = ctx.abort.on_abort(fn() { child.abort() })
-        let outcome = child.run(prompt)
-        ctx.abort.remove(token)
+        // The token is removed however this call ends. The worktree is wrapped up on the normal
+        // path (below), where its report goes into the result; when this coroutine is cancelled
+        // (the agent loop cancels a task that outlives the grace period after an abort) the
+        // `defer` does it, and cancelled coroutines run their `defer`s to the end.
+        defer ctx.abort.remove(token)
+        let wrapped = [false]
+        defer {
+            if !wrapped[0] {
+                if let some(w) = wt {
+                    let _ = worktree.finish(w, description, self.gate)
+                }
+            }
+        }
+        let outcome = child.run(task_text(def, wt, prompt))
         ctx.add_usage(outcome.usage)
         let u = outcome.usage
+        let mut tree = ""
+        if let some(w) = wt {
+            wrapped[0] = true
+            tree = "\n\n{worktree.report(w, worktree.finish(w, description, self.gate))}"
+        }
         let link = if location.is_empty() { "" } else { ", session {location}" }
         let note = "[subagent {task_id} ({def.name}): {outcome.steps} step(s), tokens in={u.input} out={u.output}{link}]"
         let text = if outcome.text.trim().is_empty() {
@@ -227,10 +303,12 @@ impl tool.Tool for TaskTool {
             outcome.text
         }
         return match outcome.stop {
-            Aborted => fail("[aborted]\n{note}")
-            Error   => fail("Subagent failed: {outcome.reason or "error"}\n{text}\n{note}")
-            Length  => fail("Subagent stopped early: {outcome.reason or "length"}\n{text}\n{note}")
-            _       => ok(tool.ToolResult.text("{text}\n\n{note}"))
+            Aborted => fail("[aborted]\n{note}{tree}")
+            Error   => fail("Subagent failed: {outcome.reason or "error"}\n{text}\n{note}{tree}")
+            Length => fail(
+                "Subagent stopped early: {outcome.reason or "length"}\n{text}\n{note}{tree}",
+            )
+            _ => ok(tool.ToolResult.text("{text}\n\n{note}{tree}"))
         }
     }
 }

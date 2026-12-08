@@ -1,0 +1,692 @@
+/// The ACP server driven in-process: a scripted model, real file tools, and the test acting as
+/// the client through the server's line interface.
+import fs
+import json
+import os
+import regex
+import agent.events
+import agent.hooks
+import agent.provider
+import agent.rules
+import agent.tool
+import acp.server
+import ai.request
+import ai.types
+import tools.todo
+import tools.write
+import util.abort
+import util.jsonx
+
+/// A model that plays a list of messages; the text and thinking of each is streamed as deltas.
+/// A message with `stop == Aborted` and nothing else blocks until the run is aborted (a hang).
+class Script {
+    steps: List[types.AssistantMessage]
+    hang: bool = false
+    /// With `hang`: after the abort the model answers normally instead of reporting the abort.
+    finish_anyway: bool = false
+}
+
+impl provider.ModelBackend for Script {
+    fn stream(
+        self,
+        req: request.Request,
+        ab: abort.Abort,
+        on_event: fn(types.StreamEvent),
+    ) -> Result[types.AssistantMessage] {
+        if self.hang {
+            on_event(types.StreamEvent.TextDelta(text: "partial "))
+            while !ab.is_aborted() {
+                wait(0.01)
+            }
+            if self.finish_anyway {
+                return ok(say("finished anyway"))
+            }
+            return ok(types.AssistantMessage { stop: types.StopReason.Aborted })
+        }
+        let m = if self.steps.is_empty() { say("(script exhausted)") } else { self.steps.remove(0) }
+        if !m.thinking.is_empty() {
+            on_event(types.StreamEvent.ThinkingDelta(text: m.thinking))
+        }
+        if !m.text.is_empty() {
+            on_event(types.StreamEvent.TextDelta(text: m.text))
+        }
+        return ok(m)
+    }
+}
+
+fn say(text: str) -> types.AssistantMessage {
+    return types.AssistantMessage { text: text, usage: types.Usage { input: 1, output: 1 } }
+}
+
+fn calls(text: str, cs: List[types.ToolCall]) -> types.AssistantMessage {
+    return types.AssistantMessage {
+        text: text,
+        tool_calls: cs,
+        stop: types.StopReason.ToolUse,
+        usage: types.Usage { input: 1, output: 1 },
+    }
+}
+
+fn call(id: str, name: str, args: str) -> types.ToolCall {
+    return types.ToolCall { id: id, name: name, arguments: args }
+}
+
+/// The server, the lines it wrote, and the channel the client's lines go in.
+class Rig {
+    srv: server.Server
+    lines: List[str]
+    inbox: Channel[str]
+    done: Coroutine[()]
+}
+
+fn rig(
+    backend: provider.ModelBackend,
+    tools: List[tool.Tool],
+    max_steps: int = 20,
+    extra: hooks.Hooks = hooks.NoHooks {},
+    rule_list: List[rules.Rule] = [],
+    home: str? = none,
+    closed: List[str] = [],
+) -> Rig {
+    let lines: List[str] = []
+    let inbox = Channel[str]()
+    let env = server.Env {
+        models: [types.ModelRef.parse("p/m").expect("model")],
+        backend: backend,
+        home: home,
+        max_steps: max_steps,
+        build: fn(a) {
+            let mine = tools.map(fn(t) => a.wrap(t))
+            let sid = a.session_id
+            return server.Built {
+                tools: mine,
+                system: "sys",
+                hooks: extra,
+                rules: rule_list,
+                close: fn() { closed.push(sid) },
+            }
+        },
+    }
+    let srv = server.Server.new(env, fn(l) { lines.push(l) }, fn() => inbox.recv())
+    let done = go srv.run()
+    return Rig { srv: srv, lines: lines, inbox: inbox, done: done }
+}
+
+fn parsed(r: Rig) -> List[json.Value] => r.lines.map(fn(l) => json.parse(l).expect("line is JSON"))
+
+fn send(r: Rig, text: str) {
+    r.inbox.send(text)
+}
+
+fn req(r: Rig, id: int, method: str, params: str) {
+    send(r, "\{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"{method}\",\"params\":{params}\}")
+}
+
+/// Waits (up to 5 s) for a line satisfying `pred`, and returns it.
+fn await_line(r: Rig, what: str, pred: fn(json.Value) -> bool) -> json.Value {
+    let mut waited = 0.0
+    while waited < 5.0 {
+        for m in parsed(r) {
+            if pred(m) {
+                return m
+            }
+        }
+        wait(0.01)
+        waited += 0.01
+    }
+    assert(false, "timed out waiting for {what}; got {r.lines.join(" | ")}")
+    return jsonx.empty_obj()
+}
+
+fn response(r: Rig, id: int) -> json.Value {
+    return await_line(
+        r,
+        "response {id}",
+        fn(m) => m.get("id").is_some()
+            && m.get("method").is_none()
+            && (m.get("id") or json.Value.null()).as_int() == some(id),
+    )
+}
+
+fn agent_request(r: Rig, method: str) -> json.Value {
+    return await_line(
+        r,
+        method,
+        fn(m) => jsonx.get_str(m, "method") == some(method) && m.get("id").is_some(),
+    )
+}
+
+fn updates(r: Rig) -> List[json.Value] {
+    let out: List[json.Value] = []
+    for m in parsed(r) {
+        if jsonx.get_str(m, "method") == some("session/update") {
+            out.push((m.get("params") or jsonx.empty_obj()).get("update") or jsonx.empty_obj())
+        }
+    }
+    return out
+}
+
+fn kinds(r: Rig) -> List[str] => updates(r).map(fn(u) => jsonx.get_str(u, "sessionUpdate") or "")
+
+fn finish(r: Rig) {
+    r.inbox.close()
+    let _ = r.done.join_result()
+}
+
+fn here() -> str => os.cwd().expect("cwd")
+
+/// initialize + session/new in a temp dir; returns the session id.
+fn open(r: Rig, cwd: str, caps: str = "{{}}") -> str {
+    req(r, 1, "initialize", "\{\"protocolVersion\":1,\"clientCapabilities\":{caps}\}")
+    let _ = response(r, 1)
+    req(r, 2, "session/new", "\{\"cwd\":\"{cwd}\",\"mcpServers\":[]\}")
+    let res = response(r, 2)
+    return jsonx.get_str(res.get("result") or jsonx.empty_obj(), "sessionId") or ""
+}
+
+fn prompt(r: Rig, id: int, sid: str, text: str) {
+    req(
+        r,
+        id,
+        "session/prompt",
+        "\{\"sessionId\":\"{sid}\",\"prompt\":[\{\"type\":\"text\",\"text\":\"{text}\"\}]\}",
+    )
+}
+
+fn stop_reason(res: json.Value) -> str {
+    return jsonx.get_str(res.get("result") or jsonx.empty_obj(), "stopReason") or "?"
+}
+
+fn answer(r: Rig, request: json.Value, outcome: str) {
+    send(
+        r,
+        "\{\"jsonrpc\":\"2.0\",\"id\":{(request.get("id") or json.Value.null()).as_int() or 0},\"result\":{outcome}\}",
+    )
+}
+
+fn selected(
+    option: str,
+) -> str => "\{\"outcome\":\{\"outcome\":\"selected\",\"optionId\":\"{option}\"\}\}"
+
+test "initialize negotiates the version and advertises the capabilities" {
+    let r = rig(Script { steps: [] }, [])
+    req(r, 1, "initialize", "\{\"protocolVersion\":7,\"clientCapabilities\":\{\}\}")
+    let res = (response(r, 1).get("result")) or jsonx.empty_obj()
+    assert_eq(jsonx.get_int(res, "protocolVersion"), some(1))
+    let caps = res.get("agentCapabilities") or jsonx.empty_obj()
+    assert_eq(jsonx.get_bool(caps, "loadSession"), some(true))
+    assert_eq(
+        jsonx.get_bool(caps.get("promptCapabilities") or jsonx.empty_obj(), "embeddedContext"),
+        some(true),
+    )
+    assert_eq(jsonx.get_str(res.get("agentInfo") or jsonx.empty_obj(), "name"), some("mora"))
+    req(r, 2, "authenticate", "\{\"methodId\":\"none\"\}")
+    assert(response(r, 2).get("error").is_none())
+    req(r, 3, "no/such", "\{\}")
+    assert_eq(
+        jsonx.get_int((response(r, 3).get("error")) or jsonx.empty_obj(), "code"),
+        some(-32601),
+    )
+    send(r, "this is not json")
+    let bad = await_line(r, "parse error", fn(m) => (m.get("id") or json.Value.int(0)).is_null())
+    assert_eq(jsonx.get_int(bad.get("error") or jsonx.empty_obj(), "code"), some(-32700))
+    finish(r)
+}
+
+test "a stream rule hit sends the client nothing of the discarded answer" {
+    let rule = rules.Rule {
+        name: "f",
+        patterns: [regex.compile("FORBIDDEN").expect("regex")],
+        body: "Do not write FORBIDDEN.",
+    }
+    let script = Script { steps: [say("draft with FORBIDDEN in it"), say("clean answer")] }
+    let r = rig(script, [], rule_list: [rule])
+    let sid = open(r, here())
+    prompt(r, 3, sid, "go")
+    assert_eq(stop_reason(response(r, 3)), "end_turn")
+    let texts: List[str] = []
+    for u in updates(r) {
+        if jsonx.get_str(u, "sessionUpdate") == some("agent_message_chunk") {
+            texts.push(jsonx.get_str(u.get("content") or jsonx.empty_obj(), "text") or "")
+        }
+    }
+    assert_eq(texts, ["clean answer"])
+    finish(r)
+}
+
+test "a prompt turn streams chunks and a tool call, then answers end_turn" {
+    let dir = fs.make_temp_dir("mora-acp-t-").expect("tmp")
+    defer fs.remove_tree(dir)
+    fs.write("{dir}/a.txt", "alpha\n").expect("write")
+    let script = Script {
+        steps: [
+            types.AssistantMessage {
+                thinking: "need the file",
+                text: "reading ",
+                tool_calls: [call("c1", "read", r#"{"path":"a.txt"}"#)],
+                stop: types.StopReason.ToolUse,
+            },
+            say("it says alpha"),
+        ],
+    }
+    let r = rig(script, [DummyRead {}])
+    let sid = open(r, dir)
+    assert(!sid.is_empty())
+    prompt(r, 3, sid, "read a.txt")
+    assert_eq(stop_reason(response(r, 3)), "end_turn")
+    assert_eq(
+        kinds(r),
+        [
+            "agent_thought_chunk",
+            "agent_message_chunk",
+            "tool_call",
+            "tool_call_update",
+            "tool_call_update",
+            "agent_message_chunk",
+        ],
+    )
+    let us = updates(r)
+    assert_eq(jsonx.get_str(us[2], "kind"), some("read"))
+    assert_eq(jsonx.get_str(us[3], "status"), some("in_progress"))
+    assert_eq(jsonx.get_str(us[4], "status"), some("completed"))
+    // updates come before the response that closes the turn
+    let all = parsed(r)
+    assert(jsonx.get_str(all[all.len() - 1], "method").is_none())
+    // a second turn works, a turn without text is rejected
+    prompt(r, 4, sid, "again")
+    assert_eq(stop_reason(response(r, 4)), "end_turn")
+    req(r, 5, "session/prompt", "\{\"sessionId\":\"{sid}\",\"prompt\":[]\}")
+    assert_eq(jsonx.get_int(response(r, 5).get("error") or jsonx.empty_obj(), "code"), some(-32602))
+    finish(r)
+}
+
+/// A `read` stand-in that answers without touching the disk.
+class DummyRead {}
+
+impl tool.Tool for DummyRead {
+    fn name(self) -> str => "read"
+
+    fn description(self) -> str => "reads"
+
+    fn schema(self) -> json.Value => jsonx.empty_obj()
+
+    fn run(self, args: json.Value, ctx: tool.ToolContext) -> Result[tool.ToolResult] {
+        return ok(tool.ToolResult.text("alpha"))
+    }
+}
+
+fn write_script(path_: str) -> Script {
+    return Script {
+        steps: [
+            calls("", [call("w1", "write", "\{\"path\":\"{path_}\",\"content\":\"hi\"\}")]),
+            say("done"),
+        ],
+    }
+}
+
+test "write asks the client first: allow_once writes, with a diff in the request" {
+    let dir = fs.make_temp_dir("mora-acp-p-").expect("tmp")
+    defer fs.remove_tree(dir)
+    let r = rig(write_script("{dir}/out.txt"), [write.WriteTool {}])
+    let sid = open(r, dir)
+    prompt(r, 3, sid, "write")
+    let ask = agent_request(r, "session/request_permission")
+    let p = ask.get("params") or jsonx.empty_obj()
+    assert_eq(jsonx.get_str(p, "sessionId"), some(sid))
+    let tc = p.get("toolCall") or jsonx.empty_obj()
+    assert_eq(jsonx.get_str(tc, "toolCallId"), some("t1:w1"))
+    assert_eq(jsonx.get_str(tc, "kind"), some("edit"))
+    assert_eq(jsonx.get_str(((jsonx.get_list(tc, "content") or [])[0]), "type"), some("diff"))
+    assert_eq((jsonx.get_list(p, "options") or []).len(), 4)
+    assert(!fs.exists("{dir}/out.txt"))
+    answer(r, ask, selected("allow_once"))
+    assert_eq(stop_reason(response(r, 3)), "end_turn")
+    assert_eq(fs.read("{dir}/out.txt").expect("written"), "hi")
+    finish(r)
+}
+
+test "a rejection denies the call; the model hears it and the turn goes on" {
+    let dir = fs.make_temp_dir("mora-acp-r-").expect("tmp")
+    defer fs.remove_tree(dir)
+    let script = write_script("{dir}/out.txt")
+    let r = rig(script, [write.WriteTool {}])
+    let sid = open(r, dir)
+    prompt(r, 3, sid, "write")
+    answer(r, agent_request(r, "session/request_permission"), selected("reject_once"))
+    assert_eq(stop_reason(response(r, 3)), "end_turn")
+    assert(!fs.exists("{dir}/out.txt"))
+    let ups = updates(r).filter(fn(u) => jsonx.get_str(u, "status") == some("failed"))
+    assert_eq(ups.len(), 1)
+    finish(r)
+}
+
+test "always answers are remembered per group for the session" {
+    let dir = fs.make_temp_dir("mora-acp-a-").expect("tmp")
+    defer fs.remove_tree(dir)
+    let script = Script {
+        steps: [
+            calls("", [call("w1", "write", "\{\"path\":\"{dir}/1.txt\",\"content\":\"1\"\}")]),
+            say("one"),
+            calls("", [call("w2", "write", "\{\"path\":\"{dir}/2.txt\",\"content\":\"2\"\}")]),
+            say("two"),
+        ],
+    }
+    let r = rig(script, [write.WriteTool {}])
+    let sid = open(r, dir)
+    prompt(r, 3, sid, "first")
+    answer(r, agent_request(r, "session/request_permission"), selected("allow_always"))
+    let _ = response(r, 3)
+    prompt(r, 4, sid, "second")
+    assert_eq(stop_reason(response(r, 4)), "end_turn")
+    let asked = parsed(r).filter(
+        fn(m) => jsonx.get_str(m, "method") == some("session/request_permission"),
+    )
+    assert_eq(asked.len(), 1)
+    assert(fs.is_file("{dir}/2.txt"))
+    finish(r)
+}
+
+test "session/cancel releases a pending permission request and ends the turn as cancelled" {
+    let dir = fs.make_temp_dir("mora-acp-c-").expect("tmp")
+    defer fs.remove_tree(dir)
+    let r = rig(write_script("{dir}/out.txt"), [write.WriteTool {}])
+    let sid = open(r, dir)
+    prompt(r, 3, sid, "write")
+    let _ = agent_request(r, "session/request_permission")
+    send(
+        r,
+        "\{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":\{\"sessionId\":\"{sid}\"\}\}",
+    )
+    assert_eq(stop_reason(response(r, 3)), "cancelled")
+    assert(!fs.exists("{dir}/out.txt"))
+    finish(r)
+}
+
+test "after session/cancel the stop reason is cancelled even when the model finished anyway" {
+    let r = rig(Script { steps: [], hang: true, finish_anyway: true }, [])
+    let sid = open(r, here())
+    prompt(r, 3, sid, "hang")
+    let _ = await_line(
+        r,
+        "partial text",
+        fn(m) => jsonx.get_str(m, "method") == some("session/update"),
+    )
+    send(
+        r,
+        "\{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":\{\"sessionId\":\"{sid}\"\}\}",
+    )
+    assert_eq(stop_reason(response(r, 3)), "cancelled")
+    finish(r)
+}
+
+test "tool call ids are unique per session even when the model reuses its call ids" {
+    let dir = fs.make_temp_dir("mora-acp-u-").expect("tmp")
+    defer fs.remove_tree(dir)
+    fs.write("{dir}/a.txt", "alpha\n").expect("write")
+    let script = Script {
+        steps: [
+            calls("", [call("call_0", "read", r#"{"path":"a.txt"}"#)]),
+            say("one"),
+            calls("", [call("call_0", "read", r#"{"path":"a.txt"}"#)]),
+            say("two"),
+        ],
+    }
+    let r = rig(script, [DummyRead {}])
+    let sid = open(r, dir)
+    prompt(r, 3, sid, "first")
+    assert_eq(stop_reason(response(r, 3)), "end_turn")
+    prompt(r, 4, sid, "second")
+    assert_eq(stop_reason(response(r, 4)), "end_turn")
+    let ids: List[str] = []
+    for u in updates(r) {
+        if jsonx.get_str(u, "sessionUpdate") == some("tool_call") {
+            ids.push(jsonx.get_str(u, "toolCallId") or "")
+        }
+    }
+    assert_eq(ids, ["t1:call_0", "t2:call_0"])
+    finish(r)
+}
+
+test "session/close releases the session's resources; the session is gone afterwards" {
+    let closed: List[str] = []
+    let r = rig(Script { steps: [] }, [], closed: closed)
+    let sid = open(r, here())
+    req(r, 5, "session/close", "\{\"sessionId\":\"{sid}\"\}")
+    assert(response(r, 5).get("error").is_none())
+    assert_eq(closed, [sid])
+    prompt(r, 6, sid, "hello?")
+    assert_eq(jsonx.get_int(response(r, 6).get("error") or jsonx.empty_obj(), "code"), some(-32002))
+    req(r, 7, "session/close", "\{\"sessionId\":\"{sid}\"\}")
+    assert_eq(jsonx.get_int(response(r, 7).get("error") or jsonx.empty_obj(), "code"), some(-32002))
+    finish(r)
+    // not closed a second time at shutdown
+    assert_eq(closed, [sid])
+}
+
+test "opening more than MAX_SESSIONS sessions closes the least recently used idle one" {
+    let home = fs.make_temp_dir("mora-acp-h-").expect("tmp")
+    defer fs.remove_tree(home)
+    let closed: List[str] = []
+    let r = rig(Script { steps: [] }, [], home: some(home), closed: closed)
+    req(r, 1, "initialize", "\{\"protocolVersion\":1\}")
+    let _ = response(r, 1)
+    let sids: List[str] = []
+    for i in 0..server.MAX_SESSIONS {
+        req(r, 10 + i, "session/new", "\{\"cwd\":\"{here()}\",\"mcpServers\":[]\}")
+        sids.push(
+            jsonx.get_str(response(r, 10 + i).get("result") or jsonx.empty_obj(), "sessionId")
+                or "",
+        )
+    }
+    assert(closed.is_empty())
+    // using the oldest makes the second one the least recently used
+    prompt(r, 30, sids[0], "hi")
+    assert_eq(stop_reason(response(r, 30)), "end_turn")
+    req(r, 40, "session/new", "\{\"cwd\":\"{here()}\",\"mcpServers\":[]\}")
+    let _ = response(r, 40)
+    assert_eq(closed, [sids[1]])
+    finish(r)
+    // shutdown closes the ones that were still open, not the evicted one again
+    assert_eq(closed.len(), server.MAX_SESSIONS + 1)
+    assert_eq(closed.filter(fn(c) => c == sids[1]).len(), 1)
+}
+
+test "session/cancel aborts a hanging model stream" {
+    let r = rig(Script { steps: [], hang: true }, [])
+    let sid = open(r, here())
+    assert(!sid.is_empty())
+    prompt(r, 3, sid, "hang")
+    let _ = await_line(
+        r,
+        "partial text",
+        fn(m) => jsonx.get_str(m, "method") == some("session/update"),
+    )
+    send(
+        r,
+        "\{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":\{\"sessionId\":\"{sid}\"\}\}",
+    )
+    assert_eq(stop_reason(response(r, 3)), "cancelled")
+    finish(r)
+}
+
+test "a second prompt while one runs is refused; cancel for an idle session is ignored" {
+    let r = rig(Script { steps: [], hang: true }, [])
+    let sid = open(r, here())
+    send(
+        r,
+        "\{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":\{\"sessionId\":\"{sid}\"\}\}",
+    )
+    prompt(r, 3, sid, "hang")
+    let _ = await_line(
+        r,
+        "partial text",
+        fn(m) => jsonx.get_str(m, "method") == some("session/update"),
+    )
+    prompt(r, 4, sid, "second")
+    assert_eq(jsonx.get_int(response(r, 4).get("error") or jsonx.empty_obj(), "code"), some(-32600))
+    send(
+        r,
+        "\{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":\{\"sessionId\":\"{sid}\"\}\}",
+    )
+    assert_eq(stop_reason(response(r, 3)), "cancelled")
+    finish(r)
+}
+
+test "the todo tool produces plan updates" {
+    let r = rig(
+        Script {
+            steps: [
+                calls(
+                    "",
+                    [
+                        call(
+                            "t1",
+                            "todo",
+                            r#"{"op":"set","items":[{"id":"1","content":"step one","status":"in_progress"},{"id":"2","content":"step two"}]}"#,
+                        ),
+                    ],
+                ),
+                say("planned"),
+            ],
+        },
+        [todo.TodoTool {}],
+    )
+    let sid = open(r, here())
+    prompt(r, 3, sid, "plan")
+    let _ = response(r, 3)
+    let plans = updates(r).filter(fn(u) => jsonx.get_str(u, "sessionUpdate") == some("plan"))
+    assert_eq(plans.len(), 1)
+    let es = jsonx.get_list(plans[0], "entries") or []
+    assert_eq(es.map(fn(e) => jsonx.get_str(e, "status") or ""), ["in_progress", "pending"])
+    finish(r)
+}
+
+test "client file access: read and write go through the client when it offers them" {
+    let dir = fs.make_temp_dir("mora-acp-f-").expect("tmp")
+    defer fs.remove_tree(dir)
+    let script = Script {
+        steps: [
+            calls("", [call("r1", "read", "\{\"path\":\"{dir}/doc.txt\"\}")]),
+            calls("", [call("w1", "write", "\{\"path\":\"{dir}/doc.txt\",\"content\":\"new\"\}")]),
+            say("ok"),
+        ],
+    }
+    let r = rig(script, [DummyRead {}, write.WriteTool {}])
+    // DummyRead is wrapped too (the name decides), so the read comes from the client
+    let sid = open(r, dir, "\{\"fs\":\{\"readTextFile\":true,\"writeTextFile\":true\}\}")
+    req(r, 3, "session/set_mode", "\{\"sessionId\":\"{sid}\",\"modeId\":\"auto\"\}")
+    let _ = response(r, 3)
+    prompt(r, 4, sid, "go")
+    let rd = agent_request(r, "fs/read_text_file")
+    assert_eq(jsonx.get_str(rd.get("params") or jsonx.empty_obj(), "path"), some("{dir}/doc.txt"))
+    answer(r, rd, "\{\"content\":\"buffer text\\n\"\}")
+    let wr = agent_request(r, "fs/write_text_file")
+    assert_eq(jsonx.get_str(wr.get("params") or jsonx.empty_obj(), "content"), some("new"))
+    answer(r, wr, "\{\}")
+    assert_eq(stop_reason(response(r, 4)), "end_turn")
+    // the client did the write, not mora
+    assert(!fs.exists("{dir}/doc.txt"))
+    let read_result = updates(r).filter(
+        fn(u) => jsonx.get_str(u, "toolCallId") == some("t1:r1")
+            && jsonx.get_str(u, "status") == some("completed"),
+    )
+    assert(read_result[0].to_json().expect("json").contains("buffer text"))
+    finish(r)
+}
+
+test "subagent tool calls are announced with prefixed ids; their text is not streamed" {
+    let r = rig(Script { steps: [] }, [])
+    let sid = open(r, here())
+    let c = call("k1", "grep", r#"{"pattern":"TODO"}"#)
+    r.srv.on_event(
+        sid,
+        events.Event.Subagent(
+            task_id: "t1",
+            agent: "general",
+            event: events.Event.ToolStart(call: c),
+        ),
+    )
+    r.srv.on_event(
+        sid,
+        events.Event.Subagent(
+            task_id: "t1",
+            agent: "general",
+            event: events.Event.TextDelta(text: "child talk"),
+        ),
+    )
+    r.srv.on_event(
+        sid,
+        events.Event.Subagent(
+            task_id: "t1",
+            agent: "general",
+            event: events.Event.ToolEnd(call: c, result: tool.ToolResult.text("3 matches")),
+        ),
+    )
+    let us = updates(r)
+    assert_eq(us.len(), 2)
+    assert_eq(jsonx.get_str(us[0], "toolCallId"), some("t0:t1:k1"))
+    assert_eq(jsonx.get_str(us[0], "title"), some("[general] Search for TODO"))
+    assert_eq(jsonx.get_str(us[0], "kind"), some("search"))
+    assert_eq(jsonx.get_str(us[1], "toolCallId"), some("t0:t1:k1"))
+    assert_eq(jsonx.get_str(us[1], "status"), some("completed"))
+    finish(r)
+}
+
+test "session/new validates the cwd; unknown sessions are resource errors" {
+    let r = rig(Script { steps: [] }, [])
+    req(r, 1, "session/new", "\{\"cwd\":\"relative/dir\",\"mcpServers\":[]\}")
+    assert_eq(jsonx.get_int(response(r, 1).get("error") or jsonx.empty_obj(), "code"), some(-32602))
+    req(r, 2, "session/new", "\{\"cwd\":\"/definitely/not/here\",\"mcpServers\":[]\}")
+    assert_eq(jsonx.get_int(response(r, 2).get("error") or jsonx.empty_obj(), "code"), some(-32602))
+    req(r, 3, "session/load", "\{\"sessionId\":\"zz\",\"cwd\":\"/tmp\",\"mcpServers\":[]\}")
+    assert_eq(jsonx.get_int(response(r, 3).get("error") or jsonx.empty_obj(), "code"), some(-32002))
+    req(r, 4, "session/set_mode", "\{\"sessionId\":\"zz\",\"modeId\":\"auto\"\}")
+    assert_eq(jsonx.get_int(response(r, 4).get("error") or jsonx.empty_obj(), "code"), some(-32002))
+    finish(r)
+}
+
+class Tag {
+    text: str
+}
+
+impl hooks.Hooks for Tag {
+    fn after_tool(
+        self,
+        call: types.ToolCall,
+        result: tool.ToolResult,
+    ) -> hooks.AfterTool => hooks.AfterTool.Replace(
+        tool.ToolResult.text("{result.content}{self.text}"),
+    )
+}
+
+test "the permission hook and the session's extra hooks (LSP) both run" {
+    let dir = fs.make_temp_dir("mora-acp-h-").expect("tmp")
+    defer fs.remove_tree(dir)
+    let r = rig(
+        write_script("{dir}/out.txt"),
+        [write.WriteTool {}],
+        extra: Tag { text: " [tagged]" },
+    )
+    let sid = open(r, dir)
+    prompt(r, 3, sid, "write")
+    answer(r, agent_request(r, "session/request_permission"), selected("allow_once"))
+    assert_eq(stop_reason(response(r, 3)), "end_turn")
+    assert_eq(fs.read("{dir}/out.txt").expect("written"), "hi")
+    let done = updates(r).filter(fn(u) => jsonx.get_str(u, "status") == some("completed"))
+    assert(jsonx.stable_encode(done[0]).contains("[tagged]"))
+    finish(r)
+}
+
+test "rule and advisor events reach the client as thought chunks" {
+    let dir = fs.make_temp_dir("mora-acp-e-").expect("tmp")
+    defer fs.remove_tree(dir)
+    let r = rig(Script { steps: [say("ok")] }, [])
+    let sid = open(r, dir)
+    r.srv.on_event(sid, events.Event.RuleTriggered(name: "no-eval"))
+    r.srv.on_event(sid, events.Event.Advice(text: "run the tests"))
+    r.srv.on_event(sid, events.Event.AdvisorError(error: "boom"))
+    assert_eq(kinds(r), ["agent_thought_chunk", "agent_thought_chunk"])
+    assert(jsonx.stable_encode(updates(r)[0]).contains("no-eval"))
+    assert(jsonx.stable_encode(updates(r)[1]).contains("run the tests"))
+    finish(r)
+}

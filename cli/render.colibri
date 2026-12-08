@@ -34,6 +34,22 @@ pub fn summarize_call(call: types.ToolCall) -> str {
     return ""
 }
 
+/// `Usage` as JSON plus `cache_hit`: the share of the prompt served from the cache (0..1).
+pub fn usage_json(u: types.Usage) -> json.Value {
+    let o = jsonx.obj()
+    o.int("input", u.input)
+    o.int("output", u.output)
+    o.int("cache_read", u.cache_read)
+    o.int("cache_write", u.cache_write)
+    o.val("cache_hit", json.Value.float((u.hit_rate() * 10000.0).round() / 10000.0))
+    return o.build()
+}
+
+/// The `-v` line for one model call: `[usage] call 3: in=.. cache_read=.. cache_write=.. out=.. hit=NN%`.
+pub fn usage_line(call: int, u: types.Usage) -> str {
+    return "[usage] call {call}: in={u.input} cache_read={u.cache_read} cache_write={u.cache_write} out={u.output} hit={u.hit_percent()}%"
+}
+
 /// Event as a JSON object (the `--json` line format).
 pub fn event_to_json(ev: events.Event) -> json.Value {
     let o = jsonx.obj()
@@ -72,7 +88,7 @@ pub fn event_to_json(ev: events.Event) -> json.Value {
         TurnEnd(m, u) => {
             o.str("type", "turn_end")
             o.str("stop", m.stop.to_str())
-            o.val("usage", u.to_value())
+            o.val("usage", usage_json(u))
         }
         Retry(model, attempt, delay, reason) => {
             o.str("type", "retry")
@@ -96,6 +112,18 @@ pub fn event_to_json(ev: events.Event) -> json.Value {
             o.str("type", "todo_update")
             o.list("items", items.map(fn(it) => it.to_value()))
         }
+        RuleTriggered(name) => {
+            o.str("type", "rule_triggered")
+            o.str("name", name)
+        }
+        Advice(text) => {
+            o.str("type", "advice")
+            o.str("text", text)
+        }
+        AdvisorError(error) => {
+            o.str("type", "advisor_error")
+            o.str("error", error)
+        }
         Subagent(task_id, agent, inner) => {
             o.str("type", "subagent")
             o.str("task_id", task_id)
@@ -106,7 +134,10 @@ pub fn event_to_json(ev: events.Event) -> json.Value {
             o.str("type", "agent_end")
             o.str("text", out.text)
             o.str("stop", out.stop.to_str())
-            o.val("usage", out.usage.to_value())
+            o.val("usage", usage_json(out.usage))
+            if out.advisor.total() > 0 {
+                o.val("advisor_usage", out.advisor.to_value())
+            }
             o.int("steps", out.steps)
             o.str_opt("reason", out.reason)
         }
@@ -123,6 +154,14 @@ pub class Renderer {
     turn_text_started: bool = false
     /// Incomplete lines of subagent output, by tag, waiting for their newline.
     sub_partial: Map[str, str] = Map[str, str]()
+    /// Stderr is in the middle of a line (streamed thinking), so the next diagnostic line must
+    /// break it first.
+    err_open: bool = false
+    /// A diagnostic line already broke the open stdout line; the next one need not.
+    broke: bool = false
+    /// Model calls seen so far: of the main agent, and per subagent task path.
+    calls: int = 0
+    sub_calls: Map[str, int] = Map[str, int]()
 }
 
 impl Renderer {
@@ -144,16 +183,36 @@ impl Renderer {
             self.text_seen = true
         }
         self.at_line_start = t.ends_with("\n")
+        self.broke = false
         return "{pre}{t}"
     }
 
-    /// Writes a line to stderr; when stdout is in the middle of a line, breaks it first so
-    /// progress lines never start inline after model text.
+    /// Writes a diagnostic line to stderr. When stdout or stderr is in the middle of a line
+    /// (model text, streamed thinking), that line is ended first, so a `[usage]` or other
+    /// diagnostic line always starts on a new line.
     fn eline(self, s: str) {
-        if !self.at_line_start {
-            io.eprint("\n")
-        }
+        io.eprint(self.lead())
         io.eprintln(s)
+    }
+
+    /// What must precede the next diagnostic line: a newline when a line is still open.
+    pub fn lead(self) -> str {
+        let mut out = ""
+        if self.err_open || (!self.at_line_start && !self.broke) {
+            out = "\n"
+            self.broke = true
+        }
+        self.err_open = false
+        return out
+    }
+
+    /// Streams thinking text to stderr, remembering whether it left a line open.
+    fn think(self, t: str) {
+        if t.is_empty() {
+            return
+        }
+        io.eprint(t)
+        self.err_open = !t.ends_with("\n")
     }
 
     /// Complete lines (each prefixed with `tag`) that `t` finishes for the stream `key`; the rest
@@ -202,7 +261,14 @@ impl Renderer {
                     }
                 }
             }
-            TurnEnd(_, _)                => self.flush_sub(task_id, tag)
+            TurnEnd(_, u) => {
+                self.flush_sub(task_id, tag)
+                if self.style.verbose {
+                    let n = (self.sub_calls.get(task_id) or 0) + 1
+                    self.sub_calls.insert(task_id, n)
+                    self.eline("{tag} {usage_line(n, u)}")
+                }
+            }
             Subagent(id2, agent2, inner) => self.show_subagent("{task_id}/{id2}", agent2, inner)
             _                            => {}
         }
@@ -227,10 +293,18 @@ impl Renderer {
         }
         match ev {
             TurnStart(_) => self.turn_text_started = false
-            TextDelta(t) => io.write(self.text_chunk(t))
+            TextDelta(t) => {
+                if self.err_open && !t.is_empty() {
+                    io.eprint("\n")
+                    self.err_open = false
+                }
+                io.write(self.text_chunk(t))
+                // token by token: stdout is otherwise held back until a newline
+                io.flush()
+            }
             ThinkingDelta(t) => {
                 if self.style.verbose {
-                    io.eprint(t)
+                    self.think(t)
                 }
             }
             ToolStart(c) => {
@@ -241,30 +315,45 @@ impl Renderer {
                 let shown = shorten(first, 120)
                 self.eline("  {if r.is_error { "error" } else { "ok" }}: {shown}")
             }
+            TurnEnd(_, u) => {
+                if self.style.verbose {
+                    self.calls += 1
+                    self.eline(usage_line(self.calls, u))
+                }
+            }
             Retry(model, attempt, delay, reason) => {
-                io.eprintln("[retry] {model} attempt {attempt} in {delay}s: {reason}")
+                self.eline("[retry] {model} attempt {attempt} in {delay}s: {reason}")
             }
             CompactionStart(reason) => {
-                io.eprintln("[compaction] summarizing earlier context ({reason})")
+                self.eline("[compaction] summarizing earlier context ({reason})")
             }
             Compaction(_, before, after, _, error) => {
                 if let some(e) = error {
-                    io.eprintln("[compaction] failed: {e}")
+                    self.eline("[compaction] failed: {e}")
                 } else {
-                    io.eprintln("[compaction] ~{before} -> ~{after} tokens")
+                    self.eline("[compaction] ~{before} -> ~{after} tokens")
                 }
             }
             TodoUpdate(items) => {
-                io.eprintln("[todo]")
+                self.eline("[todo]")
                 for it in items {
                     let mark = match it.status {
                         Pending    => "[ ]"
                         InProgress => "[~]"
                         Done       => "[x]"
                     }
-                    io.eprintln("  {mark} {it.id}. {it.content}")
+                    self.eline("  {mark} {it.id}. {it.content}")
                 }
             }
+            RuleTriggered(name) => {
+                self.eline(
+                    "[rule] `{name}` matched: discarding the partial answer and trying again",
+                )
+            }
+            Advice(text) => self.eline(
+                "[advisor] {shorten(text.replace("\n", " "), 300)}",
+            )
+            AdvisorError(e)                 => self.eline("[advisor] failed: {shorten(e, 200)}")
             Subagent(task_id, agent, inner) => self.show_subagent(task_id, agent, inner)
             AgentEnd(out) => {
                 if !self.at_line_start {
@@ -272,7 +361,7 @@ impl Renderer {
                     self.at_line_start = true
                 }
                 if self.style.verbose {
-                    io.eprintln(done_line(out))
+                    self.eline(done_line(out))
                 }
             }
             _ => {}
@@ -286,11 +375,30 @@ pub fn done_line(out: events.Outcome) -> str {
         return "[error] after {out.steps} step(s): {out.reason or "request failed"}"
     }
     let u = out.usage
-    let mut line = "[done] {out.steps} step(s), tokens in={u.input} out={u.output} cache_read={u.cache_read} cache_write={u.cache_write}"
+    let mut line = "[done] {out.steps} step(s), tokens in={u.input} out={u.output} cache_read={u.cache_read} cache_write={u.cache_write} hit={u.hit_percent()}%"
     if out.children.total() > 0 {
-        line = "{line} (incl. subagents in={out.children.input} out={out.children.output})"
+        line = "{line} (incl. subagents in={out.children.input} out={out.children.output} hit={out.children.hit_percent()}%)"
+    }
+    if out.advisor.total() > 0 {
+        line = "{line} (incl. advisor in={out.advisor.input} out={out.advisor.output})"
     }
     return line
+}
+
+test "render: diagnostic lines always start on a new line" {
+    let r = Renderer.new(Style { json: false, verbose: true })
+    assert_eq(r.lead(), "")
+    // streamed thinking without a newline: the usage line must not be glued to it
+    r.think("delegate directly.")
+    assert_eq(r.lead(), "\n")
+    assert_eq(r.lead(), "")
+    // model text without a newline on stdout
+    assert_eq(r.text_chunk("partial"), "partial")
+    assert_eq(r.lead(), "\n")
+    assert_eq(r.lead(), "")
+    // a finished line needs no break
+    assert_eq(r.text_chunk("x\n"), "x\n")
+    assert_eq(r.lead(), "")
 }
 
 test "render: shorten cuts on character boundaries" {
@@ -374,5 +482,38 @@ test "render: the done line shows subagent tokens separately" {
         steps: 2,
     }
     assert(done_line(out).contains("in=30 out=15"))
-    assert(done_line(out).ends_with("(incl. subagents in=10 out=5)"))
+    assert(done_line(out).ends_with("(incl. subagents in=10 out=5 hit=0%)"))
+}
+
+test "render: usage lines and cache hit in the done line and JSON events" {
+    let u = types.Usage { input: 20, output: 7, cache_read: 70, cache_write: 10 }
+    assert_eq(
+        usage_line(3, u),
+        "[usage] call 3: in=20 cache_read=70 cache_write=10 out=7 hit=70%",
+    )
+    let out = events.Outcome {
+        text: "",
+        stop: types.StopReason.Stop,
+        usage: u,
+        children: types.Usage { input: 50, cache_read: 50 },
+        steps: 1,
+    }
+    let d = done_line(out)
+    assert(d.contains("cache_write=10 hit=70%"))
+    assert(d.ends_with("(incl. subagents in=50 out=0 hit=50%)"))
+    let j = event_to_json(events.Event.AgentEnd(outcome: out))
+    assert_eq(jsonx.get_float(j.get("usage").expect("usage"), "cache_hit"), some(0.7))
+    let m = types.AssistantMessage {
+        text: "",
+        thinking: "",
+        tool_calls: [],
+        stop: types.StopReason.Stop,
+        usage: u,
+        model: "p/m",
+    }
+    let t = event_to_json(events.Event.TurnEnd(msg: m, usage: u))
+    assert_eq(jsonx.get_float(t.get("usage").expect("usage"), "cache_hit"), some(0.7))
+    assert_eq(jsonx.get_int(t.get("usage").expect("usage"), "cache_read"), some(70))
+    let z = event_to_json(events.Event.TurnEnd(msg: m, usage: types.Usage {}))
+    assert_eq(jsonx.get_float(z.get("usage").expect("usage"), "cache_hit"), some(0.0))
 }

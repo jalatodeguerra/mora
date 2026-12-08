@@ -17,6 +17,8 @@ class Slow {
     log: List[str]
     /// Waits in small steps and returns early on abort.
     watch_abort: bool = true
+    /// Seconds of clean-up after an abort (the tool then asks for a grace period).
+    cleanup: float = 0.0
 }
 
 impl tool.Tool for Slow {
@@ -28,6 +30,8 @@ impl tool.Tool for Slow {
 
     fn sequential(self) -> bool => self.serial
 
+    fn cleans_up_on_abort(self) -> bool => self.cleanup > 0.0
+
     fn run(self, args: json.Value, ctx: tool.ToolContext) -> Result[tool.ToolResult] {
         let tag = jsonx.get_str(args, "tag") or "?"
         self.log.push("+{self.id}:{tag}")
@@ -35,6 +39,10 @@ impl tool.Tool for Slow {
         while left > 0.0 {
             if self.watch_abort && ctx.abort.is_aborted() {
                 self.log.push("!{self.id}:{tag}")
+                if self.cleanup > 0.0 {
+                    wait(self.cleanup)
+                    self.log.push("~{self.id}:{tag}")
+                }
                 return ok(tool.ToolResult.error("[aborted] {tag}"))
             }
             wait(0.01)
@@ -235,6 +243,30 @@ test "abort also stops tools that never look at the abort handle" {
     let results = testkit.tool_results(a)
     assert_eq(results.len(), 2)
     assert(results[0].contains("[aborted]"))
+}
+
+test "a tool that cleans up after an abort is not cancelled before it is done" {
+    let log: List[str] = []
+    let tidy = Slow { id: "tidy", delay: 5.0, log: log, cleanup: 0.4 }
+    let calls = [
+        testkit.call("a", "tidy", args_for("1")),
+        testkit.call("b", "tidy", args_for("2")),
+    ]
+    let b = testkit.Scripted {
+        steps: [
+            testkit.Step.Reply(msg: testkit.call_msg(calls)),
+            testkit.Step.Reply(msg: testkit.reply("never")),
+        ],
+    }
+    let a = testkit.make_agent(b, store.MemoryStore.new(), [tidy])
+    let killer = go abort_soon(a, 0.1)
+    let t0 = time.now()
+    let out = a.run("go")
+    killer.cancel()
+    assert(time.now() - t0 < 3.0)
+    assert_eq(out.stop, types.StopReason.Aborted)
+    assert(log.contains("~tidy:1"))
+    assert(log.contains("~tidy:2"))
 }
 
 test "a single tool call runs without a coroutine and still works" {

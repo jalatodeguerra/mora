@@ -1,0 +1,355 @@
+/// Stream rules ("time-traveling stream rules"): markdown files with a regex trigger. While the
+/// model streams, its output is matched against the rules that have not fired yet; on the first
+/// match the stream is aborted, the partial message is thrown away, the rule's body is injected as
+/// a system-reminder user message and the model is called again. Every rule fires at most once per
+/// session, so a rule only costs tokens when the model actually does the thing it forbids.
+///
+/// A rule file:
+///
+/// ```markdown
+/// ---
+/// name: no-unwrap
+/// description: Avoid unwrap in library code
+/// match:
+///   - '\.unwrap\(\)'
+///   - 'panic!\('
+/// scope: text            # text (default) | thinking | tool_args | all
+/// tools: write, edit     # optional: for tool_args, only calls of these tools
+/// ---
+/// Do not use unwrap or panic in library code; return a Result instead.
+/// ```
+///
+/// `match` is a Rust-syntax regex (no look-around), or a list of them; a rule triggers when any
+/// of them matches. Patterns match anywhere in the accumulated output (a window of the newest
+/// text while streaming, the whole message once it is complete), so anchors are not useful.
+import fs
+import json
+import path
+import regex
+import ai.types
+import resources.frontmatter
+import util.jsonx
+import util.text
+
+/// `custom_type` of the session entry that records a fired rule.
+pub const CUSTOM_TYPE = "rule"
+
+/// Every injected rule message starts with this, which is how a compaction recognizes (and keeps)
+/// them.
+pub const REMINDER_PREFIX = "<system-reminder>Rule \""
+
+/// How many bytes before the newest delta are rescanned, so a match split over deltas is found.
+const OVERLAP = 256
+
+/// What part of the model's output a rule looks at.
+pub enum Scope {
+    Text
+    Thinking
+    ToolArgs
+    All
+}
+
+impl Scope {
+    /// `text`, `thinking`, `tool_args` or `all` (also `tool-args`, `tools`).
+    pub fn parse(s: str) -> Scope? {
+        return match s.trim().to_lower() {
+            "text"                              => some(Scope.Text)
+            "thinking"                          => some(Scope.Thinking)
+            "tool_args" | "tool-args" | "tools" => some(Scope.ToolArgs)
+            "all"                               => some(Scope.All)
+            _                                   => none
+        }
+    }
+
+    /// Stable name.
+    pub fn to_str(self) -> str {
+        return match self {
+            Text     => "text"
+            Thinking => "thinking"
+            ToolArgs => "tool_args"
+            All      => "all"
+        }
+    }
+
+    fn text(self) -> bool => self == Scope.Text || self == Scope.All
+
+    fn thinking(self) -> bool => self == Scope.Thinking || self == Scope.All
+
+    fn args(self) -> bool => self == Scope.ToolArgs || self == Scope.All
+}
+
+/// One stream rule.
+pub struct Rule {
+    pub name: str
+    pub description: str = ""
+    pub patterns: List[regex.Regex]
+    pub scope: Scope = Scope.Text
+    /// For `tool_args`: only calls of these tools (exact names, case-insensitive, `prefix*`);
+    /// empty means every tool.
+    pub tools: List[str] = []
+    /// What the model is told when the rule fires.
+    pub body: str
+    /// Where it was read from.
+    pub path: str = ""
+}
+
+impl Rule {
+    fn matches(self, s: str) -> bool => self.patterns.any(fn(p) => p.is_match(s))
+
+    fn covers_tool(self, name: str) -> bool {
+        if self.tools.is_empty() {
+            return true
+        }
+        let n = name.to_lower()
+        for t in self.tools {
+            let pat = t.trim().to_lower()
+            if pat.ends_with("*") {
+                if n.starts_with(pat[0..(pat.len() - 1)]) {
+                    return true
+                }
+            } else if pat == n {
+                return true
+            }
+        }
+        return false
+    }
+}
+
+/// The message injected when `r` fires.
+pub fn reminder(r: Rule) -> str {
+    return "{REMINDER_PREFIX}{r.name}\": {r.body.trim()}\n\n(Your previous output was discarded because it broke this rule. Answer again and follow it.)</system-reminder>"
+}
+
+/// Whether `m` is a message made by `reminder`.
+pub fn is_reminder(m: types.Message) -> bool {
+    return match m {
+        User(t) => t.starts_with(REMINDER_PREFIX)
+        _       => false
+    }
+}
+
+/// The custom session entry data recording that `name` fired.
+pub fn entry_data(name: str) -> json.Value {
+    let v = jsonx.obj()
+    v.str("custom_type", CUSTOM_TYPE)
+    v.str("value", name)
+    return v.build()
+}
+
+/// Parses one rule file. `file` supplies the default name (its stem) and the `path`.
+pub fn parse_rule(text: str, file: str) -> Result[Rule] {
+    let fm = frontmatter.parse(text)
+    let stem = path.stem(file) or file
+    let name = (fm.fields.get("name") or stem).trim()
+    let sources: List[str] = if let some(l) = fm.lists.get("match") {
+        l
+    } else if let some(one) = fm.fields.get("match") {
+        [one]
+    } else {
+        []
+    }
+    let patterns: List[regex.Regex] = []
+    for src in sources {
+        if src.trim().is_empty() {
+            continue
+        }
+        match regex.compile(src) {
+            ok(re) => patterns.push(re)
+            err(e) => return err("rule `{name}`: bad regex `{src}` ({e})")
+        }
+    }
+    if patterns.is_empty() {
+        return err("rule `{name}`: no `match` pattern in the frontmatter")
+    }
+    let scope_text = fm.fields.get("scope") or "text"
+    let scope = Scope.parse(scope_text) or {
+        return err(
+            "rule `{name}`: unknown scope `{scope_text}` (use text, thinking, tool_args or all)",
+        )
+    }
+    let tools: List[str] = if let some(l) = fm.lists.get("tools") {
+        l
+    } else {
+        frontmatter.bare_list(fm.fields.get("tools") or "")
+    }
+    if fm.body.trim().is_empty() {
+        return err("rule `{name}`: empty body (nothing to tell the model)")
+    }
+    return ok(
+        Rule {
+            name: name,
+            description: fm.fields.get("description") or "",
+            patterns: patterns,
+            scope: scope,
+            tools: tools,
+            body: fm.body.trim(),
+            path: file,
+        },
+    )
+}
+
+/// Rules found plus a note per file that was skipped.
+pub struct Discovery {
+    pub rules: List[Rule]
+    pub warnings: List[str]
+}
+
+/// The directories rules are read from, highest priority first: `<cwd>/.mora/rules`, then
+/// `<mora_home>/rules`. (`.claude/rules` holds always-on instructions in Claude Code, a different
+/// thing, so it is not read.)
+pub fn rule_dirs(mora_home: str, cwd: str) -> List[str] {
+    return ["{cwd}/.mora/rules", "{mora_home}/rules"]
+}
+
+/// Reads every `*.md` file of `dirs` (flat, sorted by name); the first rule of a name wins.
+pub fn discover_in(dirs: List[str]) -> Discovery {
+    let found: List[Rule] = []
+    let warnings: List[str] = []
+    let seen = Set[str]()
+    for dir in dirs {
+        let names = fs.list(dir) or continue
+        names.sort()
+        for entry in names {
+            let file = path.normalize("{dir}/{entry}")
+            if !entry.to_lower().ends_with(".md") || !fs.is_file(file) {
+                continue
+            }
+            let content = match fs.read(file) {
+                ok(t) => t
+                err(e) => {
+                    warnings.push("{file}: cannot read ({e.message()})")
+                    continue
+                }
+            }
+            match parse_rule(content, file) {
+                ok(r) => {
+                    if !seen.contains(r.name) {
+                        seen.add(r.name)
+                        found.push(r)
+                    }
+                }
+                err(e) => warnings.push("{file}: skipped, {e.message()}")
+            }
+        }
+    }
+    return Discovery { rules: found, warnings: warnings }
+}
+
+/// Discovers the rules of a run (see `rule_dirs`).
+pub fn discover(mora_home: str, cwd: str) -> Discovery {
+    return discover_in(rule_dirs(mora_home, cwd))
+}
+
+/// A tool call being streamed.
+class CallBuf {
+    name: str
+    /// The newest `OVERLAP` bytes of the arguments (all a later scan can need).
+    args: str = ""
+}
+
+/// `buf` + `t` as (the part to scan: `t` and the `OVERLAP` bytes before it, the new `buf`). The
+/// stored text stays at most `OVERLAP` bytes, so a stream of any length costs time linear in its
+/// size, not quadratic.
+fn grow(buf: str, t: str) -> (str, str) {
+    let full = "{buf}{t}"
+    return (text.tail_bytes(full, t.len() + OVERLAP), text.tail_bytes(full, OVERLAP))
+}
+
+/// Matches the output of one model call against the rules that are still armed.
+pub class Detector {
+    armed: List[Rule]
+    /// Which kinds of output some armed rule looks at (the rest is not even buffered).
+    wants_text: bool = false
+    wants_thinking: bool = false
+    wants_args: bool = false
+    text: str = ""
+    thinking: str = ""
+    calls: Map[int, CallBuf] = Map[int, CallBuf]()
+}
+
+impl Detector {
+    /// A detector for `rules` (already without the ones that fired).
+    pub fn new(rules: List[Rule]) -> Detector {
+        return Detector {
+            armed: rules,
+            wants_text: rules.any(fn(r) => r.scope.text()),
+            wants_thinking: rules.any(fn(r) => r.scope.thinking()),
+            wants_args: rules.any(fn(r) => r.scope.args()),
+        }
+    }
+
+    /// Whether any rule is armed.
+    pub fn is_empty(self) -> bool => self.armed.is_empty()
+
+    /// Takes one stream event; returns the first rule that now matches.
+    pub fn feed(self, ev: types.StreamEvent) -> Rule? {
+        return match ev {
+            TextDelta(t) => {
+                if !self.wants_text {
+                    return none
+                }
+                let (window, kept) = grow(self.text, t)
+                self.text = kept
+                self.scan(window, fn(r) => r.scope.text(), "", false)
+            }
+            ThinkingDelta(t) => {
+                if !self.wants_thinking {
+                    return none
+                }
+                let (window, kept) = grow(self.thinking, t)
+                self.thinking = kept
+                self.scan(window, fn(r) => r.scope.thinking(), "", false)
+            }
+            ToolCallStart(i, _, name) => {
+                self.calls[i] = CallBuf { name: name }
+                none
+            }
+            ToolCallDelta(i, a) => {
+                if !self.wants_args {
+                    return none
+                }
+                let buf = self.calls.get(i) or {
+                    let b = CallBuf { name: "" }
+                    self.calls[i] = b
+                    b
+                }
+                let (window, kept) = grow(buf.args, a)
+                buf.args = kept
+                self.scan(window, fn(r) => r.scope.args(), buf.name, true)
+            }
+            Done(_) => none
+        }
+    }
+
+    fn scan(self, s: str, wants: fn(Rule) -> bool, tool: str, is_call: bool) -> Rule? {
+        for r in self.armed {
+            if !wants(r) {
+                continue
+            }
+            if is_call && !r.covers_tool(tool) {
+                continue
+            }
+            if r.matches(s) {
+                return some(r)
+            }
+        }
+        return none
+    }
+
+    /// Checks a finished message in full (what streaming might have missed: a whole reply that
+    /// arrived at once, a call whose name came late).
+    pub fn check_message(self, m: types.AssistantMessage) -> Rule? {
+        if let some(r) = self.scan(m.text, fn(r) => r.scope.text(), "", false) {
+            return some(r)
+        }
+        if let some(r) = self.scan(m.thinking, fn(r) => r.scope.thinking(), "", false) {
+            return some(r)
+        }
+        for c in m.tool_calls {
+            if let some(r) = self.scan(c.arguments, fn(r) => r.scope.args(), c.name, true) {
+                return some(r)
+            }
+        }
+        return none
+    }
+}

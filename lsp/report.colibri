@@ -1,0 +1,223 @@
+/// Turning LSP answers into the short text the model reads: diagnostics, locations, hover text
+/// and symbol trees. Positions are 1-based lines and character columns on the way out.
+import json
+import lsp.conn
+import lsp.servers
+import lsp.uri
+import util.jsonx
+import util.text
+
+/// `error`, `warning`, `info` or `hint`.
+pub fn severity_name(n: int) -> str {
+    return match n {
+        1 => "error"
+        2 => "warning"
+        3 => "info"
+        _ => "hint"
+    }
+}
+
+/// The lines of a text, without line ends (a final empty line after a trailing newline is kept
+/// so that line numbers match what editors show).
+pub fn lines_of(text: str) -> List[str] {
+    return text.split("\n").map(fn(l) => if l.ends_with("\r") { l[0..l.len() - 1] } else { l })
+}
+
+/// 1-based character column of the UTF-16 column `u16` on 0-based line `line`.
+pub fn col1(lines: List[str], line: int, u16: int) -> int {
+    if line < 0 || line >= lines.len() {
+        return u16 + 1
+    }
+    return uri.char_col_of_utf16(lines[line], u16) + 1
+}
+
+/// `p` relative to `cwd` when inside it.
+pub fn display_path(cwd: str, p: str, windows: bool) -> str {
+    if servers.is_inside(p, cwd, windows) {
+        let d = if cwd.ends_with("/") { cwd.len() } else { cwd.len() + 1 }
+        // `to_lower` on Windows can change byte lengths of non-ASCII names: never cut inside one.
+        return p[text.floor_boundary(p, d)..p.len()]
+    }
+    return p
+}
+
+fn one_line(msg: str, max: int) -> str {
+    let flat = msg.replace("\r", "").replace("\n", " ").trim()
+    if flat.char_count() <= max {
+        return flat
+    }
+    let head = flat.chars().take(max).to_list().map(fn(c) => c.to_str()).join("")
+    return "{head}..."
+}
+
+/// One diagnostic as `label:LINE:COL severity: message [source code]`.
+pub fn diagnostic_line(label: str, d: conn.Diagnostic, lines: List[str]) -> str {
+    let src = if d.source.is_empty() && d.code.is_empty() {
+        ""
+    } else {
+        " [{(if d.source.is_empty() { d.code } else if d.code.is_empty() { d.source } else { "{d.source} {d.code}" })}]"
+    }
+    return "{label}:{d.line + 1}:{col1(lines, d.line, d.col)} {severity_name(d.severity)}: {one_line(d.message, 400)}{src}"
+}
+
+fn count_word(n: int, word: str) -> str => if n == 1 { "{n} {word}" } else { "{n} {word}s" }
+
+/// Errors and warnings (when `all` is false) or every diagnostic, most severe first, at most `max`
+/// lines. `none` when there is nothing to report.
+pub fn format_diagnostics(
+    label: str,
+    items: List[conn.Diagnostic],
+    lines: List[str],
+    max: int,
+    all: bool,
+) -> str? {
+    let shown = items.filter(fn(d) => all || d.severity <= 2)
+    if shown.is_empty() {
+        return none
+    }
+    let sorted = shown.sorted_by(
+        fn(a, b) => compare((a.severity, a.line, a.col), (b.severity, b.line, b.col)),
+    )
+    let errors = sorted.filter(fn(d) => d.severity == 1).len()
+    let warnings = sorted.filter(fn(d) => d.severity == 2).len()
+    let sb = StrBuilder()
+    sb.push("{count_word(errors, "error")}, {count_word(warnings, "warning")}")
+    if all && shown.len() > errors + warnings {
+        sb.push(", {count_word(shown.len() - errors - warnings, "note")}")
+    }
+    sb.push("\n")
+    for (i, d) in sorted.iter().enumerate() {
+        if i >= max {
+            sb.push("  ... {sorted.len() - max} more not shown\n")
+            break
+        }
+        sb.push("  {diagnostic_line(label, d, lines)}\n")
+    }
+    return some(sb.to_str())
+}
+
+/// The text of a `Hover` result (`MarkupContent`, `MarkedString` or an array of them).
+pub fn hover_text(v: json.Value) -> str {
+    let c = v.get("contents") or return ""
+    return marked(c).trim()
+}
+
+fn marked(c: json.Value) -> str {
+    if let some(s) = c.as_str() {
+        return s
+    }
+    if let some(items) = c.as_list() {
+        return items.map(fn(x) => marked(x)).filter(fn(s) => !s.trim().is_empty()).join("\n\n")
+    }
+    let value = jsonx.get_str(c, "value") or return ""
+    if let some(lang) = jsonx.get_str(c, "language") {
+        return "```{lang}\n{value}\n```"
+    }
+    return value
+}
+
+/// A location as `(path, 0-based line, UTF-16 column)`, from `Location` or `LocationLink`.
+pub struct Place {
+    pub path: str
+    pub line: int
+    pub col: int
+}
+
+/// Every place named by a `Location | Location[] | LocationLink[]` result.
+pub fn places_of(v: json.Value, windows: bool) -> List[Place] {
+    let out: List[Place] = []
+    let items = if let some(l) = v.as_list() { l } else if v.is_null() { [] } else { [v] }
+    for it in items {
+        let u = jsonx.get_str(it, "uri") or (jsonx.get_str(it, "targetUri") or continue)
+        let range = it.get("range")
+            or (it.get("targetSelectionRange") or (it.get("targetRange") or continue))
+        let start = range.get("start") or continue
+        let p = uri.uri_to_path_for(u, windows) or continue
+        out.push(
+            Place {
+                path: p,
+                line: jsonx.get_int(start, "line") or 0,
+                col: jsonx.get_int(start, "character") or 0,
+            },
+        )
+    }
+    return out
+}
+
+/// The name of an LSP `SymbolKind`.
+pub fn symbol_kind(k: int) -> str {
+    let names = [
+        "file",
+        "module",
+        "namespace",
+        "package",
+        "class",
+        "method",
+        "property",
+        "field",
+        "constructor",
+        "enum",
+        "interface",
+        "function",
+        "variable",
+        "constant",
+        "string",
+        "number",
+        "boolean",
+        "array",
+        "object",
+        "key",
+        "null",
+        "enum member",
+        "struct",
+        "event",
+        "operator",
+        "type parameter",
+    ]
+    return if k >= 1 && k <= names.len() { names[k - 1] } else { "symbol" }
+}
+
+class Outline {
+    sb: StrBuilder
+    max: int
+    count: int = 0
+    more: int = 0
+}
+
+fn walk_symbols(o: Outline, items: List[json.Value], depth: int) {
+    for s in items {
+        if o.count >= o.max {
+            o.more += 1
+            continue
+        }
+        o.count += 1
+        let name = jsonx.get_str(s, "name") or "?"
+        let loc = s.get("location") or jsonx.empty_obj()
+        let range = s.get("selectionRange")
+            or (s.get("range") or (loc.get("range") or jsonx.empty_obj()))
+        let start = range.get("start") or jsonx.empty_obj()
+        let line = (jsonx.get_int(start, "line") or 0) + 1
+        let detail = match jsonx.get_str(s, "detail") {
+            some(d) => if d.is_empty() { "" } else { " {one_line(d, 80)}" }
+            none    => ""
+        }
+        let container = match jsonx.get_str(s, "containerName") {
+            some(c) => if c.is_empty() { "" } else { " in {c}" }
+            none    => ""
+        }
+        let kind = symbol_kind(jsonx.get_int(s, "kind") or 0)
+        o.sb.push("{"  ".repeat(depth)}{kind} {name}{detail}{container} (line {line})\n")
+        walk_symbols(o, jsonx.get_list(s, "children") or [], depth + 1)
+    }
+}
+
+/// Renders `documentSymbol` results (hierarchical `DocumentSymbol` or flat `SymbolInformation`)
+/// as an indented outline, one symbol per line with its 1-based line number.
+pub fn symbol_outline(v: json.Value, max: int) -> str {
+    let o = Outline { sb: StrBuilder(), max: max }
+    walk_symbols(o, v.as_list() or [], 0)
+    if o.more > 0 {
+        o.sb.push("... {o.more} more symbols not shown\n")
+    }
+    return o.sb.to_str()
+}

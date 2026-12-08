@@ -1,0 +1,85 @@
+/// The edit loop: after `write`, `edit` and `hashline_edit` succeed on a file with a language
+/// server, the new content is synced and the server's errors and warnings are appended to the
+/// tool result.
+import fs
+import json
+import agent.hooks
+import agent.tool
+import ai.types
+import lsp.manager
+import lsp.report
+import tools.support
+import util.jsonx
+import util.platform
+
+/// Tools whose `path` argument names a file they just changed.
+pub fn edits_files(name: str) -> bool => name == "write"
+    || name == "edit"
+    || name == "hashline_edit"
+
+/// Hooks that add LSP diagnostics to edit results and otherwise pass everything to `inner`
+/// (so hooks installed by the user keep working: they run first, and a `Stop` or an error result
+/// from them is left alone).
+pub class LspHooks {
+    pub inner: hooks.Hooks
+    pub manager: manager.Manager
+}
+
+impl LspHooks {
+    /// The text to append to the result of `call`, or empty when there is nothing to say.
+    pub fn diagnostics_note(self, call: types.ToolCall) -> str {
+        let args = json.parse(call.arguments) or return ""
+        let p = jsonx.get_str(args, "path") or return ""
+        let file = support.resolve(self.manager.cwd, p)
+        let checked = match self.manager.check_file(
+            file,
+            self.manager.settings.diagnostics_timeout,
+        ) {
+            ok(some(pair)) => pair
+            _              => return ""
+        }
+        let (c, r) = checked
+        if !r.fresh {
+            return ""
+        }
+        let text = fs_read(file) or return ""
+        let label = report.display_path(self.manager.cwd, file, platform.is_windows())
+        let body = report.format_diagnostics(
+            label,
+            r.items,
+            report.lines_of(text),
+            self.manager.settings.max_diagnostics,
+            false,
+        ) or return ""
+        return "\n\nLSP diagnostics after edit ({c.name}): {body}".trim_end()
+    }
+}
+
+fn fs_read(file: str) -> str? => fs.read(file).ok()
+
+impl hooks.Hooks for LspHooks {
+    fn before_tool(self, call: types.ToolCall) -> hooks.ToolDecision {
+        return self.inner.before_tool(call)
+    }
+
+    fn transform_context(self, messages: List[types.Message]) -> List[types.Message] {
+        return self.inner.transform_context(messages)
+    }
+
+    fn after_tool(self, call: types.ToolCall, result: tool.ToolResult) -> hooks.AfterTool {
+        let verdict = self.inner.after_tool(call, result)
+        let current = match verdict {
+            Keep         => result
+            Replace(nr)  => nr
+            Stop(reason) => return hooks.AfterTool.Stop(reason)
+        }
+        if current.is_error || !edits_files(call.name) {
+            return verdict
+        }
+        let note = self.diagnostics_note(call)
+        if note.is_empty() {
+            return verdict
+        }
+        return hooks.AfterTool.Replace(tool.ToolResult.text("{current.content}{note}"))
+    }
+}

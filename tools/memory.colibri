@@ -1,0 +1,157 @@
+/// `memory_save`, `memory_search` and `memory_forget`: notes that outlive the session (see
+/// `memory.store`).
+import json
+import memory.store as mem
+import agent.tool
+import tools.support
+import util.jsonx
+import util.text
+
+/// Notes `memory_search` returns unless asked for fewer or more.
+pub const DEFAULT_LIMIT = 5
+pub const MAX_LIMIT = 20
+
+/// The three tools for `paths`.
+pub fn tools_for(paths: mem.Paths) -> List[tool.Tool] {
+    return [SaveTool { paths: paths }, SearchTool { paths: paths }, ForgetTool { paths: paths }]
+}
+
+/// Saves a note.
+pub class SaveTool {
+    pub paths: mem.Paths
+}
+
+/// Finds notes.
+pub class SearchTool {
+    pub paths: mem.Paths
+}
+
+/// Deletes a note.
+pub class ForgetTool {
+    pub paths: mem.Paths
+}
+
+/// Tags given as a comma-separated string or as an array.
+fn tag_list(args: json.Value) -> List[str] {
+    let out: List[str] = []
+    if let some(l) = jsonx.get_list(args, "tags") {
+        for t in l {
+            if let some(s) = t.as_str() {
+                out.push(s)
+            }
+        }
+    } else if let some(s) = jsonx.get_str(args, "tags") {
+        for t in s.split(",") {
+            out.push(t)
+        }
+    }
+    return out
+}
+
+impl tool.Tool for SaveTool {
+    fn name(self) -> str => "memory_save"
+
+    // Writes a shared file.
+    fn sequential(self) -> bool => true
+
+    fn description(self) -> str {
+        return "Save a short, durable note to long-term memory: a project convention, a user preference, a decision and why, a command that works. Not for task progress. scope `project` (default) is stored with the project, `global` for every project. Set pinned to show the note in every session's prompt."
+    }
+
+    fn schema(self) -> json.Value {
+        return support.object_schema(
+            [
+                support.req("content", "string", "The note: one or two self-contained sentences"),
+                support.opt("tags", "string", "Comma-separated tags, e.g. build,testing"),
+                support.opt("scope", "string", "project (default) or global"),
+                support.opt(
+                    "pinned",
+                    "boolean",
+                    "Show this note in the system prompt of every session",
+                ),
+            ],
+        )
+    }
+
+    fn run(self, args: json.Value, ctx: tool.ToolContext) -> Result[tool.ToolResult] {
+        let content = support.arg_str(args, "content") or |r| {
+            return ok(r)
+        }
+        let scope = jsonx.get_str(args, "scope") or mem.PROJECT
+        let pinned = jsonx.get_bool(args, "pinned") or false
+        let m = match mem.save(
+            self.paths,
+            content,
+            tag_list(args),
+            scope.trim().to_lower(),
+            pinned,
+        ) {
+            ok(m)  => m
+            err(e) => return ok(tool.ToolResult.error("Cannot save: {e.message()}"))
+        }
+        return ok(tool.ToolResult.text("Saved {m.scope} memory {m.id}."))
+    }
+}
+
+impl tool.Tool for SearchTool {
+    fn name(self) -> str => "memory_search"
+
+    fn description(self) -> str {
+        return "Search long-term memory (notes saved in this and earlier sessions) by words; returns the best matches with their ids. An empty query lists the newest notes."
+    }
+
+    fn schema(self) -> json.Value {
+        return support.object_schema(
+            [
+                support.req("query", "string", "Words to look for"),
+                support.opt("limit", "integer", "Most notes to return (default 5, max 20)"),
+            ],
+        )
+    }
+
+    fn run(self, args: json.Value, ctx: tool.ToolContext) -> Result[tool.ToolResult] {
+        let query = jsonx.get_str(args, "query") or ""
+        let mut limit = support.arg_int(args, "limit") or DEFAULT_LIMIT
+        if limit < 1 {
+            limit = 1
+        }
+        if limit > MAX_LIMIT {
+            limit = MAX_LIMIT
+        }
+        let hits = mem.search(mem.load_all(self.paths), query, limit)
+        if hits.is_empty() {
+            return ok(tool.ToolResult.text("No matching memories."))
+        }
+        let lines = hits.map(
+            fn(
+                h,
+            ) => "{h.memory.line(600)} ({h.memory.scope}, {text.truncate_bytes(h.memory.ts, 10)})",
+        )
+        return ok(tool.ToolResult.text(lines.join("\n")))
+    }
+}
+
+impl tool.Tool for ForgetTool {
+    fn name(self) -> str => "memory_forget"
+
+    fn sequential(self) -> bool => true
+
+    fn description(self) -> str {
+        return "Delete a note from long-term memory by its id (as shown by memory_search)."
+    }
+
+    fn schema(self) -> json.Value {
+        return support.object_schema([support.req("id", "string", "Id of the note")])
+    }
+
+    fn run(self, args: json.Value, ctx: tool.ToolContext) -> Result[tool.ToolResult] {
+        let id = support.arg_str(args, "id") or |r| {
+            return ok(r)
+        }
+        return match mem.forget(self.paths, id) {
+            ok(true)  => ok(tool.ToolResult.text("Forgot memory {id.trim()}."))
+            ok(false) => ok(tool.ToolResult.error("No memory with id `{id.trim()}`."))
+            err(e)    => ok(tool.ToolResult.error("Cannot forget: {e.message()}"))
+        }
+    }
+}

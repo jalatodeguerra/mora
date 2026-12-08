@@ -1,0 +1,351 @@
+import fs
+import time
+import regex
+import agent.compaction
+import agent.events
+import agent.rules
+import agent.store
+import agent.testkit
+import ai.types
+
+fn rule(name: str, pattern: str, scope: rules.Scope = rules.Scope.Text) -> rules.Rule {
+    return rules.Rule {
+        name: name,
+        patterns: [regex.compile(pattern).expect("regex")],
+        scope: scope,
+        body: "Do not write {name}.",
+    }
+}
+
+fn stream_of(parts: List[str], full: str) -> testkit.Step {
+    return testkit.Step.Stream(events: testkit.text_stream(parts), msg: testkit.reply(full))
+}
+
+test "rule files: frontmatter lists, scope, tools, defaults" {
+    let r = rules.parse_rule(
+        "---\nname: no-unwrap\ndescription: d\nmatch:\n  - '\\.unwrap\\(\\)'\n  - 'panic!'\nscope: tool_args\ntools: write, edit\n---\nReturn a Result.\n",
+        "/x/rules/a.md",
+    )
+        .expect("parses")
+    assert_eq(r.name, "no-unwrap")
+    assert_eq(r.patterns.len(), 2)
+    assert(r.matches("x.unwrap()"))
+    assert(r.matches("panic!(1)"))
+    assert(!r.matches("unwrapped"))
+    assert_eq(r.scope, rules.Scope.ToolArgs)
+    assert_eq(r.tools, ["write", "edit"])
+    assert_eq(r.body, "Return a Result.")
+    // one regex, name from the file, scope defaults to text
+    let d = rules.parse_rule("---\nmatch: TODO\n---\nno todos", "/x/rules/no-todo.md")
+        .expect("parses")
+    assert_eq(d.name, "no-todo")
+    assert_eq(d.scope, rules.Scope.Text)
+    assert(rules.parse_rule("---\nname: a\n---\nbody", "a.md").is_err())
+    assert(rules.parse_rule("---\nmatch: '('\n---\nbody", "a.md").is_err())
+    assert(rules.parse_rule("---\nmatch: a\nscope: nope\n---\nbody", "a.md").is_err())
+    assert(rules.parse_rule("---\nmatch: a\n---\n", "a.md").is_err())
+}
+
+test "rule files: a bracketed regex is one pattern, bracketed tools still split" {
+    let r = rules.parse_rule("---\nmatch: [0-9]\n---\nbody", "a.md").expect("parses")
+    assert_eq(r.patterns.len(), 1)
+    assert(r.matches("a7"))
+    assert(!r.matches("abc"))
+    let c = rules.parse_rule("---\nmatch: [,;]\n---\nbody", "a.md").expect("parses")
+    assert_eq(c.patterns.len(), 1)
+    assert(c.matches("a;b"))
+    let k = rules.parse_rule("---\nmatch: [一-鿿]\n---\nbody", "a.md").expect("parses")
+    assert(k.matches("日本"))
+    assert(!k.matches("abc"))
+    let l = rules.parse_rule(
+        "---\nmatch: [\"foo\", \"bar\"]\ntools: [write, edit]\n---\nbody",
+        "a.md",
+    )
+        .expect("parses")
+    assert_eq(l.patterns.len(), 2)
+    assert_eq(l.tools, ["write", "edit"])
+}
+
+test "discovery: project rules win over home rules, bad files give warnings" {
+    let root = fs.make_temp_dir("mora-rules-").expect("tmp")
+    let proj = "{root}/proj/.mora/rules"
+    let home = "{root}/home/rules"
+    fs.create_dir(proj).expect("dir")
+    fs.create_dir(home).expect("dir")
+    fs.write("{proj}/a.md", "---\nname: same\nmatch: one\n---\nproject body").expect("w")
+    fs.write("{home}/b.md", "---\nname: same\nmatch: two\n---\nhome body").expect("w")
+    fs.write("{home}/c.md", "---\nmatch: three\n---\nc body").expect("w")
+    fs.write("{home}/broken.md", "---\nmatch: '('\n---\nx").expect("w")
+    fs.write("{home}/notes.txt", "ignored").expect("w")
+    let d = rules.discover("{root}/home", "{root}/proj")
+    assert_eq(d.rules.map(fn(r) => r.name), ["same", "c"])
+    assert_eq(d.rules[0].body, "project body")
+    assert_eq(d.warnings.len(), 1)
+    assert(d.warnings[0].contains("broken.md"))
+    assert(rules.discover("{root}/none", "{root}/none").rules.is_empty())
+}
+
+test "detector: a very long stream costs linear time, and only wanted scopes are buffered" {
+    let det = rules.Detector.new([rule("secret", "api_key=\\w+")])
+    let t0 = time.now()
+    for i in 0..400000 {
+        if det.feed(types.StreamEvent.TextDelta(text: "word ")).is_some() {
+            assert(false, "no match expected")
+        }
+    }
+    assert(time.now() - t0 < 10.0)
+    // the match is still found after all that, also split over deltas
+    assert(det.feed(types.StreamEvent.TextDelta(text: "api_k")).is_none())
+    assert(det.feed(types.StreamEvent.TextDelta(text: "ey=1")).is_some())
+    // one delta far longer than the window
+    let big = rules.Detector.new([rule("secret", "needle")])
+    let filler = "x".repeat(100000)
+    assert(big.feed(types.StreamEvent.TextDelta(text: "{filler}needle{filler}")).is_some())
+    // a text rule does not look at (or keep) thinking and tool arguments
+    let only_text = rules.Detector.new([rule("t", "needle")])
+    for i in 0..1000 {
+        assert(only_text.feed(types.StreamEvent.ThinkingDelta(text: "needle")).is_none())
+        assert(
+            only_text.feed(types.StreamEvent.ToolCallDelta(index: 0, arguments: "needle"))
+                .is_none(),
+        )
+    }
+}
+
+test "detector: a match split over deltas, scopes and the tools filter" {
+    let det = rules.Detector.new([rule("secret", "api_key=\\w+")])
+    assert(det.feed(types.StreamEvent.TextDelta(text: "set api_")).is_none())
+    assert(det.feed(types.StreamEvent.TextDelta(text: "key=ab")).is_some())
+    // thinking is not looked at by a text rule
+    let d2 = rules.Detector.new([rule("secret", "oops")])
+    assert(d2.feed(types.StreamEvent.ThinkingDelta(text: "oops")).is_none())
+    let d3 = rules.Detector.new([rule("t", "oops", rules.Scope.Thinking)])
+    assert(d3.feed(types.StreamEvent.TextDelta(text: "oops")).is_none())
+    assert(d3.feed(types.StreamEvent.ThinkingDelta(text: "oops")).is_some())
+    // tool arguments: only calls of the listed tools
+    let only = rules.Rule { tools: ["write"], ..rule("a", "rm -rf", rules.Scope.ToolArgs) }
+    let d4 = rules.Detector.new([only])
+    let _ = d4.feed(types.StreamEvent.ToolCallStart(index: 0, id: "c", name: "bash"))
+    assert(d4.feed(types.StreamEvent.ToolCallDelta(index: 0, arguments: "rm -rf /")).is_none())
+    let _ = d4.feed(types.StreamEvent.ToolCallStart(index: 1, id: "d", name: "write"))
+    assert(
+        d4.feed(types.StreamEvent.ToolCallDelta(index: 1, arguments: "{{\"content\":\"rm "))
+            .is_none(),
+    )
+    assert(d4.feed(types.StreamEvent.ToolCallDelta(index: 1, arguments: "-rf x\"}}")).is_some())
+    // a finished message is checked in full
+    let d5 = rules.Detector.new([rule("a", "bad", rules.Scope.All)])
+    let m = types.AssistantMessage {
+        tool_calls: [types.ToolCall { id: "c", name: "x", arguments: "so bad" }],
+    }
+    assert(d5.check_message(m).is_some())
+    assert(d5.check_message(types.AssistantMessage { text: "fine" }).is_none())
+}
+
+test "a rule aborts the stream, drops the partial message, injects the rule and retries" {
+    let b = testkit.Scripted {
+        steps: [
+            stream_of(["Sure, I will ", "use FORBIDDEN ", "now and more text"], "never recorded"),
+            testkit.Step.Reply(msg: testkit.reply("done properly")),
+        ],
+    }
+    let st = store.MemoryStore.new()
+    let evs: List[events.Event] = []
+    let a = testkit.make_agent(b, st, [], evs: evs, rule_list: [rule("forbidden", "FORBIDDEN")])
+    let out = a.run("go")
+    assert_eq(out.text, "done properly")
+    assert_eq(b.aborted, 1)
+    assert_eq(b.requests.len(), 2)
+    // the retry sees the reminder, not the partial answer
+    let sent = b.requests[1].messages
+    assert_eq(sent.len(), 2)
+    if let User(t) = sent[1] {
+        assert(t.starts_with("<system-reminder>Rule \"forbidden\": Do not write forbidden."))
+    } else {
+        assert(false)
+    }
+    // the partial text was not recorded
+    for m in a.messages() {
+        if let Assistant(am) = m {
+            assert(!am.text.contains("FORBIDDEN"))
+        }
+    }
+    let names = testkit.event_names(evs)
+    assert(names.contains("rule:forbidden"))
+    assert_eq(names[names.len() - 1], "end")
+    // recorded in the session as a custom entry
+    let entries = st.load().expect("load")
+    assert_eq(entries.filter(fn(e) => e.kind == store.KIND_CUSTOM).len(), 1)
+}
+
+test "a rule fires once per session: the same text passes the second time" {
+    let b = testkit.Scripted {
+        steps: [
+            stream_of(["FORBIDDEN"], "x"),
+            stream_of(["FORBIDDEN again", " tail"], "FORBIDDEN again tail"),
+        ],
+    }
+    let a = testkit.make_agent(b, store.MemoryStore.new(), [], rule_list: [rule("f", "FORBIDDEN")])
+    let out = a.run("go")
+    assert_eq(out.text, "FORBIDDEN again tail")
+    assert_eq(b.aborted, 1)
+    assert_eq(b.requests.len(), 2)
+    // a later run in the same session does not trigger it either
+    b.steps = [stream_of(["FORBIDDEN"], "FORBIDDEN")]
+    assert_eq(a.run("again").text, "FORBIDDEN")
+    assert_eq(b.aborted, 1)
+}
+
+test "several rules in a turn are injected one retry at a time, up to the retry cap" {
+    let b = testkit.Scripted {
+        steps: [
+            stream_of(["aaa"], "aaa"),
+            stream_of(["bbb"], "bbb"),
+            stream_of(["ccc"], "ccc"),
+            stream_of(["ddd"], "ddd"),
+        ],
+    }
+    let a = testkit.make_agent(
+        b,
+        store.MemoryStore.new(),
+        [],
+        rule_list: [rule("ra", "aaa"), rule("rb", "bbb"), rule("rc", "ccc"), rule("rd", "ddd")],
+    )
+    let out = a.run("go")
+    // three retries (the default cap), then the fourth rule's turn streams unchecked
+    assert_eq(b.requests.len(), 4)
+    assert_eq(out.text, "ddd")
+    assert_eq(out.stop, types.StopReason.Stop)
+}
+
+test "usage of a discarded message still counts, Outcome keeps working" {
+    let b = testkit.Scripted {
+        steps: [
+            testkit.Step.Reply(msg: testkit.reply("has FORBIDDEN in it")),
+            testkit.Step.Reply(msg: testkit.reply("clean")),
+        ],
+    }
+    let a = testkit.make_agent(b, store.MemoryStore.new(), [], rule_list: [rule("f", "FORBIDDEN")])
+    let out = a.run("go")
+    assert_eq(out.text, "clean")
+    assert_eq(out.usage.input, 20)
+    // a retry because of a rule is the same turn: one step, one TurnStart, one TurnEnd
+    assert_eq(out.steps, 1)
+}
+
+test "a rule retry does not count against max_steps and starts one turn" {
+    let b = testkit.Scripted {
+        steps: [
+            stream_of(["a FORBIDDEN b"], "a FORBIDDEN b"),
+            testkit.Step.Reply(msg: testkit.reply("clean")),
+        ],
+    }
+    let evs: List[events.Event] = []
+    let a = testkit.make_agent(
+        b,
+        store.MemoryStore.new(),
+        [],
+        evs: evs,
+        rule_list: [rule("f", "FORBIDDEN")],
+        max_steps: some(1),
+    )
+    let out = a.run("go")
+    assert_eq(out.stop, types.StopReason.Stop)
+    assert_eq(out.text, "clean")
+    let names = testkit.event_names(evs)
+    assert_eq(names.filter(fn(n) => n == "turn1").len(), 1)
+    assert_eq(names.filter(fn(n) => n == "turnend").len(), 1)
+}
+
+test "text of a discarded answer never reaches the event stream" {
+    let b = testkit.Scripted {
+        steps: [
+            stream_of(["Sure, I will ", "use FORBIDDEN ", "now and more text"], "never recorded"),
+            stream_of(["done ", "properly"], "done properly"),
+        ],
+    }
+    let evs: List[events.Event] = []
+    let a = testkit.make_agent(
+        b,
+        store.MemoryStore.new(),
+        [],
+        evs: evs,
+        rule_list: [rule("forbidden", "FORBIDDEN")],
+    )
+    let out = a.run("go")
+    assert_eq(out.text, "done properly")
+    let shown = StrBuilder()
+    for e in evs {
+        if let TextDelta(t) = e {
+            shown.push(t)
+        }
+    }
+    assert_eq(shown.to_str(), "done properly")
+    // with no rule armed any more, the stream is shown as it comes
+    let b2 = testkit.Scripted { steps: [stream_of(["a", "b"], "ab")] }
+    let evs2: List[events.Event] = []
+    let a2 = testkit.make_agent(b2, store.MemoryStore.new(), [], evs: evs2)
+    let _ = a2.run("go")
+    assert_eq(testkit.event_names(evs2).filter(fn(n) => n == "text").len(), 2)
+}
+
+test "tool_args rules stop a tool call before it runs" {
+    let call = testkit.call("c1", "bash", "{{\"command\":\"rm -rf /\"}}")
+    let evs = [
+        types.StreamEvent.ToolCallStart(index: 0, id: "c1", name: "bash"),
+        types.StreamEvent.ToolCallDelta(index: 0, arguments: "{{\"command\":\"rm "),
+        types.StreamEvent.ToolCallDelta(index: 0, arguments: "-rf /\"}}"),
+    ]
+    let b = testkit.Scripted {
+        steps: [
+            testkit.Step.Stream(events: evs, msg: testkit.call_msg([call])),
+            testkit.Step.Reply(msg: testkit.reply("ok, safer")),
+        ],
+    }
+    let a = testkit.make_agent(
+        b,
+        store.MemoryStore.new(),
+        [],
+        rule_list: [rule("no-rm", "rm -rf", rules.Scope.ToolArgs)],
+    )
+    let out = a.run("clean up")
+    assert_eq(out.text, "ok, safer")
+    assert_eq(b.aborted, 1)
+    // the call never ran and left no orphan call in the history
+    assert(testkit.tool_results(a).is_empty())
+}
+
+test "injected rules survive compaction and a resume" {
+    let st = store.MemoryStore.new()
+    let b = testkit.Scripted {
+        steps: [
+            testkit.Step.Reply(msg: testkit.reply("FORBIDDEN")),
+            testkit.Step.Reply(msg: testkit.reply("a1 {"x".repeat(400)}")),
+            testkit.Step.Reply(msg: testkit.reply("a2 {"y".repeat(400)}")),
+            testkit.Step.Reply(msg: testkit.reply("SUMMARY")),
+            testkit.Step.Reply(msg: testkit.reply("after")),
+        ],
+    }
+    let settings = compaction.Settings {
+        context_window: 1000,
+        reserve_tokens: 100,
+        keep_recent_tokens: 150,
+    }
+    let a = testkit.make_agent(b, st, [], settings: settings, rule_list: [rule("f", "FORBIDDEN")])
+    let _ = a.run("q1 {"q".repeat(400)}")
+    let _ = a.run("q2 {"q".repeat(400)}")
+    let info = a.compact("").expect("compacts")
+    assert(info.summary.len() > 0)
+    let has_rule = fn(ms: List[types.Message]) => ms.any(fn(m) => rules.is_reminder(m))
+    assert(compaction.is_summary(a.messages()[0]))
+    assert(has_rule(a.messages()))
+    assert(rules.is_reminder(a.messages()[1]))
+    // a fresh agent over the same store: same context, and the rule stays fired
+    let a2 = testkit.make_agent(b, st, [], settings: settings, rule_list: [rule("f", "FORBIDDEN")])
+    let _ = a2.resume().expect("resume")
+    assert_eq(a2.messages(), a.messages())
+    b.steps = [stream_of(["FORBIDDEN"], "FORBIDDEN")]
+    let before = b.aborted
+    assert_eq(a2.run("again").text, "FORBIDDEN")
+    assert_eq(b.aborted, before)
+}

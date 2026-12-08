@@ -1,0 +1,330 @@
+import json
+import regex
+import agent.advisor
+import agent.compaction
+import agent.rules
+import agent.events
+import agent.todo
+import ai.types
+import acp.proto
+import util.jsonx
+
+fn call(name: str, args: str) -> types.ToolCall {
+    return types.ToolCall { id: "c1", name: name, arguments: args }
+}
+
+fn v(text: str) -> json.Value => json.parse(text).expect("json")
+
+test "lines are classified as requests, notifications, responses or junk" {
+    match proto.parse_incoming(
+        r#"{"jsonrpc":"2.0","id":3,"method":"session/new","params":{"cwd":"/w"}}"#,
+    ) {
+        Request(id, m, p) => {
+            assert_eq(id.as_int(), some(3))
+            assert_eq(m, "session/new")
+            assert_eq(jsonx.get_str(p, "cwd"), some("/w"))
+        }
+        _ => assert(false, "not a request")
+    }
+    match proto.parse_incoming(
+        r#"{"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"s"}}"#,
+    ) {
+        Notification(m, _) => assert_eq(m, "session/cancel")
+        _                  => assert(false, "not a notification")
+    }
+    match proto.parse_incoming(r#"{"jsonrpc":"2.0","id":"a","result":{"x":1}}"#) {
+        Response(id, res, e) => {
+            assert_eq(id.as_str(), some("a"))
+            assert(res.is_some() && e.is_none())
+        }
+        _ => assert(false, "not a response")
+    }
+    match proto.parse_incoming(r#"{"jsonrpc":"2.0","id":4,"error":{"code":-1,"message":"m"}}"#) {
+        Response(_, res, e) => assert(res.is_none() && e.is_some())
+        _                   => assert(false, "not an error response")
+    }
+    assert(
+        match proto.parse_incoming("{{nope") {
+            Invalid(_) => true
+            _          => false
+        },
+    )
+    assert(
+        match proto.parse_incoming("[1]") {
+            Invalid(_) => true
+            _          => false
+        },
+    )
+}
+
+test "outgoing messages are compact JSON-RPC 2.0 with the id echoed" {
+    assert_eq(
+        proto.result(json.Value.str("abc"), v(r#"{"ok":true}"#)),
+        r#"{"id":"abc","jsonrpc":"2.0","result":{"ok":true}}"#,
+    )
+    assert_eq(
+        proto.error_response(none, proto.PARSE_ERROR, "bad"),
+        r#"{"error":{"code":-32700,"message":"bad"},"id":null,"jsonrpc":"2.0"}"#,
+    )
+    assert_eq(
+        proto.request(7, "fs/read_text_file", v(r#"{"path":"/a"}"#)),
+        r#"{"id":7,"jsonrpc":"2.0","method":"fs/read_text_file","params":{"path":"/a"}}"#,
+    )
+    assert_eq(proto.id_key(json.Value.int(5)), "n:5")
+    assert(proto.id_key(json.Value.str("5")) != proto.id_key(json.Value.int(5)))
+}
+
+test "tools map to ACP kinds and permission groups" {
+    assert_eq(proto.tool_kind("read"), "read")
+    assert_eq(proto.tool_kind("write"), "edit")
+    assert_eq(proto.tool_kind("hashline_edit"), "edit")
+    assert_eq(proto.tool_kind("bash"), "execute")
+    assert_eq(proto.tool_kind("grep"), "search")
+    assert_eq(proto.tool_kind("ls"), "search")
+    assert_eq(proto.tool_kind("web_fetch"), "fetch")
+    assert_eq(proto.tool_kind("todo"), "think")
+    assert_eq(proto.tool_kind("mcp__fx__echo"), "other")
+    assert_eq(proto.permission_group("write"), some("edit"))
+    assert_eq(proto.permission_group("edit"), some("edit"))
+    assert_eq(proto.permission_group("bash"), some("execute"))
+    assert(proto.permission_group("read").is_none())
+    assert(proto.permission_group("task").is_none())
+}
+
+test "titles, locations and diffs of tool calls" {
+    assert_eq(proto.tool_title(call("read", r#"{"path":"src/a.txt"}"#)), "Read src/a.txt")
+    assert_eq(proto.tool_title(call("bash", "\{\"command\":\"ls\\n-la\"\}")), "Run: ls -la")
+    assert_eq(
+        proto.tool_title(call("task", r#"{"prompt":"p","description":"look around"}"#)),
+        "Subagent: look around",
+    )
+    assert_eq(proto.tool_title(call("custom", "{{}}")), "custom")
+    let locs = proto.tool_locations(call("read", r#"{"path":"a.txt","offset":11}"#), "/w")
+    assert_eq(jsonx.stable_encode(locs[0]), r#"{"line":10,"path":"/w/a.txt"}"#)
+    assert_eq(proto.tool_locations(call("bash", r#"{"command":"x"}"#), "/w").len(), 0)
+    let d = proto.tool_diff(
+        call("write", r#"{"path":"n.txt","content":"new"}"#),
+        "/w",
+        some("old"),
+    ) or return
+    assert_eq(
+        jsonx.stable_encode(d),
+        r#"{"newText":"new","oldText":"old","path":"/w/n.txt","type":"diff"}"#,
+    )
+    let e = proto.tool_diff(
+        call("edit", r#"{"path":"n.txt","old_string":"a","new_string":"b"}"#),
+        "/w",
+        none,
+    ) or return
+    assert_eq(jsonx.get_str(e, "oldText"), some("a"))
+    assert(proto.tool_diff(call("bash", r#"{"command":"x"}"#), "/w", none).is_none())
+}
+
+test "tool call updates: pending announcement, status change, final result" {
+    let c = call("read", r#"{"path":"a.txt"}"#)
+    let start = proto.tool_call_update("c1", "Read a.txt", c, "/w", none)
+    assert_eq(jsonx.get_str(start, "sessionUpdate"), some("tool_call"))
+    assert_eq(jsonx.get_str(start, "status"), some("pending"))
+    assert_eq(jsonx.get_str(start, "kind"), some("read"))
+    assert_eq(jsonx.get_str(start, "title"), some("Read a.txt"))
+    assert_eq(
+        jsonx.stable_encode(start.get("rawInput") or json.Value.null()),
+        r#"{"path":"a.txt"}"#,
+    )
+    let go_on = proto.tool_status_update("c1", "in_progress")
+    assert_eq(
+        jsonx.stable_encode(go_on),
+        r#"{"sessionUpdate":"tool_call_update","status":"in_progress","toolCallId":"c1"}"#,
+    )
+    let done = proto.tool_result_update("c1", "contents", false, none)
+    assert_eq(jsonx.get_str(done, "status"), some("completed"))
+    let items = jsonx.get_list(done, "content") or []
+    assert_eq(items.len(), 1)
+    assert_eq(jsonx.get_str(items[0], "type"), some("content"))
+    let bad = proto.tool_result_update("c1", "boom", true, none)
+    assert_eq(jsonx.get_str(bad, "status"), some("failed"))
+    // a diff stays, and an error adds the message to it
+    let diff = v(r#"{"type":"diff","path":"/w/a","newText":"x"}"#)
+    assert_eq(
+        (
+            jsonx.get_list(proto.tool_result_update("c1", "ok", false, some(diff)), "content") or []
+        ).len(),
+        1,
+    )
+    assert_eq(
+        (
+            jsonx.get_list(proto.tool_result_update("c1", "no", true, some(diff)), "content") or []
+        ).len(),
+        2,
+    )
+    // huge results are cut
+    let big = proto.tool_result_update("c1", "x".repeat(proto.MAX_RESULT_CHARS + 50), false, none)
+    assert((jsonx.get_list(big, "content") or [])[0].to_json().expect("json").contains("truncated"))
+}
+
+test "the todo list becomes a plan" {
+    let items = [
+        todo.Item { id: "1", content: "first", status: todo.Status.Done },
+        todo.Item { id: "2", content: "second", status: todo.Status.InProgress },
+        todo.Item { id: "3", content: "third" },
+    ]
+    let p = proto.plan_update(items)
+    assert_eq(jsonx.get_str(p, "sessionUpdate"), some("plan"))
+    let entries = jsonx.get_list(p, "entries") or []
+    assert_eq(
+        entries.map(fn(e) => jsonx.get_str(e, "status") or ""),
+        ["completed", "in_progress", "pending"],
+    )
+    assert_eq(jsonx.get_str(entries[0], "priority"), some("medium"))
+    assert_eq(jsonx.get_str(entries[1], "content"), some("second"))
+}
+
+test "run outcomes map to stop reasons" {
+    let base = events.Outcome {
+        text: "",
+        stop: types.StopReason.Stop,
+        usage: types.Usage {},
+        steps: 1,
+    }
+    assert_eq(proto.stop_reason(base), some("end_turn"))
+    assert_eq(
+        proto.stop_reason(events.Outcome { stop: types.StopReason.Aborted, ..base }),
+        some("cancelled"),
+    )
+    assert(proto.stop_reason(events.Outcome { stop: types.StopReason.Error, ..base }).is_none())
+    assert_eq(
+        proto.stop_reason(
+            events.Outcome {
+                stop: types.StopReason.Length,
+                reason: some("max_steps (3) reached"),
+                ..base,
+            },
+        ),
+        some("max_turn_requests"),
+    )
+    assert_eq(
+        proto.stop_reason(events.Outcome { stop: types.StopReason.Length, ..base }),
+        some("max_tokens"),
+    )
+}
+
+test "permission answers: option kinds, cancelled and unknown ids" {
+    let opts = proto.permission_options()
+    assert_eq(
+        opts.map(fn(o) => jsonx.get_str(o, "kind") or ""),
+        ["allow_once", "allow_always", "reject_once", "reject_always"],
+    )
+    let pick = fn(id: str) => proto.permission_choice(
+        v("\{\"outcome\":\{\"outcome\":\"selected\",\"optionId\":\"{id}\"\}\}"),
+        opts,
+    )
+    assert_eq(pick("allow_always"), "allow_always")
+    assert_eq(pick("reject_once"), "reject_once")
+    assert_eq(pick("something_else"), "reject_once")
+    assert_eq(
+        proto.permission_choice(v(r#"{"outcome":{"outcome":"cancelled"}}"#), opts),
+        "cancelled",
+    )
+    assert_eq(proto.permission_choice(v("{{}}"), opts), "cancelled")
+}
+
+test "prompt blocks become text" {
+    let blocks = [
+        v(r#"{"type":"text","text":"Fix this"}"#),
+        v(r#"{"type":"resource_link","name":"a.rs","uri":"file:///w/a.rs"}"#),
+        v(r#"{"type":"resource","resource":{"uri":"file:///w/b.rs","text":"fn b() {}"}}"#),
+        v(r#"{"type":"resource","resource":{"uri":"file:///w/c.bin","blob":"AAAA"}}"#),
+        v(r#"{"type":"image","data":"x","mimeType":"image/png"}"#),
+    ]
+    let t = proto.prompt_text(blocks)
+    assert(t.starts_with("Fix this\n\n"))
+    assert(t.contains("[Attached: a.rs](file:///w/a.rs)"))
+    assert(t.contains("<attachment uri=\"file:///w/b.rs\">\nfn b() \{\}\n</attachment>"))
+    assert(t.contains("[Attached binary resource: file:///w/c.bin]"))
+    assert(t.contains("[image attachment omitted: not supported]"))
+    assert_eq(proto.uri_to_path("file:///w/a.rs"), "/w/a.rs")
+    assert_eq(proto.uri_to_path("file:///C:/w/a.rs"), "C:/w/a.rs")
+    assert_eq(proto.uri_to_path("/plain"), "/plain")
+    // multi-byte characters right after the slash must not be sliced mid-character
+    assert_eq(proto.uri_to_path("file:///é/x"), "/é/x")
+    assert_eq(proto.uri_to_path("file:///日本"), "/日本")
+}
+
+test "mcpServers of session/new become client configs" {
+    let servers = [
+        v(r#"{"name":"fs","command":"npx","args":["-y","srv"],"env":[{"name":"K","value":"V"}]}"#),
+        v(
+            r#"{"type":"http","name":"web","url":"https://x/mcp","headers":[{"name":"Authorization","value":"Bearer t"}]}"#,
+        ),
+        v(r#"{"type":"sse","name":"old","url":"https://x/sse","headers":[]}"#),
+        v(r#"{"name":"","command":"x","args":[],"env":[]}"#),
+    ]
+    let (cfgs, warnings) = proto.parse_mcp_servers(servers)
+    assert_eq(cfgs.len(), 2)
+    assert_eq(warnings.len(), 2)
+    assert_eq(cfgs[0].name, "fs")
+    match cfgs[0].transport {
+        Stdio(command, args, env, _) => {
+            assert_eq(command, "npx")
+            assert_eq(args, ["-y", "srv"])
+            assert_eq(env["K"], "V")
+        }
+        _ => assert(false, "not stdio")
+    }
+    match cfgs[1].transport {
+        Http(url, headers) => {
+            assert_eq(url, "https://x/mcp")
+            assert_eq(headers["Authorization"], "Bearer t")
+        }
+        _ => assert(false, "not http")
+    }
+    assert(warnings[0].contains("old"))
+}
+
+test "internal user messages replay as thoughts, not as something the user said" {
+    let rule = rules.Rule {
+        name: "r",
+        patterns: [regex.compile("x").expect("regex")],
+        body: "no x",
+    }
+    let msgs = [
+        types.Message.user("real question"),
+        types.Message.user(rules.reminder(rule)),
+        types.Message.user(advisor.reminder("check the tests")),
+        compaction.summary_message("things happened"),
+    ]
+    let ups = proto.replay_updates(msgs, "/w")
+    assert_eq(
+        ups.map(fn(u) => jsonx.get_str(u, "sessionUpdate") or ""),
+        ["user_message_chunk", "agent_thought_chunk", "agent_thought_chunk", "agent_thought_chunk"],
+    )
+}
+
+test "a stored conversation replays as updates, results folded into their calls" {
+    let msgs = [
+        types.Message.user("read it"),
+        types.Message.Assistant(
+            msg: types.AssistantMessage {
+                text: "looking",
+                thinking: "hm",
+                tool_calls: [call("read", r#"{"path":"a.txt"}"#)],
+                stop: types.StopReason.ToolUse,
+            },
+        ),
+        types.Message.ToolResult(call_id: "c1", name: "read", content: "data", is_error: false),
+        types.Message.Assistant(msg: types.AssistantMessage { text: "done" }),
+    ]
+    let ups = proto.replay_updates(msgs, "/w")
+    assert_eq(
+        ups.map(fn(u) => jsonx.get_str(u, "sessionUpdate") or ""),
+        [
+            "user_message_chunk",
+            "agent_thought_chunk",
+            "agent_message_chunk",
+            "tool_call",
+            "tool_call_update",
+            "agent_message_chunk",
+        ],
+    )
+    assert_eq(jsonx.get_str(ups[4], "status"), some("completed"))
+}

@@ -52,7 +52,9 @@ echo "hello from mora" > "$PROJ/hello.txt"
 export MORA_HOME="$WORK/home"
 export MOCK_KEY="secret-key"
 
-mora() { "$COLIBRI" run "$ROOT" -- --cwd "$PROJ" --base-url "$BASE" --api-key-env MOCK_KEY --edit-mode "${EDIT_MODE:-replace}" "$@"; }
+mora() { "$COLIBRI" run "$ROOT" -- --cwd "$PROJ" --base-url "$BASE" --api-key-env MOCK_KEY --edit-mode "${EDIT_MODE:-replace}" --no-lsp --no-memory "$@"; }
+# Same, with long-term memory on (the default); used by the memory scenarios.
+mora_mem() { "$COLIBRI" run "$ROOT" -- --cwd "$PROJ" --base-url "$BASE" --api-key-env MOCK_KEY --edit-mode "${EDIT_MODE:-replace}" --no-lsp "$@"; }
 requests() { "${PY[@]}" -c '
 import json,sys
 for l in open(sys.argv[1]):
@@ -193,6 +195,72 @@ mora -p hi --edit-mode bogus >/dev/null 2>"$WORK/err6"; RC=$?
 [ "$RC" = 1 ] && contains "$(cat "$WORK/err6")" "unknown edit mode" && ok "bad --edit-mode is rejected" || bad "bad edit mode (rc $RC)"
 rm -rf "$PROJ/.mora" "$PROJ/.claude" "$PROJ/CLAUDE.md"
 
+echo "== stream rules (TTSR)"
+mkdir -p "$PROJ/.mora/rules"
+printf -- '---\nname: no-forbidden\ndescription: test rule\nmatch: FORBIDDEN\n---\nNever write the forbidden word.\n' > "$PROJ/.mora/rules/no-forbidden.md"
+: > "$WORK/requests.jsonl"
+OUT="$(mora -p "do it" --model mock/rule 2>"$WORK/err_r1")"
+contains "$OUT" "Followed the rule." && ok "the retried call answers after the rule" || bad "rule stdout: $OUT"
+contains "$(cat "$WORK/err_r1")" "[rule] \`no-forbidden\`" && ok "rule trigger reported on stderr" || bad "rule report"
+[ "$(req_query 'len(posts)')" = 2 ] && ok "one retry: two model calls" || bad "rule request count: $(req_query 'len(posts)')"
+contains "$(req_query 'json.dumps(posts[1]["body"]["messages"])')" "<system-reminder>Rule" && contains "$(req_query 'json.dumps(posts[1]["body"]["messages"])')" "Never write the forbidden word." && ok "retry carries the rule reminder" || bad "rule reminder in request"
+contains "$(req_query 'json.dumps(posts[1]["body"]["messages"])')" "FORBIDDEN" && bad "the partial answer is dropped" || ok "the partial answer is dropped"
+for _ in $(seq 1 30); do grep -q '"method": "ABORT"' "$WORK/requests.jsonl" && break; sleep 0.1; done
+[ "$(grep -c '"method": "ABORT"' "$WORK/requests.jsonl")" = 1 ] && ok "the client closed the stream mid-way" || bad "stream was not aborted"
+SESSION="$(ls -t "$MORA_HOME"/sessions/*/*.jsonl | head -1)"
+grep -q '"custom_type":"rule"' "$SESSION" && ok "fired rule stored as a custom session entry" || bad "rule entry in session"
+sleep 1.1
+: > "$WORK/requests.jsonl"
+OUT="$(mora -p "again" --model mock/rule --continue 2>/dev/null)"
+[ "$(req_query 'len(posts)')" = 1 ] && contains "$OUT" "Followed the rule." && ok "--continue remembers the rule fired: no second trigger" || bad "rule after --continue"
+: > "$WORK/requests.jsonl"
+mora -p "do it" --model mock/rule --no-session --no-rules >"$WORK/out_r3" 2>&1
+contains "$(cat "$WORK/out_r3")" "FORBIDDEN" && [ "$(req_query 'len(posts)')" = 1 ] && ok "--no-rules lets the model finish" || bad "--no-rules"
+OUT="$(mora config 2>&1)"
+contains "$OUT" "no-forbidden" && ok "mora config lists stream rules" || bad "config rules listing"
+rm -rf "$PROJ/.mora"
+
+echo "== advisor"
+: > "$WORK/requests.jsonl"
+JSON="$(mora -p "read it" --model mock/advised --advisor mock/reviewer --advisor-every tool_batch --no-session --json 2>/dev/null)"
+echo "$JSON" | "${PY[@]}" -c '
+import json,sys
+evs=[json.loads(l) for l in sys.stdin if l.strip()]
+adv=[e for e in evs if e["type"]=="advice"]
+assert len(adv)==1 and adv[0]["text"]=="Run the tests.", adv
+end=evs[-1]
+assert end["text"]=="Heeded advice.", end
+assert end["advisor_usage"]["input"]==150, end
+assert end["usage"]["input"]>=150+100, end
+' && ok "advice injected, reported in --json with separate usage" || bad "advisor --json"
+[ "$(req_query 'len(posts)')" = 3 ] && ok "main, advisor, main" || bad "advisor request count: $(req_query 'len(posts)')"
+[ "$(req_query 'posts[1]["body"]["model"]')" = "reviewer" ] && ok "advisor request goes to the advisor model" || bad "advisor model"
+contains "$(req_query 'json.dumps(posts[2]["body"]["messages"][-1])')" "Advisor: Run the tests." && ok "guidance is the last message of the next call" || bad "advice in next call"
+[ "$(req_query 'posts[1]["body"]["max_tokens"]')" = 400 ] && ok "advisor budget is 400 tokens" || bad "advisor max_tokens: $(req_query 'posts[1]["body"].get("max_tokens")')"
+: > "$WORK/requests.jsonl"
+OUT="$(mora -p "read it" --model mock/advised --advisor mock/reviewer --no-session 2>"$WORK/err_a2")"
+[ "$OUT" = "$(printf 'Let me look. \n\nHeeded advice.')" ] && [ "$(req_query 'len(posts)')" = 4 ] && ok "every=turn also reviews the final answer (OK adds nothing)" || bad "advisor every=turn: $OUT / $(req_query 'len(posts)')"
+mora -p hi --advisor nomodel >/dev/null 2>"$WORK/err_a3"; RC=$?
+[ "$RC" = 1 ] && ok "bad --advisor is rejected" || bad "bad --advisor (rc $RC)"
+
+echo "== memory"
+rm -rf "$PROJ/.mora"; mkdir -p "$PROJ/.mora"
+: > "$WORK/requests.jsonl"
+mora_mem -p "remember something" --model mock/remember --no-session >"$WORK/out_m1" 2>&1
+contains "$(cat "$WORK/out_m1")" "Saved." && ok "memory_save called through the CLI" || bad "memory_save: $(cat "$WORK/out_m1")"
+contains "$(cat "$PROJ/.mora/memory.jsonl" 2>/dev/null)" "E2E fact" && ok "note written to <project>/.mora/memory.jsonl" || bad "memory file"
+[ "$(req_query 'sorted(t["function"]["name"] for t in posts[0]["body"]["tools"] if t["function"]["name"].startswith("memory_"))')" = "['memory_forget', 'memory_save', 'memory_search']" ] && ok "memory tools offered" || bad "memory tool list"
+: > "$WORK/requests.jsonl"
+mora_mem -p "hello" --model mock/default --no-session >/dev/null 2>&1
+SYS="$(req_query 'posts[0]["body"]["messages"][0]["content"]')"
+contains "$SYS" "# Memories" && contains "$SYS" "E2E fact" && contains "$SYS" "memory_search" && ok "system prompt has the Memories section with the saved note" || bad "memories in system prompt"
+: > "$WORK/requests.jsonl"
+mora_mem -p "hello" --model mock/default --no-session --no-memory >/dev/null 2>&1
+SYS="$(req_query 'posts[0]["body"]["messages"][0]["content"]')"
+contains "$SYS" "# Memories" && bad "--no-memory drops the section" || ok "--no-memory drops the section"
+[ "$(req_query 'sum(1 for t in posts[0]["body"]["tools"] if t["function"]["name"].startswith("memory_"))')" = 0 ] && ok "--no-memory drops the tools" || bad "--no-memory tools"
+rm -rf "$PROJ/.mora"
+
 echo "== Ctrl-C aborts a hanging stream"
 if [ "$WINDOWS" = 1 ]; then
 echo "  skip Ctrl-C scenario: skipped on Windows (signals cannot reach native executables from Git Bash)"
@@ -234,7 +302,7 @@ OUT="$(mora -p "delegate please" --model mock/delegate 2>"$WORK/err8")"
 [ "$OUT" = "delegate finished: child report" ] && ok "task tool result reached the parent" || bad "task stdout: $OUT"
 contains "$(cat "$WORK/err8")" "[task]" && ok "task call shown" || bad "task call shown"
 [ "$(req_query 'len(posts)')" = 3 ] && ok "parent, child, parent: three model calls" || bad "task request count: $(req_query 'len(posts)')"
-[ "$(req_query '"task" in [t["function"]["name"] for t in posts[1]["body"]["tools"]]')" = "False" ] && ok "child has no task tool" || bad "child tools"
+[ "$(req_query '[t["function"]["name"] for t in posts[1]["body"]["tools"]] == [t["function"]["name"] for t in posts[0]["body"]["tools"]]')" = "True" ] && ok "child has the parent's tool definitions (shared prefix)" || bad "child tools"
 SUBFILE="$(ls "$MORA_HOME"/sessions/*/subagents/*.jsonl 2>/dev/null | head -1)"
 [ -n "$SUBFILE" ] && contains "$(cat "$SUBFILE")" "child report" && ok "child session saved as its own file" || bad "child session file"
 JSON="$(mora -p "delegate please" --model mock/delegate --no-session --json 2>/dev/null)"
@@ -249,6 +317,55 @@ assert "agent_start" in inner and "agent_end" in inner and "text_delta" in inner
 : > "$WORK/requests.jsonl"
 mora -p "hello" --model mock/default --no-session --subagent-depth 0 >/dev/null 2>&1
 [ "$(req_query '"task" in [t["function"]["name"] for t in posts[0]["body"]["tools"]]')" = "False" ] && ok "--subagent-depth 0 removes the task tool" || bad "--subagent-depth 0"
+
+echo "== LSP: diagnostics after an edit, --no-lsp"
+LSPPROJ="$WORK/lspproj"
+mkdir -p "$LSPPROJ" "$WORK/lsphome"
+cat > "$WORK/lsphome/config.json" <<JSON
+{"lsp": {"servers": {"fake": {"command": "$PYCMD", "args": ["-I", "-X", "utf8", "$ROOT/tests/fixtures/lsp_server.py"], "extensions": ["fx"]}}}}
+JSON
+: > "$WORK/requests.jsonl"
+OUT="$(MORA_HOME="$WORK/lsphome" "$COLIBRI" run "$ROOT" -- --cwd "$LSPPROJ" --base-url "$BASE" --api-key-env MOCK_KEY -p "write it" --model mock/lspedit --no-session 2>"$WORK/err9")"
+contains "$OUT" "LSP diagnostics after edit (fake): 1 error, 0 warnings" && ok "edit result carries LSP diagnostics" || bad "lsp stdout: $OUT $(cat "$WORK/err9")"
+contains "$OUT" "sample.fx:2:1 error: found BAD [fake]" && ok "diagnostic shows line:col, severity and message" || bad "lsp diagnostic line"
+[ "$(cat "$LSPPROJ/sample.fx")" = "$(printf 'ok line\nBAD line')" ] && ok "the edit itself was applied" || bad "sample.fx content"
+contains "$(req_query 'posts[1]["body"]["messages"][-1]["content"]')" "LSP diagnostics after edit" && ok "diagnostics are in the tool result sent back to the model" || bad "diagnostics in tool message"
+[ "$(req_query '"lsp" in [t["function"]["name"] for t in posts[0]["body"]["tools"]]')" = "True" ] && ok "lsp tool offered when a server is configured" || bad "lsp tool offered"
+rm -f "$LSPPROJ/sample.fx"
+: > "$WORK/requests.jsonl"
+OUT="$(MORA_HOME="$WORK/lsphome" "$COLIBRI" run "$ROOT" -- --cwd "$LSPPROJ" --base-url "$BASE" --api-key-env MOCK_KEY -p "write it" --model mock/lspedit --no-session --no-lsp 2>/dev/null)"
+! contains "$OUT" "LSP diagnostics" && [ "$(req_query '"lsp" in [t["function"]["name"] for t in posts[0]["body"]["tools"]]')" = "False" ] && ok "--no-lsp: no tool, no diagnostics" || bad "--no-lsp: $OUT"
+
+echo "== subagent worktree isolation"
+if command -v git >/dev/null 2>&1; then
+  GITPROJ="$WORK/gitproj"
+  mkdir -p "$GITPROJ"
+  git -C "$GITPROJ" init -q
+  git -C "$GITPROJ" config user.email e2e@example.com
+  git -C "$GITPROJ" config user.name e2e
+  echo base > "$GITPROJ/base.txt"
+  git -C "$GITPROJ" add -A
+  git -C "$GITPROJ" commit -q -m init
+  OUT="$("$COLIBRI" run "$ROOT" -- --cwd "$GITPROJ" --base-url "$BASE" --api-key-env MOCK_KEY --edit-mode replace -p "delegate in a worktree" --model mock/wtwrite --no-session 2>"$WORK/err9")"
+  [ "$OUT" = "delegate finished: child report" ] && ok "worktree task result reached the parent" || bad "worktree stdout: $OUT"
+  BR="$(git -C "$GITPROJ" for-each-ref --format='%(refname:short)' refs/heads/mora/)"
+  [ -n "$BR" ] && ok "task branch $BR exists" || bad "task branch missing"
+  WTDIR="$(ls -d "$GITPROJ"/.mora/worktrees/*/ 2>/dev/null | head -1)"
+  [ -n "$WTDIR" ] && [ -f "${WTDIR}child_file.txt" ] && ok "the child wrote into its worktree" || bad "child worktree file"
+  [ ! -e "$GITPROJ/child_file.txt" ] && ok "the main checkout is untouched" || bad "main checkout touched"
+  [ -z "$(git -C "$GITPROJ" status --porcelain)" ] && ok "worktrees are git-ignored" || bad "git status not clean: $(git -C "$GITPROJ" status --porcelain)"
+  [ "$(git -C "$GITPROJ" log -1 --format=%s "$BR")" = "mora task t1: make file" ] && ok "changes committed on the branch" || bad "branch commit message"
+  OUT="$("$COLIBRI" run "$ROOT" -- --cwd "$PROJ" --base-url "$BASE" --api-key-env MOCK_KEY --edit-mode replace -p "delegate in a worktree" --model mock/wtwrite --no-session 2>/dev/null)"
+  contains "$OUT" "needs a git repository" && ok "worktree isolation outside git is an error result" || bad "non-git isolation: $OUT"
+else
+  echo "  skip worktree isolation: git is not on PATH"
+fi
+
+echo "== ACP server (mora acp)"
+ACPOUT="$("${PY[@]}" "$ROOT/tests/fixtures/acp_client.py" "$COLIBRI" "$ROOT" --base-url "$BASE" 2>&1)"
+echo "$ACPOUT" | grep -E '^(==|  ok|  FAIL)'
+PASS=$((PASS + $(grep -c '^  ok ' <<<"$ACPOUT")))
+FAIL=$((FAIL + $(grep -c '^  FAIL ' <<<"$ACPOUT")))
 
 echo
 echo "e2e: $PASS passed, $FAIL failed"

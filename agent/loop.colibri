@@ -4,10 +4,12 @@ import ai.errors
 import ai.history
 import ai.request
 import ai.types
+import agent.advisor
 import agent.compaction
 import agent.events
 import agent.hooks
 import agent.provider
+import agent.rules
 import agent.store
 import agent.todo
 import agent.tool
@@ -28,6 +30,9 @@ pub struct AgentConfig {
     pub on_event: fn(events.Event) = fn(e) {}
     pub cwd: str = "."
     pub session_id: str = ""
+    /// The value of the session (cache routing) header, when it is not `session_id`: subagents
+    /// send their parent's, so the provider's prompt cache is shared with it.
+    pub routing_id: str = ""
     pub max_tokens: int? = none
     /// Retries per model for retryable errors (so 2 means 3 attempts).
     pub max_retries: int = 2
@@ -35,6 +40,12 @@ pub struct AgentConfig {
     pub retry_base_delay: float = 1.0
     /// Context window and when/how much to compact (see `agent.compaction`).
     pub compaction: compaction.Settings = compaction.Settings {}
+    /// Stream rules (see `agent.rules`); each fires at most once per session.
+    pub rules: List[rules.Rule] = []
+    /// Rule-triggered retries allowed for one model turn; past that the turn streams unchecked.
+    pub max_rule_retries: int = 3
+    /// The advisor model (see `agent.advisor`), if any.
+    pub advisor: advisor.Settings? = none
 }
 
 /// Mutable bookkeeping of one `run`.
@@ -46,6 +57,29 @@ class RunState {
     compact_failed: bool = false
     /// Already compacted and retried after a context-overflow error (reset by a good model call).
     overflow_retried: bool = false
+    /// Rule retries of the current turn.
+    rule_retries: int = 0
+    /// The prompt of this run: the task the advisor is told about.
+    task: str = ""
+    /// Tokens spent by the advisor in this run (also part of `usage`).
+    advisor_usage: types.Usage = types.Usage {}
+    /// Extra turns the advisor asked for after a final answer.
+    final_advice: int = 0
+}
+
+/// Most extra turns the advisor can cause by objecting to a final answer, per run.
+const MAX_FINAL_ADVICE = 2
+
+/// Seconds a concurrently running tool call that cleans up after an abort (`cleans_up_on_abort`)
+/// gets before its coroutine is cancelled.
+const ABORT_GRACE = 5.0
+
+/// Cancels `c` after `secs` unless it has ended by then.
+fn cancel_after(c: Coroutine[tool.ToolResult], secs: float) {
+    wait(secs)
+    if !c.done() {
+        c.cancel()
+    }
 }
 
 /// One tool call of a model message on its way to a recorded result.
@@ -75,6 +109,10 @@ pub class Agent {
     pub todos: todo.TodoList = todo.TodoList.new()
     /// Tokens reported by subagents during the current run.
     child_usage: types.Usage = types.Usage {}
+    /// Names of the stream rules already injected in this session.
+    fired_rules: List[str] = []
+    /// Set by the stream callback when a rule matched the model call in flight.
+    rule_hit: rules.Rule? = none
 }
 
 impl Agent {
@@ -94,6 +132,7 @@ impl Agent {
         if let some(t) = r.todos {
             self.todos.load(t)
         }
+        self.fired_rules = r.rules
         return ok(self.history.len())
     }
 
@@ -172,7 +211,7 @@ impl Agent {
     pub fn run(self, prompt: str) -> events.Outcome {
         self.current = abort.Abort.new()
         self.child_usage = types.Usage {}
-        let st = RunState {}
+        let st = RunState { task: prompt }
         self.emit(events.Event.AgentStart)
         let outcome = self.drive(prompt, st)
         self.emit(events.Event.AgentEnd(outcome: outcome))
@@ -245,7 +284,7 @@ impl Agent {
             models: self.cfg.models,
             abort: self.current,
             max_tokens: self.cfg.max_tokens,
-            session_id: self.cfg.session_id,
+            session_id: self.routing(),
             retry_delay: self.cfg.retry_base_delay,
         }
         let done = match compaction.summarize(summarizer, self.history[0..idx], instructions) {
@@ -298,11 +337,18 @@ impl Agent {
         let kept = self.history[idx..self.history.len()]
         let kept_ids = self.history_ids[idx..self.history_ids.len()]
         let rebuilt = [compaction.summary_message(summary)]
+        let rebuilt_ids = [cid]
+        // Injected stream rules stay in the context, right after the summary.
+        for (k, m) in self.history[0..idx].iter().enumerate() {
+            if rules.is_reminder(m) {
+                rebuilt.push(m)
+                rebuilt_ids.push(self.history_ids[k])
+            }
+        }
         for m in kept {
             rebuilt.push(m)
         }
         self.history = rebuilt
-        let rebuilt_ids = [cid]
         for k in kept_ids {
             rebuilt_ids.push(k)
         }
@@ -339,6 +385,7 @@ impl Agent {
             stop: stop,
             usage: st.usage + self.child_usage,
             children: self.child_usage,
+            advisor: st.advisor_usage,
             steps: st.steps,
             reason: reason,
         }
@@ -348,6 +395,9 @@ impl Agent {
         self.record(types.Message.user(prompt)) or |e| {
             return self.finish(st, types.StopReason.Error, some("cannot save message: {e}"))
         }
+        // True when the loop goes round again for the same turn (a rule fired, the context was
+        // shrunk): the turn is not counted again against `max_steps` and starts only once.
+        let mut redo = false
         while true {
             if self.current.is_aborted() {
                 return self.finish(st, types.StopReason.Aborted, none)
@@ -359,7 +409,7 @@ impl Agent {
                 }
             }
             if let some(limit) = self.cfg.max_steps {
-                if st.steps >= limit {
+                if st.steps >= limit && !redo {
                     return self.finish(
                         st,
                         types.StopReason.Length,
@@ -371,9 +421,12 @@ impl Agent {
             if self.current.is_aborted() {
                 return self.finish(st, types.StopReason.Aborted, none)
             }
-            st.steps += 1
-            self.emit(events.Event.TurnStart(turn: st.steps))
-            let msg = match self.call_model() {
+            if !redo {
+                st.steps += 1
+                self.emit(events.Event.TurnStart(turn: st.steps))
+            }
+            redo = false
+            let msg = match self.call_model(st.rule_retries < self.cfg.max_rule_retries) {
                 ok(m) => m
                 err(e) => {
                     let overflow = match e.as[errors.ApiError]() {
@@ -385,7 +438,7 @@ impl Agent {
                         match self.do_compact("overflow", "", true) {
                             ok(info) => {
                                 st.usage = st.usage + info.usage
-                                st.steps -= 1
+                                redo = true
                                 continue
                             }
                             err(ce) => {
@@ -398,7 +451,7 @@ impl Agent {
                                     self.trim_budget()
                                 }
                                 if self.shrink_context(budget) {
-                                    st.steps -= 1
+                                    redo = true
                                     continue
                                 }
                                 return self.finish(
@@ -413,6 +466,19 @@ impl Agent {
                 }
             }
             st.overflow_retried = false
+            if let some(rule) = self.rule_hit {
+                // The model broke a rule mid-stream: the partial message is dropped, the rule is
+                // told to it, and the same turn is asked again.
+                self.rule_hit = none
+                st.usage = st.usage + msg.usage
+                st.rule_retries += 1
+                redo = true
+                self.inject_rule(rule) or |e| {
+                    return self.finish(st, types.StopReason.Error, some("cannot save message: {e}"))
+                }
+                continue
+            }
+            st.rule_retries = 0
             st.usage = st.usage + msg.usage
             st.text = msg.text
             // A partial message (aborted or failed stream) keeps its text but not its tool calls,
@@ -442,6 +508,9 @@ impl Agent {
                 if !self.steering.is_empty() {
                     continue
                 }
+                if self.advise(st, msg, true) {
+                    continue
+                }
                 return self.finish(st, msg.stop, none)
             }
             let stopped = match self.run_tools(msg) {
@@ -455,6 +524,16 @@ impl Agent {
             if let some(reason) = stopped {
                 return self.finish(st, types.StopReason.Stop, some(reason))
             }
+            let _ = self.advise(st, msg, false)
+        }
+    }
+
+    /// The session header value of this agent's model calls.
+    fn routing(self) -> str {
+        return if self.cfg.routing_id.is_empty() {
+            self.cfg.session_id
+        } else {
+            self.cfg.routing_id
         }
     }
 
@@ -487,8 +566,94 @@ impl Agent {
         }
     }
 
-    /// One assistant message, with retries and model fallback.
-    fn call_model(self) -> Result[types.AssistantMessage] {
+    /// Records that `rule` fired (session entry, event) and injects its reminder.
+    fn inject_rule(self, rule: rules.Rule) -> Result[()] {
+        self.fired_rules.push(rule.name)
+        self.emit(events.Event.RuleTriggered(name: rule.name))
+        let saved = self.cfg.store.append(
+            store.Entry {
+                id: "",
+                parent_id: self.last_id,
+                kind: store.KIND_CUSTOM,
+                data: rules.entry_data(rule.name),
+            },
+        )
+        if let ok(id) = saved {
+            self.last_id = some(id)
+        }
+        return self.record(types.Message.user(rules.reminder(rule)))
+    }
+
+    /// A detector over the rules that have not fired yet, or none when there are none left or
+    /// the turn used up its retries.
+    fn detector(self, allowed: bool) -> rules.Detector? {
+        if !allowed {
+            return none
+        }
+        let armed = self.cfg.rules.filter(fn(r) => !self.fired_rules.contains(r.name))
+        if armed.is_empty() {
+            return none
+        }
+        return some(rules.Detector.new(armed))
+    }
+
+    /// Lets the advisor look at the turn that just ended (`msg` and the tool results that follow
+    /// it in the history). Returns true when it gave guidance that was injected.
+    fn advise(self, st: RunState, msg: types.AssistantMessage, is_final: bool) -> bool {
+        let s = self.cfg.advisor or return false
+        if is_final && (s.every == advisor.Every.ToolBatch || st.final_advice >= MAX_FINAL_ADVICE) {
+            return false
+        }
+        if self.current.is_aborted() {
+            return false
+        }
+        let results: List[types.Message] = []
+        let mut i = self.history.len() - 1
+        while i >= 0 {
+            if let ToolResult(_, _, _, _) = self.history[i] {
+                results.insert(0, self.history[i])
+                i -= 1
+            } else {
+                break
+            }
+        }
+        let r = match advisor.review(
+            self.cfg.backend,
+            s,
+            self.current,
+            self.routing(),
+            st.task,
+            msg,
+            results,
+        ) {
+            ok(r) => r
+            err(e) => {
+                if !self.current.is_aborted() {
+                    self.emit(events.Event.AdvisorError(error: "{e}"))
+                }
+                return false
+            }
+        }
+        st.usage = st.usage + r.usage
+        st.advisor_usage = st.advisor_usage + r.usage
+        let text = r.guidance or return false
+        self.emit(events.Event.Advice(text: text))
+        match self.record(types.Message.user(advisor.reminder(text))) {
+            ok(_) => {}
+            err(e) => {
+                self.emit(events.Event.AdvisorError(error: "cannot save advice: {e}"))
+                return false
+            }
+        }
+        if is_final {
+            st.final_advice += 1
+        }
+        return true
+    }
+
+    /// One assistant message, with retries and model fallback. `rules_on` says whether stream
+    /// rules are checked; when one matches, `rule_hit` is set and the (partial) message returned.
+    fn call_model(self, rules_on: bool) -> Result[types.AssistantMessage] {
         let messages = self.cfg.hooks.transform_context(history.repair(self.history))
         let defs = self.tool_defs()
         let mut last: Error = error("no model configured")
@@ -501,11 +666,56 @@ impl Agent {
                     messages: messages,
                     tools: defs,
                     max_tokens: self.cfg.max_tokens,
-                    session_id: self.cfg.session_id,
+                    session_id: self.routing(),
                 }
-                let res = self.cfg.backend.stream(req, self.current, fn(ev) { self.forward(ev) })
+                // This call has its own abort so a rule can cut it short without ending the run.
+                let det = self.detector(rules_on)
+                // While a rule is armed the stream is held back and shown only once the call
+                // ended without a hit: a discarded answer must never reach the screen or ACP
+                // client, and nothing already shown could be taken back.
+                let held: List[types.StreamEvent] = []
+                let call_abort = abort.Abort.new()
+                let token = self.current.on_abort(fn() { call_abort.abort() })
+                let res = self.cfg.backend.stream(
+                    req,
+                    call_abort,
+                    fn(ev) {
+                        if det.is_some() {
+                            held.push(ev)
+                        } else {
+                            self.forward(ev)
+                        }
+                        if let some(d) = det {
+                            if self.rule_hit.is_none() {
+                                if let some(r) = d.feed(ev) {
+                                    self.rule_hit = some(r)
+                                    call_abort.abort()
+                                }
+                            }
+                        }
+                    },
+                )
+                self.current.remove(token)
+                if self.rule_hit.is_none() && !self.current.is_aborted() {
+                    if let ok(m) = res {
+                        if let some(d) = det {
+                            self.rule_hit = d.check_message(m)
+                        }
+                    }
+                }
+                if self.rule_hit.is_some() {
+                    return match res {
+                        ok(m)  => ok(m)
+                        err(_) => ok(types.AssistantMessage { stop: types.StopReason.Aborted })
+                    }
+                }
                 match res {
-                    ok(m) => return ok(m)
+                    ok(m) => {
+                        for ev in held {
+                            self.forward(ev)
+                        }
+                        return ok(m)
+                    }
                     err(e) => {
                         if self.current.is_aborted() {
                             return ok(types.AssistantMessage { stop: types.StopReason.Aborted })
@@ -657,6 +867,14 @@ impl Agent {
         return ok(k)
     }
 
+    fn cleans_up(self, call: types.ToolCall) -> bool {
+        let found = self.cfg.tools.find(fn(t) => t.name() == call.name)
+        return match found {
+            some(t) => t.cleans_up_on_abort()
+            none    => false
+        }
+    }
+
     fn is_sequential(self, call: types.ToolCall) -> bool {
         let found = self.cfg.tools.find(fn(t) => t.name() == call.name)
         return match found {
@@ -666,16 +884,24 @@ impl Agent {
     }
 
     /// Runs the calls of one unit: a lone call directly, several concurrently as coroutines.
-    /// Results come back in the order of `unit`. Abort cancels every coroutine still running.
+    /// Results come back in the order of `unit`. After an abort, every coroutine still running is
+    /// cancelled, those of tools that `cleans_up_on_abort` (a `task` commits its worktree) after
+    /// `ABORT_GRACE` seconds.
     fn execute_unit(self, unit: List[Slot]) -> List[tool.ToolResult] {
         if unit.len() == 1 {
             return [self.execute(unit[0].call)]
         }
         let cos = unit.map(fn(slot) => go self.execute(slot.call))
+        let grace = CoGroup()
         let token = self.current.on_abort(
             fn() {
-                for c in cos {
-                    c.cancel()
+                for (i, c) in cos.iter().enumerate() {
+                    let secs = if self.cleans_up(unit[i].call) { ABORT_GRACE } else { 0.0 }
+                    if secs <= 0.0 {
+                        c.cancel()
+                    } else {
+                        grace.go(cancel_after(c, secs))
+                    }
                 }
             },
         )
@@ -684,6 +910,7 @@ impl Agent {
             out.push(c.join_result() or |e| => tool.ToolResult.error("[aborted] {e.message()}"))
         }
         self.current.remove(token)
+        grace.cancel()
         return out
     }
 
@@ -701,6 +928,7 @@ impl Agent {
             cwd: self.cfg.cwd,
             abort: self.current,
             session_id: self.cfg.session_id,
+            routing_id: self.routing(),
             todos: self.todos,
             on_todos: fn() { self.todos_changed() },
             add_usage: fn(u) { self.child_usage = self.child_usage + u },

@@ -1,6 +1,7 @@
 /// Providers as data: specs, built-in presets, API-key resolution, wire selection and the
 /// `/models` catalog.
 import fs
+import hash
 import http
 import io
 import json
@@ -300,8 +301,41 @@ pub fn endpoint_url(spec: ProviderSpec, wire: Wire) -> str {
     }
 }
 
-/// Request headers: provider defaults, content negotiation, auth, and the session header.
+/// Environment variable that replaces the session header value of every request of the run
+/// (subagents, compaction and the advisor included). For cache-routing experiments.
+pub const SESSION_OVERRIDE_ENV = "MORA_SESSION_HEADER"
+
+/// The routing id a stable project hash gives: the first 32 hex digits of the SHA-256 of `root`.
+/// Every session in the same project directory then shares one sticky-routing key.
+pub fn project_routing_id(root: str) -> str {
+    let hex = hash.sha256_hex(root.to_bytes())
+    return hex[0..32]
+}
+
+/// The value of the session header: the override when one is set (non-empty), else `session_id`.
+pub fn routing_id(session_id: str, override: str?) -> str {
+    if let some(o) = override {
+        if !o.trim().is_empty() {
+            return o.trim()
+        }
+    }
+    return session_id
+}
+
+/// Request headers: provider defaults, content negotiation, auth, and the session header
+/// (`$MORA_SESSION_HEADER` wins over `session_id`).
 pub fn build_headers(spec: ProviderSpec, wire: Wire, key: str?, session_id: str) -> Map[str, str] {
+    return build_headers_with(spec, wire, key, session_id, os.env(SESSION_OVERRIDE_ENV))
+}
+
+/// `build_headers` with an explicit session override instead of the environment.
+pub fn build_headers_with(
+    spec: ProviderSpec,
+    wire: Wire,
+    key: str?,
+    session_id: str,
+    override: str?,
+) -> Map[str, str] {
     let h = Map[str, str]()
     for (k, v) in spec.headers {
         h[k] = v
@@ -318,8 +352,9 @@ pub fn build_headers(spec: ProviderSpec, wire: Wire, key: str?, session_id: str)
             h["authorization"] = "Bearer {k}"
         }
     }
-    if !spec.session_header.is_empty() && !session_id.is_empty() {
-        h[spec.session_header] = session_id
+    let sid = routing_id(session_id, override)
+    if !spec.session_header.is_empty() && !sid.is_empty() {
+        h[spec.session_header] = sid
     }
     return h
 }
@@ -496,4 +531,32 @@ impl Registry {
         }
         return pick_wire(spec, model, self.catalogs.get(spec.id) or [])
     }
+}
+
+test "routing: an override replaces the per-session id, even for children and empty ids" {
+    let spec = opencode_go()
+    let a = build_headers_with(spec, Wire.OpenAi, some("k"), "sess-1", none)
+    assert_eq(a["x-opencode-session"], "sess-1")
+    let b = build_headers_with(spec, Wire.OpenAi, some("k"), "sess-1.t1", some("exp-7"))
+    assert_eq(b["x-opencode-session"], "exp-7")
+    let c = build_headers_with(spec, Wire.Anthropic, some("k"), "", some(" exp-7 "))
+    assert_eq(c["x-opencode-session"], "exp-7")
+    let d = build_headers_with(spec, Wire.OpenAi, some("k"), "sess-1", some(""))
+    assert_eq(d["x-opencode-session"], "sess-1")
+    let e = build_headers_with(
+        custom("x", Wire.OpenAi, "http://h/v1"),
+        Wire.OpenAi,
+        none,
+        "s",
+        some("o"),
+    )
+    assert(!e.contains_key("x-opencode-session"))
+}
+
+test "routing: the project id is a stable 32-digit hash of the path" {
+    let a = project_routing_id("/work/proj")
+    assert_eq(a.len(), 32)
+    assert_eq(a, project_routing_id("/work/proj"))
+    assert(a != project_routing_id("/work/other"))
+    assert_eq(project_routing_id(""), "e3b0c44298fc1c149afbf4c8996fb924")
 }

@@ -3,6 +3,48 @@
 Tested against `colibri 0.1.0` (`/home/claude/colibri/target/release/colibri`). No GitHub issues were
 opened; this is the list to triage. Already-known issues that mora also runs into are marked **known**.
 
+## Status: fixed in Colibri 97d26fd
+
+All issues mora filed are fixed upstream. This file was written against `colibri 0.1.0`; the items
+below are kept for the history, each marked with what mora did once the fix landed. Verified against
+the binary built from Colibri main at 97d26fd (`colibri test` and `tests/e2e/run.sh` both green).
+
+| Item | Upstream | Fixed in 97d26fd | What mora changed |
+|---|---|---|---|
+| 1 flush stdout | #213 | `io.flush()` | `cli/render` flushes after every text delta in print mode: tokens appear one by one |
+| 2, 17 wait for a child | #214 | `Child.join` suspends only its coroutine; `Child.wait` | `tools/bash` has no 20 ms poll loop: it `join`s, with a timer coroutine and the abort callback calling `kill` (process group, partial output and `[aborted]`/timeout results unchanged). MCP and LSP shutdown wait through `util/proc.wait_exit` (`Child.wait` + `task.select`) instead of `try_wait` + `wait(0.01)` |
+| 4 `json.schema[T]` | #212 | `json.schema[T]()`, `@describe` | not adopted, see below |
+| 5 stdin and terminal | #210, #209 | `io.read_line` is coroutine-friendly; `term` module | see 21; `term` is not used yet (no TUI), see below |
+| 11 display width | #211 | `str.display_width/graphemes/strip_ansi/truncate_width` | not used yet, see below |
+| 18 Windows backslash paths | #216 | `path` reads `\` on Windows, `from_native`/`to_native` | `tools/support.model_path` kept on purpose, comment updated, see 18 |
+| 21 stdin in tasks and `/dev/stdin` workaround | #219, #210 | `io.read_line` works in tasks and on Windows | `mora acp` reads stdin with plain `io.read_line` on every platform; the sequential (blocking transport) mode of `acp/server` is removed |
+| defers that wait (worktree wrap-up) | #218 | cancelled coroutines run their `defer`s to the end | `subagent/task_tool` wraps the worktree up in a `defer` too when its coroutine is cancelled (tested); the grace period of the agent loop stays, because a task that is not cancelled returns its worktree report in the result |
+
+Not adopted, and why:
+
+- **`json.schema[T]` for tool parameter schemas.** Tried on a typical tool: it writes
+  `additionalProperties: false`, an optional `T?` as `anyOf [T, null]` (the hand-written schemas say
+  plainly "string", and models should omit an argument, not send `null`), and enum variants by their
+  Colibri names (`"Set"`, not `"set"`). It also needs a second, typed arguments struct per tool next to
+  the tolerant hand parsing in `run` (numbers sent as strings are accepted). The result is not at least as
+  good as `support.object_schema` (and would change the tools part of every request), so the schemas stay
+  hand-written.
+- **`tools/support.model_path` and `util/platform.normalize_for`.** `path` now understands `C:\dir\f` and
+  `\\host\share` on Windows, so the backslash conversion is redundant there, but it is harmless, the
+  helpers are unit-tested with an explicit `windows` flag, and they also cover `~\x`, the drive-relative
+  `E:f` (which `path` treats as relative on purpose) and trailing separators of `%USERPROFILE%`. Windows
+  cannot be tested here, so nothing was removed.
+- **Polling of flags** (`wait(0.01)` while a reader notices a dead server, the worktree gate, a starting
+  LSP server) is not about child processes or stdin and stays.
+- **The agent loop's `ABORT_GRACE`**, see the table.
+
+What `term` and display width make possible (not built): an interactive mode in one process: raw mode with
+`term.raw()`, a coroutine reading `term.read_event()` (keys, pastes, resizes) while the model streams, a
+prompt line editor with cursor movement and history, Ctrl-C as a key that aborts the run, the bottom status
+line (`display_width`/`truncate_width` fit tool summaries and `[usage]` lines to `term.size()`, ANSI-aware
+through `strip_ansi`), live re-layout on `Event.Resize`, wide-character safe cursor math with `graphemes`,
+and `term.is_tty` to pick the TUI or plain print mode. #210 means a read of stdin no longer stops the stream.
+
 ## 1. No way to flush stdout (partial lines are held back)
 
 - **What:** `io.write` / `print` output only reaches a pipe or terminal when a newline is written
@@ -169,3 +211,57 @@ jalatodeguerra/Colibri#216. Workaround: `tools/support.colibri` `model_path(p, w
 `\` to `/` (and `E:f` to `E:/f`) before `resolve` checks or joins; it is a pure function with an
 explicit `windows` flag so it is unit-tested on any platform. Once `is_absolute`/`normalize` accept
 backslashes natively the helper can go.
+
+## 19. Found while writing the LSP client (`lsp/`)
+
+Papercuts, each with a workaround; nothing blocked.
+
+- **`wait_for(signal)` only works in a coroutine started with `go`**, not in `main` or a test body, so a
+  `Signal` cannot be the "diagnostics arrived" notification of a library that may be called from either.
+  `Connection.check_document` polls a publication counter with `wait(0.01)` instead.
+- **No `Child.wait()` again** (see 2 and 17): `Connection.close` polls `try_wait` for the server's exit.
+- **Closures cannot call themselves** (no way to name the closure inside its own body, and passing it to itself
+  fails the type check), so the recursive symbol outline is a top-level function plus a small class holding the
+  state it would have captured.
+- **`Iter` has no `rev()`, and `fn(_) => ..` is not a valid closure parameter** (use a name). Undoing already
+  written files in reverse order is an index loop.
+- **No `which`/PATH lookup in `os` or `process`**: `lsp/servers.colibri` splits `PATH` itself (`;` on Windows,
+  with `.exe/.cmd/.bat/.com` candidates) and checks `fs.is_file`. A `process.find("name")` would remove ~40 lines
+  and the Windows guesswork.
+- **No `Bytes` concatenation operator**: `lsp/frame.colibri` joins chunks with a `BytesBuilder`. The framing
+  `Decoder` reads with `Stream.read(n)` and parses itself rather than `read_until` + `read_exact`, because that
+  makes it testable without a process.
+- `url.encode_path` leaves characters such as `:`, `@` and `+` alone, which is right for URL paths but not what
+  some language servers expect in a `file://` URI, so `lsp/uri.colibri` has its own percent-encoder (keeps only
+  `A-Za-z0-9-._~/`).
+
+## 20. Stream rules, advisor and memory: small things met
+
+- **No per-call cancellation under a run-wide abort.** To cut one model call short (a stream rule matched)
+  without ending the run, `agent/loop.colibri` makes a child `Abort` per call and links it to the run's
+  with `on_abort`; the same hand-rolled plumbing as gap 7.
+- **The frontmatter reader had no lists.** `resources/frontmatter.colibri` now also exposes `key:` + `- item`
+  lines and inline `["a", "b"]` as `Parsed.lists` (needed for `match:` regex lists). A std YAML subset parser
+  would remove the hand-written one.
+- **Mid-stream abort and a server that is still writing**: `Body.close()` is enough for the client; a Python
+  mock only learns about it on a later write (`BrokenPipeError`), so the e2e test polls the mock's log.
+- **Regex has no look-around, no back-references** (documented, linear time). Rules written by users may
+  expect them; mora reports a bad pattern as a skipped rule with a warning.
+
+## 21. Reading stdin concurrently (ACP server)
+
+- **`io.read_line` in a thread task sees an empty stdin.** `task.run(fn() => io.read_line())` gives
+  `none` at once even when the process has input waiting (workers get an empty input, not the
+  process's stdin), so the documented workaround for #210 (read stdin in a task, feed a `Channel`) does
+  not work. Repro: `echo a | colibri run .` with that one-liner.
+- **Workaround that does work on Unix:** `fs.open("/dev/stdin")` and `File.read_line()`, which suspends
+  only the calling coroutine (verified: other coroutines tick while it waits). `mora acp` uses it.
+- **Windows has no `/dev/stdin`**, so there the fallback is the blocking `io.read_line`: the ACP server
+  then handles requests one at a time and reads the client's answers inline while it waits for them
+  (`session/cancel` is only seen at those points). A real fix is `io.read_line` that suspends only its
+  coroutine (#210) or a stdin `File` (`fs.stdin()`).
+- **A `Channel` cannot carry a `json.Value`** ("cannot be sent to another thread"), even between
+  coroutines of one thread. The reply channel of the server's requests to the client therefore carries
+  the JSON as text and parses it again.
+- **`wait_for` is a builtin** (a `Signal` wait); defining a function of that name is an error, which is
+  a surprise next to the otherwise free namespace. Renamed in the tests.

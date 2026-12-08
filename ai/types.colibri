@@ -26,6 +26,12 @@ impl ModelRef {
 }
 
 /// Token accounting for one model call (or a sum of several).
+///
+/// `input` is always the UNCACHED prompt tokens: both wires subtract what the provider served from
+/// (`cache_read`) or stored in (`cache_write`) its prompt cache, so the full prompt size is
+/// `input + cache_read + cache_write`. The Anthropic wire reports it that way natively
+/// (`input_tokens` excludes cache reads and writes); the OpenAI wire derives it from
+/// `prompt_tokens` (which includes the cached part) minus the cached tokens.
 pub struct Usage {
     pub input: int = 0
     pub output: int = 0
@@ -50,6 +56,28 @@ impl Usage {
 
     /// Total tokens counted.
     pub fn total(self) -> int => self.input + self.output + self.cache_read + self.cache_write
+
+    /// Prompt size: uncached input plus everything read from or written to the cache.
+    pub fn prompt_tokens(self) -> int => self.input + self.cache_read + self.cache_write
+
+    /// Share of the prompt served from the cache, `cache_read / (input + cache_read + cache_write)`,
+    /// in 0..1; 0 when there was no prompt.
+    pub fn hit_rate(self) -> float {
+        let p = self.prompt_tokens()
+        if p <= 0 {
+            return 0.0
+        }
+        return float(self.cache_read) / float(p)
+    }
+
+    /// `hit_rate` as a whole percentage, rounded down (99.7% shows as 99; only a true 100% is 100).
+    pub fn hit_percent(self) -> int {
+        let p = self.prompt_tokens()
+        if p <= 0 {
+            return 0
+        }
+        return (self.cache_read * 100) / p
+    }
 
     /// JSON object form (used by session files and `--json` output).
     pub fn to_value(self) -> json.Value {
@@ -266,4 +294,18 @@ test "messages round trip through JSON" {
     assert_eq(back, m)
     let r = Message.ToolResult(call_id: "c1", name: "read", content: "x", is_error: true)
     assert_eq(Message.from_value(r.to_value()).expect("decodes"), r)
+}
+
+test "usage: hit rate is cache_read over the whole prompt, input being uncached" {
+    let u = Usage { input: 20, output: 5, cache_read: 70, cache_write: 10 }
+    assert_eq(u.prompt_tokens(), 100)
+    assert_eq(u.hit_percent(), 70)
+    assert(u.hit_rate() > 0.699 && u.hit_rate() < 0.701)
+    assert_eq(Usage {}.hit_rate(), 0.0)
+    assert_eq(Usage { output: 9 }.hit_percent(), 0)
+    assert_eq(Usage { input: 1, cache_read: 2 }.hit_percent(), 66)
+    assert_eq((u + u).hit_percent(), 70)
+    // rounds down: 99.7% is 99, a true 100% stays 100
+    assert_eq(Usage { input: 3, cache_read: 997 }.hit_percent(), 99)
+    assert_eq(Usage { cache_read: 500 }.hit_percent(), 100)
 }

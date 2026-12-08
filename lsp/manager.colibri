@@ -1,0 +1,211 @@
+/// Starts language servers lazily, one per (server, project root), and keeps them for the run.
+import fs
+import time
+import lsp.conn
+import lsp.edits
+import lsp.servers
+import util.platform
+
+/// A server chosen for a file, with its project root.
+pub struct Choice {
+    pub spec: servers.ServerSpec
+    pub executable: str
+    pub root: str
+    pub key: str
+}
+
+/// Owns every language server of a run.
+pub class Manager {
+    pub settings: servers.Settings
+    pub cwd: str
+    specs: List[servers.ServerSpec]
+    windows: bool
+    /// Looks an executable up (injected for tests).
+    lookup: fn(str) -> str?
+    conns: Map[str, conn.Connection] = Map[str, conn.Connection]()
+    failed: Map[str, str] = Map[str, str]()
+    restarts: Map[str, int] = Map[str, int]()
+    starting: Set[str] = Set[str]()
+    found: Map[str, str?] = Map[str, str?]()
+}
+
+impl Manager {
+    /// A manager for the run in `cwd`.
+    pub fn new(settings: servers.Settings, cwd: str) -> Manager {
+        return Manager {
+            settings: settings,
+            cwd: cwd,
+            specs: servers.all_specs(settings),
+            windows: platform.is_windows(),
+            lookup: fn(c) => servers.find_executable(c),
+        }
+    }
+
+    /// Like `new`, with another way to find executables.
+    pub fn with_lookup(settings: servers.Settings, cwd: str, lookup: fn(str) -> str?) -> Manager {
+        return Manager {
+            settings: settings,
+            cwd: cwd,
+            specs: servers.all_specs(settings),
+            windows: platform.is_windows(),
+            lookup: lookup,
+        }
+    }
+
+    fn resolve(self, command: str) -> str? {
+        if let some(known) = self.found.get(command) {
+            return known
+        }
+        // a relative command with a directory is relative to the project, as a user writes it
+        let cmd = if command.starts_with("./") || command.starts_with("../") {
+            "{self.cwd}/{command}"
+        } else {
+            command
+        }
+        let r = self.lookup(cmd)
+        self.found[command] = r
+        return r
+    }
+
+    /// Names of the servers whose executable exists.
+    pub fn available_servers(self) -> List[str] {
+        return self.specs.filter(fn(s) => self.resolve(s.command).is_some()).map(fn(s) => s.name)
+    }
+
+    /// The first server for `file` whose executable can be found, and where it would run.
+    pub fn choose(self, file: str) -> Choice? {
+        for s in servers.specs_for(self.specs, file) {
+            let exe = self.resolve(s.command) or continue
+            let root = servers.find_root_with(
+                file,
+                self.cwd,
+                s.root_markers,
+                self.windows,
+                fn(p) => fs.exists(p),
+            )
+            return some(Choice { spec: s, executable: exe, root: root, key: "{s.name}@{root}" })
+        }
+        return none
+    }
+
+    /// The running server for `file`, starting it on first use. `none` when no known server
+    /// handles the file's extension; `err` when it should but cannot start (remembered, so a
+    /// broken server is not started again for every edit).
+    pub fn connection_for(self, file: str) -> Result[conn.Connection?, str] {
+        let ch = self.choose(file) or return ok(none)
+        let waited = time.now()
+        while self.starting.contains(ch.key)
+            && time.now() - waited < self.settings.startup_timeout + 5.0 {
+            wait(0.02)
+        }
+        if let some(c) = self.conns.get(ch.key) {
+            if c.alive() {
+                return ok(some(c))
+            }
+            let n = (self.restarts.get(ch.key) or 0) + 1
+            self.restarts[ch.key] = n
+            self.conns.remove(ch.key)
+            c.close()
+            if n > 2 {
+                self.failed[ch.key] = "{ch.spec.name} keeps exiting"
+            }
+        }
+        if let some(msg) = self.failed.get(ch.key) {
+            return err(msg)
+        }
+        self.starting.add(ch.key)
+        let spec = conn.StartSpec {
+            name: ch.spec.name,
+            command: ch.executable,
+            args: ch.spec.args,
+            env: ch.spec.env,
+            root: ch.root,
+            init_options: ch.spec.init_options,
+            language_id: ch.spec.language_id,
+            startup_timeout: self.settings.startup_timeout,
+            windows: self.windows,
+        }
+        let r = conn.Connection.connect(spec)
+        self.starting.remove(ch.key)
+        return match r {
+            ok(c) => {
+                self.conns[ch.key] = c
+                ok(some(c))
+            }
+            err(e) => {
+                let msg = "{ch.spec.name}: {e.message()}"
+                self.failed[ch.key] = msg
+                err(msg)
+            }
+        }
+    }
+
+    /// Syncs the file's current content from disk and waits for diagnostics (up to `timeout`
+    /// seconds; a server started just now gets three times as much for its first analysis).
+    /// `none` when no server handles the file.
+    pub fn check_file(
+        self,
+        file: str,
+        timeout: float,
+    ) -> Result[(conn.Connection, conn.CheckResult)?, str] {
+        let fresh_start = self.choose(file).map(fn(c) => !self.conns.contains_key(c.key)) or false
+        let c = self.connection_for(file)? or return ok(none)
+        let text = fs.read(file).map_err(fn(e) => "cannot read `{file}`: {e.message()}")?
+        let limit = if fresh_start { timeout * 3.0 } else { timeout }
+        let r = c.check_document(
+            file,
+            text,
+            limit,
+            self.settings.diagnostics_settle,
+        )
+            .map_err(fn(e) => e.message())?
+        return ok(some((c, r)))
+    }
+
+    /// Brings every document the server has open up to date with the disk (`didChange` where the
+    /// text differs, `didClose` for files that are gone), so a request that returns edits is
+    /// answered from the text mora is about to change.
+    pub fn resync_open(self, c: conn.Connection) {
+        for p in c.open_paths() {
+            match fs.read(p) {
+                ok(t) => {
+                    let _ = c.sync_document(p, t)
+                }
+                err(_) => {
+                    let _ = c.close_document(p)
+                }
+            }
+        }
+    }
+
+    /// Tells the servers about files that were changed on disk behind their back (a rename):
+    /// documents they have open get the new text, deleted ones are closed.
+    pub fn refresh(self, changes: List[edits.FileChange]) {
+        for k in self.conns.keys() {
+            let c = self.conns.get(k) or continue
+            for ch in changes {
+                if !c.is_open(ch.path) {
+                    continue
+                }
+                match ch.after {
+                    some(t) => {
+                        let _ = c.sync_document(ch.path, t)
+                    }
+                    none => {
+                        let _ = c.close_document(ch.path)
+                    }
+                }
+            }
+        }
+    }
+
+    /// Shuts every server down.
+    pub fn close_all(self) {
+        for k in self.conns.keys() {
+            if let some(c) = self.conns.get(k) {
+                c.close()
+            }
+        }
+        self.conns.clear()
+    }
+}
