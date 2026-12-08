@@ -358,6 +358,52 @@ def scenario_load(env):
         c2.close()
 
 
+def scenario_config_resume(env):
+    print("== acp: session/set_config_option (model) and session/resume")
+    c = env.client("mock/plain")
+    try:
+        r = init(c)["result"]
+        sc = r["agentCapabilities"]["sessionCapabilities"]
+        check("initialize advertises session resume", "resume" in sc, sc)
+        nr = c.request("session/new", {"cwd": env.work, "mcpServers": []})["result"]
+        sid = nr["sessionId"]
+        opt = nr["configOptions"][0]
+        check("session/new lists the model option", opt["id"] == "model" and opt["category"] == "model"
+              and opt["type"] == "select" and opt["currentValue"] == "mock/plain", opt)
+        resp = c.request("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": "hi"}]})
+        check("first prompt uses the startup model", "plain answers (user messages: 1)" in text_of(c, "agent_message_chunk"),
+              text_of(c, "agent_message_chunk"))
+        sr = c.request("session/set_config_option", {"sessionId": sid, "configId": "model", "value": "mock/plain2"})
+        check("set_config_option returns the options with the new value",
+              sr["result"]["configOptions"][0]["currentValue"] == "mock/plain2", sr)
+        c.updates.clear()
+        c.request("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": "again"}]})
+        check("the next prompt uses the chosen model", "plain2 answers (user messages: 2)" in text_of(c, "agent_message_chunk"),
+              text_of(c, "agent_message_chunk"))
+        bad = c.request("session/set_config_option", {"sessionId": sid, "configId": "temperature", "value": "1"})
+        check("an unknown config option is -32602", bad.get("error", {}).get("code") == -32602, bad)
+        bad = c.request("session/set_config_option", {"sessionId": sid, "configId": "model", "value": "nomodel"})
+        check("a malformed model is -32602", bad.get("error", {}).get("code") == -32602, bad)
+        bad = c.request("session/set_config_option", {"sessionId": sid, "configId": "model", "value": "nosuch/x"})
+        check("a model of an unknown provider is -32602", bad.get("error", {}).get("code") == -32602, bad)
+    finally:
+        c.close()
+    c2 = env.client("mock/plain")
+    try:
+        init(c2)
+        rr = c2.request("session/resume", {"sessionId": sid, "cwd": env.work, "mcpServers": []})
+        check("session/resume succeeds with modes and config options",
+              "modes" in rr.get("result", {}) and "configOptions" in rr.get("result", {}), rr)
+        check("session/resume does not replay the history", not c2.updates, c2.updates)
+        c2.request("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": "third"}]})
+        check("a resumed session keeps its context", "plain answers (user messages: 3)" in text_of(c2, "agent_message_chunk"),
+              text_of(c2, "agent_message_chunk"))
+        miss = c2.request("session/resume", {"sessionId": "deadbeef", "cwd": env.work, "mcpServers": []})
+        check("resuming an unknown session is an error", miss.get("error", {}).get("code") == -32002, miss)
+    finally:
+        c2.close()
+
+
 def scenario_fs(env):
     print("== acp: client file system")
     seen = []
@@ -457,7 +503,7 @@ def main():
     fixture = os.path.join(ROOT, "tests", "fixtures", "mcp_server.py")
     scenarios = {
         "basic": scenario_basic, "permission": scenario_permission, "cancel": scenario_cancel,
-        "load": scenario_load, "fs": scenario_fs, "mcp": lambda e: scenario_mcp(e, fixture),
+        "load": scenario_load, "config": scenario_config_resume, "fs": scenario_fs, "mcp": lambda e: scenario_mcp(e, fixture),
     }
     names = argv or list(scenarios)
     try:

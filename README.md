@@ -390,8 +390,10 @@ other flags go before `acp` (`mora --model p/m --no-session acp`); logs go to st
 
 | ACP | mora |
 | --- | --- |
-| `initialize` | protocol version 1; `loadSession`, `promptCapabilities.embeddedContext`, `mcpCapabilities.http`; no auth methods (`authenticate` is a no-op) |
+| `initialize` | protocol version 1; `loadSession`, `sessionCapabilities` (`resume`, `close`), `promptCapabilities.embeddedContext`, `mcpCapabilities.http`; no auth methods (`authenticate` is a no-op) |
 | `session/new {cwd, mcpServers}` | a session in `cwd` with the built-in tools, mora's own `mcp.json` servers plus the client's (stdio and http), the `task` tool; session files as usual |
+| `session/resume` | reopens the stored session like `session/load`, but sends no replay (the client keeps its own history); the context is back for the next prompt |
+| `session/set_config_option` | `configId: "model"`, `value: "provider/model"` (any model of a known provider; `-32602` otherwise): the session's following model calls use it, without fallbacks. `session/new`, `session/load` and `session/resume` list the option in `configOptions` (category `model`, a select; the current model is always among its values) |
 | `session/load` | reopens the stored session, replays it as `session/update`s (user, thought and message chunks, tool calls with their results), then continues with its context |
 | `session/prompt` | runs the agent; text, `resource_link` and embedded `resource` blocks become the prompt; streams `agent_message_chunk`, `agent_thought_chunk`, `tool_call` (kind `read`/`edit`/`execute`/`search`/`fetch`/`think`/`other`, title, `pending`), `tool_call_update` (`in_progress`, `completed`/`failed` with content; `write` and `edit` carry a `diff`) and `plan` (from the `todo` tool); stop reasons `end_turn`, `max_turn_requests` (`--max-steps`), `max_tokens`, `cancelled`; a failing model call is a JSON-RPC error |
 | `session/cancel` | aborts the stream and running tools, releases pending permission requests, the turn ends `cancelled` |
@@ -401,7 +403,7 @@ other flags go before `acp` (`mora --model p/m --no-session acp`); logs go to st
 
 Subagent tool calls show up as `tool_call`s with ids `<task>:<call id>` and titles prefixed `[agent]`;
 their text is not streamed. Not implemented: terminals (`bash` runs locally), `session/list`, images and
-audio in prompts, slash commands, config options.
+audio in prompts, slash commands, other config options than the model.
 
 A session gets the same setup as the CLI: memory tools and the Memories prompt section (`--no-memory`),
 the `lsp` tool and diagnostics appended to edit results (`--no-lsp`, `lsp` in `config.json`), stream rules
