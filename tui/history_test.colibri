@@ -1,0 +1,86 @@
+import fs
+import tui.history
+
+fn tmp() -> str => fs.make_temp_dir("mora-hist-").expect("tmp")
+
+test "add persists entries and load reads them back" {
+    let dir = tmp()
+    let file = "{dir}/sub/history"
+    let h = history.History.load(file)
+    assert_eq(h.len(), 0)
+    assert(h.add("first"))
+    assert(h.add("multi\nline \"quoted\""))
+    let h2 = history.History.load(file)
+    assert_eq(h2.all(), ["first", "multi\nline \"quoted\""])
+    let _ = fs.remove_tree(dir)
+}
+
+test "blank and consecutive duplicates are dropped, later duplicates kept" {
+    let dir = tmp()
+    let h = history.History.load("{dir}/h")
+    assert(h.add("a"))
+    assert(!h.add("a"))
+    assert(!h.add("   "))
+    assert(!h.add(""))
+    assert(h.add("b"))
+    assert(h.add("a"))
+    assert_eq(history.History.load("{dir}/h").all(), ["a", "b", "a"])
+    let _ = fs.remove_tree(dir)
+}
+
+test "only the last 500 are kept" {
+    let dir = tmp()
+    let file = "{dir}/h"
+    let h = history.History.load(file)
+    for i in 0..520 {
+        h.add("p{i}")
+    }
+    assert_eq(h.len(), 500)
+    let h2 = history.History.load(file)
+    assert_eq(h2.len(), 500)
+    assert_eq(h2.all()[0], "p20")
+    assert_eq(h2.all()[499], "p519")
+    assert(fs.read(file).expect("read").lines().len() <= 520)
+    let _ = fs.remove_tree(dir)
+}
+
+test "load skips broken lines and accepts bare strings" {
+    let dir = tmp()
+    fs.write("{dir}/h", "\{\"text\":\"ok\"\}\nnot json\n\"bare\"\n\{\"other\":1\}\n\n").expect("w")
+    assert_eq(history.History.load("{dir}/h").all(), ["ok", "bare"])
+    let _ = fs.remove_tree(dir)
+}
+
+test "prev and next browse and restore the draft" {
+    let dir = tmp()
+    let h = history.History.load("{dir}/h")
+    h.add("one")
+    h.add("two")
+    h.add("three")
+    assert_eq(h.next(), none)
+    assert_eq(h.prev("my draft"), some("three"))
+    assert(h.is_browsing())
+    assert_eq(h.prev("ignored"), some("two"))
+    assert_eq(h.prev("ignored"), some("one"))
+    assert_eq(h.prev("ignored"), none)
+    assert_eq(h.next(), some("two"))
+    assert_eq(h.next(), some("three"))
+    assert_eq(h.next(), some("my draft"))
+    assert(!h.is_browsing())
+    assert_eq(h.next(), none)
+    assert_eq(h.prev("again"), some("three"))
+    let _ = fs.remove_tree(dir)
+}
+
+test "an empty history never browses and add ends browsing" {
+    let dir = tmp()
+    let h = history.History.load("{dir}/h")
+    assert_eq(h.prev("x"), none)
+    assert(!h.is_browsing())
+    h.add("a")
+    h.prev("d")
+    h.add("b")
+    assert(!h.is_browsing())
+    assert_eq(h.prev("z"), some("b"))
+    let _ = fs.remove_tree(dir)
+}

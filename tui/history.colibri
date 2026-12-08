@@ -1,0 +1,162 @@
+/// Prompt history: a JSONL file (one `{"text": "..."}` object per line, oldest first) and a
+/// browser over it for Up/Down in the editor.
+///
+/// ```text
+/// let h = history.History.load("{home}/history")
+/// h.add(text)                       // on submit (skips blanks and a repeat of the last entry)
+/// if let some(t) = h.prev(ed.text()) { ed.set_text(t) }   // Up on the first row
+/// if let some(t) = h.next() { ed.set_text(t) }            // Down on the last row
+/// h.reset()                         // after any other edit or a submit
+/// ```
+import fs
+import json
+import path
+import util.jsonx
+
+/// The number of entries kept.
+pub const MAX_ENTRIES = 500
+
+fn parse_line(line: str) -> str? {
+    let v = json.parse(line) or return none
+    if let some(s) = v.as_str() {
+        return some(s)
+    }
+    return jsonx.get_str(v, "text")
+}
+
+fn encode_line(text: str) -> str {
+    let o = jsonx.obj()
+    o.str("text", text)
+    return o.to_json()
+}
+
+pub class History {
+    path: str
+    entries: List[str] = []
+    pos: int = 0
+    browsing: bool = false
+    draft: str = ""
+    max: int = MAX_ENTRIES
+}
+
+impl History {
+    /// Loads the history at `file` (missing or unreadable file: empty history; broken lines are
+    /// skipped). Only the last `MAX_ENTRIES` entries are kept in memory.
+    pub fn load(file: str) -> History {
+        let h = History { path: file }
+        let text = fs.read(file) or return h
+        for line in text.lines() {
+            if let some(t) = parse_line(line) {
+                h.push_entry(t)
+            }
+        }
+        h.trim()
+        h.pos = h.entries.len()
+        return h
+    }
+
+    fn push_entry(self, text: str) {
+        if self.entries.last() == some(text) {
+            return
+        }
+        self.entries.push(text)
+    }
+
+    fn trim(self) -> bool {
+        if self.entries.len() <= self.max {
+            return false
+        }
+        let keep = self.entries[self.entries.len() - self.max..]
+        self.entries = keep
+        return true
+    }
+
+    /// The entries, oldest first.
+    pub fn all(self) -> List[str] => self.entries.clone()
+
+    /// The number of entries.
+    pub fn len(self) -> int => self.entries.len()
+
+    /// Records a submitted prompt: blank text and a repeat of the newest entry are ignored; the
+    /// entry is appended to the file (the file is rewritten when it grows past the limit). Also
+    /// ends browsing. Returns whether an entry was added.
+    pub fn add(self, text: str) -> bool {
+        self.reset()
+        if text.trim().is_empty() || self.entries.last() == some(text) {
+            return false
+        }
+        self.entries.push(text)
+        if self.trim() {
+            self.rewrite()
+        } else {
+            self.ensure_dir()
+            let _ = fs.append(self.path, "{encode_line(text)}\n")
+        }
+        self.pos = self.entries.len()
+        return true
+    }
+
+    fn ensure_dir(self) {
+        if let some(dir) = path.parent(self.path) {
+            if !dir.is_empty() {
+                let _ = fs.create_dir(dir)
+            }
+        }
+    }
+
+    fn rewrite(self) {
+        self.ensure_dir()
+        let b = StrBuilder()
+        for e in self.entries {
+            b.push(encode_line(e))
+            b.push("\n")
+        }
+        let tmp = "{self.path}.tmp"
+        if fs.write(tmp, b.to_str()).is_ok() {
+            let _ = fs.rename(tmp, self.path)
+        }
+    }
+
+    /// Whether the browser is showing a history entry (not the draft).
+    pub fn is_browsing(self) -> bool => self.browsing
+
+    /// Stops browsing (call after the user edits a recalled entry or submits).
+    pub fn reset(self) {
+        self.browsing = false
+        self.pos = self.entries.len()
+        self.draft = ""
+    }
+
+    /// Up: the next older entry. The first call remembers `current` (the draft being typed).
+    /// `none` when there is no older entry (the editor is left as it is).
+    pub fn prev(self, current: str) -> str? {
+        if self.entries.is_empty() {
+            return none
+        }
+        if !self.browsing {
+            self.browsing = true
+            self.draft = current
+            self.pos = self.entries.len()
+        }
+        if self.pos == 0 {
+            return none
+        }
+        self.pos -= 1
+        return some(self.entries[self.pos])
+    }
+
+    /// Down: the next newer entry, and after the newest the draft that was being typed. `none`
+    /// when not browsing.
+    pub fn next(self) -> str? {
+        if !self.browsing {
+            return none
+        }
+        self.pos += 1
+        if self.pos >= self.entries.len() {
+            let d = self.draft
+            self.reset()
+            return some(d)
+        }
+        return some(self.entries[self.pos])
+    }
+}
