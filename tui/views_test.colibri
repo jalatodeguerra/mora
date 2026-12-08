@@ -20,7 +20,14 @@ fn call(id: str, name: str, args: str) -> types.ToolCall {
     return types.ToolCall { id: id, name: name, arguments: args }
 }
 
-fn run_tool(live: transcript.Live, id: str, name: str, args: str, res: tool.ToolResult, t: float) -> List[transcript.Item] {
+fn run_tool(
+    live: transcript.Live,
+    id: str,
+    name: str,
+    args: str,
+    res: tool.ToolResult,
+    t: float,
+) -> List[transcript.Item] {
     let out: List[transcript.Item] = []
     let c = call(id, name, args)
     for it in transcript.apply(live, events.Event.ToolCallStart(id: id, name: name), t) {
@@ -37,7 +44,13 @@ fn run_tool(live: transcript.Live, id: str, name: str, args: str, res: tool.Tool
 
 fn outcome(stop: types.StopReason, reason: str?) -> events.Event {
     return events.Event.AgentEnd(
-        outcome: events.Outcome { text: "", stop: stop, usage: types.Usage {}, steps: 1, reason: reason },
+        outcome: events.Outcome {
+            text: "",
+            stop: stop,
+            usage: types.Usage {},
+            steps: 1,
+            reason: reason,
+        },
     )
 }
 
@@ -67,7 +80,10 @@ test "markdown: inline styles, code, links" {
     assert_eq(s.strip_ansi(), "a b c d e")
     assert(s.contains("{viewkit.ESC}]8;;http://x.y{viewkit.ESC}\\"))
     assert(s.contains("{viewkit.ESC}[0;1m"))
-    assert_eq(markdown.inline("snake_case_name and 2 * 3 * 4", ST).strip_ansi(), "snake_case_name and 2 * 3 * 4")
+    assert_eq(
+        markdown.inline("snake_case_name and 2 * 3 * 4", ST).strip_ansi(),
+        "snake_case_name and 2 * 3 * 4",
+    )
     assert_eq(markdown.inline("\\*not\\*", ST).strip_ansi(), "*not*")
     let nc = markdown.inline("**b** `c`", viewkit.Style { color: false })
     assert(!nc.contains("38;5"))
@@ -106,7 +122,10 @@ let very_long_line = "日本語日本語日本語日本語日本語日本語日�
     let ls = plain(markdown.render(src, 30, ST))
     assert_eq(ls[0], "# Title here")
     assert(ls.contains("• first item that is long"))
-    assert(ls.contains("  hanging indent") || ls.any(fn(l) => l.starts_with("  ") && l.contains("hanging")))
+    assert(
+        ls.contains("  hanging indent")
+            || ls.any(fn(l) => l.starts_with("  ") && l.contains("hanging")),
+    )
     assert(ls.contains("◇") == false)
     assert(ls.any(fn(l) => l.starts_with("╭─ colibri")))
     assert(ls.contains("╰─"))
@@ -171,18 +190,60 @@ test "grouping: consecutive tools form one group, text and steer close it" {
         }
     }
     add(transcript.apply(live, events.Event.AgentStart, 0.0))
-    add(run_tool(live, "1", "read", r#"{"path":"a.colibri"}"#, tool.ToolResult.text("1:aaa|x\n2:bbb|y\n3:ccc|z"), 1.0))
-    add(run_tool(live, "2", "read", r#"{"path":"b.colibri"}"#, tool.ToolResult.text("1:aaa|x"), 2.0))
-    add(run_tool(live, "3", "bash", r#"{"command":"cargo test"}"#, tool.ToolResult.error("error: boom\n[exit code 1]"), 3.0))
+    add(
+        run_tool(
+            live,
+            "1",
+            "read",
+            r#"{"path":"a.colibri"}"#,
+            tool.ToolResult.text("1:aaa|x\n2:bbb|y\n3:ccc|z"),
+            1.0,
+        ),
+    )
+    add(
+        run_tool(
+            live,
+            "2",
+            "read",
+            r#"{"path":"b.colibri"}"#,
+            tool.ToolResult.text("1:aaa|x"),
+            2.0,
+        ),
+    )
+    add(
+        run_tool(
+            live,
+            "3",
+            "bash",
+            r#"{"command":"cargo test"}"#,
+            tool.ToolResult.error("error: boom\n[exit code 1]"),
+            3.0,
+        ),
+    )
     assert_eq(all.len(), 0)
     assert_eq(live.group.len(), 3)
     add(transcript.apply(live, events.Event.TextDelta(text: "Fixed it."), 4.0))
     assert_eq(all.len(), 1)
     assert_eq(tools_of(all, 0).len(), 3)
-    add(transcript.apply(live, events.Event.TurnEnd(msg: types.AssistantMessage {}, usage: types.Usage {}), 4.5))
+    add(
+        transcript.apply(
+            live,
+            events.Event.TurnEnd(msg: types.AssistantMessage {}, usage: types.Usage {}),
+            4.5,
+        ),
+    )
     assert_eq(all.len(), 2)
     // a new group after the text, closed by a steer message
-    add(run_tool(live, "4", "grep", r#"{"pattern":"foo"}"#, tool.ToolResult.text("a:1:foo\nb:2:foo"), 5.0))
+    add(
+        run_tool(
+            live,
+            "4",
+            "grep",
+            r#"{"pattern":"foo"}"#,
+            tool.ToolResult.text("a:1:foo\nb:2:foo"),
+            5.0,
+        ),
+    )
     add(transcript.push_steer(live, "also lexer", 6.0))
     assert_eq(all.len(), 4)
     assert_eq(tools_of(all, 2).len(), 1)
@@ -207,24 +268,50 @@ test "summaries per tool kind and failed counts" {
     assert_eq(transcript.summarize("read", "{{}}", "(empty file)", false), "empty")
     assert_eq(transcript.summarize("bash", "{{}}", "ok", false), "exit 0")
     assert_eq(
-        transcript.summarize("bash", "{{}}", "compiling\nerror: bad thing\nmore\n[exit code 2]", true),
+        transcript.summarize(
+            "bash",
+            "{{}}",
+            "compiling\nerror: bad thing\nmore\n[exit code 2]",
+            true,
+        ),
         "exit 2 · error: bad thing",
     )
     assert_eq(transcript.summarize("bash", "{{}}", "[aborted]", true), "aborted")
     assert_eq(
-        transcript.summarize("edit", r#"{"old_string":"a\nb","new_string":"c"}"#, "Edited x", false),
+        transcript.summarize(
+            "edit",
+            r#"{"old_string":"a\nb","new_string":"c"}"#,
+            "Edited x",
+            false,
+        ),
         "+1 -2",
     )
     assert_eq(transcript.summarize("write", r#"{"content":"hello"}"#, "Wrote", false), "5 bytes")
-    assert_eq(transcript.summarize("grep", "{{}}", "a:1:x\nb:2:x\n[3 more matches not shown]", false), "2 matches")
+    assert_eq(
+        transcript.summarize("grep", "{{}}", "a:1:x\nb:2:x\n[3 more matches not shown]", false),
+        "2 matches",
+    )
     assert_eq(transcript.summarize("grep", "{{}}", "No matches for `x`.", false), "0 matches")
     assert_eq(transcript.summarize("find", "{{}}", "a\nb\nc", false), "3 files")
-    assert_eq(transcript.summarize("task", r#"{"agent":"explore"}"#, "report", false), "explore done")
-    assert_eq(transcript.summarize("read", "{{}}", "Cannot read `x`: nope", true), "Cannot read `x`: nope")
+    assert_eq(
+        transcript.summarize("task", r#"{"agent":"explore"}"#, "report", false),
+        "explore done",
+    )
+    assert_eq(
+        transcript.summarize("read", "{{}}", "Cannot read `x`: nope", true),
+        "Cannot read `x`: nope",
+    )
 
     let live = transcript.Live.new()
     let _ = run_tool(live, "1", "read", r#"{"path":"a"}"#, tool.ToolResult.text("1:a|x"), 0.0)
-    let _ = run_tool(live, "2", "bash", r#"{"command":"false"}"#, tool.ToolResult.error("[exit code 1]"), 1.0)
+    let _ = run_tool(
+        live,
+        "2",
+        "bash",
+        r#"{"command":"false"}"#,
+        tool.ToolResult.error("[exit code 1]"),
+        1.0,
+    )
     let _ = run_tool(live, "3", "read", r#"{"path":"b"}"#, tool.ToolResult.text("1:a|x"), 2.0)
     let items = transcript.apply(live, outcome(types.StopReason.Stop, none), 3.0)
     let line = plain(transcript.render_item(items[0], 80, ST))
@@ -233,12 +320,36 @@ test "summaries per tool kind and failed counts" {
 
 test "collapsed single tool, collapsed vs expanded group" {
     let live = transcript.Live.new()
-    let _ = run_tool(live, "1", "read", r#"{"path":"ai/parser.colibri"}"#, tool.ToolResult.text("a\nb\nc"), 0.0)
+    let _ = run_tool(
+        live,
+        "1",
+        "read",
+        r#"{"path":"ai/parser.colibri"}"#,
+        tool.ToolResult.text("a\nb\nc"),
+        0.0,
+    )
     let single = transcript.apply(live, outcome(types.StopReason.Stop, none), 1.0)
-    assert_eq(plain(transcript.render_item(single[0], 80, ST)), ["▸ read ai/parser.colibri   ✓ 3 lines"])
+    assert_eq(
+        plain(transcript.render_item(single[0], 80, ST)),
+        ["▸ read ai/parser.colibri   ✓ 3 lines"],
+    )
 
-    let _ = run_tool(live, "2", "edit", r#"{"path":"p.colibri","old_string":"a","new_string":"b\nc"}"#, tool.ToolResult.text("Edited"), 2.0)
-    let _ = run_tool(live, "3", "bash", r#"{"command":"make"}"#, tool.ToolResult.error("error: x\nline2\n[exit code 1]"), 3.0)
+    let _ = run_tool(
+        live,
+        "2",
+        "edit",
+        r#"{"path":"p.colibri","old_string":"a","new_string":"b\nc"}"#,
+        tool.ToolResult.text("Edited"),
+        2.0,
+    )
+    let _ = run_tool(
+        live,
+        "3",
+        "bash",
+        r#"{"command":"make"}"#,
+        tool.ToolResult.error("error: x\nline2\n[exit code 1]"),
+        3.0,
+    )
     let items = transcript.apply(live, outcome(types.StopReason.Stop, none), 4.0)
     let col = transcript.render_item(items[0], 80, ST)
     assert_eq(col.len(), 1)
@@ -253,7 +364,14 @@ test "collapsed single tool, collapsed vs expanded group" {
     // diff capped at 12 lines
     let big = "x\n".repeat(30)
     let live2 = transcript.Live.new()
-    let _ = run_tool(live2, "1", "write", "{{\"path\":\"f\",\"content\":{json_str(big)}}}", tool.ToolResult.text("Wrote"), 0.0)
+    let _ = run_tool(
+        live2,
+        "1",
+        "write",
+        "{{\"path\":\"f\",\"content\":{json_str(big)}}}",
+        tool.ToolResult.text("Wrote"),
+        0.0,
+    )
     let it2 = transcript.apply(live2, outcome(types.StopReason.Stop, none), 1.0)
     let e2 = plain(transcript.render_expanded(tools_of(it2, 0), 60, ST))
     assert(e2.contains("      … 18 more"))
@@ -265,9 +383,16 @@ test "thinking: collapsed line and expanded text" {
     let live = transcript.Live.new()
     let _ = transcript.apply(live, events.Event.ThinkingDelta(text: "let me think"), 10.0)
     let items = transcript.apply(live, events.Event.TextDelta(text: "answer"), 12.0)
-    assert_eq(plain(transcript.render_item(items[0], 60, ST)), ["✻ thought for 2s · Ctrl+T to show"])
+    assert_eq(
+        plain(transcript.render_item(items[0], 60, ST)),
+        ["✻ thought for 2s · Ctrl+T to show"],
+    )
     live.show_thinking = true
-    let _ = transcript.apply(live, events.Event.ThinkingDelta(text: "second thought\nline two"), 20.0)
+    let _ = transcript.apply(
+        live,
+        events.Event.ThinkingDelta(text: "second thought\nline two"),
+        20.0,
+    )
     let it2 = transcript.apply(live, events.Event.ToolCallStart(id: "x", name: "ls"), 21.0)
     let e = plain(transcript.render_item(it2[0], 60, ST))
     assert_eq(e, ["✻ thought for 1s", "  second thought", "  line two"])
@@ -277,19 +402,35 @@ test "live area: running group, subagents, thinking and answer tail" {
     let live = transcript.Live.new()
     let _ = transcript.apply(live, events.Event.AgentStart, 0.0)
     let _ = run_tool(live, "1", "read", r#"{"path":"a"}"#, tool.ToolResult.text("x"), 1.0)
-    let _ = transcript.apply(live, events.Event.ToolStart(call: call("2", "bash", r#"{"command":"sleep 5"}"#)), 2.0)
-    let _ = transcript.apply(live, events.Event.ToolStart(call: call("3", "edit", r#"{"path":"ai/parser.colibri"}"#)), 2.0)
+    let _ = transcript.apply(
+        live,
+        events.Event.ToolStart(call: call("2", "bash", r#"{"command":"sleep 5"}"#)),
+        2.0,
+    )
+    let _ = transcript.apply(
+        live,
+        events.Event.ToolStart(call: call("3", "edit", r#"{"path":"ai/parser.colibri"}"#)),
+        2.0,
+    )
     transcript.set_tail(live, "2", "building\nerror: nope\nfine")
     let ls = plain(transcript.render_live(live, 80, ST, 0, 2.4))
     assert_eq(ls[0], "⠋ 3 tools  read  now: bash sleep 5 0.4s (+1)")
     assert_eq(ls[1], "    building")
     assert_eq(ls[2], "    error: nope")
 
-    let sub = events.Event.Subagent(task_id: "t1", agent: "explore", event: events.Event.ToolStart(call: call("s", "grep", r#"{"pattern":"foo"}"#)))
+    let sub = events.Event.Subagent(
+        task_id: "t1",
+        agent: "explore",
+        event: events.Event.ToolStart(call: call("s", "grep", r#"{"pattern":"foo"}"#)),
+    )
     let _ = transcript.apply(live, sub, 3.0)
     let l2 = plain(transcript.render_live(live, 80, ST, 1, 3.0))
     assert(l2.contains("  ↳ task#t1 explore: grep foo"))
-    let end = events.Event.Subagent(task_id: "t1", agent: "explore", event: outcome(types.StopReason.Stop, none))
+    let end = events.Event.Subagent(
+        task_id: "t1",
+        agent: "explore",
+        event: outcome(types.StopReason.Stop, none),
+    )
     let _ = transcript.apply(live, end, 4.0)
     assert_eq(live.subs.len(), 0)
 
@@ -303,7 +444,11 @@ test "live area: running group, subagents, thinking and answer tail" {
     assert_eq(transcript.drain_stable(l4, 40, ST), [])
     assert_eq(plain(transcript.render_live(l4, 40, ST, 0, 1.0)), ["", "Para two▍"])
     // closing the answer emits only what was not committed
-    let items = transcript.apply(l4, events.Event.TurnEnd(msg: types.AssistantMessage {}, usage: types.Usage {}), 1.0)
+    let items = transcript.apply(
+        l4,
+        events.Event.TurnEnd(msg: types.AssistantMessage {}, usage: types.Usage {}),
+        1.0,
+    )
     assert_eq(plain(transcript.render_item(items[0], 40, ST)), ["", "Para two"])
 }
 
@@ -319,41 +464,112 @@ test "notices: compaction, retry, rule, errors" {
         return out
     }
     assert_eq(
-        show(transcript.apply(live, events.Event.Compaction(reason: "threshold", tokens_before: 18200, tokens_after: 3100, summary: "s", error: none), 0.0)),
+        show(
+            transcript.apply(
+                live,
+                events.Event.Compaction(
+                    reason: "threshold",
+                    tokens_before: 18200,
+                    tokens_after: 3100,
+                    summary: "s",
+                    error: none,
+                ),
+                0.0,
+            ),
+        ),
         ["· Compacted 18.2k → 3.1k tokens"],
     )
     assert_eq(
-        show(transcript.apply(live, events.Event.Retry(model: "p/m", attempt: 2, delay: 1.5, reason: "HTTP 529"), 0.0)),
+        show(
+            transcript.apply(
+                live,
+                events.Event.Retry(model: "p/m", attempt: 2, delay: 1.5, reason: "HTTP 529"),
+                0.0,
+            ),
+        ),
         ["· retry 2 with p/m in 1.5s: HTTP 529"],
     )
     assert_eq(
         show(transcript.apply(live, events.Event.RuleTriggered(name: "no-yes"), 0.0)),
         ["· rule `no-yes` matched, trying again"],
     )
-    assert_eq(show(transcript.apply(live, outcome(types.StopReason.Error, some("HTTP 400")), 0.0)), ["· error: HTTP 400"])
-    assert_eq(show(transcript.apply(live, outcome(types.StopReason.Aborted, none), 0.0)), ["· aborted"])
-    assert_eq(show(transcript.apply(live, outcome(types.StopReason.Length, some("max_steps")), 0.0)), ["· stopped: max_steps"])
-    assert(show(transcript.apply(live, events.Event.Advice(text: "try x"), 0.0))[0].contains("advisor"))
+    assert_eq(
+        show(transcript.apply(live, outcome(types.StopReason.Error, some("HTTP 400")), 0.0)),
+        ["· error: HTTP 400"],
+    )
+    assert_eq(
+        show(transcript.apply(live, outcome(types.StopReason.Aborted, none), 0.0)),
+        ["· aborted"],
+    )
+    assert_eq(
+        show(transcript.apply(live, outcome(types.StopReason.Length, some("max_steps")), 0.0)),
+        ["· stopped: max_steps"],
+    )
+    assert(
+        show(transcript.apply(live, events.Event.Advice(text: "try x"), 0.0))[0].contains(
+            "advisor",
+        ),
+    )
 }
 
 test "every rendered line fits the width (CJK, emoji)" {
     let live = transcript.Live.new()
-    let _ = run_tool(live, "1", "bash", "{{\"command\":\"echo 日本語日本語日本語日本語 🎉🎉🎉 and a very long command line indeed\"}}", tool.ToolResult.error("日本語エラー: 失敗しました 🎉\n[exit code 1]"), 0.0)
-    let _ = run_tool(live, "2", "read", r#"{"path":"some/very/long/path/to/a/file/with/日本語/name.colibri"}"#, tool.ToolResult.text("x"), 1.0)
-    let _ = transcript.apply(live, events.Event.ToolStart(call: call("3", "edit", r#"{"path":"日本語日本語日本語日本語日本語.colibri"}"#)), 2.0)
+    let _ = run_tool(
+        live,
+        "1",
+        "bash",
+        "{{\"command\":\"echo 日本語日本語日本語日本語 🎉🎉🎉 and a very long command line indeed\"}}",
+        tool.ToolResult.error("日本語エラー: 失敗しました 🎉\n[exit code 1]"),
+        0.0,
+    )
+    let _ = run_tool(
+        live,
+        "2",
+        "read",
+        r#"{"path":"some/very/long/path/to/a/file/with/日本語/name.colibri"}"#,
+        tool.ToolResult.text("x"),
+        1.0,
+    )
+    let _ = transcript.apply(
+        live,
+        events.Event.ToolStart(call: call("3", "edit", r#"{"path":"日本語日本語日本語日本語日本語.colibri"}"#)),
+        2.0,
+    )
     let live_lines = transcript.render_live(live, 24, ST, 3, 2.5)
     assert_fits(live_lines, 24)
-    let items = transcript.apply(live, outcome(types.StopReason.Error, some("失敗 🎉 very long reason that wraps")), 3.0)
+    let items = transcript.apply(
+        live,
+        outcome(types.StopReason.Error, some("失敗 🎉 very long reason that wraps")),
+        3.0,
+    )
     for w in [10, 24, 50] {
         for it in items {
             assert_fits(transcript.render_item(it, w, ST), w)
         }
         assert_fits(transcript.render_expanded(tools_of(items, 0), w, ST), w)
-        assert_fits(transcript.render_item(transcript.Item.User(text: "日本語 🎉 hello world\nsecond"), w, ST), w)
-        assert_fits(transcript.render_item(transcript.Item.Steer(text: "日本語 🎉 hello world"), w, ST), w)
-        assert_fits(transcript.render_item(transcript.Item.Banner(text: "mora 0.1 · / for commands · @ for files · ! for shell"), w, ST), w)
+        assert_fits(
+            transcript.render_item(transcript.Item.User(text: "日本語 🎉 hello world\nsecond"), w, ST),
+            w,
+        )
+        assert_fits(
+            transcript.render_item(transcript.Item.Steer(text: "日本語 🎉 hello world"), w, ST),
+            w,
+        )
+        assert_fits(
+            transcript.render_item(
+                transcript.Item.Banner(
+                    text: "mora 0.1 · / for commands · @ for files · ! for shell",
+                ),
+                w,
+                ST,
+            ),
+            w,
+        )
     }
-    let td = [todo.Item { id: "1", content: "日本語 task 🎉 with text", status: todo.Status.Done }, todo.Item { id: "2", content: "next", status: todo.Status.InProgress }]
+    let td = [
+        todo.Item { id: "1", content: "日本語 task 🎉 with text", status: todo.Status.Done },
+        todo.Item { id: "2", content: "next", status: todo.Status.InProgress },
+    ]
     let tl = plain(transcript.render_item(transcript.Item.Todos(items: td), 30, ST))
     assert_eq(tl[0], "todo 1/2")
     assert_fits(tl, 30)

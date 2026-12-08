@@ -306,15 +306,15 @@ fn on_subagent(live: Live, key: str, agent: str, ev: events.Event) {
             s.current = ""
             s.tools += 1
         }
-        AgentEnd(_) => live.subs.retain(fn(s) => s.key != key)
+        AgentEnd(_)                  => live.subs.retain(fn(s) => s.key != key)
         Subagent(id2, agent2, inner) => on_subagent(live, "{key}/{id2}", agent2, inner)
-        _ => {}
+        _                            => {}
     }
 }
 
 fn level_text(out: events.Outcome) -> (Level, str)? {
     return match out.stop {
-        Error => some((Level.Error, "error: {out.reason or "request failed"}"))
+        Error   => some((Level.Error, "error: {out.reason or "request failed"}"))
         Aborted => some((Level.Warn, "aborted"))
         Length => some(
             (
@@ -331,7 +331,7 @@ fn level_text(out: events.Outcome) -> (Level, str)? {
 pub fn apply(live: Live, ev: events.Event, now: float) -> List[Item] {
     let out: List[Item] = []
     match ev {
-        AgentStart => live.running = true
+        AgentStart   => live.running = true
         TurnStart(_) => {}
         TextDelta(t) => {
             if !t.is_empty() {
@@ -418,8 +418,20 @@ pub fn apply(live: Live, ev: events.Event, now: float) -> List[Item] {
             live.group.retain(fn(r) => r.status != Status.Pending)
             notice(live, now, out, Level.Dim, "rule `{name}` matched, trying again")
         }
-        Advice(text) => notice(live, now, out, Level.Dim, "advisor: {one_line(text)}")
-        AdvisorError(e) => notice(live, now, out, Level.Warn, "advisor failed: {first_line(e)}")
+        Advice(text) => notice(
+            live,
+            now,
+            out,
+            Level.Dim,
+            "advisor: {one_line(text)}",
+        )
+        AdvisorError(e) => notice(
+            live,
+            now,
+            out,
+            Level.Warn,
+            "advisor failed: {first_line(e)}",
+        )
         Subagent(task_id, agent, inner) => on_subagent(live, task_id, agent, inner)
         AgentEnd(o) => {
             close_all(live, now, out)
@@ -709,7 +721,7 @@ pub fn render_item(item: Item, w: int, st: viewkit.Style) -> List[str] {
                 ls
             }
         }
-        Tools(tools) => render_group(tools, w, st, false)
+        Tools(tools)          => render_group(tools, w, st, false)
         Assistant(text, skip) => markdown.render_from(text, w, st, skip)
         Notice(level, text) => {
             let tone = tone_of(level)
@@ -746,7 +758,9 @@ fn tail_lines(st: viewkit.Style, text: str, w: int) -> List[str] {
         let low = l.to_lower()
         let bad = low.contains("error") || low.contains("failed") || low.contains("panic")
         let tone = if bad { viewkit.Tone.Err } else { viewkit.Tone.Dim }
-        out.push("    {viewkit.paint(st, tone, viewkit.fit(l.trim_end().replace("\t", "    "), w - 4))}")
+        out.push(
+            "    {viewkit.paint(st, tone, viewkit.fit(l.trim_end().replace("\t", "    "), w - 4))}",
+        )
     }
     return out
 }
@@ -802,7 +816,10 @@ pub fn render_live(live: Live, w: int, st: viewkit.Style, frame: int, now: float
     }
     if !live.compacting.is_empty() {
         out.push(
-            viewkit.fit("{spin} {viewkit.paint(st, viewkit.Tone.Dim, "compacting context ({live.compacting})…")}", w),
+            viewkit.fit(
+                "{spin} {viewkit.paint(st, viewkit.Tone.Dim, "compacting context ({live.compacting})…")}",
+                w,
+            ),
         )
     }
     if !live.thinking.is_empty() {

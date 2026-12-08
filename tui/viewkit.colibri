@@ -2,6 +2,9 @@
 /// width fitting. A rendered line is a `str` with SGR codes whose `strip_ansi().display_width()`
 /// is at most the width it was rendered for.
 
+import tui.ansi
+import tui.text
+
 /// ESC.
 pub const ESC = "\u{1b}"
 /// SGR reset.
@@ -12,6 +15,12 @@ pub const RESET = "\u{1b}[0m"
 pub struct Style {
     pub color: bool = true
 }
+
+/// The style for this environment: colour unless `NO_COLOR` is set (same rule as `ansi.Theme`).
+pub fn detect() -> Style => Style { color: !ansi.no_color_requested() }
+
+/// The `ansi.Theme` that agrees with `st`.
+pub fn theme_of(st: Style) -> ansi.Theme => ansi.Theme { color: st.color }
 
 /// A paint job.
 pub enum Tone {
@@ -36,11 +45,11 @@ pub fn sgr(st: Style, tone: Tone) -> str {
         Dim        => "2"
         Italic     => "3"
         DimItalic  => "2;3"
-        Accent     => if c { "38;5;111" } else { "" }
-        AccentBold => if c { "1;38;5;111" } else { "1" }
-        Ok         => if c { "38;5;114" } else { "" }
-        Err        => if c { "38;5;203" } else { "" }
-        Warn       => if c { "38;5;215" } else { "" }
+        Accent     => if c { ansi.ACCENT_SGR } else { "" }
+        AccentBold => if c { "1;{ansi.ACCENT_SGR}" } else { "1" }
+        Ok         => if c { ansi.OK_SGR } else { "" }
+        Err        => if c { ansi.ERR_SGR } else { "" }
+        Warn       => if c { ansi.WARN_SGR } else { "" }
     }
 }
 
@@ -54,17 +63,14 @@ pub fn paint(st: Style, tone: Tone, s: str) -> str {
 }
 
 /// Columns `s` takes, escape sequences ignored.
-pub fn width(s: str) -> int => s.strip_ansi().display_width()
+pub fn width(s: str) -> int => text.visible_width(s)
 
 /// `s` cut with an ellipsis to at most `w` columns.
 pub fn fit(s: str, w: int) -> str {
     if w <= 0 {
         return ""
     }
-    if width(s) <= w {
-        return s
-    }
-    return s.truncate_width(w)
+    return text.truncate(s, w)
 }
 
 /// `s` padded with spaces on the right to `w` columns (not cut when wider).
@@ -109,179 +115,13 @@ pub fn spinner(frame: int) -> str {
     return fs[if i < 0 { i + 10 } else { i }]
 }
 
-struct Atom {
-    text: str
-    w: int
-    /// 0 glyph, 1 whitespace, 2 escape sequence
-    kind: int
-}
-
-fn esc_end(s: str, e: int) -> int {
-    let n = s.len()
-    let c = s.get((e + 1)..(e + 2)) or return n.min(e + 1)
-    if c == "[" {
-        let mut j = e + 2
-        while j < n {
-            let b = s.get(j..(j + 1)) or return j
-            if b >= "@" && b <= "~" {
-                return j + 1
-            }
-            j += 1
-        }
-        return n
-    }
-    if c == "]" {
-        let bel = s.find_from("\u{7}", e + 2)
-        let st = s.find_from("{ESC}\\", e + 2)
-        if let some(b) = bel {
-            if let some(t) = st {
-                return if b < t { b + 1 } else { t + 2 }
-            }
-            return b + 1
-        }
-        if let some(t) = st {
-            return t + 2
-        }
-        return n
-    }
-    return n.min(e + 2)
-}
-
-fn atoms(src: str) -> List[Atom] {
-    let s = src.replace("\t", "    ")
-    let out: List[Atom] = []
-    let n = s.len()
-    let mut i = 0
-    while i < n {
-        let e = s.find_from(ESC, i) or n
-        if e > i {
-            for g in s[i..e].graphemes() {
-                if g.trim().is_empty() {
-                    out.push(Atom { text: " ", w: 1, kind: 1 })
-                } else {
-                    out.push(Atom { text: g, w: g.display_width(), kind: 0 })
-                }
-            }
-        }
-        if e >= n {
-            break
-        }
-        let end = esc_end(s, e)
-        out.push(Atom { text: s[e..end], w: 0, kind: 2 })
-        i = end
-    }
-    return out
-}
-
-class Wrapper {
-    limit: int
-    lines: List[str] = []
-    cur: str = ""
-    curw: int = 0
-    active: str = ""
-    link: str = ""
-    first: bool = true
-}
-
-impl Wrapper {
-    fn esc(self, t: str) {
-        self.cur = "{self.cur}{t}"
-        if t == RESET || t == "{ESC}[m" {
-            self.active = ""
-        } else if t.starts_with("{ESC}]8;") {
-            let closing = t == "{ESC}]8;;{ESC}\\" || t == "{ESC}]8;;\u{7}"
-            self.link = if closing { "" } else { t }
-        } else if t.starts_with("{ESC}[") && t.ends_with("m") {
-            self.active = "{self.active}{t}"
-        }
-    }
-
-    fn flush(self) {
-        let mut l = self.cur
-        if !self.active.is_empty() {
-            l = "{l}{RESET}"
-        }
-        if !self.link.is_empty() {
-            l = "{l}{ESC}]8;;{ESC}\\"
-        }
-        self.lines.push(l)
-        self.cur = "{self.link}{self.active}"
-        self.curw = 0
-        self.first = false
-    }
-
-    fn put(self, a: Atom) {
-        if a.kind == 2 {
-            self.esc(a.text)
-            return
-        }
-        self.cur = "{self.cur}{a.text}"
-        self.curw += a.w
-    }
-}
-
 /// `s` (one paragraph; `\n` counts as a space) wrapped to `w` columns at spaces; a word longer
 /// than `w` is cut. Active SGR styles and OSC 8 links are closed at each line end and reopened
-/// on the next. Always returns at least one line.
+/// on the next. Always returns at least one line. Delegates to `text.wrap`.
 pub fn wrap(s: str, w: int) -> List[str] {
-    let limit = if w < 2 { 2 } else { w }
-    let wr = Wrapper { limit: limit }
-    let at = atoms(s)
-    let mut i = 0
-    let mut pending = false
-    while i < at.len() {
-        let a = at[i]
-        if a.kind == 1 {
-            if wr.curw > 0 {
-                pending = true
-            } else if wr.first && wr.lines.is_empty() {
-                wr.put(a)
-            }
-            i += 1
-            continue
-        }
-        let mut j = i
-        let mut ww = 0
-        while j < at.len() && at[j].kind != 1 {
-            ww += at[j].w
-            j += 1
-        }
-        let sp = if pending { 1 } else { 0 }
-        if ww == 0 {
-            for k in i..j {
-                wr.put(at[k])
-            }
-            i = j
-            continue
-        }
-        if wr.curw > 0 && wr.curw + sp + ww > limit {
-            wr.flush()
-            pending = false
-        }
-        if pending && wr.curw > 0 {
-            wr.cur = "{wr.cur} "
-            wr.curw += 1
-        }
-        pending = false
-        if ww <= limit {
-            for k in i..j {
-                wr.put(at[k])
-            }
-        } else {
-            for k in i..j {
-                let b = at[k]
-                if b.kind == 0 && wr.curw > 0 && wr.curw + b.w > limit {
-                    wr.flush()
-                }
-                wr.put(b)
-            }
-        }
-        i = j
-    }
-    if wr.curw > 0 || wr.lines.is_empty() {
-        wr.flush()
-    }
-    return wr.lines
+    let one = s.replace("\t", "    ").replace("\n", " ")
+    let lines = text.wrap(one, w.max(2))
+    return if lines.is_empty() { [""] } else { lines }
 }
 
 /// `s` wrapped to `w` columns, the first line starting with `first`, the others with `rest`
