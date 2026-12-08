@@ -123,13 +123,32 @@ pub struct MenuItem {
     /// What the row shows first.
     pub label: str
     pub desc: str = ""
+    /// Not selectable (the selection skips it): a group header, a "loading…" or error note.
+    pub skip: bool = false
+    /// A group header (drawn bold); only meaningful with `skip`.
+    pub header: bool = false
 }
 
-/// Items matching `query` (against label then value), best first, at most `cap` of them.
+/// A group header row of a picker.
+pub fn header_item(label: str) -> MenuItem {
+    return MenuItem { value: "", label: label, skip: true, header: true }
+}
+
+/// A dim, unselectable note row ("loading models…", an error).
+pub fn note_item(text: str) -> MenuItem {
+    return MenuItem { value: "", label: text, skip: true }
+}
+
+/// Items matching `query` (against label then value), best first, at most `cap` of them. With an
+/// empty query every row stays, headers and notes included; a query drops the unselectable rows.
 pub fn filter_items(items: List[MenuItem], query: str, cap: int) -> List[MenuItem] {
     let scored: List[(int, int)] = []
     let mut i = 0
     for it in items {
+        if it.skip && !query.is_empty() {
+            i += 1
+            continue
+        }
         let s = fuzzy_score(query, it.label) or fuzzy_score(query, it.value)
         if let some(v) = s {
             scored.push((v, i))
@@ -153,12 +172,11 @@ pub fn filter_items(items: List[MenuItem], query: str, cap: int) -> List[MenuIte
 pub enum MenuKind {
     Slash
     File
+    /// The model picker (`tui.picker`): all providers grouped, or one provider's models.
     Model
     Session
     /// `/provider`: the provider list.
     Provider
-    /// The models of one provider (after `/provider`).
-    ProviderModel
     /// A short fixed list: the wire of a new provider, the confirmation of a removal.
     Choice
     /// A short fixed list for one row of `/settings`.
@@ -183,10 +201,40 @@ pub class Menu {
     pub query: str = ""
     pub shown: List[MenuItem] = []
     pub sel: int = 0
+    /// Item rows shown at once (see `fit_rows`).
+    pub rows: int = MENU_ROWS
+    /// The selection was moved by a key (a rebuilt picker then keeps it where it is).
+    pub moved: bool = false
 }
 
-/// Rows shown at once.
+/// Rows shown at once unless `fit_rows` says otherwise.
 pub const MENU_ROWS = 8
+/// Fewest and most item rows of a picker.
+pub const PICKER_MIN_ROWS = 3
+pub const PICKER_MAX_ROWS = 20
+/// Most rows a filter keeps.
+const MENU_CAP = 5000
+
+/// The window `[from, to)` of `n` rows, `rows` of them visible, around the selection `sel`.
+pub fn window(n: int, rows: int, sel: int) -> (int, int) {
+    if n <= rows {
+        return (0, n)
+    }
+    let from = (sel - rows / 2).max(0).min(n - rows)
+    return (from, from + rows)
+}
+
+/// The dim scroll hint under a window: `↑ 12 more  ↓ 40 more`, empty when everything shows.
+pub fn scroll_hint(from: int, to: int, n: int) -> str {
+    let parts: List[str] = []
+    if from > 0 {
+        parts.push("↑ {from} more")
+    }
+    if to < n {
+        parts.push("↓ {n - to} more")
+    }
+    return parts.join("  ")
+}
 
 impl Menu {
     /// A menu over `items` with nothing typed yet.
@@ -196,43 +244,122 @@ impl Menu {
         return m
     }
 
+    /// Item rows to show: `avail` rows are free for the menu (its title and scroll hint take 2),
+    /// at least `PICKER_MIN_ROWS` and at most `cap`.
+    pub fn fit_rows(self, avail: int, cap: int) {
+        self.rows = (avail - 2).max(PICKER_MIN_ROWS).min(cap)
+    }
+
     /// Re-filters; the selection returns to the best match.
     pub fn set_query(self, q: str) {
         if q == self.query && !self.shown.is_empty() {
             return
         }
         self.query = q
-        self.shown = filter_items(self.all, q, 200)
-        self.sel = 0
+        self.shown = filter_items(self.all, q, MENU_CAP)
+        self.sel = self.settle(0, 1)
     }
 
     /// Whether any row matches.
     pub fn has_rows(self) -> bool => !self.shown.is_empty()
 
-    /// Moves the selection down, wrapping.
-    pub fn down(self) {
-        if !self.shown.is_empty() {
-            self.sel = (self.sel + 1) % self.shown.len()
+    /// The selectable row at or after `i` (before it when `dir` is -1), else the other way, else 0.
+    fn settle(self, i: int, dir: int) -> int {
+        let n = self.shown.len()
+        let mut k = i.max(0).min(n - 1)
+        while k >= 0 && k < n {
+            if !self.shown[k].skip {
+                return k
+            }
+            k += dir
+        }
+        k = i.max(0).min(n - 1)
+        while k >= 0 && k < n {
+            if !self.shown[k].skip {
+                return k
+            }
+            k -= dir
+        }
+        return 0
+    }
+
+    fn step(self, dir: int) {
+        let n = self.shown.len()
+        if n == 0 {
+            return
+        }
+        self.moved = true
+        let mut k = self.sel
+        for _ in 0..n {
+            k = (k + dir + n) % n
+            if !self.shown[k].skip {
+                self.sel = k
+                return
+            }
         }
     }
 
-    /// Moves the selection up, wrapping.
+    /// Moves the selection down, wrapping, over the unselectable rows.
+    pub fn down(self) {
+        self.step(1)
+    }
+
+    /// Moves the selection up, wrapping, over the unselectable rows.
     pub fn up(self) {
-        if !self.shown.is_empty() {
-            self.sel = (self.sel + self.shown.len() - 1) % self.shown.len()
+        self.step(-1)
+    }
+
+    /// PageDown / PageUp: moves by a window (`dir` 1 or -1), stopping at the ends.
+    pub fn page(self, dir: int) {
+        let n = self.shown.len()
+        if n == 0 {
+            return
         }
+        self.moved = true
+        let target = (self.sel + dir * self.rows.max(1)).max(0).min(n - 1)
+        self.sel = self.settle(target, dir)
+    }
+
+    /// Home: the first selectable row.
+    pub fn home(self) {
+        if !self.shown.is_empty() {
+            self.moved = true
+            self.sel = self.settle(0, 1)
+        }
+    }
+
+    /// End: the last selectable row.
+    pub fn end(self) {
+        if !self.shown.is_empty() {
+            self.moved = true
+            self.sel = self.settle(self.shown.len() - 1, -1)
+        }
+    }
+
+    /// Puts the selection on the row with `value`, when it is shown. `true` when found.
+    pub fn select_value(self, value: str) -> bool {
+        let mut i = 0
+        for it in self.shown {
+            if !it.skip && it.value == value {
+                self.sel = i
+                return true
+            }
+            i += 1
+        }
+        return false
     }
 
     /// The selected row.
     pub fn selected(self) -> MenuItem? {
-        if self.sel >= 0 && self.sel < self.shown.len() {
+        if self.sel >= 0 && self.sel < self.shown.len() && !self.shown[self.sel].skip {
             return some(self.shown[self.sel])
         }
         return none
     }
 
-    /// The rows, each at most `w` columns: an optional title row, a window of `MENU_ROWS` items
-    /// around the selection with a `›` mark, and a dim "no match" row when nothing matches.
+    /// The rows, each at most `w` columns: an optional title row, a window of `rows` items
+    /// around the selection with a `›` mark, a dim scroll hint when the list scrolls, and a dim
+    /// "no match" row when nothing matches.
     pub fn render(self, w: int, st: viewkit.Style) -> List[str] {
         let out: List[str] = []
         if !self.title.is_empty() {
@@ -243,18 +370,22 @@ impl Menu {
             return out
         }
         let n = self.shown.len()
-        let mut from = 0
-        if n > MENU_ROWS {
-            from = (self.sel - MENU_ROWS / 2).max(0).min(n - MENU_ROWS)
-        }
-        let to = (from + MENU_ROWS).min(n)
+        let (from, to) = window(n, self.rows, self.sel)
         let mut label_w = 0
         for i in from..to {
-            label_w = label_w.max(viewkit.width(self.shown[i].label))
+            if !self.shown[i].skip {
+                label_w = label_w.max(viewkit.width(self.shown[i].label))
+            }
         }
         label_w = label_w.min((w / 2).max(8))
         for i in from..to {
             let it = self.shown[i]
+            if it.skip {
+                let tone = if it.header { viewkit.Tone.Bold } else { viewkit.Tone.Dim }
+                let pre = if it.header { "" } else { "  " }
+                out.push(viewkit.fit(viewkit.paint(st, tone, "{pre}  {it.label}"), w))
+                continue
+            }
             let label = viewkit.pad_to(viewkit.fit(it.label, label_w), label_w)
             let desc = if it.desc.is_empty() {
                 ""
@@ -272,8 +403,9 @@ impl Menu {
                 out.push(viewkit.fit("  {label}{desc}", w))
             }
         }
-        if n > MENU_ROWS {
-            out.push(viewkit.paint(st, viewkit.Tone.Dim, "  {self.sel + 1}/{n}"))
+        let hint = scroll_hint(from, to, n)
+        if !hint.is_empty() {
+            out.push(viewkit.paint(st, viewkit.Tone.Dim, "  {hint}"))
         }
         return out
     }
@@ -630,4 +762,109 @@ test "short_cwd replaces the home directory" {
     assert_eq(short_cwd("/opt/x", ""), "/opt/x")
     assert(cache_percent(0, 0).is_none())
     assert_eq(cache_percent(100, 300), some(75))
+}
+
+fn grouped() -> Menu {
+    // header a, a1 a2 a3, header b, b1 b2 b3, note, header c
+    let rows = [
+        header_item("a"),
+        MenuItem { value: "a/1", label: "a/1" },
+        MenuItem { value: "a/2", label: "a/2" },
+        MenuItem { value: "a/3", label: "a/3" },
+        header_item("b"),
+        MenuItem { value: "b/1", label: "b/1" },
+        MenuItem { value: "b/2", label: "b/2" },
+        MenuItem { value: "b/3", label: "b/3" },
+        note_item("loading models…"),
+        header_item("c"),
+    ]
+    let m = Menu.new(MenuKind.Model, "pick", rows)
+    m.rows = 4
+    return m
+}
+
+test "picker selection starts on the first model and skips headers and notes" {
+    let m = grouped()
+    assert_eq(m.selected().expect("sel").value, "a/1")
+    m.up()
+    assert_eq(m.selected().expect("sel").value, "b/3")
+    m.down()
+    assert_eq(m.selected().expect("sel").value, "a/1")
+    m.set_query("")
+    for _ in 0..3 {
+        m.down()
+    }
+    assert_eq(m.selected().expect("sel").value, "b/1")
+}
+
+test "PageDown, PageUp, Home and End stop at the ends and never rest on a header" {
+    let m = grouped()
+    m.page(1)
+    // index 0 + 4 = 4 is the header of b: the next model
+    assert_eq(m.selected().expect("sel").value, "b/1")
+    m.page(1)
+    // 5 + 4 = 9 is a header at the end: settle backwards to the last model
+    assert_eq(m.selected().expect("sel").value, "b/3")
+    m.page(1)
+    assert_eq(m.selected().expect("sel").value, "b/3")
+    m.page(-1)
+    assert_eq(m.selected().expect("sel").value, "a/3")
+    m.page(-1)
+    assert_eq(m.selected().expect("sel").value, "a/1")
+    m.end()
+    assert_eq(m.selected().expect("sel").value, "b/3")
+    m.home()
+    assert_eq(m.selected().expect("sel").value, "a/1")
+    assert(m.moved)
+}
+
+test "a filter drops headers and notes and keeps the selection valid" {
+    let m = grouped()
+    m.end()
+    m.set_query("a/2")
+    assert_eq(m.shown.len(), 1)
+    assert_eq(m.selected().expect("sel").value, "a/2")
+    m.set_query("zzz")
+    assert(m.selected().is_none())
+    m.set_query("")
+    assert_eq(m.shown.len(), 10)
+    assert_eq(m.selected().expect("sel").value, "a/1")
+    assert(m.select_value("b/2"))
+    assert_eq(m.sel, 6)
+    // only notes: nothing to select
+    let l = Menu.new(MenuKind.Model, "t", [header_item("a"), note_item("loading models…")])
+    assert(l.selected().is_none())
+    l.down()
+    l.page(1)
+    l.end()
+    assert(l.selected().is_none())
+}
+
+test "window and scroll hint" {
+    assert_eq(window(5, 8, 3), (0, 5))
+    assert_eq(window(57, 20, 0), (0, 20))
+    assert_eq(window(57, 20, 30), (20, 40))
+    assert_eq(window(57, 20, 56), (37, 57))
+    assert_eq(scroll_hint(0, 5, 5), "")
+    assert_eq(scroll_hint(0, 20, 57), "↓ 37 more")
+    assert_eq(scroll_hint(20, 40, 57), "↑ 20 more  ↓ 17 more")
+    assert_eq(scroll_hint(37, 57, 57), "↑ 37 more")
+}
+
+test "fit_rows keeps 3..cap item rows and render shows the hint" {
+    let m = grouped()
+    m.fit_rows(100, PICKER_MAX_ROWS)
+    assert_eq(m.rows, 20)
+    m.fit_rows(1, PICKER_MAX_ROWS)
+    assert_eq(m.rows, PICKER_MIN_ROWS)
+    m.fit_rows(7, PICKER_MAX_ROWS)
+    assert_eq(m.rows, 5)
+    m.rows = 4
+    let ls = m.render(40, viewkit.Style {})
+    // title, 4 rows, hint
+    assert_eq(ls.len(), 6)
+    assert(ls[5].contains("↓ 6 more"))
+    m.end()
+    let ls2 = m.render(40, viewkit.Style {})
+    assert(ls2[ls2.len() - 1].contains("↑ "))
 }

@@ -244,6 +244,7 @@ it (nothing is printed twice).
 | Up / Down | move in the editor; on the first/last line browse prompt history (`$MORA_HOME/history.jsonl`) |
 | Alt+Up | pull queued messages back into the editor |
 | Tab | complete `/command` or `@file` |
+| Up / Down, PageUp / PageDown, Home / End | in a menu or picker: move the selection (Home / End only in pickers, they keep moving the cursor in the `/` and `@` menus); typing filters (fuzzy), Enter picks, Esc closes |
 | Ctrl+T | show/hide thinking (committed in full for later turns) |
 | Ctrl+O | toggle the last tool group expanded (panel above the input box) |
 | Ctrl+A/E, Alt+B/F, Ctrl+W, Ctrl+U/K, Alt+Backspace | editing |
@@ -251,11 +252,19 @@ it (nothing is printed twice).
 Large pastes (more than 10 lines or 1000 characters) show as `[paste #1 +42 lines]` and are
 expanded when sent.
 
+Menus and pickers show as many rows as fit above the input box (3 to 20 for pickers) and scroll:
+a dim `↑ 12 more  ↓ 40 more` line says how many rows are out of view. The **model picker** (`/model`,
+the Model and Advisor model rows of `/settings`) lists the models of every provider grouped under
+the provider's name; catalogs that are still loading show `loading models…` and fill in as they
+arrive, a provider that fails shows a dim error row. Type to filter, or type `provider/model` and
+press Enter when nothing matches to use an id by hand. The advisor picker has an `off` row first
+(it removes `advisor.model`).
+
 Commands (type `/` for the menu): `/model` (picker; or `/model provider/id`), `/provider` (picker of
 providers with wire, base URL and key status, then of its models; the choice is saved as `default_model`
 in `config.json`; "+ Add a custom provider…" runs a form, Esc cancels it; `/provider remove ID` for
 providers of `config.json`), `/settings` (panel of the settings saved in `config.json`: Up/Down select,
-Enter edits, Esc closes), `/new`,
+Enter edits, Esc closes; the Model and Advisor model rows open the model picker), `/new`,
 `/resume` (sessions of this directory, newest first), `/compact [focus]`, `/todo`, `/copy` (last
 answer to the clipboard through OSC 52), `/hotkeys`, `/quit` (`/exit`). Prompt templates appear as
 `/name` and skills as `/skill:name`. `@path` completes files of the project (`.gitignore`

@@ -1,0 +1,163 @@
+/// The pure part of the model picker: which rows it lists for the catalogs fetched so far (grouped
+/// by provider, with a loading or error row for those not in yet), its title and what Enter on
+/// typed text means. `tui.app` owns the state and the fetching.
+import tui.commands
+
+/// What a model picker is for.
+pub struct Spec {
+    /// What is being chosen (`Advisor model`, `Model`, `Planner model`): shown in the title.
+    pub label: str
+    /// `provider/model` in use: selected when the picker opens and marked `current`.
+    pub current: str = ""
+    /// Empty: the models of every provider, grouped; else the models of that provider only.
+    pub scope: str = ""
+    /// An `off` row first (picked as the value `off`).
+    pub off: bool = false
+    /// The provider was just added with the form (a failed catalog is reported for it).
+    pub added: bool = false
+}
+
+/// The value of the `off` row.
+pub const OFF = "off"
+
+/// The rows for `spec`: `ids` are the providers in order, `cats` the catalogs fetched, `errs` the
+/// failures, `loading` the providers still being asked.
+pub fn rows(
+    spec: Spec,
+    ids: List[str],
+    cats: Map[str, List[commands.MenuItem]],
+    errs: Map[str, str],
+    loading: Set[str],
+) -> List[commands.MenuItem] {
+    let out: List[commands.MenuItem] = []
+    let shown_ids = if spec.scope.is_empty() { ids } else { [spec.scope] }
+    let cur = spec.current
+    let mut found = false
+    for id in shown_ids {
+        if let some(r) = cats.get(id) {
+            for it in r {
+                if it.value == cur {
+                    found = true
+                }
+            }
+        }
+    }
+    if spec.off {
+        let none_set = cur.is_empty() || cur == OFF
+        out.push(
+            commands.MenuItem {
+                value: OFF,
+                label: OFF,
+                desc: if none_set { "current" } else { "no advisor" },
+            },
+        )
+    }
+    let in_scope = spec.scope.is_empty() || cur.starts_with("{spec.scope}/")
+    if !cur.is_empty() && cur != OFF && !found && in_scope {
+        out.push(commands.MenuItem { value: cur, label: cur, desc: "current" })
+    }
+    for id in shown_ids {
+        if spec.scope.is_empty() {
+            out.push(commands.header_item(id))
+        }
+        let have = cats.get(id)
+        if let some(e) = errs.get(id) {
+            out.push(commands.note_item("could not list the models: {e.replace("\n", " ")}"))
+        } else if let some(r) = have {
+            if r.is_empty() && !loading.contains(id) {
+                out.push(commands.note_item("no models listed"))
+            }
+            for it in r {
+                if it.value == cur {
+                    let d = if it.desc.is_empty() { "current" } else { "current  {it.desc}" }
+                    out.push(commands.MenuItem { value: it.value, label: it.label, desc: d })
+                } else {
+                    out.push(it)
+                }
+            }
+        } else if loading.contains(id) {
+            out.push(commands.note_item("loading models…"))
+        }
+    }
+    return out
+}
+
+/// The title row of the picker.
+pub fn title(spec: Spec, loading: Set[str]) -> str {
+    let hint = if spec.scope.is_empty() {
+        "type to filter, provider/model to enter one"
+    } else {
+        "type to filter or enter a model id"
+    }
+    let what = if spec.scope.is_empty() { spec.label } else { "{spec.label} of {spec.scope}" }
+    let state = if loading.is_empty() { "" } else { " - loading…" }
+    return "{what} ({hint}){state}"
+}
+
+/// What Enter does with the typed text `typed` when no row is selected: the `provider/model` to
+/// use, or an error to show.
+pub fn typed_value(spec: Spec, typed: str) -> Result[str] {
+    let t = typed.trim()
+    if t.is_empty() {
+        return err("nothing typed")
+    }
+    if spec.scope.is_empty() {
+        if t.contains("/") || (t == OFF && spec.off) {
+            return ok(t)
+        }
+        return err("type provider/model (for example opencode/gpt-5)")
+    }
+    if t.starts_with("{spec.scope}/") {
+        return ok(t)
+    }
+    return ok("{spec.scope}/{t}")
+}
+
+// ---- tests ------------------------------------------------------------------------------------
+
+fn mi(v: str) -> commands.MenuItem => commands.MenuItem { value: v, label: v, desc: "ctx 8k" }
+
+test "all providers: grouped, with loading and error rows, current marked and pinned when unknown" {
+    let cats = Map[str, List[commands.MenuItem]]()
+    cats["a"] = [mi("a/x"), mi("a/y")]
+    let errs = Map[str, str]()
+    errs["c"] = "HTTP 401"
+    let loading = Set[str]()
+    loading.add("b")
+    let spec = Spec { label: "Model", current: "a/y", off: true }
+    let r = rows(spec, ["a", "b", "c"], cats, errs, loading)
+    let labels = r.map(fn(i) => i.label)
+    assert_eq(labels[0], "off")
+    assert_eq(labels[1], "a")
+    assert_eq(labels[2], "a/x")
+    assert_eq(r[3].desc, "current  ctx 8k")
+    assert_eq(labels[4], "b")
+    assert_eq(labels[5], "loading models…")
+    assert_eq(labels[6], "c")
+    assert(labels[7].starts_with("could not list the models: HTTP 401"))
+    assert(r[1].header && r[1].skip && r[5].skip && !r[5].header)
+    assert_eq(r[0].desc, "no advisor")
+    // a current model no catalog lists is pinned first
+    let r2 = rows(Spec { label: "Model", current: "z/q" }, ["a"], cats, errs, loading)
+    assert_eq(r2[0].value, "z/q")
+    // no advisor set: the off row is the current one
+    let r3 = rows(Spec { label: "Advisor model", off: true }, ["a"], cats, errs, loading)
+    assert_eq(r3[0].desc, "current")
+}
+
+test "one provider: no header, and typed ids get the provider prefix" {
+    let cats = Map[str, List[commands.MenuItem]]()
+    let spec = Spec { label: "Model", scope: "p" }
+    let r = rows(spec, ["p", "q"], cats, Map[str, str](), Set[str]())
+    assert_eq(r.len(), 0)
+    cats["p"] = [mi("p/m")]
+    assert_eq(rows(spec, ["p", "q"], cats, Map[str, str](), Set[str]()).len(), 1)
+    assert_eq(typed_value(spec, " m2 ").expect("t"), "p/m2")
+    assert_eq(typed_value(spec, "p/m3").expect("t"), "p/m3")
+    assert(typed_value(spec, "").is_err())
+    let all = Spec { label: "Model", off: true }
+    assert_eq(typed_value(all, "x/y").expect("t"), "x/y")
+    assert_eq(typed_value(all, "off").expect("t"), "off")
+    assert(typed_value(all, "plain").is_err())
+    assert(title(spec, Set[str]()).contains("of p"))
+}

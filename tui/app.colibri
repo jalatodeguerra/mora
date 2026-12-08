@@ -22,6 +22,7 @@ import tui.ansi
 import tui.commands
 import tui.editor
 import tui.history
+import tui.picker
 import tui.provider
 import tui.question
 import tui.screen
@@ -49,8 +50,6 @@ pub enum Msg {
     Settled(seq: int)
     /// SIGINT / SIGTERM.
     Signal(terminate: bool)
-    /// The model catalogs were fetched.
-    Models(items: List[commands.MenuItem], windows: Map[str, int])
     /// The catalog of provider `id` was fetched (`error` set when it failed); `added`: the
     /// provider was just added with the form.
     ProviderModels(
@@ -142,15 +141,15 @@ class Ui {
     files_loaded: bool = false
     files_loading: bool = false
     slash_rows: List[commands.MenuItem] = []
-    model_rows: List[commands.MenuItem] = []
+    /// The model picker: what it is for and what it does with the pick, the catalogs fetched so
+    /// far (rows, errors, the providers still being asked).
+    pick: picker.Spec? = none
+    pick_cb: fn(str) = fn(v: str) {}
+    cat_rows: Map[str, List[commands.MenuItem]] = Map[str, List[commands.MenuItem]]()
+    cat_err: Map[str, str] = Map[str, str]()
+    cat_loading: Set[str] = Set[str]()
     /// `/provider`: the "add a custom provider" form in progress.
     form: provider.Form? = none
-    /// Provider whose model picker is open (or loading), and its catalog rows.
-    prov_target: str = ""
-    prov_rows: List[commands.MenuItem] = []
-    prov_loading: bool = false
-    /// `provider/model` offered first in that picker (the form's model, or the current one).
-    prov_extra: str = ""
     /// Provider a pending `/provider remove` confirmation is about.
     confirm_id: str = ""
     /// The question of the model on screen, where its answer goes, and what the editor held
@@ -235,12 +234,6 @@ fn compact_job(agent: loop.Agent, focus: str, ch: Channel[Msg]) {
         ok(_)  => ch.send(Msg.CompactDone(error: none))
         err(e) => ch.send(Msg.CompactDone(error: some("{e}")))
     }
-}
-
-fn load_models(reg: providers.Registry, ch: Channel[Msg]) {
-    let windows = Map[str, int]()
-    let items = sources.model_items(reg, windows)
-    ch.send(Msg.Models(items: items.clone(), windows: windows.clone()))
 }
 
 fn load_provider_models(reg: providers.Registry, id: str, added: bool, ch: Channel[Msg]) {
@@ -423,6 +416,9 @@ impl Ui {
         let lines: List[str] = transcript.render_live(self.live, self.w, self.st, self.frame, now)
         let below: List[str] = self.q.render(self.w, self.st)
         if let some(m) = self.menu {
+            // as many rows as fit above the editor box (3 rows) and the footer
+            let cap = if m.kind.is_picker() { commands.PICKER_MAX_ROWS } else { commands.MENU_ROWS }
+            m.fit_rows(self.h - lines.len() - below.len() - 4, cap)
             for l in m.render(self.w, self.st) {
                 below.push(l)
             }
@@ -528,17 +524,6 @@ impl Ui {
             }
             Warn(text)    => self.notice(transcript.Level.Warn, text)
             Ask(q, reply) => self.open_question(q, reply)
-            Models(items, windows) => {
-                self.model_rows = items
-                for (k, v) in windows {
-                    self.windows[k] = v
-                }
-                if let some(menu) = self.menu {
-                    if menu.kind == commands.MenuKind.Model {
-                        self.open_model_menu(menu.query)
-                    }
-                }
-            }
             ProviderModels(id, items, windows, error, added) => {
                 self.on_provider_models(id, items, windows, error, added)
             }
@@ -907,12 +892,10 @@ impl Ui {
                 if menu.kind.is_picker() {
                     self.ed.clear()
                 }
-                self.prov_target = ""
+                self.pick = none
                 self.confirm_id = ""
-                if menu.kind == commands.MenuKind.Setting {
-                    // back to the panel
-                    self.set_key = ""
-                }
+                // back to the panel (when a row of it opened this menu)
+                self.set_key = ""
                 if self.form.is_some() {
                     self.cancel_form()
                 }
@@ -927,6 +910,27 @@ impl Ui {
             .Down => {
                 if plain {
                     menu.down()
+                    return true
+                }
+            }
+            .PageUp => {
+                menu.page(-1)
+                return true
+            }
+            .PageDown => {
+                menu.page(1)
+                return true
+            }
+            .Home => {
+                // Home / End keep moving the cursor of the editor in the slash and file menus
+                if menu.kind.is_picker() {
+                    menu.home()
+                    return true
+                }
+            }
+            .End => {
+                if menu.kind.is_picker() {
+                    menu.end()
                     return true
                 }
             }
@@ -970,11 +974,25 @@ impl Ui {
                 self.update_menu()
             }
             Model => {
-                let typed = self.ed.text().trim()
-                let value = if let some(it) = sel { it.value } else { typed }
+                let spec = self.pick or return
+                let value = if let some(it) = sel {
+                    it.value
+                } else {
+                    match picker.typed_value(spec, self.ed.text()) {
+                        ok(v) => v
+                        err(e) => {
+                            if !self.ed.text().trim().is_empty() {
+                                self.notice(transcript.Level.Error, "{e}")
+                            }
+                            return
+                        }
+                    }
+                }
+                let cb = self.pick_cb
                 self.menu = none
+                self.pick = none
                 self.ed.clear()
-                self.switch_model(value)
+                cb(value)
             }
             Session => {
                 let it = sel or return
@@ -991,20 +1009,6 @@ impl Ui {
                 } else {
                     self.pick_provider(it.value)
                 }
-            }
-            ProviderModel => {
-                let typed = self.ed.text().trim()
-                let value = if let some(it) = sel {
-                    it.value
-                } else if typed.is_empty() {
-                    return
-                } else {
-                    "{self.prov_target}/{typed}"
-                }
-                self.menu = none
-                self.prov_target = ""
-                self.ed.clear()
-                self.pick_model(value)
             }
             Choice => {
                 let it = sel or return
@@ -1086,28 +1090,6 @@ impl Ui {
             }
         }
         self.menu = none
-    }
-
-    fn open_model_menu(self, query: str) {
-        let rows: List[commands.MenuItem] = []
-        let seen = Set[str]()
-        for m in self.model_rows {
-            rows.push(m)
-            seen.add(m.value)
-        }
-        for ref in self.b.models {
-            let v = ref.to_str()
-            if !seen.contains(v) {
-                rows.insert(0, commands.MenuItem { value: v, label: v, desc: "current" })
-            }
-        }
-        let m = commands.Menu.new(
-            commands.MenuKind.Model,
-            "model (type to filter, provider/model to enter one)",
-            rows,
-        )
-        m.set_query(query)
-        self.menu = some(m)
     }
 
     // ---- submit and commands ----
@@ -1230,11 +1212,13 @@ impl Ui {
             }
             "model" => {
                 if args.is_empty() {
-                    if self.model_rows.is_empty() {
-                        let _ = go load_models(self.b.registry, self.ch)
-                    }
                     self.ed.clear()
-                    self.open_model_menu("")
+                    let cur = self.model_ref or self.b.models[0]
+                    self.open_model_picker(
+                        "Model",
+                        cur.to_str(),
+                        fn(v: str) { self.switch_model(v) },
+                    )
                 } else {
                     self.switch_model(args)
                 }
@@ -1422,9 +1406,27 @@ impl Ui {
                 self.ed.set_text(r.stored)
             }
             Model => {
-                self.close_settings()
                 let cur = self.model_ref or self.b.models[0]
-                self.pick_provider(cur.provider)
+                self.set_key = r.key
+                self.open_model_picker(
+                    "Model",
+                    cur.to_str(),
+                    fn(v: str) {
+                        self.set_key = ""
+                        self.pick_model(v)
+                        let _ = self.load_settings_rows()
+                    },
+                )
+            }
+            Advisor => {
+                self.set_key = r.key
+                self.open_picker(
+                    picker.Spec { label: r.name, current: r.stored, off: true },
+                    fn(v: str) {
+                        self.set_key = ""
+                        let _ = self.save_setting("advisor.model", v)
+                    },
+                )
             }
             Providers => {
                 self.close_settings()
@@ -1536,14 +1538,13 @@ impl Ui {
         self.notice(transcript.Level.Warn, "usage: /provider  |  /provider remove ID")
     }
 
-    /// Opens the model picker of provider `id` and fetches its catalog in the background.
+    /// Opens the model picker of provider `id` (after `/provider` or the add form); `extra` is
+    /// `provider/model` to offer as the current one.
     fn open_provider_models(self, id: str, extra: str, added: bool) {
-        self.prov_target = id
-        self.prov_rows = []
-        self.prov_loading = true
-        self.prov_extra = extra
-        let _ = go load_provider_models(self.b.registry, id, added, self.ch)
-        self.open_prov_model_menu("")
+        self.open_picker(
+            picker.Spec { label: "models", current: extra, scope: id, added: added },
+            fn(v: str) { self.pick_model(v) },
+        )
     }
 
     fn pick_provider(self, id: str) {
@@ -1556,29 +1557,64 @@ impl Ui {
         self.open_provider_models(id, extra, false)
     }
 
-    fn open_prov_model_menu(self, query: str) {
-        let rows: List[commands.MenuItem] = []
-        if !self.prov_extra.is_empty() {
-            rows.push(
-                commands.MenuItem {
-                    value: self.prov_extra,
-                    label: self.prov_extra,
-                    desc: "chosen",
-                },
-            )
-        }
-        for r in self.prov_rows {
-            if r.value != self.prov_extra {
-                rows.push(r)
+    // ---- the model picker ----
+
+    /// Opens the model picker over the models of every provider, grouped by provider (the
+    /// catalogs load in the background and fill in). `label` names what is chosen, `current` is
+    /// the `provider/model` selected first, `on_pick` gets the chosen `provider/model`.
+    /// For other pickers (an `off` row, one provider only) use `open_picker`.
+    fn open_model_picker(self, label: str, current: str, on_pick: fn(str)) {
+        self.open_picker(picker.Spec { label: label, current: current }, on_pick)
+    }
+
+    /// Opens the model picker described by `spec`; `on_pick` runs with the picked value (a
+    /// `provider/model`, or `off` for the off row) once Enter is pressed, after the picker closed.
+    fn open_picker(self, spec: picker.Spec, on_pick: fn(str)) {
+        self.pick = some(spec)
+        self.pick_cb = on_pick
+        self.menu = none
+        let ids = if spec.scope.is_empty() { self.b.registry.ids() } else { [spec.scope] }
+        for id in ids {
+            // one provider is always asked again (it doubles as the check of a new one); in the
+            // list of all, the ones that answered stay
+            let have = self.cat_rows.contains_key(id)
+            if !self.cat_loading.contains(id) && (!have || !spec.scope.is_empty()) {
+                self.cat_loading.add(id)
+                self.cat_err.remove(id)
+                let _ = go load_provider_models(self.b.registry, id, spec.added, self.ch)
             }
         }
-        let state = if self.prov_loading { " - loading the model list…" } else { "" }
+        self.rebuild_picker("")
+    }
+
+    /// The picker's menu from the catalogs so far; a selection the user moved stays on its row.
+    fn rebuild_picker(self, query: str) {
+        let spec = self.pick or return
+        let rows = picker.rows(
+            spec,
+            self.b.registry.ids(),
+            self.cat_rows,
+            self.cat_err,
+            self.cat_loading,
+        )
         let m = commands.Menu.new(
-            commands.MenuKind.ProviderModel,
-            "models of {self.prov_target} (type to filter or enter a model id){state}",
+            commands.MenuKind.Model,
+            picker.title(spec, self.cat_loading),
             rows,
         )
         m.set_query(query)
+        let mut kept = false
+        if let some(old) = self.menu {
+            if old.kind == commands.MenuKind.Model && old.moved {
+                if let some(prev) = old.selected() {
+                    kept = m.select_value(prev.value)
+                    m.moved = kept
+                }
+            }
+        }
+        if !kept && query.is_empty() && !spec.current.is_empty() {
+            let _ = m.select_value(spec.current)
+        }
         self.menu = some(m)
     }
 
@@ -1593,31 +1629,37 @@ impl Ui {
         for (k, v) in windows {
             self.windows[k] = v
         }
-        let current = self.prov_target == id
-        if current {
-            self.prov_loading = false
-            self.prov_rows = items
-        }
+        self.cat_loading.remove(id)
+        let one = if let some(spec) = self.pick { spec.scope == id } else { false }
         if let some(e) = error {
+            self.cat_err[id] = e
+            self.cat_rows.remove(id)
             if added {
                 self.notice(
                     transcript.Level.Warn,
                     "could not list the models of {id} ({e}); the provider is saved anyway. Check the base URL, the wire and ${self.key_hint(id)}",
                 )
-            } else if current {
+            } else if one {
                 self.notice(
                     transcript.Level.Warn,
                     "could not list the models of {id}: {e} (you can still type a model id)",
                 )
             }
+        } else {
+            self.cat_err.remove(id)
+            self.cat_rows[id] = items
         }
-        if current {
-            if let some(menu) = self.menu {
-                if menu.kind == commands.MenuKind.ProviderModel {
-                    self.open_prov_model_menu(menu.query)
-                }
+        if let some(menu) = self.menu {
+            if menu.kind == commands.MenuKind.Model {
+                self.rebuild_picker(menu.query)
             }
         }
+    }
+
+    /// Forgets the fetched catalogs (a provider was added or removed).
+    fn clear_catalogs(self) {
+        self.cat_rows = Map[str, List[commands.MenuItem]]()
+        self.cat_err = Map[str, str]()
     }
 
     fn key_hint(self, id: str) -> str {
@@ -1706,7 +1748,7 @@ impl Ui {
             }
         }
         self.b.registry.add(spec)
-        self.model_rows = []
+        self.clear_catalogs()
         self.notice(
             transcript.Level.Dim,
             "added provider {f.id} ({wire}, {f.base_url}) to {self.b.home}/config.json",
@@ -1819,7 +1861,7 @@ impl Ui {
         for spec in builtin {
             self.b.registry.add(spec)
         }
-        self.model_rows = []
+        self.clear_catalogs()
         self.notice(transcript.Level.Dim, "removed provider {id} from {self.b.home}/config.json")
         if !builtin.is_empty() {
             self.notice(transcript.Level.Dim, "`{id}` is the built-in provider again")

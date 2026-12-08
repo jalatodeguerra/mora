@@ -111,10 +111,14 @@ class Handler(BaseHTTPRequestHandler):
             # a key containing "slowkey" gets its catalog after 15 s (tests that quit meanwhile)
             if "slowkey" in (self.headers.get("authorization", "") + self.headers.get("x-api-key", "")):
                 time.sleep(15)
-            self.send_json(200, {"data": [
+            data = [
                 {"id": "mock-a", "context_length": 1000, "supported_endpoints": ["/chat/completions"]},
                 {"id": "mock-b", "supported_endpoints": ["/messages"]},
-            ]})
+            ]
+            # a key containing "longkey" gets a catalog long enough to scroll a picker
+            if "longkey" in (self.headers.get("authorization", "") + self.headers.get("x-api-key", "")):
+                data += [{"id": "bulk-%02d" % i, "context_length": 8000} for i in range(60)]
+            self.send_json(200, {"data": data})
         else:
             self.send_json(404, {"error": {"message": "not found"}})
 
