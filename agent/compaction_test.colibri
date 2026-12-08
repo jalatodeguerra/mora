@@ -558,3 +558,59 @@ test "trim_text keeps head and tail on character boundaries" {
     assert(t.contains("bytes of this tool result were removed"))
     assert_eq(compaction.trim_text("short", 1000), "short")
 }
+
+test "memory notes open a new session once, stay after a compaction and a resume" {
+    let notes = "<system-reminder>Saved memory notes (pinned and newest first):\n- Use tabs.\n</system-reminder>"
+    let st = store.MemoryStore.new()
+    let b = testkit.Scripted {
+        steps: [
+            testkit.Step.Reply(msg: testkit.reply("one")),
+            testkit.Step.Reply(msg: testkit.reply("two")),
+            testkit.Step.Reply(msg: testkit.reply("SUMMARY")),
+            testkit.Step.Reply(msg: testkit.reply("three")),
+            testkit.Step.Reply(msg: testkit.reply("four")),
+        ],
+    }
+    let a = testkit.make_agent(b, st, [], memories: notes, settings: small2())
+    let _ = a.run("first {"q".repeat(400)}")
+    // the notes come before the first prompt, and the system prompt never carries them
+    assert_eq(b.requests[0].messages[0], types.Message.user(notes))
+    assert(!b.requests[0].system.contains("Use tabs."))
+    assert_eq(b.requests[0].messages.len(), 2)
+    let _ = a.run("second")
+    let _ = a.compact().expect("compacts")
+    let _ = a.run("third")
+    // a compaction ran; the summary leads, the notes follow it, once
+    let compacted = b.requests[3].messages
+    assert(compaction.is_summary(compacted[0]))
+    assert_eq(compacted.filter(fn(m) => m == types.Message.user(notes)).len(), 1)
+    assert_eq(compacted[1], types.Message.user(notes))
+    // a resumed agent (even with other notes configured) sees the stored notes, unchanged
+    let a2 = testkit.make_agent(
+        b,
+        st,
+        [],
+        memories: "<system-reminder>Saved memory notes new</system-reminder>",
+    )
+    let _ = a2.resume()
+    assert_eq(
+        a2.messages().filter(fn(m) => m == types.Message.user(notes)).len(),
+        1,
+    )
+    let _ = a2.run("again")
+    let sent = b.requests[b.requests.len() - 1].messages
+    assert(
+        !sent.any(
+            fn(m) => m ==
+                types.Message.user("<system-reminder>Saved memory notes new</system-reminder>"),
+        ),
+    )
+}
+
+fn small2() -> compaction.Settings {
+    return compaction.Settings {
+        context_window: 100000,
+        reserve_tokens: 100,
+        keep_recent_tokens: 20,
+    }
+}

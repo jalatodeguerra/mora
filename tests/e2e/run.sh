@@ -253,11 +253,14 @@ contains "$(cat "$PROJ/.mora/memory.jsonl" 2>/dev/null)" "E2E fact" && ok "note 
 : > "$WORK/requests.jsonl"
 mora_mem -p "hello" --model mock/default --no-session >/dev/null 2>&1
 SYS="$(req_query 'posts[0]["body"]["messages"][0]["content"]')"
-contains "$SYS" "# Memories" && contains "$SYS" "E2E fact" && contains "$SYS" "memory_search" && ok "system prompt has the Memories section with the saved note" || bad "memories in system prompt"
+contains "$SYS" "# Memories" && contains "$SYS" "memory_search" && ! contains "$SYS" "E2E fact" && ok "system prompt has the Memories hint, not the saved note" || bad "memories in system prompt"
+MSGS="$(req_query 'json.dumps([m["content"] for m in posts[0]["body"]["messages"] if m["role"]=="user"])')"
+contains "$(req_query 'posts[0]["body"]["messages"][1]["content"]')" "<system-reminder>Saved memory notes" && contains "$(req_query 'posts[0]["body"]["messages"][1]["content"]')" "E2E fact" && contains "$MSGS" "hello" && ok "the saved note comes in a reminder message before the prompt" || bad "memory notes message: $MSGS"
 : > "$WORK/requests.jsonl"
 mora_mem -p "hello" --model mock/default --no-session --no-memory >/dev/null 2>&1
 SYS="$(req_query 'posts[0]["body"]["messages"][0]["content"]')"
 contains "$SYS" "# Memories" && bad "--no-memory drops the section" || ok "--no-memory drops the section"
+contains "$(req_query 'json.dumps(posts[0]["body"]["messages"])')" "Saved memory notes" && bad "--no-memory sends no notes message" || ok "--no-memory sends no notes message"
 [ "$(req_query 'sum(1 for t in posts[0]["body"]["tools"] if t["function"]["name"].startswith("memory_"))')" = 0 ] && ok "--no-memory drops the tools" || bad "--no-memory tools"
 rm -rf "$PROJ/.mora"
 

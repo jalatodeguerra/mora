@@ -9,6 +9,7 @@
 /// ```
 ///
 /// Every function takes the file locations explicitly (`Paths`), so tests use temp directories.
+import ai.types
 import datetime
 import fs
 import json
@@ -279,17 +280,31 @@ pub fn search(all: List[Memory], query: str, limit: int) -> List[Hit] {
     return sorted.iter().take(limit).to_list()
 }
 
-/// The "Memories" section of the system prompt: pinned notes first, then the newest, as many as
-/// fit in about `max_tokens` (4 bytes a token), plus a hint about the tools. Stable for a session
-/// because it is built once at the start.
-pub fn prompt_section(all: List[Memory], max_tokens: int) -> str {
-    let sb = StrBuilder()
-    sb.push("\n# Memories\n\n")
-    sb.push(
-        "Use memory_search to look up notes saved in earlier sessions, memory_save to keep a durable fact (project conventions, user preferences, decisions) and memory_forget to drop one that is outdated.\n",
-    )
+/// The static "Memories" section of the system prompt: a hint about the memory tools. It does
+/// not depend on what is saved, so the system prompt and the tool definitions stay byte-identical
+/// whatever the store holds (the notes themselves go in `notes_block`).
+pub fn prompt_hint() -> str {
+    return "\n# Memories\n\nUse memory_search to look up notes saved in earlier sessions, memory_save to keep a durable fact (project conventions, user preferences, decisions) and memory_forget to drop one that is outdated.\n"
+}
+
+/// What the message made by `notes_block` starts with.
+pub const NOTES_PREFIX = "<system-reminder>Saved memory notes"
+
+/// Whether `m` is a message made by `notes_block`.
+pub fn is_notes(m: types.Message) -> bool {
+    return match m {
+        User(t) => t.starts_with(NOTES_PREFIX)
+        _       => false
+    }
+}
+
+/// The saved notes as a `<system-reminder>` user message text: pinned notes first, then the
+/// newest, as many as fit in about `max_tokens` (4 bytes a token). Empty when nothing is saved.
+/// It is built once when a session starts and stored with it; it sits in the conversation, after
+/// the tools and the system prompt, so a new note never invalidates the cached prefix.
+pub fn notes_block(all: List[Memory], max_tokens: int) -> str {
     if all.is_empty() {
-        return sb.to_str()
+        return ""
     }
     let ordered = all.sorted_by(
         fn(a, b) => if a.pinned != b.pinned {
@@ -309,9 +324,11 @@ pub fn prompt_section(all: List[Memory], max_tokens: int) -> str {
         lines.push(l)
     }
     let more = all.len() - lines.len()
-    sb.push("\nSaved notes, pinned and newest first:\n{lines.join("\n")}\n")
+    let sb = StrBuilder()
+    sb.push("{NOTES_PREFIX} (pinned and newest first):\n{lines.join("\n")}\n")
     if more > 0 {
         sb.push("({more} more; memory_search finds them)\n")
     }
+    sb.push("</system-reminder>")
     return sb.to_str()
 }

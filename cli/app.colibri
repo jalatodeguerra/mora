@@ -343,12 +343,14 @@ pub fn run() -> int {
         err(e) => return fail("{e}")
     }
     let mut memory_section = ""
+    let mut memory_notes = ""
     if !parsed.flag("no-memory") {
         let mp = memstore.paths(home, cwd)
         for t in memtools.tools_for(mp) {
             tool_list.push(t)
         }
-        memory_section = memstore.prompt_section(memstore.load_all(mp), MEMORY_PROMPT_TOKENS)
+        memory_section = memstore.prompt_hint()
+        memory_notes = memstore.notes_block(memstore.load_all(mp), MEMORY_PROMPT_TOKENS)
     }
     let templates_found = templates.discover(home, context.user_home(), cwd)
     let final_prompt = templates.expand_prompt(prompt_text, templates_found) or prompt_text
@@ -398,6 +400,7 @@ pub fn run() -> int {
         renderer,
         verbose,
         memory_section,
+        memory_notes,
         lsp_setup.hooks,
     )
     let agent = loop.Agent.new(
@@ -415,6 +418,7 @@ pub fn run() -> int {
             hooks: lsp_setup.hooks,
             rules: found_rules,
             advisor: advisor_cfg,
+            memories: memory_notes,
         },
     )
     if parsed.flag("continue") {
@@ -454,7 +458,7 @@ pub fn run() -> int {
     }
 }
 
-/// Token budget of the Memories section of the system prompt.
+/// Token budget of the saved notes block of a session.
 pub const MEMORY_PROMPT_TOKENS = acp_cmd.MEMORY_PROMPT_TOKENS
 
 /// The advisor from `--advisor` / `--advisor-every`, then `config.json`; none when no model is named.
@@ -520,6 +524,7 @@ fn add_ecosystem_tools(
     renderer: render.Renderer,
     verbose: bool,
     memory_section: str,
+    memory_notes: str,
     child_hooks: hooks.Hooks,
 ) -> List[mcp_client.Client] {
     let clients: List[mcp_client.Client] = []
@@ -569,6 +574,7 @@ fn add_ecosystem_tools(
                     max_depth: depth,
                     max_steps: parsed.int_option("max-steps") or MAX_STEPS_DEFAULT,
                     compaction: settings,
+                    memories: memory_notes,
                 },
             ),
         )

@@ -13,6 +13,7 @@ import agent.rules
 import agent.store
 import agent.todo
 import agent.tool
+import memory.store as memstore
 import util.abort
 import util.jsonx
 
@@ -46,6 +47,9 @@ pub struct AgentConfig {
     pub max_rule_retries: int = 3
     /// The advisor model (see `agent.advisor`), if any.
     pub advisor: advisor.Settings? = none
+    /// The session's memory notes (`memory.store.notes_block`), a `<system-reminder>` user message
+    /// recorded before the first prompt of a new session. Never part of `system`.
+    pub memories: str = ""
 }
 
 /// Mutable bookkeeping of one `run`.
@@ -345,7 +349,7 @@ impl Agent {
         let rebuilt_ids = [cid]
         // Injected stream rules stay in the context, right after the summary.
         for (k, m) in self.history[0..idx].iter().enumerate() {
-            if rules.is_reminder(m) {
+            if rules.is_reminder(m) || memstore.is_notes(m) {
                 rebuilt.push(m)
                 rebuilt_ids.push(self.history_ids[k])
             }
@@ -397,6 +401,11 @@ impl Agent {
     }
 
     fn drive(self, prompt: str, st: RunState) -> events.Outcome {
+        if self.history.is_empty() && !self.cfg.memories.is_empty() {
+            self.record(types.Message.user(self.cfg.memories)) or |e| {
+                return self.finish(st, types.StopReason.Error, some("cannot save message: {e}"))
+            }
+        }
         self.record(types.Message.user(prompt)) or |e| {
             return self.finish(st, types.StopReason.Error, some("cannot save message: {e}"))
         }

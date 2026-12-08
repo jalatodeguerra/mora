@@ -45,7 +45,7 @@ pub struct Options {
     pub advisor: advisor.Settings?
 }
 
-/// Token budget of the Memories section of the system prompt.
+/// Token budget of the saved notes block of a session.
 pub const MEMORY_PROMPT_TOKENS = 400
 
 /// The line source of the transport: the next line of stdin. `io.read_line` suspends only the
@@ -69,12 +69,14 @@ fn build_session(o: Options, a: server.BuildArgs) -> server.Built {
     }
     let tool_list: List[tool.Tool] = base.map(fn(t) => a.wrap(t))
     let mut memory_section = ""
+    let mut memory_notes = ""
     if !o.no_memory {
         let mp = memstore.paths(o.home, a.cwd)
         for t in memtools.tools_for(mp) {
             tool_list.push(t)
         }
-        memory_section = memstore.prompt_section(memstore.load_all(mp), MEMORY_PROMPT_TOKENS)
+        memory_section = memstore.prompt_hint()
+        memory_notes = memstore.notes_block(memstore.load_all(mp), MEMORY_PROMPT_TOKENS)
     }
     let lsp_setup = match setup.install(tool_list, o.lsp, a.cwd, o.no_lsp, hooks.NoHooks {}) {
         ok(i) => i
@@ -145,6 +147,7 @@ fn build_session(o: Options, a: server.BuildArgs) -> server.Built {
                     max_depth: o.subagent_depth,
                     max_steps: o.max_steps,
                     compaction: o.settings,
+                    memories: memory_notes,
                 },
             ),
         )
@@ -160,6 +163,7 @@ fn build_session(o: Options, a: server.BuildArgs) -> server.Built {
         hooks: lsp_setup.hooks,
         rules: found_rules,
         advisor: o.advisor,
+        memories: memory_notes,
     }
 }
 

@@ -1,3 +1,4 @@
+import memory.store as memstore
 import json
 import regex
 import agent.advisor
@@ -296,11 +297,23 @@ test "internal user messages replay as thoughts, not as something the user said"
         types.Message.user(rules.reminder(rule)),
         types.Message.user(advisor.reminder("check the tests")),
         compaction.summary_message("things happened"),
+        types.Message.user(
+            memstore.notes_block(
+                [memstore.Memory { id: "i", ts: "t", scope: "project", content: "n" }],
+                100,
+            ),
+        ),
     ]
     let ups = proto.replay_updates(msgs, "/w")
     assert_eq(
         ups.map(fn(u) => jsonx.get_str(u, "sessionUpdate") or ""),
-        ["user_message_chunk", "agent_thought_chunk", "agent_thought_chunk", "agent_thought_chunk"],
+        [
+            "user_message_chunk",
+            "agent_thought_chunk",
+            "agent_thought_chunk",
+            "agent_thought_chunk",
+            "agent_thought_chunk",
+        ],
     )
 }
 
