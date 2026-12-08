@@ -432,7 +432,11 @@ test "write_raw writes through a symlinked config.json and leaves no temp files"
     fs.create_dir("{d}/dots").expect("dir")
     fs.create_dir("{d}/home").expect("dir")
     fs.write("{d}/dots/config.json", r#"{"keep":1}"#).expect("w")
-    fs.symlink("{d}/dots/config.json", "{d}/home/config.json").expect("link")
+    // Creating a symlink needs admin rights or Developer Mode on Windows: skip when refused.
+    if fs.symlink("{d}/dots/config.json", "{d}/home/config.json").is_err() {
+        let _ = fs.remove_tree(d)
+        return
+    }
     set_path("{d}/home", ["shell"], some(json.Value.str("sh"))).expect("sets")
     let st = fs.stat("{d}/home/config.json").expect("stat")
     assert_eq(st.kind, "symlink")
