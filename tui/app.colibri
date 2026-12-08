@@ -84,6 +84,8 @@ class Ui {
     hint: str = ""
     hint_until: float = 0.0
     last_group: List[transcript.ToolRec] = []
+    /// The Ctrl+O panel (the last tool group expanded) is open in the live area.
+    expanded: bool = false
     last_answer: str = ""
     /// Tokens of finished runs and of the run in progress.
     tok_in: int = 0
@@ -263,12 +265,10 @@ impl Ui {
         }
         let now = time.now()
         let lines: List[str] = transcript.render_live(self.live, self.w, self.st, self.frame, now)
-        for l in self.q.render(self.w, self.st) {
-            lines.push(l)
-        }
+        let below: List[str] = self.q.render(self.w, self.st)
         if let some(m) = self.menu {
             for l in m.render(self.w, self.st) {
-                lines.push(l)
+                below.push(l)
             }
         }
         let border = if self.running || !self.busy.is_empty() {
@@ -277,12 +277,30 @@ impl Ui {
             ansi.GREY_SGR
         }
         let view = self.ed.render(self.w, self.theme, border, placeholder: "Message mora")
+        let panel = self.expanded_panel(lines.len() + below.len() + view.lines.len() + 1)
+        for l in panel {
+            lines.push(l)
+        }
+        for l in below {
+            lines.push(l)
+        }
         let top = lines.len()
         for l in view.lines {
             lines.push(l)
         }
         lines.push(commands.footer_line(self.footer(), self.w, self.st))
         self.scr.commit_and_draw(commit, lines, some((top + view.cursor_row, view.cursor_col)))
+    }
+
+    /// The Ctrl+O panel: the last tool group expanded, cut to the rows the terminal has left
+    /// (at least 3) with a dim `… N more lines` at the end. `used` is the number of other live
+    /// rows. Empty when the panel is closed.
+    fn expanded_panel(self, used: int) -> List[str] {
+        if !self.expanded || self.last_group.is_empty() {
+            return []
+        }
+        let all = transcript.render_expanded(self.last_group, self.w, self.st)
+        return viewkit.cap_rows(all, (self.h - used).max(3), self.st)
     }
 
     // ---- messages ----
@@ -420,6 +438,12 @@ impl Ui {
         if self.on_menu_key(k) {
             return
         }
+        if self.expanded && k.code == .Esc {
+            self.expanded = false
+            if !self.running && self.busy.is_empty() {
+                return
+            }
+        }
         let act = self.ed.handle_key(k)
         match act {
             None => {}
@@ -458,12 +482,12 @@ impl Ui {
                 )
             }
             ExpandTools => {
-                if self.last_group.is_empty() {
+                if self.expanded {
+                    self.expanded = false
+                } else if self.last_group.is_empty() {
                     self.set_hint("no tool group yet", 2.0)
                 } else {
-                    for l in transcript.render_expanded(self.last_group, self.w, self.st) {
-                        self.pending.push(l)
-                    }
+                    self.expanded = true
                 }
             }
             PullQueue => self.pull_queue()
@@ -912,7 +936,18 @@ impl Ui {
         self.agent = self.fresh_agent(st, sid)
         self.session_path = path
         self.reset_conversation()
+        self.fresh_screen()
         self.notice(transcript.Level.Dim, "new session")
+    }
+
+    /// Pushes the old screen up into the scrollback and starts a clean one with the banner.
+    fn fresh_screen(self) {
+        if !self.pending.is_empty() {
+            self.scr.commit(self.pending)
+            self.pending = []
+        }
+        self.scr.reset()
+        self.commit_items([transcript.Item.Banner(text: banner_text())])
     }
 
     fn reset_conversation(self) {
@@ -920,6 +955,7 @@ impl Ui {
         self.live = transcript.Live.new()
         self.live.show_thinking = keep
         self.last_group = []
+        self.expanded = false
         self.last_answer = ""
         self.tok_in = 0
         self.tok_out = 0
@@ -960,6 +996,7 @@ impl Ui {
         self.agent = a
         self.session_path = js.path
         self.reset_conversation()
+        self.fresh_screen()
         self.replay(a.messages(), 12)
         self.notice(transcript.Level.Dim, "resumed a session of {n} messages")
     }

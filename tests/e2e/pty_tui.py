@@ -88,28 +88,121 @@ def plain(b):
     return ANSI.sub(b"", b).decode("utf-8", "replace").replace("\r", "")
 
 
+class VT:
+    """A tiny terminal for mora's output: absolute cursor moves, erase line/screen, newline
+    scrolling into a scrollback list. Everything else (colours, modes, OSC) is skipped."""
+
+    CSI = re.compile(r"\x1b\[([0-9;?]*)([ -/]*)([@-~])")
+    OSC = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+
+    def __init__(self, rows=30):
+        self.h = rows
+        self.rows = [""] * rows
+        self.scrollback = []
+        self.r = 0
+        self.c = 0
+
+    def feed(self, data):
+        s = data.decode("utf-8", "replace")
+        i = 0
+        while i < len(s):
+            ch = s[i]
+            if ch == "\x1b":
+                m = self.CSI.match(s, i) or self.OSC.match(s, i)
+                if m is None:
+                    i += 1
+                    continue
+                if m.re is self.CSI:
+                    args, fin = m.group(1), m.group(3)
+                    nums = [int(x) if x.isdigit() else 0 for x in args.lstrip("?").split(";")]
+                    if fin == "H":
+                        self.r = min(max(nums[0] or 1, 1), self.h) - 1
+                        self.c = (nums[1] if len(nums) > 1 and nums[1] else 1) - 1
+                    elif fin == "K" and nums[0] == 2:
+                        self.rows[self.r] = ""
+                    elif fin == "J":
+                        for k in range(self.r, self.h):
+                            self.rows[k] = ""
+                i = m.end()
+            elif ch == "\n":
+                if self.r == self.h - 1:
+                    self.scrollback.append(self.rows.pop(0))
+                    self.rows.append("")
+                else:
+                    self.r += 1
+                i += 1
+            elif ch == "\r":
+                self.c = 0
+                i += 1
+            else:
+                self.rows[self.r] += ch
+                i += 1
+
+    def text(self):
+        return "\n".join(self.scrollback + self.rows)
+
+
+def screen_of(t):
+    vt = VT(30)
+    vt.feed(t.buf)
+    return vt
+
+
+def dump(label, vt):
+    if os.environ.get("PTY_DUMP"):
+        print("--- " + label)
+        for k, r in enumerate(vt.rows):
+            print("{:2} |{}".format(k, r))
+
+
+def box_row(vt):
+    """Index of the last row of the editor box (the border just above the footer)."""
+    for k in range(vt.h - 1, -1, -1):
+        if "╰" in vt.rows[k]:
+            return k
+    return -1
+
+
 # --- scenario 1: prompt, tool group, answer, Ctrl+D ---------------------------------------
 pid, fd = start(["--model", "mock/default", "--no-session"])
 t = Term(pid, fd)
 check("banner shows", t.wait_for("for commands"))
 t.wait_for("Message mora", 5)
+t.pump(0.3)
+vt = screen_of(t)
+check("after start the editor box ends on the last-but-one row", box_row(vt) == vt.h - 2, repr(vt.rows[-6:]))
+check("the footer is on the last row", vt.rows[-1].strip() != "", repr(vt.rows[-3:]))
+check("the banner is at the top of a clean screen", "for commands" in "".join(vt.rows[:6]), repr(vt.rows[:6]))
 t.send("Read hello.txt and tell me what it says")
 time.sleep(0.2)
 t.send("\r")
 check("answer streams to the terminal", t.wait_for("The file says: hello from mora"))
 t.pump(1.0)
+vt = screen_of(t)
+check("after a short answer the editor box is still on the last-but-one row", box_row(vt) == vt.h - 2, repr(vt.rows[-8:]))
 out = plain(t.buf)
 check("tool calls are one collapsed group line", "▸ read hello.txt" in out or "▸ 1 tool" in out, out[-600:])
 check("user message echoed with the prompt mark", "> Read hello.txt" in out)
 check("no expanded tool rows by default", "● read" not in out)
-t.send("\x0f")  # Ctrl+O prints the last group expanded
+t.send("\x0f")  # Ctrl+O opens the last group expanded in the live area
 check("Ctrl+O expands the last group", t.wait_for("▾"))
+t.pump(0.3)
+vt = screen_of(t)
+dump("panel open", vt)
+check("the panel is in the live area above the editor", any("▾" in r for r in vt.rows) and box_row(vt) == vt.h - 2, repr(vt.rows[-12:]))
+t.send("\x0f")  # Ctrl+O again closes it
+t.pump(0.5)
+vt = screen_of(t)
+check("Ctrl+O twice shows the group once and closes the panel", t.buf.count("▾".encode()) == 1 and not any("▾" in r for r in vt.rows), str(t.buf.count("▾".encode())))
+check("the editor box is back on the last-but-one row", box_row(vt) == vt.h - 2, repr(vt.rows[-8:]))
 t.send("\x04")  # Ctrl+D on an empty editor
 code = t.finish()
 check("Ctrl+D exits with code 0", code == 0, str(code))
 tail = t.buf[-200:]
 check("cursor is shown again on exit", b"\x1b[?25h" in t.buf[-400:], repr(tail))
 check("terminal modes restored (paste mode off)", b"\x1b[?2004l" in t.buf)
+vt = screen_of(t)
+check("no duplicate expanded group in the final output", vt.text().count("▾") == 0, str(vt.text().count("▾")))
 
 # --- scenario 2: slash command, Esc/Ctrl+C handling ----------------------------------------
 pid, fd = start(["--model", "mock/default", "--no-session"])
@@ -166,6 +259,12 @@ t.send("/model mock/hang\r")
 check("/model switches", t.wait_for("model: mock/hang"))
 t.send("/new\r")
 check("/new starts a session", t.wait_for("new session"))
+t.pump(0.4)
+vt = screen_of(t)
+dump("after /new", vt)
+check("after /new the editor box is still on the last-but-one row", box_row(vt) == vt.h - 2, repr(vt.rows[-8:]))
+check("after /new the screen starts with the banner at the top", "for commands" in "".join(vt.rows[:6]) and "/model mock/hang" not in "".join(vt.rows), repr(vt.rows[:8]))
+check("the old screen went to the scrollback", "model: mock/hang" in "\n".join(vt.scrollback), repr(vt.scrollback[-8:]))
 t.send("go")
 time.sleep(0.2)
 t.send("\r")

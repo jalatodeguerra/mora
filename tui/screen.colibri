@@ -1,40 +1,64 @@
-/// The inline renderer: a "live area" at the bottom of the terminal that is redrawn in place,
-/// with finished lines committed once into the scrollback above it.
+/// The bottom-pinned renderer: the screen is owned by the app, committed lines fill it from the
+/// top, and the live area (menus, editor box, footer) is always on the last rows.
 ///
 /// Rules this relies on (so the app must follow them):
-/// - The cursor is at column 0 of an empty row when the first frame is drawn (print the banner
-///   with a trailing newline first).
 /// - Every line is at most `width` columns, so nothing auto-wraps (see `tui.text`).
 /// - Nothing else writes to the terminal while the screen is in use.
+///
+/// Design:
+/// - The first frame takes the screen over without destroying what the user had: it writes
+///   `height` newlines (everything visible scrolls into the scrollback) and homes the cursor.
+///   `reset` does the same for `/new` (only the committed rows are pushed up). From then on every
+///   position is absolute (`CSI row;col H`).
+/// - `top` is the first row below the committed lines. Rows `top..height-1` are the live region;
+///   its content is bottom-aligned (blank padding rows first), so the last live line is on the
+///   last row. `commit` writes lines at `top` and moves it down; when committed lines plus live
+///   lines no longer fit, newlines at the last row scroll the oldest rows into the scrollback.
+/// - Frames redraw only the rows that differ from the previous frame. Each row is erased first
+///   (`CSI 2K`) and then written; nothing is erased after a full-width line (pending wrap).
+/// - Resize: how the terminal reflowed the committed rows is unknown, so `top` becomes
+///   `height - live_len` and the whole region is redrawn at the new size. Committed content above
+///   stays wherever the terminal put it, and a window that grew leaves a gap of blank rows
+///   between the committed lines and the live area until the next scroll.
+/// - Exit: the region is erased and the cursor left at `top`, so the shell prompt follows the
+///   transcript.
 ///
 /// Every frame is one `write` call wrapped in synchronized-output sequences, followed by a
 /// flush done by the writer. A frame that changes nothing writes nothing.
 ///
 /// ```text
 /// let screen = screen.Screen.stdout(width, height)
+/// screen.commit(banner_lines)
 /// screen.draw(live_lines, some((row, col)))        // redraw only what changed
-/// screen.commit(finished_lines)                    // into scrollback, live area redrawn below
+/// screen.commit(finished_lines)                    // above the live area, which stays pinned
+/// screen.reset()                                   // /new: push the screen up, start clean
 /// screen.resize(w, h); screen.draw(...)            // on Event.Resize
 /// screen.clear_live()                              // on exit
 /// ```
 import io
-import os
 import tui.ansi
-import tui.text
 
-/// The live area renderer. `write` receives each frame as one string.
+/// Marks a screen row whose content is not known.
+const UNKNOWN = "\u{0}?"
+
+/// The screen renderer. `write` receives each frame as one string.
 pub class Screen {
     width: int
     height: int
     out: fn(str)
+    /// The live lines currently shown (clipped to the height), bottom-aligned.
     live: List[str] = []
-    // row of the live area the terminal cursor is on, and its column
-    at_row: int = 0
-    at_col: int = 0
+    /// First row below the committed lines.
+    top: int = 0
+    /// What each screen row holds (`UNKNOWN` above `top` and after commits).
+    grid: List[str] = []
     cursor: (int, int)? = none
     cursor_visible: bool = false
-    /// Whether the terminal re-wraps the rows of the screen when it is resized.
-    reflow: bool = true
+    /// The screen has been taken over.
+    started: bool = false
+    /// The next frame takes the screen over again (`reset`).
+    renew: bool = false
+    /// The next frame recomputes `top` and redraws the region (resize).
     full: bool = false
     frames: int = 0
 }
@@ -44,55 +68,16 @@ fn flushing_stdout(s: str) {
     io.flush()
 }
 
-fn rows_of(line: str, width: int) -> int {
-    let w = text.visible_width(line)
-    if w <= width || width <= 0 {
-        return 1
-    }
-    return (w + width - 1) / width
-}
-
-/// Whether the terminal is known to re-wrap its rows when resized (iTerm2, kitty, VTE, Windows
-/// Terminal, WezTerm, Ghostty, Alacritty, foot, tmux ...). xterm and unknown terminals are
-/// assumed not to.
-fn terminal_reflows() -> bool {
-    for v in [
-        "TERM_PROGRAM",
-        "VTE_VERSION",
-        "KITTY_WINDOW_ID",
-        "WT_SESSION",
-        "WEZTERM_PANE",
-        "ALACRITTY_LOG",
-        "TMUX",
-    ] {
-        if os.env(v) != none {
-            return true
-        }
-    }
-    let t = os.env("TERM") or ""
-    return t.starts_with("xterm-kitty")
-        || t.starts_with("alacritty")
-        || t.starts_with("foot")
-        || t.starts_with("xterm-ghostty")
-}
+fn goto(row: int, col: int) -> str => "\u{1b}[{row + 1};{col + 1}H"
 
 impl Screen {
     /// A screen that sends frames to `write` (tests capture them; the real one is `stdout`).
     pub fn new(width: int, height: int, write: fn(str)) -> Screen {
-        return Screen { width: width.max(1), height: height, out: write }
+        return Screen { width: width.max(1), height: height.max(1), out: write }
     }
 
     /// A screen on standard output: one `io.write` and `io.flush` per frame.
-    pub fn stdout(width: int, height: int) -> Screen {
-        let s = Screen.new(width, height, flushing_stdout)
-        s.reflow = terminal_reflows()
-        return s
-    }
-
-    /// Declares whether the terminal re-wraps rows on resize (see `rewind`).
-    pub fn set_reflow(self, on: bool) {
-        self.reflow = on
-    }
+    pub fn stdout(width: int, height: int) -> Screen => Screen.new(width, height, flushing_stdout)
 
     /// The size the screen draws for.
     pub fn size(self) -> (int, int) => (self.width, self.height)
@@ -103,32 +88,40 @@ impl Screen {
     /// The live lines currently on screen (clipped to the height).
     pub fn live_lines(self) -> List[str] => self.live.clone()
 
-    /// The terminal changed size. The next `draw` or `commit` clears the live area (allowing for
-    /// the terminal re-wrapping it at the new width) and draws it again in full; scrollback is
-    /// left alone.
+    /// The first screen row (0-based) below the committed lines.
+    pub fn top_row(self) -> int => self.top
+
+    /// The terminal changed size. The next frame moves `top` to the top of the live region and
+    /// redraws it in full; committed rows are left alone.
     pub fn resize(self, width: int, height: int) {
         if width != self.width || height != self.height {
             self.width = width.max(1)
-            self.height = height
+            self.height = height.max(1)
             self.full = true
         }
     }
 
-    /// Forces the next frame to clear and redraw the whole live area.
+    /// Forces the next frame to redraw the whole live region.
     pub fn invalidate(self) {
         self.full = true
     }
 
+    /// Starts over on a clean screen: the next frame erases the live region, pushes the committed
+    /// rows up into the scrollback (not destroyed) and draws from the top row again.
+    pub fn reset(self) {
+        self.renew = true
+    }
+
     /// Redraws the live area as `lines`, with the hardware cursor at `cursor` (row, column
-    /// within `lines`; `none` keeps it hidden). Only rows from the first changed one are
-    /// rewritten. When `lines` is taller than the terminal only its bottom rows are shown, and
-    /// `cursor` is adjusted.
+    /// within `lines`; `none` keeps it hidden). The lines are bottom-aligned on the screen. When
+    /// `lines` is taller than the terminal only its bottom rows are shown, and `cursor` is
+    /// adjusted.
     pub fn draw(self, lines: List[str], cursor: (int, int)?) {
         self.frame([], lines, cursor)
     }
 
-    /// Writes finished `lines` into the scrollback above the live area, then redraws the live
-    /// area (as it was) below them, all in one frame.
+    /// Writes finished `lines` below the committed ones (scrolling the oldest into the
+    /// scrollback when the screen is full), then redraws the live area (as it was).
     pub fn commit(self, lines: List[str]) {
         self.frame(lines, self.live.clone(), self.cursor)
     }
@@ -138,11 +131,24 @@ impl Screen {
         self.frame(lines, live, cursor)
     }
 
-    /// Erases the live area and shows the cursor where it started (for exit).
+    /// Erases the live region and leaves the cursor at column 0 of the first row below the
+    /// committed lines, visible (for exit).
     pub fn clear_live(self) {
         let b = StrBuilder()
-        self.rewind(b)
-        b.push(ansi.erase_below())
+        if self.started {
+            let mut r = self.top
+            while r < self.height {
+                b.push(goto(r, 0))
+                b.push(ansi.erase_line())
+                r += 1
+            }
+            if self.top >= self.height {
+                b.push(goto(self.height - 1, 0))
+                b.push("\r\n")
+            } else {
+                b.push(goto(self.top, 0))
+            }
+        }
         b.push(ansi.show_cursor())
         self.emit(b.to_str())
         self.live = []
@@ -158,43 +164,29 @@ impl Screen {
         self.out(s)
     }
 
-    /// Appends the moves that put the cursor at column 0 of the live area's first row, and
-    /// forgets the previous lines. After a resize on a terminal that re-wraps (`reflow`) the rows
-    /// are counted as it re-wrapped them at the new width. Elsewhere (xterm, unknown terminals)
-    /// rows keep their number, so the live area is `at_row` rows tall: counting wrapped rows
-    /// there would climb into committed scrollback and erase it. If the guess is wrong the
-    /// worst case is a stale copy of the top of the live area left in the scrollback, which is
-    /// preferred to ever erasing committed lines.
-    fn rewind(self, b: StrBuilder) {
-        let mut up = self.at_row
-        if self.full && self.reflow {
-            up = 0
-            for i in 0..self.at_row.min(self.live.len()) {
-                up += rows_of(self.live[i], self.width)
-            }
-            up += self.at_col / self.width
+    fn forget(self) {
+        self.grid = []
+        for _ in 0..self.height {
+            self.grid.push(UNKNOWN)
         }
-        b.push(ansi.up(up))
-        b.push("\r")
-        self.at_row = 0
-        self.at_col = 0
-        self.full = false
     }
 
-    fn move_rows(self, b: StrBuilder, to: int) {
-        if to < self.at_row {
-            b.push(ansi.up(self.at_row - to))
-        } else if to > self.at_row {
-            b.push(ansi.down(to - self.at_row))
+    /// Scrolls the screen up `k` rows with newlines at the last row.
+    fn scroll(self, b: StrBuilder, k: int) {
+        if k <= 0 {
+            return
         }
-        self.at_row = to
+        b.push(goto(self.height - 1, 0))
+        for _ in 0..k {
+            b.push("\n")
+        }
     }
 
     fn frame(self, commits: List[str], lines_in: List[str], cursor_in: (int, int)?) {
         // keep only the bottom rows that fit on the terminal
         let mut lines = lines_in
         let mut cursor = cursor_in
-        if self.height > 0 && lines.len() > self.height {
+        if lines.len() > self.height {
             let drop = lines.len() - self.height
             lines = lines[drop..]
             if let some((r, c)) = cursor {
@@ -208,78 +200,111 @@ impl Screen {
                 cursor = some((r, c.max(0).min(self.width - 1)))
             }
         }
+        let n = lines.len()
 
         let b = StrBuilder()
-        let mut prev = self.live
-        let mut rewrote = false
-        if self.full || !commits.is_empty() {
-            // clear the whole live area, print the commits, draw the new area from its top
-            self.rewind(b)
+        let mut wrote = false
+        if !self.started || self.renew {
+            // take the screen over: everything visible goes into the scrollback
             b.push(ansi.hide_cursor())
-            b.push(ansi.erase_below())
-            for l in commits {
-                b.push(l)
-                b.push("\r\n")
+            if !self.started {
+                b.push(goto(self.height - 1, 0))
+                for _ in 0..self.height {
+                    b.push("\n")
+                }
+            } else {
+                let mut r = self.top
+                while r < self.height {
+                    b.push(goto(r, 0))
+                    b.push(ansi.erase_line())
+                    r += 1
+                }
+                self.scroll(b, self.top.min(self.height))
             }
-            prev = []
-            rewrote = true
+            b.push(goto(0, 0))
+            self.top = 0
+            self.started = true
+            self.renew = false
+            self.full = false
+            self.forget()
+            wrote = true
+        } else if self.full {
+            b.push(ansi.hide_cursor())
+            self.top = (self.height - n).max(0)
+            self.forget()
+            self.full = false
+            wrote = true
         }
 
-        // the first row that differs
-        let common = prev.len().min(lines.len())
-        let mut d = 0
-        while d < common && prev[d] == lines[d] {
-            d += 1
-        }
-        let changed = d < prev.len() || d < lines.len()
-        if changed {
-            if !rewrote {
+        if !commits.is_empty() {
+            if !wrote {
                 b.push(ansi.hide_cursor())
             }
-            rewrote = true
-            if d >= lines.len() {
-                // only shrinking: erase from the row after the last
-                self.move_rows(b, d)
-                b.push("\r")
-                b.push(ansi.erase_below())
-            } else {
-                if d >= prev.len() && prev.len() > 0 && self.at_row < d {
-                    // growing: step below the last old row
-                    self.move_rows(b, prev.len() - 1)
-                    b.push("\r\n")
-                    self.at_row = d
+            wrote = true
+            for l in commits {
+                if self.top >= self.height {
+                    // no room left: the oldest row scrolls into the scrollback
+                    self.scroll(b, 1)
+                    b.push(ansi.erase_line())
+                    b.push(l)
                 } else {
-                    self.move_rows(b, d)
+                    b.push(goto(self.top, 0))
+                    b.push(ansi.erase_line())
+                    b.push(l)
+                    self.top += 1
                 }
-                // Erase first, then draw: `CSI J` from column 0 clears this row and everything
-                // below it. Nothing is erased after a line, because a full-width line leaves
-                // xterm-family terminals in the pending-wrap state, where `CSI K` or `CSI J`
-                // would also erase the last column that was just written.
-                b.push("\r")
-                b.push(ansi.erase_below())
-                for i in d..lines.len() {
-                    if i > d {
-                        b.push("\r\n")
-                    }
-                    b.push(lines[i])
-                }
-                self.at_row = lines.len() - 1
-                // a full-width line leaves the cursor in the last cell (pending wrap)
-                self.at_col = text.visible_width(lines[lines.len() - 1]).min(self.width - 1)
             }
+            self.forget()
+        }
+
+        // make room for the live lines
+        let over = self.top + n - self.height
+        if over > 0 {
+            if !wrote {
+                b.push(ansi.hide_cursor())
+            }
+            wrote = true
+            self.scroll(b, over)
+            self.top = (self.top - over).max(0)
+            let moved: List[str] = []
+            for r in 0..self.height {
+                moved.push(if r + over < self.height { self.grid[r + over] } else { UNKNOWN })
+            }
+            self.grid = moved
+        }
+
+        // rewrite the rows that differ (padding rows are blank)
+        if self.grid.len() != self.height {
+            self.forget()
+        }
+        let first = self.height - n
+        let mut r = self.top
+        while r < self.height {
+            let want = if r < first { "" } else { lines[r - first] }
+            if self.grid[r] != want {
+                if !wrote {
+                    b.push(ansi.hide_cursor())
+                }
+                wrote = true
+                // Erase first, then write: a full-width line leaves xterm-family terminals in
+                // the pending-wrap state, where an erase after it would clear the last column.
+                b.push(goto(r, 0))
+                b.push(ansi.erase_line())
+                b.push(want)
+                self.grid[r] = want
+            }
+            r += 1
         }
 
         // cursor
         let mut want_visible = false
-        if let some((r, c)) = cursor {
+        if let some((cr, cc)) = cursor {
             want_visible = true
-            if rewrote || self.cursor != some((r, c)) || !self.cursor_visible {
-                self.move_rows(b, r)
-                b.push(ansi.to_col(c))
-                self.at_col = c
+            if wrote || self.cursor != some((cr, cc)) || !self.cursor_visible {
+                b.push(goto(first + cr, cc))
             }
         }
-        if rewrote {
+        if wrote {
             if want_visible {
                 b.push(ansi.show_cursor())
             }
@@ -296,7 +321,7 @@ impl Screen {
         if body.is_empty() {
             return
         }
-        if rewrote {
+        if wrote {
             self.emit("{ansi.sync_begin()}{body}{ansi.sync_end()}")
         } else {
             self.emit(body)

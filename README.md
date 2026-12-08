@@ -207,27 +207,31 @@ Sessions are JSONL files at `$MORA_HOME/sessions/<cwd-slug>/<timestamp>_<id>.jso
 directory in it). With a prompt (`-p`, positional words), or when stdin or stdout is not a
 terminal, mora runs in print mode as before; `mora acp` is unchanged.
 
-The UI is **inline**: it does not take over the screen. Finished output (your messages, answers,
-one line per tool group, notices) is written once into the terminal's normal scrollback, so you
-can scroll, select and copy as usual; only a small live area at the bottom (the running
-tools and streaming answer, queued messages, menus, the input box and a footer with directory,
-git branch, model, context %, tokens, cache hit %, todo progress) is redrawn. Tool calls are
-collapsed and grouped: every run of consecutive tool calls is one line such as
-`▸ 3 tools  read ×2 · bash   ✓ 3 ok`; press Ctrl+O to print the last group expanded.
+The UI is **inline**: it stays in the terminal's normal scrollback, so you can scroll, select and
+copy as usual. Starting mora scrolls the previous terminal output up (it is not erased) and
+begins on a clean screen with the banner at the top. Finished output (your messages, answers, one
+line per tool group, notices) is written once below it, and the **composer stays at the bottom**:
+the input box and the footer (directory, git branch, model, context %, tokens, cache hit %, todo
+progress) are always on the last rows, with menus, queued messages and the running tools and
+streaming answer just above them. `/new` and `/resume` reset the screen the same way (the old
+content moves up into the scrollback). Tool calls are collapsed and grouped: every run of
+consecutive tool calls is one line such as `▸ 3 tools  read ×2 · bash   ✓ 3 ok`; press Ctrl+O
+to show the last group expanded in a panel above the input box, and Ctrl+O or Esc again to close
+it (nothing is printed twice).
 
 | Key | Action |
 | --- | --- |
 | Enter | send; while a run is going, queue as steering (delivered after the current tool) |
 | Alt+Enter | while running: queue a follow-up (sent when the run ends) |
 | Ctrl+J, Shift+Enter | newline (Shift+Enter needs a terminal with Kitty keys) |
-| Esc | abort the run (queued messages go back to the editor); close a menu |
+| Esc | abort the run (queued messages go back to the editor); close a menu or the Ctrl+O panel |
 | Ctrl+C | clear the editor; on an empty one press twice to exit; while running: abort |
 | Ctrl+D | exit when the editor is empty |
 | Up / Down | move in the editor; on the first/last line browse prompt history (`$MORA_HOME/history.jsonl`) |
 | Alt+Up | pull queued messages back into the editor |
 | Tab | complete `/command` or `@file` |
 | Ctrl+T | show/hide thinking (committed in full for later turns) |
-| Ctrl+O | print the last tool group expanded |
+| Ctrl+O | toggle the last tool group expanded (panel above the input box) |
 | Ctrl+A/E, Alt+B/F, Ctrl+W, Ctrl+U/K, Alt+Backspace | editing |
 
 Large pastes (more than 10 lines or 1000 characters) show as `[paste #1 +42 lines]` and are
