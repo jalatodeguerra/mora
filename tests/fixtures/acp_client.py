@@ -82,7 +82,7 @@ class Client:
             self.agent_requests.append(msg)
             res = self.handler(msg["method"], msg["params"])
             if isinstance(res, dict) and "__error__" in res:
-                self.send({"id": msg["id"], "error": {"code": -32603, "message": res["__error__"]}})
+                self.send({"id": msg["id"], "error": {"code": res.get("__code__", -32603), "message": res["__error__"]}})
             else:
                 self.send({"id": msg["id"], "result": res if res is not None else {}})
         elif msg.get("method") == "session/update":
@@ -445,19 +445,36 @@ def scenario_fs(env):
         check("the client did the writing", os.path.exists(out) and open(out, encoding="utf-8").read().endswith("<client>"))
     finally:
         c.close()
-    # a client that cannot read falls back to the local file
+    # a client that refuses a read is reported, not bypassed with the local file
     seen.clear()
 
     def failing(method, params):
         if method == "fs/read_text_file":
-            return {"__error__": "no such buffer"}
+            return {"__error__": "outside the workspace", "__code__": -32000}
 
     c = env.client("mock/default", handler=failing)
     try:
         init(c, fs=True)
         sid = new_session(c, env.work)
         c.request("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": "read hello.txt"}]})
-        check("a failing client read falls back to the local file",
+        msg = text_of(c, "agent_message_chunk")
+        check("a client refusal reaches the model, not the local file",
+              "outside the workspace" in msg and "hello from mora" not in msg, msg)
+    finally:
+        c.close()
+    # a client without the method falls back to the local file
+    seen.clear()
+
+    def missing(method, params):
+        if method == "fs/read_text_file":
+            return {"__error__": "Method not found", "__code__": -32601}
+
+    c = env.client("mock/default", handler=missing)
+    try:
+        init(c, fs=True)
+        sid = new_session(c, env.work)
+        c.request("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": "read hello.txt"}]})
+        check("a client without fs/read_text_file falls back to the local file",
               "hello from mora" in text_of(c, "agent_message_chunk"), text_of(c, "agent_message_chunk"))
     finally:
         c.close()

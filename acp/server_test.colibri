@@ -12,6 +12,7 @@ import agent.tool
 import acp.server
 import ai.request
 import ai.types
+import tools.read
 import tools.todo
 import tools.write
 import util.abort
@@ -208,6 +209,13 @@ fn answer(r: Rig, request: json.Value, outcome: str) {
     send(
         r,
         "\{\"jsonrpc\":\"2.0\",\"id\":{(request.get("id") or json.Value.null()).as_int() or 0},\"result\":{outcome}\}",
+    )
+}
+
+fn answer_error(r: Rig, request: json.Value, code: int, message: str) {
+    send(
+        r,
+        "\{\"jsonrpc\":\"2.0\",\"id\":{(request.get("id") or json.Value.null()).as_int() or 0},\"error\":\{\"code\":{code},\"message\":\"{message}\"\}\}",
     )
 }
 
@@ -598,6 +606,32 @@ test "client file access: read and write go through the client when it offers th
             && jsonx.get_str(u, "status") == some("completed"),
     )
     assert(read_result[0].to_json().expect("json").contains("buffer text"))
+    finish(r)
+}
+
+test "client file access: a client refusal is reported, not bypassed with the local disk" {
+    let dir = fs.make_temp_dir("mora-acp-g-").expect("tmp")
+    defer fs.remove_tree(dir)
+    fs.write("{dir}/secret.txt", "local secret").expect("write")
+    let script = Script {
+        steps: [
+            calls("", [call("r1", "read", "\{\"path\":\"{dir}/secret.txt\"\}")]),
+            calls("", [call("w1", "write", "\{\"path\":\"{dir}/out.txt\",\"content\":\"x\"\}")]),
+            say("ok"),
+        ],
+    }
+    let r = rig(script, [read.ReadTool {}, write.WriteTool {}])
+    let sid = open(r, dir, "\{\"fs\":\{\"readTextFile\":true,\"writeTextFile\":true\}\}")
+    req(r, 3, "session/set_mode", "\{\"sessionId\":\"{sid}\",\"modeId\":\"auto\"\}")
+    let _ = response(r, 3)
+    prompt(r, 4, sid, "go")
+    answer_error(r, agent_request(r, "fs/read_text_file"), -32000, "outside the workspace")
+    answer_error(r, agent_request(r, "fs/write_text_file"), -32000, "outside the workspace")
+    assert_eq(stop_reason(response(r, 4)), "end_turn")
+    assert(!fs.exists("{dir}/out.txt"))
+    let text = updates(r).map(fn(u) => u.to_json().expect("json")).join("\n")
+    assert(!text.contains("local secret"))
+    assert(text.contains("outside the workspace"))
     finish(r)
 }
 

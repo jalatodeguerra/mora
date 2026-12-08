@@ -164,7 +164,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.sse("[DONE]")
                 self.sse_end()
                 log({"method": "COMPLETE"})
-            except (BrokenPipeError, ConnectionResetError):
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                 log({"method": "ABORT"})
             return
         if model.startswith("plain") and wire == "openai":

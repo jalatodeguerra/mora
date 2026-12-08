@@ -95,6 +95,20 @@ fn cancelled_reply() -> Reply {
     return Reply { result: some(jsonx.stable_encode(r.build())), error: none }
 }
 
+/// The message of a client's refusal: an error reply other than "method not found". The tool
+/// reports it instead of falling back to the local disk, so that a client's workspace rules
+/// (e.g. Flora's) are not bypassed.
+fn client_refusal(reply: Reply) -> str? {
+    let text = reply.error or return none
+    let e = json.parse(text).ok() or return some("the client refused the request")
+    if let some(code) = jsonx.get_int(e, "code") {
+        if code == proto.METHOD_NOT_FOUND {
+            return none
+        }
+    }
+    return some(jsonx.get_str(e, "message") or "the client refused the request")
+}
+
 fn failed_reply(msg: str) -> Reply {
     let e = jsonx.obj()
     e.int("code", proto.INTERNAL_ERROR)
@@ -146,7 +160,7 @@ impl hooks.Hooks for AcpHooks {
 }
 
 /// `read` through the client's `fs/read_text_file` (which sees unsaved editor buffers); falls
-/// back to the local file when the client cannot answer.
+/// back to the local file only when the client does not implement it; a refusal is reported.
 class ClientReadTool {
     server: Server
     sid: str
@@ -170,6 +184,9 @@ impl tool.Tool for ClientReadTool {
         params.str("sessionId", self.sid)
         params.str("path", full)
         let reply = self.server.call_client("fs/read_text_file", params.build(), none)
+        if let some(msg) = client_refusal(reply) {
+            return ok(tool.ToolResult.error("Cannot read {p}: {msg}"))
+        }
         let text = match reply.value() {
             some(r) => jsonx.get_str(r, "content")
             none    => none
@@ -192,7 +209,8 @@ impl tool.Tool for ClientReadTool {
     }
 }
 
-/// `write` through the client's `fs/write_text_file`; falls back to the local file.
+/// `write` through the client's `fs/write_text_file`; falls back to the local file only when the
+/// client does not implement it; a refusal is reported.
 class ClientWriteTool {
     server: Server
     sid: str
@@ -222,6 +240,9 @@ impl tool.Tool for ClientWriteTool {
         let reply = self.server.call_client("fs/write_text_file", params.build(), none)
         if reply.success() {
             return ok(tool.ToolResult.text("Wrote {content.len()} bytes to {p}"))
+        }
+        if let some(msg) = client_refusal(reply) {
+            return ok(tool.ToolResult.error("Cannot write {p}: {msg}"))
         }
         return self.inner.run(args, ctx)
     }
