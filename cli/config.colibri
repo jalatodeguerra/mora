@@ -18,6 +18,9 @@
 /// ```
 import fs
 import json
+import os
+import rand
+import time
 import agent.compaction
 import ai.providers
 import util.jsonx
@@ -151,15 +154,37 @@ pub fn read_raw(home: str) -> Result[json.Value] {
     return ok(v)
 }
 
-/// Writes `v` as `<home>/config.json` (2-space indent): to a temporary file next to it, then
-/// renamed over it. Creates `home` when missing.
+/// Writes `v` as `<home>/config.json` (2-space indent): to a uniquely named temporary file next
+/// to it (the permissions of the old file kept), then renamed over it; the temporary file is
+/// removed when anything fails. A `config.json` that is a symbolic link is written through, in
+/// place, so dotfile setups keep their link. Creates `home` when missing.
 pub fn write_raw(home: str, v: json.Value) -> Result[()] {
     fs.create_dir(home)?
-    let text = json.pretty(v)?
+    let text = "{json.pretty(v)?}\n"
     let file = "{home}/config.json"
-    let tmp = "{file}.tmp"
-    fs.write(tmp, "{text}\n")?
-    return fs.rename(tmp, file)
+    if let ok(st) = fs.stat(file) {
+        if st.kind == "symlink" {
+            return fs.write(file, text)
+        }
+    }
+    rand.seed(int(time.now() * 1000000.0) + os.pid())
+    let tmp = "{file}.{os.pid()}.{rand.int(0, 1000000000)}.tmp"
+    if fs.exists(file) {
+        // Copies the mode; the write below keeps it.
+        if let err(e) = fs.copy(file, tmp) {
+            fs.remove(tmp) or {}
+            return err(e)
+        }
+    }
+    if let err(e) = fs.write(tmp, text) {
+        fs.remove(tmp) or {}
+        return err(e)
+    }
+    if let err(e) = fs.rename(tmp, file) {
+        fs.remove(tmp) or {}
+        return err(e)
+    }
+    return ok(())
 }
 
 fn with_key(v: json.Value, key: str, val: json.Value) -> json.Value {
@@ -399,6 +424,23 @@ test "set_path edits one key atomically and refuses invalid files" {
     fs.write("{d}/config.json", "\{ nope").expect("w")
     assert(set_path(d, ["shell"], some(json.Value.str("sh"))).is_err())
     assert_eq(fs.read("{d}/config.json").expect("r"), "\{ nope")
+    let _ = fs.remove_tree(d)
+}
+
+test "write_raw writes through a symlinked config.json and leaves no temp files" {
+    let d = fs.make_temp_dir("mora-cfg3") or panic("tmp")
+    fs.create_dir("{d}/dots").expect("dir")
+    fs.create_dir("{d}/home").expect("dir")
+    fs.write("{d}/dots/config.json", r#"{"keep":1}"#).expect("w")
+    fs.symlink("{d}/dots/config.json", "{d}/home/config.json").expect("link")
+    set_path("{d}/home", ["shell"], some(json.Value.str("sh"))).expect("sets")
+    let st = fs.stat("{d}/home/config.json").expect("stat")
+    assert_eq(st.kind, "symlink")
+    assert(fs.read("{d}/dots/config.json").expect("r").contains("\"shell\""))
+    assert_eq(fs.list("{d}/home").expect("ls"), ["config.json"])
+    assert_eq(fs.list("{d}/dots").expect("ls"), ["config.json"])
+    set_path("{d}/dots", ["shell"], some(json.Value.str("zsh"))).expect("sets")
+    assert_eq(fs.list("{d}/dots").expect("ls"), ["config.json"])
     let _ = fs.remove_tree(d)
 }
 
