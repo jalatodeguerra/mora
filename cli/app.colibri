@@ -27,6 +27,7 @@ import cli.render
 import resources.context
 import resources.skills
 import resources.templates
+import resources.trust
 import memory.store as memstore
 import mcp.client as mcp_client
 import mcp.config as mcp_config
@@ -37,6 +38,7 @@ import subagent.task_tool
 import tools.all
 import tools.ask_user
 import tools.memory as memtools
+import tools.web_search
 import util.platform
 
 /// Model run in print mode when nothing else is configured: see `config.DEFAULT_MODEL`.
@@ -102,6 +104,11 @@ pub fn make_parser() -> args.Parser {
         help: "Levels of subagents the `task` tool allows (0 disables the tool)",
     )
     p.flag("no-rules", help: "Do not load stream rules (.mora/rules)")
+    p.flag(
+        "trust-project",
+        help: "Trust this project (remembered, like `mora trust`): its MCP servers load",
+    )
+    p.flag("remove", help: "With `trust`: forget the decision for the project")
     p.flag(
         "no-memory",
         help: "No long-term memory: no memory tools, no Memories section in the prompt",
@@ -272,10 +279,26 @@ pub fn run(front: fn(Wiring) -> int) -> int {
     }
 
     let positional = parsed.positionals()
+    if positional.first() == some("trust") && positional.len() <= 2 {
+        let dir = positional.get(1) or (parsed.option("cwd") or (os.cwd() or "."))
+        return match trust.command(home, dir, parsed.flag("remove")) {
+            ok(msg) => {
+                io.write("{msg}\n")
+                0
+            }
+            err(e) => fail("{e}")
+        }
+    }
+    if parsed.flag("trust-project") {
+        let dir = parsed.option("cwd") or (os.cwd() or ".")
+        if let err(e) = trust.set(home, trust.project_root(dir), true) {
+            return fail("cannot save the trust decision: {e}")
+        }
+    }
     let edit_mode = parsed.option("edit-mode")
         or (os.env("MORA_EDIT_MODE") or (cfg.edit_mode or "hashline"))
     let tool_list = match all.tools_for(edit_mode) {
-        ok(t)  => t
+        ok(t)  => web_search.configure(t, cfg.web_search)
         err(e) => return fail("{e}")
     }
     if (positional.first() == some("config") && parsed.option("prompt") == none)
@@ -325,6 +348,7 @@ pub fn run(front: fn(Wiring) -> int) -> int {
                 no_memory: parsed.flag("no-memory"),
                 no_rules: parsed.flag("no-rules"),
                 lsp: cfg.lsp,
+                web_search: cfg.web_search,
                 advisor: advisor_cfg,
                 orchestrator: orch,
             },
@@ -338,6 +362,7 @@ pub fn run(front: fn(Wiring) -> int) -> int {
     if prompt_text.trim().is_empty() {
         // No prompt on a terminal: the interactive UI. Piped input or output keeps the error.
         if term.is_tty(term.Stream.Stdin) && term.is_tty(term.Stream.Stdout) {
+            ask_trust(parsed, home)
             return front(
                 Wiring {
                     parsed: parsed,
@@ -739,6 +764,43 @@ pub fn compaction_settings(
     )
 }
 
+/// The interactive start: when the project defines MCP servers and nobody has decided whether
+/// to trust it, asks once (plain line prompt, before the UI takes the terminal) and records the
+/// answer. Anything but `y`/`yes` (or end of input) records `untrusted`.
+fn ask_trust(parsed: args.Parsed, home: str) {
+    if parsed.flag("no-mcp") || trust.trust_all_env() {
+        return
+    }
+    let cwd = parsed.option("cwd") or (os.cwd() or ".")
+    let undecided = match trust.state(home, cwd) {
+        Unknown => true
+        _       => false
+    }
+    if !undecided {
+        return
+    }
+    let found = mcp_config.load_gated(home, cwd, false)
+    if found.skipped.is_empty() {
+        return
+    }
+    let root = trust.project_root(cwd)
+    io.eprint("{trust.question(root, found.skipped)} [y/N] ")
+    let line = match io.read_line() {
+        ok(some(l)) => l
+        _           => ""
+    }
+    let answer = line.trim().to_lower()
+    let yes = answer == "y" || answer == "yes"
+    if let err(e) = trust.set(home, root, yes) {
+        io.eprintln("mora: warning: cannot save the trust decision: {e}")
+    }
+    if !yes {
+        io.eprintln(
+            "mora: not trusted: MCP servers of the project are skipped (`mora trust` changes that)",
+        )
+    }
+}
+
 /// Appends MCP tools (unless `--no-mcp`) and the `task` tool (unless `--subagent-depth 0`) to
 /// `tool_list`. Returns the MCP clients to close at exit.
 fn add_ecosystem_tools(
@@ -759,7 +821,7 @@ fn add_ecosystem_tools(
 ) -> List[mcp_client.Client] {
     let clients: List[mcp_client.Client] = []
     if !parsed.flag("no-mcp") {
-        let loaded = mcp_config.load(home, cwd)
+        let loaded = mcp_config.load_trusted(home, cwd, fn(n) { io.eprintln(n) })
         for w in loaded.warnings {
             io.eprintln("mora: warning: {w}")
         }

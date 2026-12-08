@@ -9,6 +9,7 @@ import agent.rules
 import agent.provider
 import agent.tool
 import acp.server
+import tools.web_search
 import ai.providers
 import ai.types
 import cli.prompt
@@ -44,6 +45,7 @@ pub struct Options {
     pub no_rules: bool
     /// The `lsp` section of config.json.
     pub lsp: json.Value?
+    pub web_search: json.Value?
     pub advisor: advisor.Settings?
     /// Orchestrator mode; every session gets its own state.
     pub orchestrator: orchestrator.Settings?
@@ -68,7 +70,7 @@ fn stdin_source() -> fn() -> str? {
 fn build_session(o: Options, a: server.BuildArgs) -> server.Built {
     let warnings: List[str] = []
     let base = match all.tools_for(o.edit_mode) {
-        ok(t)  => t
+        ok(t)  => web_search.configure(t, o.web_search)
         err(_) => []
     }
     let tool_list: List[tool.Tool] = base.map(fn(t) => a.wrap(t))
@@ -101,7 +103,7 @@ fn build_session(o: Options, a: server.BuildArgs) -> server.Built {
     let clients: List[mcp_client.Client] = []
     let mut servers: List[mcp_config.ServerConfig] = []
     if !o.no_mcp {
-        let loaded = mcp_config.load(o.home, a.cwd)
+        let loaded = mcp_config.load_trusted(o.home, a.cwd, fn(n) { io.eprintln(n) })
         for w in loaded.warnings {
             warnings.push(w)
         }

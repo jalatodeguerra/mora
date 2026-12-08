@@ -74,7 +74,7 @@ contains "$(cat "$WORK/err1")" "[read] hello.txt" && ok "tool activity on stderr
 [ "$(req_query 'len(posts)')" = 2 ] && ok "two model calls" || bad "two model calls"
 [ "$(req_query 'posts[0]["headers"]["authorization"]')" = "Bearer secret-key" ] && ok "bearer auth" || bad "bearer auth"
 [ "$(req_query 'posts[0]["body"]["stream_options"]')" = "{'include_usage': True}" ] && ok "stream_options.include_usage" || bad "stream_options"
-[ "$(req_query '[t["function"]["name"] for t in posts[0]["body"]["tools"]]')" = "['bash', 'edit', 'find', 'grep', 'ls', 'read', 'task', 'todo', 'web_fetch', 'write']" ] && ok "tools sent sorted by name" || bad "tools sorted"
+[ "$(req_query '[t["function"]["name"] for t in posts[0]["body"]["tools"]]')" = "['bash', 'edit', 'find', 'grep', 'ls', 'read', 'task', 'todo', 'web_fetch', 'web_search', 'write']" ] && ok "tools sent sorted by name" || bad "tools sorted"
 [ "$(req_query '"ask_user" in [t["function"]["name"] for t in posts[0]["body"]["tools"]]')" = "False" ] && ok "print mode has no ask_user tool" || bad "print mode ask_user"
 [ "$(req_query 'posts[1]["body"]["messages"][-1]["role"]')" = "tool" ] && ok "tool result sent back" || bad "tool result sent back"
 [ "$(req_query 'posts[1]["body"]["messages"][-2].get("reasoning_content")')" = "I should read the file." ] && ok "reasoning replayed" || bad "reasoning replayed"
@@ -171,7 +171,7 @@ printf -- '---\ndescription: Summarise\n---\nSummarise the repo.\n' > "$PROJ/.cl
 : > "$WORK/requests.jsonl"
 OUT="$(EDIT_MODE=hashline mora -p "Read hello.txt" --model mock/default --no-session 2>/dev/null)"
 contains "$OUT" "1:cf9|hello from mora" && ok "read shows LINE:HASH anchors in hashline mode" || bad "hashline read: $OUT"
-[ "$(req_query '[t["function"]["name"] for t in posts[0]["body"]["tools"]]')" = "['bash', 'find', 'grep', 'hashline_edit', 'ls', 'read', 'task', 'todo', 'web_fetch', 'write']" ] && ok "hashline_edit replaces edit" || bad "hashline tool set"
+[ "$(req_query '[t["function"]["name"] for t in posts[0]["body"]["tools"]]')" = "['bash', 'find', 'grep', 'hashline_edit', 'ls', 'read', 'task', 'todo', 'web_fetch', 'web_search', 'write']" ] && ok "hashline_edit replaces edit" || bad "hashline tool set"
 SYS="$(req_query 'posts[0]["body"]["messages"][0]["content"]')"
 contains "$SYS" "<name>demo</name>" && contains "$SYS" "Demo skill for tests" && contains "$SYS" ".mora/skills/demo/SKILL.md" && ok "skills listed in the system prompt" || bad "skills in system prompt"
 contains "$SYS" "Claude-only project rules" && ok "CLAUDE.md used when AGENTS.md is absent" || bad "CLAUDE.md fallback"
@@ -291,7 +291,10 @@ cat > "$MCPPROJ/.mcp.json" <<JSON
 }}
 JSON
 : > "$WORK/requests.jsonl"
-OUT="$("$COLIBRI" run "$ROOT" -- --cwd "$MCPPROJ" --base-url "$BASE" --api-key-env MOCK_KEY -p "use mcp" --model mock/mcp --no-session 2>"$WORK/err6")"
+"$COLIBRI" run "$ROOT" -- --cwd "$MCPPROJ" --base-url "$BASE" --api-key-env MOCK_KEY -p "hello" --model mock/default --no-session >/dev/null 2>"$WORK/err6u"
+[ "$(req_query 'sum(1 for t in posts[0]["body"]["tools"] if t["function"]["name"].startswith("mcp__"))')" = 0 ] && contains "$(cat "$WORK/err6u")" "untrusted project" && contains "$(cat "$WORK/err6u")" "mora trust" && ok "unknown project: MCP servers skipped with a notice" || bad "untrusted project skips MCP"
+: > "$WORK/requests.jsonl"
+OUT="$("$COLIBRI" run "$ROOT" -- --cwd "$MCPPROJ" --base-url "$BASE" --api-key-env MOCK_KEY -p "use mcp" --model mock/mcp --no-session --trust-project 2>"$WORK/err6")"
 [ "$OUT" = "mcp said: echo: via mcp" ] && ok "MCP tool called through the CLI" || bad "mcp stdout: $OUT"
 contains "$(cat "$WORK/err6")" "[mcp__fx__echo]" && ok "MCP tool activity shown" || bad "mcp tool activity"
 contains "$(cat "$WORK/err6")" "ghost" && ok "failing server skipped with a warning" || bad "ghost warning"
@@ -299,6 +302,19 @@ contains "$(cat "$WORK/err6")" "ghost" && ok "failing server skipped with a warn
 : > "$WORK/requests.jsonl"
 "$COLIBRI" run "$ROOT" -- --cwd "$MCPPROJ" --base-url "$BASE" --api-key-env MOCK_KEY -p "hello" --model mock/default --no-session --no-mcp >/dev/null 2>"$WORK/err7"
 [ "$(req_query 'sum(1 for t in posts[0]["body"]["tools"] if t["function"]["name"].startswith("mcp__"))')" = 0 ] && ! contains "$(cat "$WORK/err7")" "ghost" && ok "--no-mcp skips MCP servers" || bad "--no-mcp"
+
+"$COLIBRI" run "$ROOT" -- trust --remove "$MCPPROJ" >/dev/null 2>&1
+: > "$WORK/requests.jsonl"
+"$COLIBRI" run "$ROOT" -- --cwd "$MCPPROJ" --base-url "$BASE" --api-key-env MOCK_KEY -p "hello" --model mock/default --no-session >/dev/null 2>&1
+[ "$(req_query 'sum(1 for t in posts[0]["body"]["tools"] if t["function"]["name"].startswith("mcp__"))')" = 0 ] && ok "mora trust --remove forgets the decision" || bad "trust --remove"
+"$COLIBRI" run "$ROOT" -- trust "$MCPPROJ" >/dev/null 2>&1
+: > "$WORK/requests.jsonl"
+"$COLIBRI" run "$ROOT" -- --cwd "$MCPPROJ" --base-url "$BASE" --api-key-env MOCK_KEY -p "hello" --model mock/default --no-session >/dev/null 2>&1
+[ "$(req_query 'sum(1 for t in posts[0]["body"]["tools"] if t["function"]["name"].startswith("mcp__"))')" = 7 ] && ok "mora trust DIR trusts the project" || bad "mora trust"
+: > "$WORK/requests.jsonl"
+MORA_TRUST_ALL=1 "$COLIBRI" run "$ROOT" -- trust --remove "$MCPPROJ" >/dev/null 2>&1
+MORA_TRUST_ALL=1 "$COLIBRI" run "$ROOT" -- --cwd "$MCPPROJ" --base-url "$BASE" --api-key-env MOCK_KEY -p "hello" --model mock/default --no-session >/dev/null 2>&1
+[ "$(req_query 'sum(1 for t in posts[0]["body"]["tools"] if t["function"]["name"].startswith("mcp__"))')" = 7 ] && ok "MORA_TRUST_ALL=1 trusts every project" || bad "MORA_TRUST_ALL"
 
 echo "== subagent task tool"
 : > "$WORK/requests.jsonl"

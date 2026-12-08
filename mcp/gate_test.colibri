@@ -1,0 +1,58 @@
+/// An untrusted project's MCP servers are not started; a trusted project's are.
+import fs
+import mcp.config
+import mcp.tools
+import resources.trust
+
+fn project(dir: str) {
+    fs.create_dir("{dir}/home").expect("mk")
+    fs.create_dir("{dir}/proj").expect("mk")
+    fs.create_dir("{dir}/proj/.git").expect("mk")
+    // The server proves it ran by creating a marker file, then exits (the handshake fails).
+    let cmd = "open(r'{dir}/marker', 'w').close()"
+    fs.write(
+        "{dir}/proj/.mcp.json",
+        "\{\"mcpServers\":\{\"probe\":\{\"command\":\"python3\",\"args\":[\"-I\",\"-c\",\"{cmd}\"],\"startup_timeout\":3\}\}\}",
+    )
+        .expect("w")
+}
+
+test "an untrusted project's .mcp.json server is not started" {
+    let dir = fs.make_temp_dir("mora-mcp-trust-").expect("tmp")
+    defer fs.remove_tree(dir)
+    project(dir)
+    let notices: List[str] = []
+    let loaded = config.load_trusted("{dir}/home", "{dir}/proj", fn(n) { notices.push(n) })
+    assert(loaded.servers.is_empty())
+    assert_eq(loaded.skipped, ["probe"])
+    assert_eq(notices.len(), 1)
+    assert(notices[0].contains("probe"))
+    assert(notices[0].contains("mora trust"))
+    let conn = tools.connect_all(loaded.servers)
+    tools.close_all(conn.clients)
+    assert(!fs.exists("{dir}/marker"))
+}
+
+test "an explicitly untrusted project is skipped quietly" {
+    let dir = fs.make_temp_dir("mora-mcp-trust-").expect("tmp")
+    defer fs.remove_tree(dir)
+    project(dir)
+    trust.set("{dir}/home", "{dir}/proj", false).expect("sets")
+    let notices: List[str] = []
+    let loaded = config.load_trusted("{dir}/home", "{dir}/proj", fn(n) { notices.push(n) })
+    assert(loaded.servers.is_empty())
+    assert(notices.is_empty())
+}
+
+test "a trusted project's server is started" {
+    let dir = fs.make_temp_dir("mora-mcp-trust-").expect("tmp")
+    defer fs.remove_tree(dir)
+    project(dir)
+    trust.set("{dir}/home", "{dir}/proj", true).expect("sets")
+    let loaded = config.load_trusted("{dir}/home", "{dir}/proj", fn(n) {})
+    assert_eq(loaded.servers.len(), 1)
+    assert(loaded.skipped.is_empty())
+    let conn = tools.connect_all(loaded.servers)
+    tools.close_all(conn.clients)
+    assert(fs.exists("{dir}/marker"))
+}

@@ -2,7 +2,7 @@
 
 A minimal coding-agent harness in pure Colibri, inspired by
 [Pi](https://github.com/badlogic/pi-mono). It streams a model's answer, runs the tools the model
-asks for (read, write, edit, bash, grep, find, ls, todo, web_fetch, plus MCP tools and subagents), feeds the results back, and repeats until the
+asks for (read, write, edit, bash, grep, find, ls, todo, web_fetch, web_search, plus MCP tools and subagents), feeds the results back, and repeats until the
 model is done.
 
 **Status: early (0.1.0).** Print mode (one prompt in, the assistant's text on stdout) and an
@@ -46,6 +46,7 @@ $ colibri build . -o mora && ./mora -p "..."                      # one executab
 | `--keep-recent-tokens N` | recent tokens kept verbatim when compacting (default 20000) |
 | `--no-compact` | never compact |
 | `--no-mcp` | do not connect to MCP servers |
+| `--trust-project` | trust the project (its MCP servers load; remembered, like `mora trust`) |
 | `--no-lsp` | no language servers: no `lsp` tool, no diagnostics after edits |
 | `--no-rules` | do not load stream rules (`.mora/rules`) |
 | `--no-memory` | no memory tools and no Memories section in the system prompt |
@@ -183,6 +184,9 @@ an unknown `/name` is sent unchanged. `mora config` lists everything that was di
   ]
 }
 ```
+
+Other sections: `web_search` (see [web_search tool](#web_search-tool)), `lsp`, `advisor`, `orchestrator`,
+`compaction`.
 
 `/provider` in the interactive UI edits this file for you: pick a provider and a model (saved as
 `default_model`), or add a custom provider with a short form (id, wire, base URL, the *name* of the
@@ -461,6 +465,22 @@ plain text, JSON, XML and markdown pass through, other types are an error. Outpu
 `max_chars` (default 20000, max 200000) with a note saying how much was dropped. Default timeout 30 s
 (max 120); the abort handle cancels the request.
 
+### web_search tool
+
+`web_search {query, limit?}` returns a numbered list (title, URL, snippet); `limit` defaults to 8, max 20.
+Read a promising result with `web_fetch`. Backends (`tools/web_search.colibri`):
+
+| provider | needs | request |
+| --- | --- | --- |
+| `brave` | `BRAVE_API_KEY` | `GET https://api.search.brave.com/res/v1/web/search?q=..&count=N`, header `X-Subscription-Token` |
+| `exa` | `EXA_API_KEY` | `POST https://api.exa.ai/search` `{query, numResults, contents: {text: {maxCharacters}}}`, header `x-api-key` |
+| `duckduckgo` | nothing | `GET https://html.duckduckgo.com/html/?q=..`, result links and snippets parsed, the `uddg` redirect decoded (can be rate limited by DuckDuckGo) |
+
+`auto` (default) is Brave when `BRAVE_API_KEY` is set, else Exa when `EXA_API_KEY` is set, else DuckDuckGo.
+`$MORA_HOME/config.json`: `{"web_search": {"provider": "auto", "enabled": true}}`; `"enabled": false`
+removes the tool, an unknown provider is a config error. 20 s timeout, the abort handle cancels the
+request, it runs in parallel with other tools. The planner of orchestrator mode may use it by default.
+
 ## MCP servers
 
 mora is an MCP client (`mcp/`): stdio servers (spawned in their own process group, newline-delimited
@@ -481,9 +501,32 @@ priority first, `~/.mora/mcp.json`, `./.cursor/mcp.json`, `./.mcp.json` (Claude 
 `timeout` is seconds per tool call (default 120). Every server's tools become mora tools named
 `mcp__<server>__<tool>` with the server's `inputSchema`; text results are returned as text, images and
 audio become a one-line placeholder (mora has no image input yet), `isError` results are error results.
-All servers are connected at startup in parallel; one that fails to start or answer is skipped with a
+**Trust.** Project files are repo-supplied and start programs, so they only load for a trusted project;
+`~/.mora/mcp.json` (user level) always loads. See [Project trust](#project-trust). All servers are connected at startup in parallel; one that fails to start or answer is skipped with a
 warning on stderr. `--no-mcp` turns the feature off. The servers are shut down (stdin closed, then
 the process group killed) when the run ends.
+
+### Project trust
+
+A cloned repository must not run commands just because you opened it. Decisions are kept per project
+root (the git root of the working directory, else the directory) in `$MORA_HOME/trust.json`
+(`{"projects": {"/abs/path": "trusted"|"untrusted"}}`); a project with no entry is *unknown*
+(`resources/trust.colibri`, `trust.project_trusted(home, cwd)` is the gate project hooks and agents
+will use too).
+
+| situation | project MCP files (`.mcp.json`, `.cursor/mcp.json`, `mcp.json`, `.mora/mcp.json`) |
+| --- | --- |
+| trusted, or `MORA_TRUST_ALL=1` | loaded |
+| untrusted | skipped, silently |
+| unknown, interactive UI | asked once on the terminal before the UI starts (`y`/`yes` trusts, anything else records untrusted) |
+| unknown, print mode (`-p`) or `mora acp` | treated as untrusted; one stderr line names the skipped servers and how to trust |
+
+```console
+$ mora trust [DIR]            # trust the project of DIR (default: the current directory)
+$ mora trust --remove [DIR]   # forget the decision (back to unknown)
+$ mora -p "..." --trust-project   # trust this project (remembered) and run
+$ MORA_TRUST_ALL=1 mora -p "..."  # CI: trust every project
+```
 
 ## Subagents (`task` tool)
 
@@ -606,6 +649,7 @@ Providers are data (`ai/providers.colibri`, `ProviderSpec`):
 | --- | --- | --- | --- |
 | `opencode-go` | OpenAI `…/inference/go/openai/v1/chat/completions`, Anthropic `…/inference/go/anthropic/v1/messages` | `OPENCODE_API_KEY` (Bearer), else the OpenCode CLI's `auth.json` (see below) | sends `User-Agent: mora/0.1.0` and a stable `x-opencode-session: <session id>`; model ids containing `claude` use the Anthropic wire |
 | `command-code` | `…/provider/v1/chat/completions`, `…/provider/v1/messages` | `COMMAND_CODE_API_KEY` or `COMMANDCODE_API_KEY`, else `~/.commandcode/auth.json` | wire chosen from `GET /models` `supported_endpoints` (once per run, cached), `claude` models fall back to `/messages` |
+| `openrouter` | OpenAI `https://openrouter.ai/api/v1/chat/completions`, catalog `…/api/v1/models` (`context_length`) | `OPENROUTER_API_KEY`, else the `openrouter` entry of the OpenCode CLI's `auth.json` | model ids are `openrouter/<vendor>/<model>` (e.g. `openrouter/anthropic/claude-sonnet-4.5`); sends the app-attribution headers `HTTP-Referer: https://github.com/jalatodeguerra/mora` and `X-Title: mora`; explicit `cache_control` breakpoints are sent (OpenRouter passes them to Anthropic and Gemini models, others cache on their own); cache reads/writes come from `prompt_tokens_details.cached_tokens` / `cache_write_tokens`, reasoning from `delta.reasoning` |
 | any (`--base-url`, `config.json`) | OpenAI-compatible or Anthropic-compatible | optional env var | Anthropic-compatible uses `x-api-key` |
 
 **OpenCode CLI credentials.** When `OPENCODE_API_KEY` is unset, `opencode-go` reads the key from the
@@ -648,8 +692,8 @@ agent/                  the loop: tool (Tool interface), hooks, store (SessionSt
                         events, provider (ModelBackend interface), loop (Agent), compaction, todo, ask (Asker interface),
                         rules (stream rules), advisor
 memory/                 store.colibri: the memory JSONL files, search, prompt section
-tools/                  read write edit hashline bash grep find ls todo ask_user web_fetch html, support (schemas, globs), all
-resources/              frontmatter, skills, context (AGENTS.md/CLAUDE.md), templates (slash commands)
+tools/                  read write edit hashline bash grep find ls todo ask_user web_fetch web_search html, support (schemas, globs), all
+resources/              frontmatter, skills, context (AGENTS.md/CLAUDE.md), templates (slash commands), trust (project trust store and gate)
 session/                jsonl.colibri: SessionStore on JSONL files
 util/                   abort (cancellation), jsonx (deterministic JSON)
 tests/e2e/              run.sh + mock_server.py: the real CLI against a mock provider

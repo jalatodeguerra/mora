@@ -1,0 +1,296 @@
+/// Trust decisions for repo-supplied configuration. A cloned repository can ship files that start
+/// programs (`.mcp.json`, later hooks and agents); like Codex and Claude Code, mora only loads
+/// them for a project the user has trusted.
+///
+/// Decisions are kept per absolute project root (the git root of the working directory, else the
+/// directory itself) in `$MORA_HOME/trust.json`:
+///
+/// ```json
+/// {"projects": {"/home/me/code/app": "trusted", "/tmp/evil": "untrusted"}}
+/// ```
+///
+/// A project with no entry is `Unknown`. Everything outside the project (the user's own
+/// `$MORA_HOME/mcp.json`) always loads. `MORA_TRUST_ALL=1` trusts every project (CI).
+import fs
+import json
+import os
+import path
+import rand
+import time
+import util.platform
+
+/// Environment variable that trusts every project when set to `1`, `true` or `yes`.
+pub const TRUST_ALL_ENV = "MORA_TRUST_ALL"
+
+/// What is known about a project.
+pub enum State {
+    Trusted
+    Untrusted
+    Unknown
+}
+
+impl State {
+    /// `trusted`, `untrusted` or `unknown`.
+    pub fn label(self) -> str {
+        return match self {
+            Trusted   => "trusted"
+            Untrusted => "untrusted"
+            Unknown   => "unknown"
+        }
+    }
+
+    /// Only `Trusted` lets project-level config run.
+    pub fn is_trusted(self) -> bool {
+        return match self {
+            Trusted => true
+            _       => false
+        }
+    }
+}
+
+/// `value` as a boolean switch: `1`, `true`, `yes`, `on` (any case).
+pub fn truthy(value: str?) -> bool {
+    let v = (value or "").trim().to_lower()
+    return v == "1" || v == "true" || v == "yes" || v == "on"
+}
+
+/// Whether `MORA_TRUST_ALL` asks to trust everything.
+pub fn trust_all_env() -> bool => truthy(os.env(TRUST_ALL_ENV))
+
+/// `dir` made absolute against the current directory, with `.`/`..` and trailing slashes removed.
+pub fn absolute(dir: str) -> str {
+    let d = platform.normalize(dir)
+    if path.is_absolute(d) {
+        return path.normalize(d)
+    }
+    return path.normalize(path.join(os.cwd() or ".", d))
+}
+
+/// The project root of `cwd`: the nearest ancestor (or `cwd` itself) holding a `.git` entry (a
+/// directory, or a file in worktrees), else the absolute `cwd`.
+pub fn project_root(cwd: str) -> str {
+    let start = absolute(cwd)
+    let mut dir = start
+    while true {
+        if fs.exists("{dir}/.git") {
+            return dir
+        }
+        let up = path.parent(dir) or break
+        if up.is_empty() || up == dir {
+            break
+        }
+        dir = up
+    }
+    return start
+}
+
+fn store_file(home: str) -> str => "{home}/trust.json"
+
+/// Reads the store: project root -> `trusted`/`untrusted`. A missing file is an empty store;
+/// text that is not the expected JSON is an error.
+fn read_store(home: str) -> Result[Map[str, str]] {
+    let out = Map[str, str]()
+    let file = store_file(home)
+    if !fs.exists(file) {
+        return ok(out)
+    }
+    let v = json.parse(fs.read(file)?)
+        .map_err(fn(e) => error("{file} is not valid JSON ({e}); fix it or delete it"))?
+    if v.kind() != "map" {
+        return err("{file} is not a JSON object; fix it or delete it")
+    }
+    if let some(projects) = v.get("projects") {
+        if projects.kind() == "map" {
+            for k in projects.keys() {
+                if let some(x) = projects.get(k) {
+                    if let some(s) = x.as_str() {
+                        out[k] = s
+                    }
+                }
+            }
+        }
+    }
+    return ok(out)
+}
+
+fn write_store(home: str, store: Map[str, str]) -> Result[()] {
+    fs.create_dir(home)?
+    let names = store.keys()
+    names.sort()
+    let projects = Map[str, json.Value]()
+    for k in names {
+        projects[k] = json.Value.str(store[k])
+    }
+    let root = Map[str, json.Value]()
+    root["projects"] = json.Value.map(projects)
+    let text = "{json.pretty(json.Value.map(root))?}\n"
+    let file = store_file(home)
+    rand.seed(int(time.now() * 1000000.0) + os.pid())
+    let tmp = "{file}.{os.pid()}.{rand.int(0, 1000000000)}.tmp"
+    if let err(e) = fs.write(tmp, text) {
+        fs.remove(tmp) or {}
+        return err(e)
+    }
+    if let err(e) = fs.rename(tmp, file) {
+        fs.remove(tmp) or {}
+        return err(e)
+    }
+    return ok(())
+}
+
+/// The recorded decision for `root` (an unreadable store counts as `Unknown`).
+pub fn state_of(home: str, root: str) -> State {
+    let store = read_store(home) or |_| {
+        return State.Unknown
+    }
+    return match store.get(absolute(root)) {
+        some("trusted")   => State.Trusted
+        some("untrusted") => State.Untrusted
+        _                 => State.Unknown
+    }
+}
+
+/// The decision for the project containing `cwd`.
+pub fn state(home: str, cwd: str) -> State => state_of(home, project_root(cwd))
+
+/// Records `trusted` or `untrusted` for `root`.
+pub fn set(home: str, root: str, trusted: bool) -> Result[()] {
+    let store = read_store(home)?
+    store[absolute(root)] = if trusted { "trusted" } else { "untrusted" }
+    return write_store(home, store)
+}
+
+/// Forgets the decision for `root`; the flag says whether there was one.
+pub fn remove(home: str, root: str) -> Result[bool] {
+    let store = read_store(home)?
+    let had = store.remove(absolute(root)).is_some()
+    if had {
+        write_store(home, store)?
+    }
+    return ok(had)
+}
+
+/// The gate: may config supplied by the project containing `cwd` (project MCP files, and later
+/// hooks and agents) run? True for a trusted project or with `trust_all` (`MORA_TRUST_ALL`).
+pub fn project_trusted_with(home: str, cwd: str, trust_all: bool) -> bool {
+    if trust_all {
+        return true
+    }
+    return state(home, cwd).is_trusted()
+}
+
+/// `project_trusted_with` honouring the `MORA_TRUST_ALL` environment variable.
+pub fn project_trusted(home: str, cwd: str) -> bool {
+    return project_trusted_with(home, cwd, trust_all_env())
+}
+
+/// The one-time stderr notice for a project whose config was skipped. `what` names the skipped
+/// things (`MCP server(s)`), `names` lists them.
+pub fn skipped_notice(root: str, what: str, names: List[str]) -> str {
+    return "mora: skipped {what} from untrusted project {root}: {names.join(", ")}. Run `mora trust {root}` (or pass --trust-project) to load them."
+}
+
+/// The question the interactive start asks.
+pub fn question(root: str, names: List[str]) -> str {
+    return "Trust {root}? It defines MCP server(s) that mora would start: {names.join(", ")}."
+}
+
+/// `mora trust [--remove] [DIR]`: records or forgets the decision for the project of `dir`.
+/// Returns the message to print.
+pub fn command(home: str, dir: str, remove_it: bool) -> Result[str] {
+    let root = project_root(dir)
+    if remove_it {
+        let had = remove(home, root)?
+        return ok(
+            if had {
+                "forgot the trust decision for {root}"
+            } else {
+                "no decision recorded for {root}"
+            },
+        )
+    }
+    set(home, root, true)?
+    return ok("trusted {root}")
+}
+
+test "truthy accepts the usual switches" {
+    assert(truthy(some("1")))
+    assert(truthy(some(" True ")))
+    assert(truthy(some("YES")))
+    assert(!truthy(some("0")))
+    assert(!truthy(some("")))
+    assert(!truthy(none))
+}
+
+test "the project root is the git root, else the directory" {
+    let dir = fs.make_temp_dir("mora-trust-").expect("tmp")
+    defer fs.remove_tree(dir)
+    fs.create_dir("{dir}/repo").expect("mk")
+    fs.create_dir("{dir}/repo/.git").expect("mk")
+    fs.create_dir("{dir}/repo/a").expect("mk")
+    fs.create_dir("{dir}/repo/a/b").expect("mk")
+    fs.create_dir("{dir}/plain").expect("mk")
+    fs.create_dir("{dir}/wt").expect("mk")
+    fs.write("{dir}/wt/.git", "gitdir: elsewhere").expect("w")
+    assert_eq(project_root("{dir}/repo/a/b"), "{dir}/repo")
+    assert_eq(project_root("{dir}/repo"), "{dir}/repo")
+    assert_eq(project_root("{dir}/wt"), "{dir}/wt")
+    assert_eq(project_root("{dir}/plain/"), "{dir}/plain")
+}
+
+test "decisions are stored per project root and survive a reload" {
+    let dir = fs.make_temp_dir("mora-trust-").expect("tmp")
+    defer fs.remove_tree(dir)
+    let home = "{dir}/home"
+    assert_eq(state_of(home, "/p/one").label(), "unknown")
+    set(home, "/p/one", true).expect("sets")
+    set(home, "/p/two", false).expect("sets")
+    assert_eq(state_of(home, "/p/one").label(), "trusted")
+    assert_eq(state_of(home, "/p/two").label(), "untrusted")
+    assert_eq(state_of(home, "/p/three").label(), "unknown")
+    assert(fs.read("{home}/trust.json").expect("reads").contains("\"/p/one\": \"trusted\""))
+    set(home, "/p/one", false).expect("flips")
+    assert_eq(state_of(home, "/p/one").label(), "untrusted")
+    assert(remove(home, "/p/one").expect("removes"))
+    assert(!remove(home, "/p/one").expect("again"))
+    assert_eq(state_of(home, "/p/one").label(), "unknown")
+    assert_eq(state_of(home, "/p/two").label(), "untrusted")
+    assert_eq(fs.list(home).expect("ls"), ["trust.json"])
+}
+
+test "a broken store is unknown for reads and refused for writes" {
+    let dir = fs.make_temp_dir("mora-trust-").expect("tmp")
+    defer fs.remove_tree(dir)
+    fs.write("{dir}/trust.json", "\{ nope").expect("w")
+    assert_eq(state_of(dir, "/p").label(), "unknown")
+    assert(set(dir, "/p", true).is_err())
+    assert_eq(fs.read("{dir}/trust.json").expect("r"), "\{ nope")
+}
+
+test "the gate: trusted projects and MORA_TRUST_ALL pass, the rest does not" {
+    let dir = fs.make_temp_dir("mora-trust-").expect("tmp")
+    defer fs.remove_tree(dir)
+    let home = "{dir}/home"
+    fs.create_dir("{dir}/proj").expect("mk")
+    fs.create_dir("{dir}/proj/.git").expect("mk")
+    fs.create_dir("{dir}/proj/sub").expect("mk")
+    assert(!project_trusted_with(home, "{dir}/proj", false))
+    assert(project_trusted_with(home, "{dir}/proj", true))
+    set(home, project_root("{dir}/proj/sub"), true).expect("sets")
+    assert(project_trusted_with(home, "{dir}/proj", false))
+    assert(project_trusted_with(home, "{dir}/proj/sub", false))
+    set(home, "{dir}/proj", false).expect("sets")
+    assert(!project_trusted_with(home, "{dir}/proj/sub", false))
+}
+
+test "the trust command records and forgets" {
+    let dir = fs.make_temp_dir("mora-trust-").expect("tmp")
+    defer fs.remove_tree(dir)
+    fs.create_dir("{dir}/proj").expect("mk")
+    let home = "{dir}/home"
+    assert(command(home, "{dir}/proj", false).expect("trusts").starts_with("trusted "))
+    assert(project_trusted_with(home, "{dir}/proj", false))
+    assert(command(home, "{dir}/proj", true).expect("forgets").starts_with("forgot "))
+    assert(!project_trusted_with(home, "{dir}/proj", false))
+    assert(command(home, "{dir}/proj", true).expect("none").starts_with("no decision"))
+}
