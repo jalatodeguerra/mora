@@ -134,7 +134,7 @@ fn ctx(ab: abort.Abort = abort.Abort.new()) -> tool.ToolContext {
 fn simple_brain() -> Brain {
     return Brain {
         answer: fn(req, ab) {
-            if has_tool(req, "task") {
+            if req.system == "parent" {
                 if req.messages.len() == 1 {
                     return call_task("c1", r#"{"prompt":"find the answer","description":"look"}"#)
                 }
@@ -145,7 +145,7 @@ fn simple_brain() -> Brain {
     }
 }
 
-test "the model delegates, the child runs with fresh context and no task tool" {
+test "the model delegates, the child runs with fresh context" {
     let b = simple_brain()
     let evs: List[events.Event] = []
     let tt = task_tool.TaskTool.new(config(b, evs))
@@ -156,8 +156,8 @@ test "the model delegates, the child runs with fresh context and no task tool" {
     let child = b.requests[1]
     assert_eq(child.messages.len(), 1)
     assert_eq(last_user(child), "find the answer")
-    assert_eq(tool_names(child), ["read", "grep", "mcp__fx__echo"])
-    assert(child.system.starts_with("BASE with 3 tools"))
+    assert_eq(tool_names(child), ["read", "grep", "mcp__fx__echo", "task"])
+    assert(child.system.starts_with("BASE with 4 tools"))
     assert(child.system.contains("You are a subagent"))
     assert_eq(child.model.to_str(), "p/parent-model")
     // the parent got the child's text and a usage note
@@ -244,10 +244,11 @@ test "max_depth lets children delegate again, once" {
     let tt = task_tool.TaskTool.new(config(b, evs, max_depth: 2))
     let r = tt.run(args("level0"), ctx()).expect("run")
     assert(!r.is_error)
-    // the child ("level0") may delegate again; its own child ("level1") may not
+    // the child ("level0") may delegate again; its own child ("level1") has the definition
+    // (same tools as the parent) but its `task` calls are refused
     let seen = b.requests.map(fn(q) => "{last_user(q)}:{has_tool(q, "task")}")
     assert_eq(seen[0], "level0:true")
-    assert_eq(seen[1], "level1:false")
+    assert_eq(seen[1], "level1:true")
     // grandchild events are wrapped twice
     let nested = evs.filter(
         fn(e) => match e {
@@ -259,11 +260,17 @@ test "max_depth lets children delegate again, once" {
         },
     )
     assert(nested.len() > 0)
-    // with the default depth of 1 the child has no task tool
+    // with the default depth of 1 the child still has the definition (shared prefix) ...
     let b2 = simple_brain()
     let tt2 = task_tool.TaskTool.new(config(b2, []))
     tt2.run(args("x"), ctx()).expect("run")
-    assert(!has_tool(b2.requests[0], "task"))
+    assert(has_tool(b2.requests[0], "task"))
+    // ... and its nested tool refuses to run
+    let kids = tt2.child_tools(agents.general(), fn(e) {})
+    let nested_tool = kids.find(fn(t) => t.name() == "task").expect("task")
+    let refused = nested_tool.run(args("again"), ctx()).expect("run")
+    assert(refused.is_error)
+    assert(refused.content.contains("subagents cannot delegate further"))
 }
 
 test "concurrent task calls overlap and keep their results apart" {
@@ -357,7 +364,7 @@ test "child sessions are written as separate linked files" {
 test "two task calls in one parent turn run in parallel through the agent loop" {
     let b = Brain {
         answer: fn(req, ab) {
-            if has_tool(req, "task") {
+            if req.system == "parent" {
                 if req.messages.len() == 1 {
                     return types.AssistantMessage {
                         tool_calls: [

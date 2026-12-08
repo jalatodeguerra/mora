@@ -27,7 +27,7 @@ pub struct TaskConfig {
     pub backend: provider.ModelBackend
     /// Parent models; children use them unless the agent type or the call overrides.
     pub models: List[types.ModelRef]
-    /// The tools a child may be given (must not contain `task`; it is added when depth allows).
+    /// The tools a child may be given (must not contain `task`; children get a nested one).
     pub tools: List[tool.Tool]
     /// The default system prompt for a child with these tools.
     pub base_system: fn(List[tool.Tool]) -> str
@@ -65,7 +65,8 @@ impl TaskTool {
     }
 
     /// The tools given to a child of type `def`: the allow-list applied to `cfg.tools`, plus a
-    /// nested `task` tool when the depth limit permits.
+    /// nested `task` tool when the depth limit permits (or always, for the default allow-list,
+    /// so the definitions match the parent's; the nested tool then refuses at the limit).
     ///
     /// `forward` receives the nested tool's wrapped events, so grandchildren's events are wrapped
     /// once per level.
@@ -84,7 +85,9 @@ impl TaskTool {
             }
         }
         let wants_task = def.tools.is_empty() || agents.allows(def.tools, "task")
-        if wants_task && self.depth + 1 < self.cfg.max_depth {
+        // A default (all tools) child always gets the `task` definition, so its tools JSON is
+        // identical to the parent's (prompt-cache prefix); at the depth limit `run` refuses.
+        if wants_task && (def.tools.is_empty() || self.depth + 1 < self.cfg.max_depth) {
             out.push(
                 TaskTool {
                     cfg: TaskConfig { on_event: forward, ..self.cfg },
@@ -171,6 +174,11 @@ impl tool.Tool for TaskTool {
     }
 
     fn run(self, args: json.Value, ctx: tool.ToolContext) -> Result[tool.ToolResult] {
+        if self.depth >= self.cfg.max_depth {
+            return fail(
+                "subagents cannot delegate further: do the task yourself with your other tools.",
+            )
+        }
         let prompt = support.arg_str(args, "prompt") or |r| {
             return ok(r)
         }

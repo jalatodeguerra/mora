@@ -16,7 +16,7 @@ streaming SSE, plus GET /v1/models. The model name picks a behaviour:
   acpwrite (openai wire) calls `write` (acp_out.txt), then quotes the tool result
   wtwrite  (openai wire) like delegate, but the task runs with isolation "worktree" and the
            subagent writes child_file.txt
-  delegate (openai wire) calls the `task` tool; the subagent (a request without a `task` tool)
+  delegate (openai wire) calls the `task` tool; the subagent (a request whose system prompt says "You are a subagent")
            answers "child report"; the parent then quotes the task result
 
   rule     streams "FORBIDDEN" in the text, slowly; once a request carries a stream-rule reminder
@@ -180,6 +180,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def scripted(self, body, wire, model, tool_text):
         names = [t["function"]["name"] for t in body.get("tools", [])]
+        # a subagent has the same tools as its parent (`task` included); its system prompt says so
+        if "You are a subagent" in json.dumps(body.get("messages", [])[:1]):
+            names = [n for n in names if n != "task"]
         self.sse_start()
         if model == "lspedit":
             if tool_text is not None:
