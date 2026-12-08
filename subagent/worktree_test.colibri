@@ -395,3 +395,38 @@ test "a cancelled worktree task still commits the child's work (its defer runs t
     )
     assert_eq(git_out("{repo}/.mora/worktrees/t1", ["status", "--porcelain"]), "")
 }
+
+test "a worktree child sends the parent's routing header, tools and system prompt like a plain child" {
+    if !have_git() {
+        return
+    }
+    let repo = make_repo()
+    defer fs.remove_tree(repo)
+    let seen: List[request.Request] = []
+    let spy = Brain {
+        answer: fn(req) {
+            seen.push(req)
+            return say("ok")
+        },
+    }
+    let tt = tool_for(spy)
+    let c = tool.ToolContext {
+        cwd: repo,
+        abort: abort.Abort.new(),
+        session_id: "parent-sid",
+        routing_id: "route-1",
+    }
+    let _ = tt.run(args([("isolation", "worktree")]), c).expect("worktree run")
+    let _ = tt.run(args([]), c).expect("plain run")
+    assert_eq(seen.len(), 2)
+    let wt = seen[0]
+    let plain = seen[1]
+    // never derived from the worktree path or the child's own session id
+    assert_eq(wt.session_id, "route-1")
+    assert_eq(plain.session_id, "route-1")
+    assert_eq(wt.system, "BASE")
+    assert_eq(wt.system, plain.system)
+    assert_eq(wt.tools.map(fn(t) => t.name), plain.tools.map(fn(t) => t.name))
+    assert_eq(wt.tools.map(fn(t) => t.description), plain.tools.map(fn(t) => t.description))
+    assert_eq(wt.model.to_str(), plain.model.to_str())
+}
