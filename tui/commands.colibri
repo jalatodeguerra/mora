@@ -306,10 +306,12 @@ impl Queue {
         self.follow.push(text)
     }
 
-    /// A turn started: the agent has taken all steering messages. Returns them.
-    pub fn delivered(self) -> List[str] {
-        let out = self.steer.clone()
-        self.steer = []
+    /// The agent injected `n` steering messages (it takes them in the order they were queued):
+    /// they leave the queue. Returns them.
+    pub fn delivered(self, n: int) -> List[str] {
+        let k = n.min(self.steer.len())
+        let out = self.steer[0..k]
+        self.steer = self.steer[k..self.steer.len()]
         return out
     }
 
@@ -545,8 +547,10 @@ test "queue: steering is delivered at the next turn, follow-ups run in order, Es
     q.add_steer("s1")
     q.add_follow("f1")
     q.add_follow("f2")
-    assert_eq(q.delivered(), ["s1"])
-    assert(q.delivered().is_empty())
+    q.add_steer("s1b")
+    assert_eq(q.delivered(1), ["s1"])
+    assert_eq(q.delivered(5), ["s1b"])
+    assert(q.delivered(1).is_empty())
     assert_eq(q.pop_follow(), some("f1"))
     q.add_steer("s2")
     assert_eq(q.take_all(), "s2\n\nf2")

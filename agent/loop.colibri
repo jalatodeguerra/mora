@@ -424,11 +424,20 @@ impl Agent {
             if self.current.is_aborted() {
                 return self.finish(st, types.StopReason.Aborted, none)
             }
-            while !self.steering.is_empty() {
-                let s = self.steering.remove(0)
-                self.record(types.Message.user(s)) or |e| {
-                    return self.finish(st, types.StopReason.Error, some("cannot save message: {e}"))
+            if !self.steering.is_empty() {
+                let injected: List[str] = []
+                while !self.steering.is_empty() {
+                    let s = self.steering.remove(0)
+                    self.record(types.Message.user(s)) or |e| {
+                        return self.finish(
+                            st,
+                            types.StopReason.Error,
+                            some("cannot save message: {e}"),
+                        )
+                    }
+                    injected.push(s)
                 }
+                self.emit(events.Event.SteeringInjected(texts: injected))
             }
             if let some(limit) = self.cfg.max_steps {
                 if st.steps >= limit && !redo {
