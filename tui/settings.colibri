@@ -21,7 +21,8 @@ pub enum Kind {
     Text
     /// The model picker of the current provider (saved as `default_model`).
     Model
-    /// The model picker with an `off` row (saved as `advisor.model`).
+    /// The model picker with an `off` row (`advisor.model`, `orchestrator.planner` and
+    /// `orchestrator.executor`; `off` removes the key).
     Advisor
     /// The provider picker of `/provider`.
     Providers
@@ -58,6 +59,8 @@ pub struct Env {
 pub const DEFAULT_EDIT_MODE = "hashline"
 pub const DEFAULT_ROUTING = "project"
 pub const DEFAULT_EVERY = "turn"
+/// What an unset planner or executor shows: the `--model` chain is used.
+pub const SAME_AS_MODEL = "same as Model"
 pub const DEFAULT_RESERVE = 16384
 pub const DEFAULT_KEEP = 20000
 
@@ -145,6 +148,16 @@ pub fn build_rows(raw: json.Value, env: Env) -> List[Row] {
     let model = jsonx.get_str(raw, "default_model")
     let custom = config.provider_ids(raw)
     let adv = nested_str(raw, "advisor", "model")
+    let planner = nested_str(raw, "orchestrator", "planner")
+    let executor = nested_str(raw, "orchestrator", "executor")
+    let mut orch_on = toggle_row(
+        "orchestrator.enabled",
+        "Orchestrator",
+        nested_bool(raw, "orchestrator", "enabled"),
+        false,
+        "a strong model plans and reviews, a cheaper one edits",
+    )
+    orch_on.next = true
     let shell = jsonx.get_str(raw, "shell")
     let rows: List[Row] = [
         Row {
@@ -240,6 +253,27 @@ pub fn build_rows(raw: json.Value, env: Env) -> List[Row] {
             "when the advisor looks",
             true,
         ),
+        orch_on,
+        Row {
+            key: "orchestrator.planner",
+            name: "Planner model",
+            value: planner or SAME_AS_MODEL,
+            unset: planner.is_none(),
+            desc: "plans, answers questions and reviews; off uses Model",
+            next: true,
+            kind: Kind.Advisor,
+            stored: planner or "",
+        },
+        Row {
+            key: "orchestrator.executor",
+            name: "Executor model",
+            value: executor or SAME_AS_MODEL,
+            unset: executor.is_none(),
+            desc: "edits, builds and tests (and runs task subagents); off uses Model",
+            next: true,
+            kind: Kind.Advisor,
+            stored: executor or "",
+        },
         toggle_row(
             "tui.show_thinking",
             "Show thinking",
@@ -490,6 +524,14 @@ pub const HINT_EDIT = "type a value · Enter confirm · Esc cancel · empty rest
 /// (with fewer it shows a short form).
 pub const MIN_ROWS = 4
 
+/// What the `off` row of the model picker of row `key` stands for.
+pub fn off_desc(key: str) -> str {
+    if key.starts_with("orchestrator.") {
+        return "use Model"
+    }
+    return "no advisor"
+}
+
 /// The section header a row sits under.
 pub fn section(r: Row) -> str {
     if r.kind == Kind.Info {
@@ -503,6 +545,9 @@ pub fn section(r: Row) -> str {
     }
     if r.key.starts_with("advisor.") {
         return "Advisor"
+    }
+    if r.key.starts_with("orchestrator.") {
+        return "Orchestrator"
     }
     if r.key.starts_with("tui.") {
         return "Interface"
@@ -757,14 +802,14 @@ pub fn change_for(
         "advisor.every" => {
             return ok(set_str(["advisor", "every"], one_of(t, ["turn", "tool_batch"])?, true))
         }
-        "compaction.enabled" | "tui.show_thinking" => {
+        "compaction.enabled" | "tui.show_thinking" | "orchestrator.enabled" => {
             let v = one_of(t, ["on", "off"])?
             return ok(
                 Change {
                     path: key.split("."),
                     val: some(json.Value.bool(v == "on")),
                     shown: v,
-                    next: false,
+                    next: key.starts_with("orchestrator."),
                 },
             )
         }
@@ -800,6 +845,18 @@ pub fn change_for(
             }
             let ref = check_model_ref(t, ids)?
             return ok(set_str(["advisor", "model"], ref.to_str(), true))
+        }
+        "orchestrator.planner" | "orchestrator.executor" => {
+            let path = key.split(".")
+            if t.is_empty() || t == "off" {
+                return ok(Change { path: path, val: none, shown: SAME_AS_MODEL, next: true })
+            }
+            // a fallback chain: provider/model[,provider/model...]
+            let refs: List[str] = []
+            for part in t.split(",") {
+                refs.push(check_model_ref(part.trim(), ids)?.to_str())
+            }
+            return ok(set_str(path, refs.join(","), true))
         }
         _ => return err("`{key}` has no editor")
     }
@@ -867,8 +924,8 @@ test "rows show defaults dim and stored values, and mark the next-start ones" {
 test "selection skips the info rows and wraps" {
     let rows = build_rows(json.parse("{{}}").expect("p"), env())
     assert_eq(step(rows, 0, 1), 1)
-    assert_eq(step(rows, 0, -1), 11)
-    assert_eq(step(rows, 11, 1), 0)
+    assert_eq(step(rows, 0, -1), 14)
+    assert_eq(step(rows, 14, 1), 0)
 }
 
 test "number editor takes positive whole numbers, empty unsets, reserve stays below the window" {
@@ -1063,14 +1120,17 @@ test "rows sit under section headers in the documented order" {
             secs.push(s)
         }
     }
-    assert_eq(secs, ["Model", "Agent", "Compaction", "Advisor", "Interface", "Info"])
+    assert_eq(
+        secs,
+        ["Model", "Agent", "Compaction", "Advisor", "Orchestrator", "Interface", "Info"],
+    )
 }
 
 test "the panel never exceeds the rows it is given and scrolls with the selection" {
     let rows = rows_of("{{}}")
     let st = viewkit.Style { color: false }
     for max in [0, 1, 2, 3, 4, 5, 8, 30] {
-        for sel in [0, 5, 11] {
+        for sel in [0, 5, 11, 14] {
             for w in [20, 40, 60, 120] {
                 let out = render(rows, sel, w, max, st, View { saved_key: "shell" })
                 assert(out.len() <= max)
@@ -1080,17 +1140,17 @@ test "the panel never exceeds the rows it is given and scrolls with the selectio
             }
         }
     }
-    let one = render(rows, 11, 80, 1, st, View {})
+    let one = render(rows, 14, 80, 1, st, View {})
     assert_eq(one.len(), 1)
     assert(one[0].contains("Show thinking"))
-    let small = render(rows, 11, 80, 7, st, View {})
+    let small = render(rows, 14, 80, 7, st, View {})
     assert_eq(small.len(), 7)
     assert(small[small.len() - 1].contains("Esc close"))
     assert(small[small.len() - 2].contains("start with the thinking expanded"))
     assert(small.join("\n").contains("Show thinking"))
-    // everything fits: title, 6 headers, 17 rows, description and hint
+    // everything fits: title, 7 headers, 20 rows, description and hint
     let all = render(rows, 0, 80, 40, st, View {})
-    assert_eq(all.len(), rows.len() + 6 + 3)
+    assert_eq(all.len(), rows.len() + 7 + 3)
     assert(all[2].contains("› Model"))
     assert(all[2].contains("▸"))
 }
@@ -1119,4 +1179,34 @@ test "the selected row shows its description and controls show inline" {
     let ed = render(rows, 6, 80, 40, st, View { editing: true, text: "123" })
     assert(ed.join("\n").contains("✎ 123▏"))
     assert(ed[ed.len() - 1].contains("Enter confirm"))
+}
+
+test "orchestrator rows: a toggle and two model pickers with off, saved under orchestrator" {
+    let rows = rows_of("{{}}")
+    assert_eq(row_of(rows, "orchestrator.enabled").value, "off")
+    assert(row_of(rows, "orchestrator.enabled").next)
+    assert_eq(row_of(rows, "orchestrator.planner").value, SAME_AS_MODEL)
+    assert(row_of(rows, "orchestrator.executor").kind == Kind.Advisor)
+    assert(is_act(react(row_of(rows, "orchestrator.executor"), Input.Enter, lim()), "advisor"))
+    let set = rows_of(
+        r#"{"orchestrator":{"enabled":true,"planner":"a/big","executor":"b/small,b/other"}}"#,
+    )
+    assert_eq(row_of(set, "orchestrator.enabled").value, "on")
+    assert_eq(row_of(set, "orchestrator.planner").value, "a/big")
+    assert_eq(row_of(set, "orchestrator.executor").stored, "b/small,b/other")
+    let ids = ["a", "b"]
+    let c = change_for("orchestrator.executor", "b/small, a/x", 1000, 100, 100, ids).expect("ok")
+    assert_eq(c.path, ["orchestrator", "executor"])
+    assert_eq(c.val, some(json.Value.str("b/small,a/x")))
+    assert(c.next)
+    assert(change_for("orchestrator.planner", "ghost/x", 1000, 100, 100, ids).is_err())
+    assert(change_for("orchestrator.executor", "b/small,ghost/x", 1000, 100, 100, ids).is_err())
+    assert(
+        change_for("orchestrator.planner", "off", 1000, 100, 100, ids).expect("ok").val.is_none(),
+    )
+    let t = change_for("orchestrator.enabled", "on", 1000, 100, 100, ids).expect("ok")
+    assert_eq(t.path, ["orchestrator", "enabled"])
+    assert(t.next)
+    assert_eq(off_desc("orchestrator.planner"), "use Model")
+    assert_eq(off_desc("advisor.model"), "no advisor")
 }

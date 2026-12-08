@@ -145,8 +145,10 @@ fn text_arg(args: json.Value, name: str) -> Result[str, tool.ToolResult] {
 /// Why a plan-phase call is refused, or none when the planner may make it. `lsp` rename writes
 /// files, so it is refused even though `lsp` is allowed.
 pub fn plan_denial(s: Settings, call: types.ToolCall) -> str? {
-    // the two switches are always allowed, whatever `planner_tools` lists
-    if call.name != "handoff" && call.name != "ask_planner" && !allows(s.planner_tools, call.name) {
+    // the two switches, and asking the user (it changes nothing), are always allowed,
+    // whatever `planner_tools` lists
+    let always = ["handoff", "ask_planner", "ask_user"]
+    if !always.contains(call.name) && !allows(s.planner_tools, call.name) {
         return some("planning phase is read-only: hand off to the executor for this")
     }
     if call.name == "lsp" {
@@ -336,6 +338,7 @@ test "plan denial follows the allow-list and refuses lsp rename" {
     let bare = Settings { planner: [], executor: [], planner_tools: ["read"] }
     assert(plan_denial(bare, c("handoff", "{{}}")).is_none())
     assert(plan_denial(bare, c("ask_planner", "{{}}")).is_none())
+    assert(plan_denial(bare, c("ask_user", "{{}}")).is_none())
     assert(plan_denial(bare, c("grep", "{{}}")).is_some())
     assert(plan_denial(s, c("write", "{{}}")).is_some())
     assert(plan_denial(s, c("lsp", r#"{"op":"hover"}"#)).is_none())
