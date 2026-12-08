@@ -1,6 +1,6 @@
 /// The advisor: an optional second model that looks over the agent's shoulder. After a turn (or a
 /// batch of tool calls) it gets the task, the assistant's last message and a short account of the
-/// tool calls and their results, and answers either `OK` or brief guidance. Guidance is injected
+/// tool calls since the task began and their results, and answers either `OK` or brief guidance. Guidance is injected
 /// into the conversation as a system-reminder user message before the next model call.
 ///
 /// The advisor has its own small token budget and never blocks the run: a failed call is reported
@@ -51,7 +51,7 @@ pub struct Settings {
 }
 
 /// The advisor's system prompt unless the settings give one.
-pub const DEFAULT_PROMPT = "You are an advisor watching a coding agent work on a task. You see the task, the agent's last message and its tool calls with their results. If the agent is on track, answer exactly: OK. Otherwise give brief, concrete guidance (at most three sentences): a mistake to fix, something it overlooked, a better approach, or a check it should run before it says it is done. Do not repeat what the agent already did, do not write code, and do not praise."
+pub const DEFAULT_PROMPT = "You are an advisor watching a coding agent work on a task. You see the task, the agent's last message and its tool calls with their results. If the agent is on track, answer exactly: OK. Otherwise give brief, concrete guidance (at most three sentences): a mistake to fix, something it overlooked, a better approach, or a check it should run before it says it is done. Do not repeat what the agent already did, do not write code, and do not praise. Answer at once with at most a few lines; do not reason at length."
 
 /// What a review produced. `guidance` is none when the advisor said OK.
 pub struct Review {
@@ -90,25 +90,42 @@ fn clip(s: str, max: int) -> str {
     return "{text.truncate_bytes(s, max)}... [{s.len() - max} more bytes]"
 }
 
-/// The user message of a review: task, the agent's message, and its tool calls with results.
-/// `results` are the tool-result messages that answer `msg`'s calls.
-pub fn build_input(task: str, msg: types.AssistantMessage, results: List[types.Message]) -> str {
+/// Most tool calls shown to the advisor (the latest ones), so a long run keeps the review small.
+pub const MAX_CALLS = 16
+
+/// The user message of a review: the task, the tool calls the agent made since the task began with
+/// their results (so a final answer can be checked against what was read), and the agent's last
+/// message. `trail` is the conversation since the task: assistant messages and tool results.
+pub fn build_input(task: str, msg: types.AssistantMessage, trail: List[types.Message]) -> str {
     let sb = StrBuilder()
-    sb.push("<task>\n{clip(task, 4000)}\n</task>\n\n")
-    sb.push(
-        "<agent-message>\n{if msg.text.trim().is_empty() { "(no text)" } else { clip(msg.text, 3000) }}\n</agent-message>\n",
-    )
-    for c in msg.tool_calls {
+    sb.push("<task>\n{clip(task, 4000)}\n</task>\n")
+    let calls: List[types.ToolCall] = []
+    for m in trail {
+        if let Assistant(a) = m {
+            for c in a.tool_calls {
+                calls.push(c)
+            }
+        }
+    }
+    let first = if calls.len() > MAX_CALLS { calls.len() - MAX_CALLS } else { 0 }
+    if first > 0 {
+        sb.push("\n({first} earlier tool calls omitted)\n")
+    }
+    for i in first..calls.len() {
+        let c = calls[i]
         sb.push("\n<tool-call name=\"{c.name}\">\n{clip(c.arguments, 600)}\n</tool-call>\n")
-        for r in results {
+        for r in trail {
             if let ToolResult(id, _, content, is_error) = r {
                 if id == c.id {
                     let tag = if is_error { "error" } else { "result" }
-                    sb.push("<tool-{tag}>\n{clip(content, 800)}\n</tool-{tag}>\n")
+                    sb.push("<tool-{tag}>\n{clip(content, 1500)}\n</tool-{tag}>\n")
                 }
             }
         }
     }
+    sb.push(
+        "\n<agent-message>\n{if msg.text.trim().is_empty() { "(no text)" } else { clip(msg.text, 3000) }}\n</agent-message>\n",
+    )
     sb.push("\nAnswer OK or give brief guidance.")
     return sb.to_str()
 }
@@ -121,12 +138,12 @@ pub fn review(
     session_id: str,
     task: str,
     msg: types.AssistantMessage,
-    results: List[types.Message],
+    trail: List[types.Message],
 ) -> Result[Review] {
     let req = request.Request {
         model: s.model,
         system: if s.prompt.trim().is_empty() { DEFAULT_PROMPT } else { s.prompt },
-        messages: [types.Message.user(build_input(task, msg, results))],
+        messages: [types.Message.user(build_input(task, msg, trail))],
         tools: [],
         max_tokens: some(s.max_tokens),
         session_id: session_id,
@@ -160,6 +177,7 @@ test "review input shows the task, the message and each call with its result" {
         tool_calls: [types.ToolCall { id: "c1", name: "read", arguments: "{{\"path\":\"a\"}}" }],
     }
     let res = [
+        types.Message.Assistant(msg: msg),
         types.Message.ToolResult(
             call_id: "c1",
             name: "read",
@@ -172,5 +190,6 @@ test "review input shows the task, the message and each call with its result" {
     assert(t.contains("Reading it"))
     assert(t.contains("<tool-call name=\"read\">"))
     assert(t.contains("<tool-result>\nfile body\n</tool-result>"))
+    assert(t.find("file body").expect("found") < t.find("<agent-message>").expect("found"))
     assert_eq(reminder(" be careful "), "<system-reminder>Advisor: be careful</system-reminder>")
 }

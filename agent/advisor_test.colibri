@@ -144,3 +144,35 @@ test "a custom advisor prompt replaces the default" {
     let _ = a.run("task")
     assert_eq(adv.requests[0].system, "Be strict.")
 }
+
+test "the advisor of a final answer sees the earlier tool calls and their results" {
+    let call = testkit.call("c1", "echo", "{{\"text\":\"main prints 8\"}}")
+    let (backend, m, adv) = main_and_advisor(
+        [
+            testkit.Step.Reply(msg: testkit.call_msg([call])),
+            testkit.Step.Reply(msg: testkit.reply("It prints 8")),
+        ],
+        [
+            testkit.Step.Reply(msg: testkit.reply("OK")),
+            testkit.Step.Reply(msg: testkit.reply("OK")),
+        ],
+    )
+    let a = testkit.make_agent(
+        backend,
+        store.MemoryStore.new(),
+        [testkit.EchoTool {}],
+        adv: some(settings(advisor.Every.Turn)),
+    )
+    let out = a.run("what does main print")
+    assert_eq(out.text, "It prints 8")
+    assert_eq(m.requests.len(), 2)
+    // one review after the tool batch, one after the final answer
+    assert_eq(adv.requests.len(), 2)
+    if let User(t) = adv.requests[1].messages[0] {
+        assert(t.contains("<tool-call name=\"echo\">"))
+        assert(t.contains("echo: main prints 8"))
+        assert(t.contains("It prints 8"))
+    } else {
+        assert(false)
+    }
+}

@@ -612,15 +612,20 @@ impl Agent {
         if self.current.is_aborted() {
             return false
         }
-        let results: List[types.Message] = []
-        let mut i = self.history.len() - 1
-        while i >= 0 {
-            if let ToolResult(_, _, _, _) = self.history[i] {
-                results.insert(0, self.history[i])
-                i -= 1
-            } else {
-                break
+        // everything since the task began (the last user message that is not an injected
+        // reminder), so the advisor can check a final answer against earlier reads
+        let mut start = self.history.len() - 1
+        while start > 0 {
+            if let User(t) = self.history[start] {
+                if !t.starts_with("<system-reminder>") {
+                    break
+                }
             }
+            start -= 1
+        }
+        let trail: List[types.Message] = []
+        for i in start..self.history.len() {
+            trail.push(self.history[i])
         }
         let r = match advisor.review(
             self.cfg.backend,
@@ -629,7 +634,7 @@ impl Agent {
             self.routing(),
             st.task,
             msg,
-            results,
+            trail,
         ) {
             ok(r) => r
             err(e) => {
