@@ -1,0 +1,303 @@
+/// Hook configuration in the Claude Code / Codex `hooks.json` shape:
+///
+/// ```json
+/// {"hooks": {"PreToolUse": [{"matcher": "Bash|Edit",
+///                            "hooks": [{"type": "command", "command": "./check.sh", "timeout": 60}]}]}}
+/// ```
+///
+/// Read from, lowest priority (runs first) to highest: `$MORA_HOME/hooks.json` and the `hooks`
+/// key of `$MORA_HOME/config.json`, then the project's `.mora/hooks.json` and the `hooks` key of
+/// `.claude/settings.json`. The project files are read only when the caller says the project is
+/// trusted. `~/.claude/settings.json` is never read: its hooks expect Claude Code.
+import fs
+import json
+import regex
+import util.jsonx
+
+/// The events a hook can be attached to.
+pub const EVENTS = [
+    "PreToolUse",
+    "PostToolUse",
+    "UserPromptSubmit",
+    "Stop",
+    "SessionStart",
+    "SessionEnd",
+    "PreCompact",
+]
+
+/// Seconds a hook may run when its entry has no `timeout`.
+pub const DEFAULT_TIMEOUT = 60.0
+
+/// One command to run.
+pub struct Handler {
+    pub command: str
+    /// Seconds before it is killed.
+    pub timeout: float
+    /// The file it came from, for messages.
+    pub source: str
+}
+
+/// The handlers of one `matcher` entry.
+pub struct Group {
+    /// Empty, `*` or missing: every tool / source.
+    pub matcher: str
+    pub handlers: List[Handler]
+}
+
+/// Every configured hook, by event name, with what went wrong while reading.
+pub class Config {
+    pub events: Map[str, List[Group]] = Map[str, List[Group]]()
+    pub warnings: List[str] = []
+}
+
+impl Config {
+    /// A configuration without hooks.
+    pub fn empty() -> Config => Config {}
+
+    /// Whether any hook is configured.
+    pub fn is_empty(self) -> bool => self.events.is_empty()
+
+    /// Whether some hook is configured for `event`.
+    pub fn has(self, event: str) -> bool => self.events.contains_key(event)
+
+    /// The handlers of `event` whose matcher accepts one of `names` (mora's tool name and its
+    /// Claude Code alias; for other events the trigger or source), identical commands once.
+    pub fn handlers_for(self, event: str, names: List[str]) -> List[Handler] {
+        let out: List[Handler] = []
+        let groups = self.events.get(event) or return out
+        for g in groups {
+            if !matches(g.matcher, names) {
+                continue
+            }
+            for h in g.handlers {
+                if !out.any(fn(o) => o.command == h.command) {
+                    out.push(h)
+                }
+            }
+        }
+        return out
+    }
+}
+
+/// Claude Code's name for a mora tool (what hook scripts and matchers are written against).
+pub fn cc_name(name: str) -> str {
+    return match name {
+        "bash"          => "Bash"
+        "read"          => "Read"
+        "write"         => "Write"
+        "edit"          => "Edit"
+        "hashline_edit" => "Edit"
+        "grep"          => "Grep"
+        "find"          => "Glob"
+        "ls"            => "LS"
+        "web_fetch"     => "WebFetch"
+        "web_search"    => "WebSearch"
+        "task"          => "Task"
+        "todo"          => "TodoWrite"
+        _               => name
+    }
+}
+
+/// The names a tool matches under: its own and the Claude Code alias.
+pub fn tool_names(name: str) -> List[str] {
+    let alias = cc_name(name)
+    return if alias == name { [name] } else { [name, alias] }
+}
+
+const PLAIN = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-, |"
+
+/// Whether `matcher` accepts one of `names`. Empty and `*` accept everything; a matcher of only
+/// letters, digits, `_`, `-` and the separators `|` / `,` is a list of exact names; anything else
+/// is an unanchored regular expression.
+pub fn matches(matcher: str, names: List[str]) -> bool {
+    let m = matcher.trim()
+    if m.is_empty() || m == "*" {
+        return true
+    }
+    let mut plain = true
+    for c in m.chars() {
+        if !PLAIN.contains(c.to_str()) {
+            plain = false
+            break
+        }
+    }
+    if plain {
+        for part in m.replace(",", "|").split("|") {
+            let p = part.trim()
+            if !p.is_empty() && names.contains(p) {
+                return true
+            }
+        }
+        return false
+    }
+    let re = regex.compile(m) or return false
+    return names.any(fn(n) => re.is_match(n))
+}
+
+fn number(v: json.Value) -> float? {
+    if let some(f) = v.as_float() {
+        return some(f)
+    }
+    if let some(i) = v.as_int() {
+        return some(float(i))
+    }
+    return none
+}
+
+/// Adds the hooks of `hooks` (the object under the `hooks` key of `source`) to `cfg`.
+pub fn parse_into(cfg: Config, hooks: json.Value, source: str) {
+    for event in hooks.keys() {
+        if !EVENTS.contains(event) {
+            cfg.warnings.push("{source}: unknown hook event `{event}` ignored")
+            continue
+        }
+        let groups = jsonx.get_list(hooks, event) or {
+            cfg.warnings.push("{source}: `{event}` must be a list")
+            continue
+        }
+        for g in groups {
+            let matcher = jsonx.get_str(g, "matcher") or ""
+            let handlers: List[Handler] = []
+            for h in jsonx.get_list(g, "hooks") or [] {
+                let kind = jsonx.get_str(h, "type") or "command"
+                if kind != "command" {
+                    cfg.warnings.push("{source}: {event}: hook type `{kind}` is not supported")
+                    continue
+                }
+                let command = jsonx.get_str(h, "command") or ""
+                if command.trim().is_empty() {
+                    cfg.warnings.push("{source}: {event}: a command hook has no `command`")
+                    continue
+                }
+                let secs = match h.get("timeout") {
+                    some(t) => number(t) or DEFAULT_TIMEOUT
+                    none    => DEFAULT_TIMEOUT
+                }
+                handlers.push(
+                    Handler {
+                        command: command,
+                        timeout: if secs > 0.0 { secs } else { DEFAULT_TIMEOUT },
+                        source: source,
+                    },
+                )
+            }
+            if handlers.is_empty() {
+                continue
+            }
+            if !cfg.events.contains_key(event) {
+                cfg.events[event] = []
+            }
+            cfg.events[event].push(Group { matcher: matcher, handlers: handlers })
+        }
+    }
+}
+
+/// Reads the `hooks` key of the JSON file `file`; a missing file is fine, a broken one a warning.
+fn load_file(cfg: Config, file: str) {
+    if !fs.is_file(file) {
+        return
+    }
+    let text = match fs.read(file) {
+        ok(t) => t
+        err(e) => {
+            cfg.warnings.push("{file}: cannot read: {e.message()}")
+            return
+        }
+    }
+    let v = match json.parse(text) {
+        ok(v) => v
+        err(e) => {
+            cfg.warnings.push("{file}: invalid JSON: {e.message()}")
+            return
+        }
+    }
+    if let some(h) = v.get("hooks") {
+        parse_into(cfg, h, file)
+    }
+}
+
+/// The hooks of the user (`home`) and, when `include_project` (the project is trusted), of the
+/// project `dir`. Project hooks come last, so they run after the user's.
+pub fn load(home: str, dir: str, include_project: bool) -> Config {
+    let cfg = Config.empty()
+    load_file(cfg, "{home}/hooks.json")
+    load_file(cfg, "{home}/config.json")
+    if include_project {
+        load_file(cfg, "{dir}/.mora/hooks.json")
+        load_file(cfg, "{dir}/.claude/settings.json")
+    }
+    return cfg
+}
+
+fn parse_cfg(src: str) -> Config {
+    let cfg = Config.empty()
+    parse_into(cfg, json.parse(src).expect("json").get("hooks").expect("hooks"), "t")
+    return cfg
+}
+
+test "matcher: lists, regexes and wildcards" {
+    assert(matches("", ["bash", "Bash"]))
+    assert(matches("*", ["x"]))
+    assert(matches("Bash|Edit", ["bash", "Bash"]))
+    assert(matches("Read, Write", ["write", "Write"]))
+    assert(!matches("Bash", ["read", "Read"]))
+    assert(!matches("Bas", ["bash", "Bash"]))
+    assert(matches("mcp__memory__.*", ["mcp__memory__save"]))
+    assert(matches("^Notebook", ["NotebookEdit"]))
+    assert(!matches("^Notebook", ["x_NotebookEdit"]))
+    assert(!matches("(", ["x"]))
+}
+
+test "aliases: mora names map to Claude Code names" {
+    assert_eq(tool_names("find"), ["find", "Glob"])
+    assert_eq(tool_names("hashline_edit"), ["hashline_edit", "Edit"])
+    assert_eq(tool_names("mcp__a__b"), ["mcp__a__b"])
+}
+
+test "parse: events, matchers, timeouts and warnings" {
+    let cfg = Config.empty()
+    let src = "{{\"hooks\": {{\"PreToolUse\": [{{\"matcher\": \"Bash\", \"hooks\": [{{\"type\": \"command\", \"command\": \"a.sh\", \"timeout\": 5}}, {{\"type\": \"prompt\", \"command\": \"x\"}}]}}], \"Nope\": [], \"Stop\": [{{\"hooks\": [{{\"command\": \"s.sh\"}}]}}]}}}}"
+    parse_into(cfg, json.parse(src).expect("json").get("hooks").expect("hooks"), "t")
+    assert_eq(cfg.warnings.len(), 2)
+    let pre = cfg.handlers_for("PreToolUse", tool_names("bash"))
+    assert_eq(pre.len(), 1)
+    assert_eq(pre[0].timeout, 5.0)
+    assert(cfg.handlers_for("PreToolUse", tool_names("read")).is_empty())
+    assert_eq(cfg.handlers_for("Stop", [])[0].timeout, DEFAULT_TIMEOUT)
+    assert(!cfg.has("PostToolUse"))
+}
+
+test "load: project files only when trusted, user first" {
+    let home = fs.make_temp_dir("mora-hk-h-").expect("tmp")
+    let proj = fs.make_temp_dir("mora-hk-p-").expect("tmp")
+    defer fs.remove_tree(home)
+    defer fs.remove_tree(proj)
+    fs.write(
+        "{home}/hooks.json",
+        "{{\"hooks\": {{\"Stop\": [{{\"hooks\": [{{\"command\": \"user\"}}]}}]}}}}",
+    )
+        .expect("w")
+    fs.write(
+        "{home}/config.json",
+        "{{\"hooks\": {{\"Stop\": [{{\"hooks\": [{{\"command\": \"cfg\"}}]}}]}}}}",
+    )
+        .expect("w")
+    fs.create_dir("{proj}/.claude").expect("d")
+    fs.create_dir("{proj}/.mora").expect("d")
+    fs.write(
+        "{proj}/.mora/hooks.json",
+        "{{\"hooks\": {{\"Stop\": [{{\"hooks\": [{{\"command\": \"mora\"}}]}}]}}}}",
+    )
+        .expect("w")
+    fs.write(
+        "{proj}/.claude/settings.json",
+        "{{\"hooks\": {{\"Stop\": [{{\"hooks\": [{{\"command\": \"claude\"}}]}}]}}, \"x\": 1}}",
+    )
+        .expect("w")
+    let trusted = load(home, proj, true).handlers_for("Stop", [])
+    assert_eq(trusted.map(fn(h) => h.command), ["user", "cfg", "mora", "claude"])
+    let untrusted = load(home, proj, false).handlers_for("Stop", [])
+    assert_eq(untrusted.map(fn(h) => h.command), ["user", "cfg"])
+    fs.write("{proj}/.mora/hooks.json", "{{ nope").expect("w")
+    assert_eq(load(home, proj, true).warnings.len(), 1)
+}

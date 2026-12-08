@@ -32,6 +32,8 @@ pub struct AgentConfig {
     pub on_event: fn(events.Event) = fn(e) {}
     pub cwd: str = "."
     pub session_id: str = ""
+    /// Path of the session file (given to hooks as `transcript_path`); empty without one.
+    pub transcript_path: str = ""
     /// The value of the session (cache routing) header, when it is not `session_id`: subagents
     /// send their parent's, so the provider's prompt cache is shared with it.
     pub routing_id: str = ""
@@ -81,7 +83,15 @@ class RunState {
     fail_streak: int = 0
     /// Executor tool batches since the last handoff.
     exec_steps: int = 0
+    /// Times a Stop hook made the run go on.
+    stop_continues: int = 0
 }
+
+/// Most times Stop hooks can keep one run going after a final answer.
+const MAX_STOP_CONTINUES = 3
+
+/// A hook-provided note in the form of the other injected reminders.
+fn hook_reminder(text: str) -> str => "<system-reminder>\n{text}\n</system-reminder>"
 
 /// Most extra turns the advisor can cause by objecting to a final answer, per run.
 const MAX_FINAL_ADVICE = 2
@@ -136,6 +146,8 @@ pub class Agent {
     rule_hit: rules.Rule? = none
     /// Whether the last tool batch had a real tool failure (orchestrator error escalation).
     batch_failed: bool = false
+    /// The SessionStart hooks have run for this agent.
+    started: bool = false
 }
 
 impl Agent {
@@ -211,6 +223,10 @@ impl Agent {
         if self.current.is_aborted() {
             self.current = abort.Abort.new()
         }
+        self.bind_hooks()
+        if let some(why) = self.cfg.hooks.on_pre_compact("manual", instructions) {
+            return err("compaction blocked by a hook: {why}")
+        }
         return self.do_compact("manual", instructions, true)
     }
 
@@ -260,11 +276,31 @@ impl Agent {
     pub fn run(self, prompt: str) -> events.Outcome {
         self.current = abort.Abort.new()
         self.child_usage = types.Usage {}
+        self.bind_hooks()
         let st = RunState { task: prompt }
         self.emit(events.Event.AgentStart)
         let outcome = self.drive(prompt, st)
         self.emit(events.Event.AgentEnd(outcome: outcome))
         return outcome
+    }
+
+    /// Tells the hooks which session and abort handle this run uses.
+    fn bind_hooks(self) {
+        self.cfg.hooks.bind(
+            hooks.Session {
+                id: self.cfg.session_id,
+                transcript_path: self.cfg.transcript_path,
+                cwd: self.cfg.cwd,
+                abort: self.current,
+            },
+        )
+    }
+
+    /// Ends the session for the hooks (`SessionEnd`); call it once when the front end is done
+    /// with the agent. `reason`: `exit`, `clear`, `other`, ...
+    pub fn end(self, reason: str) {
+        self.bind_hooks()
+        self.cfg.hooks.on_session_end(reason)
     }
 
     fn emit(self, ev: events.Event) {
@@ -306,6 +342,10 @@ impl Agent {
             return
         }
         if !compaction.should_compact(self.context_tokens(), s) {
+            return
+        }
+        if self.cfg.hooks.on_pre_compact("auto", "").is_some() {
+            st.compact_failed = true
             return
         }
         match self.do_compact("threshold", "", false) {
@@ -476,8 +516,36 @@ impl Agent {
                 return self.finish(st, types.StopReason.Error, some("cannot save message: {e}"))
             }
         }
+        if !self.started {
+            self.started = true
+            let source = if self.history.is_empty() { "startup" } else { "resume" }
+            if let some(ctx) = self.cfg.hooks.on_session_start(source) {
+                self.record(types.Message.user(hook_reminder(ctx))) or |e| {
+                    return self.finish(
+                        st,
+                        types.StopReason.Error,
+                        some("cannot save message: {e}"),
+                    )
+                }
+            }
+        }
+        let mut prompt_context = ""
+        match self.cfg.hooks.on_prompt(prompt) {
+            Pass => {}
+            Block(why) => return self.finish(
+                st,
+                types.StopReason.Stop,
+                some("prompt blocked by a hook: {why}"),
+            )
+            Context(t) => prompt_context = t
+        }
         self.record(types.Message.user(prompt)) or |e| {
             return self.finish(st, types.StopReason.Error, some("cannot save message: {e}"))
+        }
+        if !prompt_context.is_empty() {
+            self.record(types.Message.user(hook_reminder(prompt_context))) or |e| {
+                return self.finish(st, types.StopReason.Error, some("cannot save message: {e}"))
+            }
         }
         if let some(o) = self.cfg.orchestrator {
             o.state.pending = none
@@ -640,6 +708,15 @@ impl Agent {
                 } {
                     continue
                 }
+                if self.stop_hook(st, msg) or |e| {
+                    return self.finish(
+                        st,
+                        types.StopReason.Error,
+                        some("cannot save message: {e}"),
+                    )
+                } {
+                    continue
+                }
                 return self.finish(st, msg.stop, none)
             }
             let stopped = match self.run_tools(msg) {
@@ -656,6 +733,22 @@ impl Agent {
             let _ = self.advise(st, msg, false)
             self.after_batch(st, msg) or |e| {
                 return self.finish(st, types.StopReason.Error, some("cannot save message: {e}"))
+            }
+        }
+    }
+
+    /// Asks the Stop hooks whether the final answer `msg` may end the run; when one says to go
+    /// on, its reason is recorded as a user message. `true` when the run continues.
+    fn stop_hook(self, st: RunState, msg: types.AssistantMessage) -> Result[bool] {
+        if st.stop_continues >= MAX_STOP_CONTINUES {
+            return ok(false)
+        }
+        match self.cfg.hooks.on_stop(msg.text, st.stop_continues > 0) {
+            Finish => return ok(false)
+            Continue(reason) => {
+                st.stop_continues += 1
+                self.record(types.Message.user(reason))?
+                return ok(true)
             }
         }
     }
@@ -1009,7 +1102,8 @@ impl Agent {
                     slot.result = some(tool.ToolResult.error("Tool call denied: {reason}"))
                     slot.refused = true
                 }
-                Allow => {}
+                AllowWith(a) => slot.call = types.ToolCall { arguments: a, ..slot.call }
+                Allow        => {}
             }
         }
         let mut next = 0
