@@ -1,8 +1,11 @@
-/// `bash`: run a shell command with a timeout, in its own process group.
+/// `bash`: run a shell command with a timeout, in its own process group, in the foreground (with
+/// live progress) or as a background job (see `tools.jobs`, `bash_output`, `bash_kill`).
 import json
-import process
+import time
 import agent.tool
+import tools.jobs
 import tools.support
+import util.jsonx
 import util.platform
 
 /// Longest output kept (the tail is kept: errors are usually at the end).
@@ -13,8 +16,13 @@ pub const DEFAULT_TIMEOUT = 120
 
 /// Runs the command in the platform shell (`sh -c`; Git Bash or PowerShell on Windows, see
 /// `platform.resolve_shell`) in the working directory. Standard error is merged into standard
-/// output; the process group is killed on timeout or abort, so background children go too.
-pub class BashTool {}
+/// output; the process group is killed on timeout or abort, so background children go too. With
+/// `background` it returns at once with a job id (read it with `bash_output`, stop it with
+/// `bash_kill`). Foreground output is reported to `ctx.on_progress` while the command runs.
+pub class BashTool {
+    /// The session's background jobs, shared with `bash_output` and `bash_kill`.
+    pub jobs: jobs.Jobs = jobs.Jobs.new()
+}
 
 /// What the model is told about the shell.
 pub fn shell_note(sh: platform.Shell) -> str {
@@ -34,6 +42,16 @@ pub fn format_output(output: str, status: int) -> tool.ToolResult {
     return tool.ToolResult.error("{body}{sep}[exit code {status}]")
 }
 
+/// Seconds a background start waits for first output before returning.
+const START_WAIT = 1.0
+
+/// Seconds the output pipes may stay open after the command itself exited (a program it left
+/// running holds them); then that program is ended with the rest of the group.
+const PIPE_GRACE = 0.3
+
+/// Seconds between progress reports of a foreground command.
+const PROGRESS_EVERY = 0.1
+
 impl tool.Tool for BashTool {
     fn name(self) -> str => "bash"
 
@@ -41,75 +59,120 @@ impl tool.Tool for BashTool {
 
     fn description(self) -> str {
         let sh = platform.resolve_shell()
-        return "Run a command with {shell_note(sh)} in the working directory and return combined stdout and stderr. Output is truncated to the last 30000 bytes. Commands time out after 120 seconds unless timeout is given."
+        return "Run a command with {shell_note(sh)} in the working directory and return combined stdout and stderr. Output is truncated to the last 30000 bytes. Commands time out after 120 seconds unless timeout is given. With background=true the command keeps running: you get a job id and the first second of output at once; read more with bash_output and stop it with bash_kill (use it for servers, watchers and long builds)."
     }
 
     fn schema(self) -> json.Value {
         return support.object_schema(
             [
                 support.req("command", "string", "Shell command to run"),
-                support.opt("timeout", "integer", "Timeout in seconds (default 120)"),
+                support.opt(
+                    "timeout",
+                    "integer",
+                    "Timeout in seconds (default 120; not used with background)",
+                ),
+                support.opt(
+                    "background",
+                    "boolean",
+                    "Run as a background job and return its id at once",
+                ),
             ],
         )
+    }
+
+    fn close(self) {
+        self.jobs.shutdown()
     }
 
     fn run(self, args: json.Value, ctx: tool.ToolContext) -> Result[tool.ToolResult] {
         let command = support.arg_str(args, "command") or |r| {
             return ok(r)
         }
+        if jsonx.get_bool(args, "background") == some(true) {
+            return ok(self.run_background(command, ctx))
+        }
         let timeout = support.arg_int(args, "timeout") or DEFAULT_TIMEOUT
-        let mut opts = process.options()
-        opts.cwd = some(ctx.cwd)
-        opts.group = true
-        // `exec 2>&1` merges the streams in a POSIX shell so their interleaving is preserved.
-        let sh = platform.resolve_shell()
-        let argv: List[str] = []
-        for a in sh.args {
-            argv.push(a)
-        }
-        argv.push(platform.command_text(sh, command))
-        let child = match process.spawn_with(sh.program, argv, opts) {
-            ok(c)  => c
-            err(e) => return ok(tool.ToolResult.error("Cannot start the shell: {e.message()}"))
-        }
-        let token = ctx.abort.on_abort(fn() {
-            let _ = child.kill()
-        })
-        defer ctx.abort.remove(token)
-        // Cancelling this coroutine leaves a joined program running: end it (a no-op once the
-        // program was collected).
-        defer {
-            let _ = child.kill()
-        }
-        if ctx.abort.is_aborted() {
-            return ok(tool.ToolResult.error("[aborted]"))
-        }
-        let expired = [false]
-        let timer = go expire(child, float(timeout), expired)
-        // `join` suspends only this coroutine; the timer or an abort `kill`s the program, which
-        // wakes it with what the program wrote so far.
-        let joined = child.join()
-        timer.cancel()
-        let out = match joined {
-            ok(o)  => o
-            err(e) => return ok(tool.ToolResult.error("Command failed: {e.message()}"))
-        }
-        if ctx.abort.is_aborted() {
-            return ok(tool.ToolResult.error("[aborted]"))
-        }
-        if expired[0] {
-            let body = support.keep_tail("{out.stdout}{out.stderr}", MAX_OUTPUT)
-            return ok(
-                tool.ToolResult.error("{body}\n[timed out after {timeout}s and was killed]"),
-            )
-        }
-        return ok(format_output("{out.stdout}{out.stderr}", out.status))
+        return ok(run_foreground(command, timeout, ctx))
     }
 }
 
-/// Kills `child` (and its process group) after `secs` seconds, noting it in `expired`.
-fn expire(child: process.Child, secs: float, expired: List[bool]) {
-    wait(secs)
-    expired[0] = true
-    let _ = child.kill()
+impl BashTool {
+    fn run_background(self, command: str, ctx: tool.ToolContext) -> tool.ToolResult {
+        if ctx.abort.is_aborted() {
+            return tool.ToolResult.error("[aborted]")
+        }
+        let job = match self.jobs.start(command, ctx.cwd) {
+            ok(j)  => j
+            err(e) => return tool.ToolResult.error(e)
+        }
+        let _ = jobs.poll_until(START_WAIT, fn() => job.exited() || ctx.abort.is_aborted())
+        if job.exited() {
+            let _ = jobs.poll_until(PIPE_GRACE, fn() => job.settled())
+        }
+        let (text, dropped) = job.take_new()
+        let sep = if text.is_empty() || text.ends_with("\n") { "" } else { "\n" }
+        let hint = if job.exited() {
+            ""
+        } else {
+            " Use bash_output (id {job.id}) to read more output and bash_kill to stop it."
+        }
+        return tool.ToolResult.text(
+            "Started background job {job.id}: {command}\n{support.keep_tail(text, MAX_OUTPUT)}{sep}[{job.state()}]{hint}",
+        )
+    }
+}
+
+/// Runs `command` to the end, reporting its output while it runs.
+fn run_foreground(command: str, timeout: int, ctx: tool.ToolContext) -> tool.ToolResult {
+    if ctx.abort.is_aborted() {
+        return tool.ToolResult.error("[aborted]")
+    }
+    let job = match jobs.Job.start("", command, ctx.cwd) {
+        ok(j)  => j
+        err(e) => return tool.ToolResult.error(e)
+    }
+    let token = ctx.abort.on_abort(fn() { job.kill() })
+    defer ctx.abort.remove(token)
+    // Also when this coroutine is cancelled: the program and its group end with it.
+    defer job.shutdown()
+    let started = time.now()
+    let mut reported = started
+    let mut exit_seen = 0.0
+    let mut timed_out = false
+    while !job.settled() {
+        let now = time.now()
+        if ctx.abort.is_aborted() {
+            return tool.ToolResult.error("[aborted]")
+        }
+        if job.exited() {
+            if exit_seen == 0.0 {
+                exit_seen = now
+            }
+            if now - exit_seen >= PIPE_GRACE {
+                break
+            }
+        } else if now - started >= float(timeout) {
+            timed_out = true
+            job.kill()
+            let _ = jobs.poll_until(1.0, fn() => job.settled())
+            break
+        }
+        if now - reported >= PROGRESS_EVERY && job.has_new() {
+            let (chunk, _) = job.take_new()
+            reported = now
+            if !chunk.is_empty() {
+                ctx.on_progress(chunk)
+            }
+        }
+        wait(0.02)
+    }
+    if ctx.abort.is_aborted() {
+        return tool.ToolResult.error("[aborted]")
+    }
+    let (out, _) = job.snapshot()
+    if timed_out {
+        let body = support.keep_tail(out, MAX_OUTPUT)
+        return tool.ToolResult.error("{body}\n[timed out after {timeout}s and was killed]")
+    }
+    return format_output(out, job.status or -1)
 }

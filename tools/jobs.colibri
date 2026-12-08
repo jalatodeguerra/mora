@@ -1,0 +1,234 @@
+/// Commands run by the `bash` tool as jobs: a process in its own group whose output is captured
+/// as it arrives, so a foreground command can show progress and a background one can be read,
+/// waited for and killed later.
+import process
+import time
+import util.platform
+
+/// Most output kept per job (the tail); older bytes are dropped and the reader is told.
+pub const MAX_BUFFER = 1048576
+
+/// Most background jobs running at once.
+pub const MAX_RUNNING = 16
+
+/// One command with its captured output. Create with `Job.start`.
+pub class Job {
+    /// `j1`, `j2`, ... for background jobs; empty for a foreground command.
+    pub id: str
+    pub command: str
+    child: process.Child
+    chunks: List[Bytes] = []
+    /// Absolute offset (bytes since the start) of the first kept byte, and the end of the output.
+    first_off: int = 0
+    total: int = 0
+    /// Absolute offset of the next byte `take_new` returns.
+    read_pos: int = 0
+    /// Exit status once the process ended.
+    pub status: int? = none
+    /// `kill` was called.
+    pub killed: bool = false
+    /// Output streams still being read.
+    open_streams: int = 0
+    group: CoGroup = CoGroup()
+    pub started_at: float = 0.0
+}
+
+/// Reads `s` into the job's buffer until the stream ends.
+fn pump(job: Job, s: process.Stream) {
+    while true {
+        let chunk = match s.read(8192) {
+            ok(c)  => c
+            err(_) => break
+        }
+        if chunk.is_empty() {
+            break
+        }
+        job.append(chunk)
+    }
+    job.open_streams -= 1
+}
+
+/// Records the exit status.
+fn watch(job: Job) {
+    job.status = some(job.child.wait() or -1)
+}
+
+impl Job {
+    /// Starts `command` in the platform shell (`sh -c`, as the `bash` tool always did) in `cwd`,
+    /// in a process group of its own, with standard error merged into standard output.
+    pub fn start(id: str, command: str, cwd: str) -> Result[Job, str] {
+        let mut opts = process.options()
+        opts.cwd = some(cwd)
+        opts.group = true
+        opts.piped = true
+        let sh = platform.resolve_shell()
+        let argv: List[str] = []
+        for a in sh.args {
+            argv.push(a)
+        }
+        argv.push(platform.command_text(sh, command))
+        let child = match process.spawn_with(sh.program, argv, opts) {
+            ok(c)  => c
+            err(e) => return err("Cannot start the shell: {e.message()}")
+        }
+        let out = match child.stdout() {
+            ok(s)  => s
+            err(e) => return err("Cannot read the command's output: {e.message()}")
+        }
+        let errs = match child.stderr() {
+            ok(s)  => s
+            err(e) => return err("Cannot read the command's output: {e.message()}")
+        }
+        let job = Job {
+            id: id,
+            command: command,
+            child: child,
+            open_streams: 2,
+            started_at: time.now(),
+        }
+        job.group.go(pump(job, out))
+        job.group.go(pump(job, errs))
+        job.group.go(watch(job))
+        return ok(job)
+    }
+
+    fn append(self, chunk: Bytes) {
+        self.chunks.push(chunk)
+        self.total += chunk.len()
+        while self.total - self.first_off > MAX_BUFFER && self.chunks.len() > 1 {
+            let gone = self.chunks.remove(0)
+            self.first_off += gone.len()
+        }
+    }
+
+    /// The process ended.
+    pub fn exited(self) -> bool => self.status.is_some()
+
+    /// The process ended and all its output was read (a program it left running that holds the
+    /// pipes can keep this false).
+    pub fn settled(self) -> bool => self.status.is_some() && self.open_streams <= 0
+
+    /// Output arrived that `take_new` has not returned.
+    pub fn has_new(self) -> bool => self.total > self.read_pos
+
+    /// Seconds since the job started.
+    pub fn age(self) -> float => time.now() - self.started_at
+
+    fn bytes_from(self, pos: int) -> Bytes {
+        let b = BytesBuilder()
+        let mut off = self.first_off
+        for c in self.chunks {
+            let end = off + c.len()
+            if end > pos {
+                let from = if pos > off { pos - off } else { 0 }
+                b.push_bytes(c[from..c.len()])
+            }
+            off = end
+        }
+        return b.to_bytes()
+    }
+
+    /// The output since the last call, and how many bytes were dropped unread because the
+    /// buffer is capped. A character cut in two stays for the next call while the job runs.
+    pub fn take_new(self) -> (str, int) {
+        let mut dropped = 0
+        if self.read_pos < self.first_off {
+            dropped = self.first_off - self.read_pos
+            self.read_pos = self.first_off
+        }
+        let all = self.bytes_from(self.read_pos)
+        let mut n = all.len()
+        if !self.settled() {
+            for k in 0..4 {
+                if n - k >= 0 && all[0..n - k].to_str().is_ok() {
+                    n = n - k
+                    break
+                }
+            }
+        }
+        self.read_pos += n
+        return (all[0..n].to_str_lossy(), dropped)
+    }
+
+    /// Everything the buffer still holds (the tail of the output), and whether older output was
+    /// dropped. Does not move the read position.
+    pub fn snapshot(self) -> (str, bool) {
+        return (self.bytes_from(self.first_off).to_str_lossy(), self.first_off > 0)
+    }
+
+    /// Ends the process and everything it started.
+    pub fn kill(self) {
+        self.killed = true
+        let _ = self.child.kill()
+    }
+
+    /// Kills the process and stops reading.
+    pub fn shutdown(self) {
+        if !self.exited() {
+            self.kill()
+        }
+        self.group.cancel()
+        // the watcher may not have run again to note the exit
+        if self.status.is_none() {
+            self.status = some(-1)
+        }
+    }
+
+    /// `running`, `exited N` or `killed`.
+    pub fn state(self) -> str {
+        return match self.status {
+            some(n) => if self.killed { "killed" } else { "exited {n}" }
+            none    => "running"
+        }
+    }
+}
+
+/// The background jobs of a session.
+pub class Jobs {
+    jobs: List[Job] = []
+    next: int = 1
+}
+
+impl Jobs {
+    /// An empty set.
+    pub fn new() -> Jobs => Jobs {}
+
+    /// Starts a background job, `err` when too many are running or the shell cannot start.
+    pub fn start(self, command: str, cwd: str) -> Result[Job, str] {
+        let running = self.jobs.filter(fn(j) => !j.exited()).len()
+        if running >= MAX_RUNNING {
+            return err(
+                "Too many background jobs running ({running}); kill one with bash_kill first.",
+            )
+        }
+        let job = Job.start("j{self.next}", command, cwd)?
+        self.next += 1
+        self.jobs.push(job)
+        return ok(job)
+    }
+
+    /// The job called `id`.
+    pub fn get(self, id: str) -> Job? => self.jobs.find(fn(j) => j.id == id)
+
+    /// Every job started, oldest first.
+    pub fn all(self) -> List[Job] => self.jobs.map(fn(j) => j)
+
+    /// Kills every job and stops their readers (the session is over).
+    pub fn shutdown(self) {
+        for j in self.jobs {
+            j.shutdown()
+        }
+    }
+}
+
+/// Waits (letting other coroutines run) until `done()` or `secs` passed; true when `done()`.
+pub fn poll_until(secs: float, done: fn() -> bool) -> bool {
+    let start = time.now()
+    while !done() {
+        if time.now() - start >= secs {
+            return false
+        }
+        wait(0.02)
+    }
+    return true
+}

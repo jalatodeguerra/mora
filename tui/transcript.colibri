@@ -436,6 +436,11 @@ pub fn apply(live: Live, ev: events.Event, now: float) -> List[Item] {
             r.result = first_n(res.content.lines(), 12)
             r.tail = ""
         }
+        ToolProgress(id, text) => {
+            if let some(r) = find_rec(live, id) {
+                r.tail = append_tail(r.tail, text)
+            }
+        }
         TurnEnd(_, _) => {
             close_thinking(live, now, out)
             close_text(live, out)
@@ -529,6 +534,26 @@ pub fn push_steer(live: Live, text: str, now: float) -> List[Item] {
     close_all(live, now, out)
     out.push(Item.Steer(text: text))
     return out
+}
+
+/// Most bytes of live output a running tool keeps (only the last few lines are shown).
+const TAIL_KEEP = 2000
+
+/// `old` followed by `chunk`, keeping the end (from a line start when one is in reach).
+fn append_tail(old: str, chunk: str) -> str {
+    let all = "{old}{chunk}"
+    if all.len() <= TAIL_KEEP {
+        return all
+    }
+    let mut from = all.len() - TAIL_KEEP
+    while from < all.len() && !all.is_char_boundary(from) {
+        from += 1
+    }
+    let rest = all[from..all.len()]
+    if let some((_, after)) = rest.split_once("\n") {
+        return after
+    }
+    return rest
 }
 
 /// Gives a running tool live output (the agent events carry none; the app may supply it).
