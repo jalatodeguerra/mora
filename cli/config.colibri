@@ -3,6 +3,7 @@
 /// ```json
 /// {
 ///   "default_model": "opencode-go/deepseek-v4.1-flash",
+///   "routing": "session",
 ///   "shell": "C:\\Program Files\\Git\\bin\\bash.exe",
 ///   "context_window": 128000,
 ///   "context_windows": {"opencode-go/deepseek-v4.1-flash": 200000},
@@ -46,6 +47,9 @@ pub struct Config {
     pub advisor_model: str? = none
     pub advisor_every: str? = none
     pub advisor_prompt: str? = none
+    /// `session` (default): the sticky-routing header is the session id; `project`: a stable hash
+    /// of the project directory, shared by all sessions there.
+    pub routing: str? = none
 }
 
 /// The context window to assume for `model` (`provider/model`): the per-model entry, then the
@@ -84,6 +88,12 @@ pub fn parse(text: str) -> Result[Config] {
             }
         }
     }
+    let routing = jsonx.get_str(v, "routing")
+    if let some(r) = routing {
+        if r != "session" && r != "project" {
+            return err("`routing` must be \"session\" or \"project\", not \"{r}\"")
+        }
+    }
     let comp = v.get("compaction") or jsonx.empty_obj()
     let adv = v.get("advisor") or jsonx.empty_obj()
     return ok(
@@ -101,6 +111,7 @@ pub fn parse(text: str) -> Result[Config] {
             advisor_model: jsonx.get_str(adv, "model"),
             advisor_every: jsonx.get_str(adv, "every"),
             advisor_prompt: jsonx.get_str(adv, "prompt"),
+            routing: routing,
         },
     )
 }
@@ -153,4 +164,11 @@ test "config reads the advisor section" {
     assert_eq(c.advisor_every, some("tool_batch"))
     assert_eq(c.advisor_prompt, some("Be strict."))
     assert_eq(parse("{{}}").expect("parses").advisor_model, none)
+}
+
+test "config reads the routing mode" {
+    assert_eq(parse(r#"{"routing":"project"}"#).expect("parses").routing, some("project"))
+    assert_eq(parse(r#"{"routing":"session"}"#).expect("parses").routing, some("session"))
+    assert_eq(parse("{{}}").expect("parses").routing, none)
+    assert(parse(r#"{"routing":"global"}"#).is_err())
 }
