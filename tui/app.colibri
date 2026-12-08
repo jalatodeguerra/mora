@@ -23,6 +23,7 @@ import tui.editor
 import tui.history
 import tui.provider
 import tui.screen
+import tui.settings
 import tui.sources
 import tui.transcript
 import tui.viewkit
@@ -129,6 +130,14 @@ class Ui {
     prov_extra: str = ""
     /// Provider a pending `/provider remove` confirmation is about.
     confirm_id: str = ""
+    /// `/settings`: the panel is open (hidden while a picker or an input of a row is up).
+    settings_open: bool = false
+    set_rows: List[settings.Row] = []
+    set_sel: int = 0
+    /// Key of the row being edited with a picker or the editor, empty while the panel has the keys.
+    set_key: str = ""
+    /// The editor takes the value of the row `set_key`.
+    set_input: bool = false
     windows: Map[str, int] = Map[str, int]()
     shell_abort: abort.Abort? = none
     compact_events: bool = false
@@ -401,10 +410,33 @@ impl Ui {
                 )
             }
         }
+        if self.set_input {
+            ph = "value, or empty"
+            for r in self.set_rows {
+                if r.key == self.set_key {
+                    below.push(
+                        viewkit.fit(
+                            viewkit.paint(
+                                self.st,
+                                viewkit.Tone.Dim,
+                                "  {settings.input_header(r)}",
+                            ),
+                            self.w,
+                        ),
+                    )
+                }
+            }
+        }
         let view = self.ed.render(self.w, self.theme, border, placeholder: ph)
         let panel = self.expanded_panel(lines.len() + below.len() + view.lines.len() + 1)
         for l in panel {
             lines.push(l)
+        }
+        if self.panel_visible() {
+            let room = self.h - lines.len() - below.len() - view.lines.len() - 1
+            for l in settings.render(self.set_rows, self.set_sel, self.w, room, self.st) {
+                lines.push(l)
+            }
         }
         for l in below {
             lines.push(l)
@@ -575,6 +607,14 @@ impl Ui {
         if self.on_menu_key(k) {
             return
         }
+        if self.panel_visible() {
+            self.on_settings_key(k)
+            return
+        }
+        if self.set_input && k.code == .Esc {
+            self.cancel_setting_input()
+            return
+        }
         if self.form.is_some() && k.code == .Esc {
             self.cancel_form()
             return
@@ -636,6 +676,10 @@ impl Ui {
     }
 
     fn ctrl_c(self) {
+        if self.set_input {
+            self.cancel_setting_input()
+            return
+        }
         if self.form.is_some() {
             self.cancel_form()
             return
@@ -732,6 +776,10 @@ impl Ui {
                 }
                 self.prov_target = ""
                 self.confirm_id = ""
+                if menu.kind == commands.MenuKind.Setting {
+                    // back to the panel
+                    self.set_key = ""
+                }
                 if self.form.is_some() {
                     self.cancel_form()
                 }
@@ -831,12 +879,26 @@ impl Ui {
                 self.ed.clear()
                 self.on_choice(it.value)
             }
+            Setting => {
+                let it = sel or return
+                self.menu = none
+                self.ed.clear()
+                let key = self.set_key
+                if self.save_setting(key, it.value) {
+                    self.set_key = ""
+                }
+            }
         }
     }
 
     /// Opens, updates or closes the slash / file menu to match the editor text. Pickers (model,
     /// session) filter by the editor text instead.
     fn update_menu(self) {
+        if self.set_input {
+            // a value such as `/bin/zsh` is not a command
+            self.menu = none
+            return
+        }
         if let some(m) = self.menu {
             if m.kind.is_picker() {
                 m.set_query(self.ed.text().trim())
@@ -920,6 +982,10 @@ impl Ui {
     fn submit(self, alt: bool) {
         let text = self.ed.submit_text()
         self.menu = none
+        if self.set_input {
+            self.setting_submit(text)
+            return
+        }
         if self.form.is_some() {
             self.form_submit(text)
             return
@@ -1040,6 +1106,11 @@ impl Ui {
                 }
             }
             "provider" => self.provider_command(args)
+            "settings" => {
+                if self.need_idle("/settings") {
+                    self.open_settings()
+                }
+            }
             _ => {
                 if name.starts_with("skill:") {
                     let sk = name.get(6..name.len()) or ""
@@ -1087,6 +1158,199 @@ impl Ui {
             err(e) => {
                 self.notice(transcript.Level.Error, "{e}")
                 return none
+            }
+        }
+    }
+
+    // ---- /settings ----
+
+    fn panel_visible(self) -> bool {
+        return self.settings_open && self.menu.is_none() && self.set_key.is_empty()
+    }
+
+    /// Reads config.json into the rows of the panel; `false` (with a notice) when it is unreadable.
+    fn load_settings_rows(self) -> bool {
+        match config.read_raw(self.b.home) {
+            ok(raw) => {
+                let env = settings.Env {
+                    home: self.b.home,
+                    session_path: self.session_path,
+                    version: providers.VERSION,
+                }
+                self.set_rows = settings.build_rows(raw, env)
+                if self.set_sel >= self.set_rows.len() {
+                    self.set_sel = 0
+                }
+                return true
+            }
+            err(e) => {
+                self.notice(transcript.Level.Error, "{e}")
+                return false
+            }
+        }
+    }
+
+    fn open_settings(self) {
+        self.ed.clear()
+        self.menu = none
+        self.set_key = ""
+        self.set_input = false
+        self.set_sel = 0
+        self.expanded = false
+        if self.load_settings_rows() {
+            self.settings_open = true
+        }
+    }
+
+    fn close_settings(self) {
+        self.settings_open = false
+        self.set_key = ""
+        self.set_input = false
+    }
+
+    fn on_settings_key(self, k: term.Key) {
+        let plain = !k.alt && !k.ctrl && !k.shift
+        match k.code {
+            .Esc => self.close_settings()
+            .Up => {
+                if plain {
+                    self.set_sel = settings.step(self.set_rows, self.set_sel, -1)
+                }
+            }
+            .Down => {
+                if plain {
+                    self.set_sel = settings.step(self.set_rows, self.set_sel, 1)
+                }
+            }
+            .Enter => {
+                if plain {
+                    self.edit_setting()
+                }
+            }
+            _ => {
+                // Ctrl+C closes, Ctrl+D leaves, anything typed is ignored
+                match self.ed.handle_key(k) {
+                    CtrlC => self.close_settings()
+                    CtrlD => self.quit = true
+                    _     => {}
+                }
+                self.ed.clear()
+            }
+        }
+    }
+
+    /// Enter on the selected row.
+    fn edit_setting(self) {
+        if self.set_sel < 0 || self.set_sel >= self.set_rows.len() {
+            return
+        }
+        let r = self.set_rows[self.set_sel]
+        match r.kind {
+            Toggle => {
+                let _ = self.save_setting(r.key, if r.value == "on" { "off" } else { "on" })
+            }
+            Pick => {
+                let items: List[commands.MenuItem] = []
+                let mut at = 0
+                for o in r.options {
+                    if o == r.value {
+                        at = items.len()
+                    }
+                    items.push(
+                        commands.MenuItem {
+                            value: o,
+                            label: o,
+                            desc: if o == r.value { "current" } else { "" },
+                        },
+                    )
+                }
+                let m = commands.Menu.new(
+                    commands.MenuKind.Setting,
+                    "{r.name}: {r.desc} (Enter picks, Esc goes back)",
+                    items,
+                )
+                m.sel = at
+                self.set_key = r.key
+                self.menu = some(m)
+            }
+            Number | Text => {
+                self.set_key = r.key
+                self.set_input = true
+                self.ed.set_text(r.stored)
+            }
+            Model => {
+                self.close_settings()
+                let cur = self.model_ref or self.b.models[0]
+                self.pick_provider(cur.provider)
+            }
+            Providers => {
+                self.close_settings()
+                self.provider_command("")
+            }
+            Info => {}
+        }
+    }
+
+    fn cancel_setting_input(self) {
+        self.set_input = false
+        self.set_key = ""
+        self.ed.clear()
+    }
+
+    fn setting_submit(self, text: str) {
+        if self.save_setting(self.set_key, text) {
+            self.set_input = false
+            self.set_key = ""
+            self.ed.clear()
+        }
+    }
+
+    /// Validates `text` for `key`, writes only that key to config.json and applies it live where
+    /// that is cheap. `false` (with a notice) when it was refused: an editor then stays open.
+    fn save_setting(self, key: str, text: str) -> bool {
+        let window = self.agent.compaction_settings().context_window
+        let ch = match settings.change_for(key, text, window, self.b.registry.ids()) {
+            ok(c) => c
+            err(e) => {
+                self.notice(transcript.Level.Error, "{e}")
+                return false
+            }
+        }
+        match config.set_path(self.b.home, ch.path, ch.val) {
+            ok(_) => {}
+            err(e) => {
+                self.notice(transcript.Level.Error, "{key} not saved: {e}")
+                return false
+            }
+        }
+        let later = if ch.next { " (applies at next start)" } else { "" }
+        self.notice(transcript.Level.Dim, "saved {key} = {ch.shown}{later}")
+        self.apply_setting_live(key, ch)
+        let _ = self.load_settings_rows()
+        return true
+    }
+
+    fn apply_setting_live(self, key: str, ch: settings.Change) {
+        if key == "tui.show_thinking" {
+            let on = if let some(v) = ch.val { v.as_bool() or false } else { false }
+            self.live.show_thinking = on
+            return
+        }
+        if key.starts_with("compaction.") || key == "context_window" {
+            match config.load(self.b.home) {
+                ok(c) => {
+                    self.b.cfg = c
+                    let primary = self.model_ref or self.b.models[0]
+                    match cli_app.compaction_settings(self.b.parsed, c, primary) {
+                        ok(s) => {
+                            self.b.set_compaction(s)
+                            self.ctx_window = s.context_window
+                            self.refresh_ctx()
+                        }
+                        err(e) => self.notice(transcript.Level.Warn, "not applied now: {e}")
+                    }
+                }
+                err(e) => self.notice(transcript.Level.Warn, "not applied now: {e}")
             }
         }
     }
@@ -1630,6 +1894,7 @@ fn run(b: cli_app.Built, ch: Channel[Msg]) -> int {
     defer {
         ui.scr.clear_live()
     }
+    ui.live.show_thinking = b.cfg.show_thinking or false
     ui.refresh_ctx()
     let sig = os.interrupted()
     let _ = go watch_signals(sig, ch)

@@ -1,0 +1,607 @@
+/// The pure parts of `/settings`: the rows of the panel (value, effective default, description),
+/// how it scrolls and the validation of each editor. Nothing here touches the terminal, the
+/// network or the config file; `tui.app` does that.
+import json
+import str
+import agent.compaction
+import ai.types
+import cli.config
+import tui.viewkit
+import util.jsonx
+
+/// How a row is edited.
+pub enum Kind {
+    /// A short list of values, shown as a picker.
+    Pick
+    /// On / off: Enter flips it.
+    Toggle
+    /// A positive whole number; empty unsets it.
+    Number
+    /// Free text; empty unsets it.
+    Text
+    /// The model picker of the current provider (saved as `default_model`).
+    Model
+    /// The provider picker of `/provider`.
+    Providers
+    /// A read-only line.
+    Info
+}
+
+/// One row of the panel.
+pub struct Row {
+    /// The key in `config.json` (dotted for nested ones), empty for info rows.
+    pub key: str
+    pub name: str
+    /// The value in effect: what config.json says, else the default.
+    pub value: str
+    /// `value` is the default because config.json says nothing.
+    pub unset: bool = false
+    pub desc: str = ""
+    /// A change only applies to the next start.
+    pub next: bool = false
+    pub kind: Kind
+    pub options: List[str] = []
+    /// The stored value as text (to prefill an editor), empty when unset.
+    pub stored: str = ""
+}
+
+/// What the rows need to know besides config.json.
+pub struct Env {
+    pub home: str
+    /// The session file in use, empty when there is none.
+    pub session_path: str
+    pub version: str
+}
+
+pub const DEFAULT_EDIT_MODE = "hashline"
+pub const DEFAULT_ROUTING = "project"
+pub const DEFAULT_EVERY = "turn"
+pub const DEFAULT_RESERVE = 16384
+pub const DEFAULT_KEEP = 20000
+
+fn nested_str(raw: json.Value, a: str, b: str) -> str? {
+    let o = raw.get(a)?
+    return jsonx.get_str(o, b)
+}
+
+fn nested_int(raw: json.Value, a: str, b: str) -> int? {
+    let o = raw.get(a)?
+    return jsonx.get_int(o, b)
+}
+
+fn nested_bool(raw: json.Value, a: str, b: str) -> bool? {
+    let o = raw.get(a)?
+    return jsonx.get_bool(o, b)
+}
+
+fn on_off(b: bool) -> str => if b { "on" } else { "off" }
+
+fn pick_row(
+    key: str,
+    name: str,
+    stored: str?,
+    default: str,
+    options: List[str],
+    desc: str,
+    next: bool,
+) -> Row {
+    return Row {
+        key: key,
+        name: name,
+        value: stored or default,
+        unset: stored.is_none(),
+        desc: desc,
+        next: next,
+        kind: Kind.Pick,
+        options: options,
+        stored: stored or "",
+    }
+}
+
+fn toggle_row(key: str, name: str, stored: bool?, default: bool, desc: str) -> Row {
+    return Row {
+        key: key,
+        name: name,
+        value: on_off(stored or default),
+        unset: stored.is_none(),
+        desc: desc,
+        next: false,
+        kind: Kind.Toggle,
+        options: ["on", "off"],
+        stored: if let some(b) = stored { on_off(b) } else { "" },
+    }
+}
+
+fn number_row(key: str, name: str, stored: int?, default: int, desc: str) -> Row {
+    return Row {
+        key: key,
+        name: name,
+        value: "{stored or default}",
+        unset: stored.is_none(),
+        desc: desc,
+        next: false,
+        kind: Kind.Number,
+        stored: if let some(n) = stored { "{n}" } else { "" },
+    }
+}
+
+fn info_row(name: str, value: str) -> Row {
+    return Row {
+        key: "",
+        name: name,
+        value: value,
+        unset: false,
+        desc: "",
+        next: false,
+        kind: Kind.Info,
+    }
+}
+
+/// The rows of the panel for the raw `config.json` object `raw`: the settings, then the read-only
+/// information.
+pub fn build_rows(raw: json.Value, env: Env) -> List[Row] {
+    let model = jsonx.get_str(raw, "default_model")
+    let custom = config.provider_ids(raw)
+    let adv = nested_str(raw, "advisor", "model")
+    let shell = jsonx.get_str(raw, "shell")
+    let rows: List[Row] = [
+        Row {
+            key: "default_model",
+            name: "Model",
+            value: model or config.DEFAULT_MODEL,
+            unset: model.is_none(),
+            desc: "default model; pick one of the current provider",
+            kind: Kind.Model,
+            stored: model or "",
+        },
+        Row {
+            key: "providers",
+            name: "Providers",
+            value: if custom.is_empty() { "built-in only" } else { "{custom.len()} custom" },
+            unset: false,
+            desc: "pick a provider, add a custom one",
+            next: false,
+            kind: Kind.Providers,
+        },
+        pick_row(
+            "edit_mode",
+            "Edit mode",
+            jsonx.get_str(raw, "edit_mode"),
+            DEFAULT_EDIT_MODE,
+            ["hashline", "replace"],
+            "hashline anchors or string replace",
+            true,
+        ),
+        pick_row(
+            "routing",
+            "Routing",
+            jsonx.get_str(raw, "routing"),
+            DEFAULT_ROUTING,
+            ["project", "session"],
+            "prompt-cache header per project or session",
+            true,
+        ),
+        toggle_row(
+            "compaction.enabled",
+            "Compaction",
+            nested_bool(raw, "compaction", "enabled"),
+            true,
+            "summarize the conversation near the window",
+        ),
+        number_row(
+            "compaction.reserve_tokens",
+            "Reserve tokens",
+            nested_int(raw, "compaction", "reserve_tokens"),
+            DEFAULT_RESERVE,
+            "compact when the context passes window minus this",
+        ),
+        number_row(
+            "compaction.keep_recent_tokens",
+            "Keep recent tokens",
+            nested_int(raw, "compaction", "keep_recent_tokens"),
+            DEFAULT_KEEP,
+            "recent tokens kept verbatim by compaction",
+        ),
+        number_row(
+            "context_window",
+            "Context window",
+            jsonx.get_int(raw, "context_window"),
+            compaction.DEFAULT_CONTEXT_WINDOW,
+            "tokens, for models without their own entry",
+        ),
+        Row {
+            key: "advisor.model",
+            name: "Advisor model",
+            value: adv or "off",
+            unset: adv.is_none(),
+            desc: "provider/model that reviews each turn, or off",
+            next: true,
+            kind: Kind.Text,
+            stored: adv or "",
+        },
+        pick_row(
+            "advisor.every",
+            "Advisor every",
+            nested_str(raw, "advisor", "every"),
+            DEFAULT_EVERY,
+            ["turn", "tool_batch"],
+            "when the advisor looks",
+            true,
+        ),
+        Row {
+            key: "shell",
+            name: "Shell",
+            value: shell or "auto",
+            unset: shell.is_none(),
+            desc: "program of the bash tool",
+            next: true,
+            kind: Kind.Text,
+            stored: shell or "",
+        },
+        toggle_row(
+            "tui.show_thinking",
+            "Show thinking",
+            nested_bool(raw, "tui", "show_thinking"),
+            false,
+            "start with the thinking expanded",
+        ),
+        info_row("Config file", "{env.home}/config.json"),
+        info_row("MORA_HOME", env.home),
+        info_row("Sessions", "{env.home}/sessions"),
+        info_row(
+            "Session file",
+            if env.session_path.is_empty() { "none yet" } else { env.session_path },
+        ),
+        info_row("Version", "mora {env.version}"),
+    ]
+    return rows
+}
+
+/// Whether the selection may rest on `r`.
+pub fn selectable(r: Row) -> bool => r.kind != Kind.Info
+
+/// The selected row after one step in `dir` (1 or -1), wrapping and skipping info rows. `sel`
+/// when nothing is selectable.
+pub fn step(rows: List[Row], sel: int, dir: int) -> int {
+    let n = rows.len()
+    let mut i = sel
+    for _ in 0..n {
+        i = (i + dir + n) % n
+        if selectable(rows[i]) {
+            return i
+        }
+    }
+    return sel
+}
+
+/// Lines the panel never needs fewer than: the title, one row, the note.
+pub const MIN_ROWS = 3
+
+/// The note under the rows.
+pub const FOOTER = "edit config.json for LSP servers and the advisor prompt"
+
+/// The panel: a title, a window of the rows around the selection (a `›` marks it) and a note,
+/// at most `max` lines of at most `w` columns.
+pub fn render(rows: List[Row], sel: int, w: int, max: int, st: viewkit.Style) -> List[str] {
+    let max = max.max(MIN_ROWS)
+    let cap = max - 2
+    let n = rows.len()
+    let mut from = 0
+    if n > cap {
+        from = (sel - cap / 2).max(0).min(n - cap)
+    }
+    let to = (from + cap).min(n)
+    let mut name_w = 0
+    let mut value_w = 0
+    for r in rows {
+        name_w = name_w.max(viewkit.width(r.name))
+        value_w = value_w.max(viewkit.width(shown_value(r)))
+    }
+    name_w = name_w.min((w / 3).max(8))
+    value_w = value_w.min((w / 3).max(8))
+    let pos = if n > cap { "  {sel + 1}/{n}" } else { "" }
+    let out: List[str] = [
+        viewkit.fit(
+            viewkit.paint(
+                st,
+                viewkit.Tone.Dim,
+                "  settings{pos}  (Up/Down select, Enter edit, Esc close)",
+            ),
+            w,
+        ),
+    ]
+    for i in from..to {
+        let r = rows[i]
+        let name = viewkit.pad_to(viewkit.fit(r.name, name_w), name_w)
+        let value = viewkit.pad_to(viewkit.fit(shown_value(r), value_w), value_w)
+        let dim = r.unset || r.kind == Kind.Info
+        let value_text = if dim { viewkit.paint(st, viewkit.Tone.Dim, value) } else { value }
+        let hint = if r.next { "(next start) " } else { "" }
+        let desc = viewkit.paint(st, viewkit.Tone.Dim, "{hint}{r.desc}")
+        if r.kind == Kind.Info {
+            out.push(viewkit.fit("  {viewkit.paint(st, viewkit.Tone.Dim, name)}  {value_text}", w))
+        } else if i == sel {
+            out.push(
+                viewkit.fit(
+                    "{viewkit.paint(st, viewkit.Tone.Accent, "› ")}{viewkit.paint(st, viewkit.Tone.AccentBold, name)}  {value_text}  {desc}",
+                    w,
+                ),
+            )
+        } else {
+            out.push(viewkit.fit("  {name}  {value_text}  {desc}", w))
+        }
+    }
+    out.push(viewkit.fit(viewkit.paint(st, viewkit.Tone.Dim, "  {FOOTER}"), w))
+    return out
+}
+
+/// The value as the panel prints it: `default (X)` when config.json does not set it.
+pub fn shown_value(r: Row) -> str {
+    if r.unset && r.kind != Kind.Info {
+        return "default ({r.value})"
+    }
+    return r.value
+}
+
+// ---- editors ----------------------------------------------------------------------------------
+
+/// What saving a value changes in `config.json`.
+pub struct Change {
+    pub path: List[str]
+    /// The new value, `none` to remove the key.
+    pub val: json.Value?
+    /// What the notice shows after `=`.
+    pub shown: str
+    /// Only applies to the next start.
+    pub next: bool = false
+}
+
+/// `text` as a positive whole number, `none` when empty (unset the key). `window` is the context
+/// window in effect: the reserve and the kept tokens must stay below it.
+pub fn parse_number(key: str, text: str, window: int) -> Result[int?] {
+    let t = text.trim()
+    if t.is_empty() {
+        return ok(none)
+    }
+    for c in t.graphemes() {
+        if c < "0" || c > "9" {
+            return err("a whole number of tokens, such as 16384 (empty restores the default)")
+        }
+    }
+    if t.len() > 9 {
+        return err("that number is too large")
+    }
+    let n = str.parse_int(t) or return err("not a number: {t}")
+    if n < 1 {
+        return err("the number must be at least 1")
+    }
+    if (key == "compaction.reserve_tokens" || key == "compaction.keep_recent_tokens")
+        && n >= window {
+        return err("must stay below the context window ({window} tokens)")
+    }
+    return ok(some(n))
+}
+
+/// The `provider/model` of `text`, checked against the known provider ids.
+pub fn check_model_ref(text: str, ids: List[str]) -> Result[types.ModelRef] {
+    let ref = types.ModelRef.parse(text)?
+    if !ids.contains(ref.provider) {
+        return err("unknown provider `{ref.provider}` (known: {ids.join(", ")})")
+    }
+    return ok(ref)
+}
+
+fn one_of(text: str, options: List[str]) -> Result[str] {
+    let t = text.trim()
+    if options.contains(t) {
+        return ok(t)
+    }
+    return err("use one of: {options.join(", ")}")
+}
+
+fn set_str(path: List[str], v: str, next: bool) -> Change {
+    return Change { path: path, val: some(json.Value.str(v)), shown: v, next: next }
+}
+
+/// Validates `text` for the setting `key` and says what to write. `window` is the context window
+/// in effect and `ids` the known provider ids. Empty text unsets numbers, `shell` and the advisor
+/// model (`off` too).
+pub fn change_for(key: str, text: str, window: int, ids: List[str]) -> Result[Change] {
+    let t = text.trim()
+    match key {
+        "edit_mode" => return ok(set_str(["edit_mode"], one_of(t, ["hashline", "replace"])?, true))
+        "routing"   => return ok(set_str(["routing"], one_of(t, ["project", "session"])?, true))
+        "advisor.every" => {
+            return ok(set_str(["advisor", "every"], one_of(t, ["turn", "tool_batch"])?, true))
+        }
+        "compaction.enabled" | "tui.show_thinking" => {
+            let v = one_of(t, ["on", "off"])?
+            return ok(
+                Change {
+                    path: key.split("."),
+                    val: some(json.Value.bool(v == "on")),
+                    shown: v,
+                    next: false,
+                },
+            )
+        }
+        "compaction.reserve_tokens" | "compaction.keep_recent_tokens" | "context_window" => {
+            let n = parse_number(key, t, window)?
+            return ok(
+                Change {
+                    path: key.split("."),
+                    val: if let some(x) = n { some(json.Value.int(x)) } else { none },
+                    shown: if let some(x) = n { "{x}" } else { "default" },
+                    next: false,
+                },
+            )
+        }
+        "shell" => {
+            if t.contains("\n") {
+                return err("the shell is one program path, on one line")
+            }
+            return ok(
+                Change {
+                    path: ["shell"],
+                    val: if t.is_empty() { none } else { some(json.Value.str(t)) },
+                    shown: if t.is_empty() { "default" } else { t },
+                    next: true,
+                },
+            )
+        }
+        "advisor.model" => {
+            if t.is_empty() || t == "off" {
+                return ok(
+                    Change { path: ["advisor", "model"], val: none, shown: "off", next: true },
+                )
+            }
+            let ref = check_model_ref(t, ids)?
+            return ok(set_str(["advisor", "model"], ref.to_str(), true))
+        }
+        _ => return err("`{key}` has no editor")
+    }
+}
+
+/// The question above the editor for a text or number row.
+pub fn input_header(r: Row) -> str {
+    return match r.kind {
+        Kind.Number => "{r.name}: tokens (a positive number; empty restores the default; Esc cancels)"
+        _           => "{r.name}: {r.desc} (empty unsets it; Esc cancels)"
+    }
+}
+
+// ---- tests ------------------------------------------------------------------------------------
+
+fn env() -> Env => Env { home: "/h", session_path: "", version: "9.9" }
+
+fn row_of(rows: List[Row], key: str) -> Row {
+    for r in rows {
+        if r.key == key {
+            return r
+        }
+    }
+    panic("no row {key}")
+}
+
+test "rows show defaults dim and stored values, and mark the next-start ones" {
+    let rows = build_rows(json.parse("{{}}").expect("p"), env())
+    let m = row_of(rows, "default_model")
+    assert(m.unset)
+    assert_eq(m.value, config.DEFAULT_MODEL)
+    assert_eq(shown_value(row_of(rows, "compaction.reserve_tokens")), "default (16384)")
+    assert_eq(shown_value(row_of(rows, "compaction.enabled")), "default (on)")
+    assert_eq(shown_value(row_of(rows, "context_window")), "default (128000)")
+    assert_eq(shown_value(row_of(rows, "advisor.model")), "default (off)")
+    assert_eq(shown_value(row_of(rows, "tui.show_thinking")), "default (off)")
+    assert(row_of(rows, "edit_mode").next)
+    assert(!row_of(rows, "compaction.enabled").next)
+    assert_eq(rows[rows.len() - 1].name, "Version")
+    assert_eq(rows[rows.len() - 1].value, "mora 9.9")
+    assert_eq(rows[rows.len() - 2].value, "none yet")
+    let src = r#"{"default_model":"a/b","edit_mode":"replace","compaction":{"enabled":false,"reserve_tokens":999},"advisor":{"model":"x/y","every":"tool_batch"},"tui":{"show_thinking":true},"shell":"/bin/zsh","context_window":50000,"providers":[{"id":"p","base_url":"http://h"}]}"#
+    let set = build_rows(
+        json.parse(src).expect("p"),
+        Env { home: "/h", session_path: "/h/s.jsonl", version: "1" },
+    )
+    assert_eq(row_of(set, "default_model").value, "a/b")
+    assert(!row_of(set, "default_model").unset)
+    assert_eq(row_of(set, "edit_mode").value, "replace")
+    assert_eq(row_of(set, "compaction.enabled").value, "off")
+    assert_eq(row_of(set, "compaction.reserve_tokens").value, "999")
+    assert_eq(row_of(set, "compaction.reserve_tokens").stored, "999")
+    assert_eq(row_of(set, "compaction.keep_recent_tokens").value, "20000")
+    assert_eq(row_of(set, "advisor.model").value, "x/y")
+    assert_eq(row_of(set, "advisor.every").value, "tool_batch")
+    assert_eq(row_of(set, "tui.show_thinking").value, "on")
+    assert_eq(row_of(set, "shell").value, "/bin/zsh")
+    assert_eq(row_of(set, "context_window").value, "50000")
+    assert_eq(row_of(set, "providers").value, "1 custom")
+    assert_eq(set[set.len() - 2].value, "/h/s.jsonl")
+}
+
+test "selection skips the info rows and wraps" {
+    let rows = build_rows(json.parse("{{}}").expect("p"), env())
+    assert_eq(step(rows, 0, 1), 1)
+    assert_eq(step(rows, 0, -1), 11)
+    assert_eq(step(rows, 11, 1), 0)
+}
+
+test "number editor takes positive whole numbers, empty unsets, reserve stays below the window" {
+    assert_eq(parse_number("context_window", " 64000 ", 128000).expect("ok"), some(64000))
+    assert_eq(parse_number("context_window", "", 128000).expect("ok"), none)
+    assert(parse_number("context_window", "0", 128000).is_err())
+    assert(parse_number("context_window", "-5", 128000).is_err())
+    assert(parse_number("context_window", "12k", 128000).is_err())
+    assert(parse_number("context_window", "1.5", 128000).is_err())
+    assert(parse_number("context_window", "99999999999", 128000).is_err())
+    assert(parse_number("compaction.reserve_tokens", "128000", 128000).is_err())
+    assert(parse_number("compaction.keep_recent_tokens", "127999", 128000).is_ok())
+}
+
+test "change_for validates each editor and builds nested paths" {
+    let ids = ["opencode-go", "local"]
+    assert(change_for("edit_mode", "hashline", 1000, ids).is_ok())
+    assert(change_for("edit_mode", "patch", 1000, ids).is_err())
+    assert(change_for("routing", "global", 1000, ids).is_err())
+    let c = change_for("advisor.every", "tool_batch", 1000, ids).expect("ok")
+    assert_eq(c.path, ["advisor", "every"])
+    assert(c.next)
+    assert(change_for("advisor.every", "never", 1000, ids).is_err())
+    let t = change_for("tui.show_thinking", "on", 1000, ids).expect("ok")
+    assert_eq(t.path, ["tui", "show_thinking"])
+    assert_eq(t.val, some(json.Value.bool(true)))
+    assert(!t.next)
+    assert(change_for("compaction.enabled", "maybe", 1000, ids).is_err())
+    let n = change_for("compaction.reserve_tokens", "500", 1000, ids).expect("ok")
+    assert_eq(n.path, ["compaction", "reserve_tokens"])
+    assert_eq(n.val, some(json.Value.int(500)))
+    assert(change_for("compaction.reserve_tokens", "1000", 1000, ids).is_err())
+    let u = change_for("context_window", "", 1000, ids).expect("ok")
+    assert(u.val.is_none())
+    assert_eq(u.shown, "default")
+    assert(change_for("shell", "a\nb", 1000, ids).is_err())
+    assert(change_for("shell", "", 1000, ids).expect("ok").val.is_none())
+    assert_eq(change_for("shell", " /bin/zsh ", 1000, ids).expect("ok").shown, "/bin/zsh")
+    assert(change_for("advisor.model", "off", 1000, ids).expect("ok").val.is_none())
+    assert(change_for("advisor.model", "nomodel", 1000, ids).is_err())
+    assert(change_for("advisor.model", "ghost/x", 1000, ids).is_err())
+    assert_eq(
+        change_for("advisor.model", "local/qwen", 1000, ids).expect("ok").val,
+        some(json.Value.str("local/qwen")),
+    )
+    assert(change_for("lsp", "x", 1000, ids).is_err())
+}
+
+test "changes written through with_path keep unknown keys" {
+    let v = json.parse(r#"{"theme":{"a":1},"advisor":{"prompt":"P"}}"#).expect("p")
+    let c = change_for("advisor.every", "tool_batch", 1000, []).expect("ok")
+    let w = config.with_path(v, c.path, c.val).expect("w")
+    assert(w.get("theme").is_some())
+    assert_eq(jsonx.get_str(w.get("advisor").expect("a"), "prompt"), some("P"))
+    assert_eq(jsonx.get_str(w.get("advisor").expect("a"), "every"), some("tool_batch"))
+}
+
+test "the panel never exceeds the rows it is given and scrolls with the selection" {
+    let rows = build_rows(json.parse("{{}}").expect("p"), env())
+    let st = viewkit.Style { color: false }
+    for max in [3, 5, 8, 30] {
+        for sel in [0, 5, 11] {
+            let out = render(rows, sel, 60, max, st)
+            assert(out.len() <= max.max(MIN_ROWS))
+            for l in out {
+                assert(viewkit.width(l) <= 60)
+            }
+        }
+    }
+    let small = render(rows, 11, 80, 6, st)
+    assert_eq(small.len(), 6)
+    assert(
+        small[small.len() - 2].contains("Show thinking")
+            || small[small.len() - 3].contains("Show thinking"),
+    )
+    assert(small[small.len() - 1].contains("edit config.json for LSP"))
+    let all = render(rows, 0, 80, 40, st)
+    assert_eq(all.len(), rows.len() + 2)
+    assert(all[1].starts_with("› "))
+    assert(all[1].contains("Model"))
+}

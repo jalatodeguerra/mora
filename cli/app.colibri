@@ -388,6 +388,8 @@ pub class Built {
     /// Path of the session file (empty without a session).
     pub session_path: str
     pub no_session: bool
+    /// The command line: flags still beat `config.json` when the UI applies a change live.
+    pub parsed: args.Parsed
     /// The configuration `agent` was made from; `fresh_agent` derives new agents from it.
     pub agent_cfg: loop.AgentConfig
     mcp_clients: List[mcp_client.Client]
@@ -399,6 +401,13 @@ impl Built {
     pub fn close(self) {
         mcp_tools.close_all(self.mcp_clients)
         setup.close(self.lsp_setup)
+    }
+
+    /// New compaction settings for the agent and for the agents of `/new` and `/resume`.
+    pub fn set_compaction(self, s: compaction.Settings) {
+        self.settings = s
+        self.agent_cfg.compaction = s
+        self.agent.set_compaction(s)
     }
 
     /// A new agent with the same tools and settings on `store` (`/new`, `/resume`). Subagents
@@ -542,6 +551,7 @@ pub fn build(
         session_id: session_id,
         session_path: session_path,
         no_session: parsed.flag("no-session"),
+        parsed: parsed,
         agent_cfg: agent_cfg,
         mcp_clients: mcp_clients,
         lsp_setup: lsp_setup,

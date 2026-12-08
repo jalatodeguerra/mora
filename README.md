@@ -189,6 +189,14 @@ key variable, optional model; mora never asks for or stores the key). `/provider
 provider of `config.json`. Other keys of the file are kept as they are; the file is rewritten atomically
 with 2-space indentation, and an invalid file is never overwritten.
 
+`/settings` is a panel over the same file: model, providers, edit mode, routing, compaction (on/off,
+reserve and keep-recent tokens), context window, advisor model and schedule, shell and `tui.show_thinking`
+(`{"tui": {"show_thinking": true}}`: start with the thinking expanded). Each row shows its value (dim
+`default (X)` when unset); Enter edits it with a picker, a toggle or a validated input, and only that key
+is written (nested ones as nested objects). The model, show thinking, compaction and the token numbers
+apply at once; edit mode, routing, shell and the advisor say `(next start)`. LSP servers and the advisor
+prompt are edited in `config.json` directly.
+
 Prompt-cache routing: providers such as OpenCode Go key their prompt cache on a session header
 (`x-opencode-session`). By default mora sends a stable id for the project, the first 32 hex digits of
 the SHA-256 of the working directory, so every run there (and every subagent, worktree children
@@ -246,7 +254,8 @@ expanded when sent.
 Commands (type `/` for the menu): `/model` (picker; or `/model provider/id`), `/provider` (picker of
 providers with wire, base URL and key status, then of its models; the choice is saved as `default_model`
 in `config.json`; "+ Add a custom provider…" runs a form, Esc cancels it; `/provider remove ID` for
-providers of `config.json`), `/new`,
+providers of `config.json`), `/settings` (panel of the settings saved in `config.json`: Up/Down select,
+Enter edits, Esc closes), `/new`,
 `/resume` (sessions of this directory, newest first), `/compact [focus]`, `/todo`, `/copy` (last
 answer to the clipboard through OSC 52), `/hotkeys`, `/quit` (`/exit`). Prompt templates appear as
 `/name` and skills as `/skill:name`. `@path` completes files of the project (`.gitignore`
