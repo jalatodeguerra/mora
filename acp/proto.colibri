@@ -8,8 +8,10 @@ import agent.events
 import agent.todo
 import ai.types
 import mcp.config
+import tools.hashline
 import tools.support
 import util.jsonx
+import util.platform
 import util.text
 
 /// The (only) protocol version mora speaks.
@@ -149,18 +151,32 @@ fn clip(s: str, max: int) -> str {
     return "{text.truncate_bytes(one, max - 3)}..."
 }
 
+/// A path as the client shows and opens it: the platform's native form (`E:\x\y` on Windows, where
+/// mora itself joins paths with `/`). ACP wants absolute paths in locations and diffs; every path
+/// sent to the client goes through here so titles, locations, diffs and `fs/*` agree.
+pub fn native_path_for(p: str, windows: bool) -> str {
+    return if windows { p.replace("/", "\\") } else { p }
+}
+
+/// `native_path_for` on the current platform.
+pub fn native_path(p: str) -> str => native_path_for(p, platform.is_windows())
+
 /// The title shown for a call.
-pub fn tool_title(call: types.ToolCall) -> str {
+pub fn tool_title(call: types.ToolCall) -> str => tool_title_for(call, platform.is_windows())
+
+/// `tool_title` with the platform given, for tests.
+pub fn tool_title_for(call: types.ToolCall, windows: bool) -> str {
     let a = args_of(call)
+    let path = native_path_for(arg(a, "path"), windows)
     return match call.name {
-        "read"          => "Read {arg(a, "path")}"
-        "write"         => "Write {arg(a, "path")}"
-        "edit"          => "Edit {arg(a, "path")}"
-        "hashline_edit" => "Edit {arg(a, "path")}"
+        "read"          => "Read {path}"
+        "write"         => "Write {path}"
+        "edit"          => "Edit {path}"
+        "hashline_edit" => "Edit {path}"
         "bash"          => "Run: {clip(arg(a, "command"), 100)}"
         "grep"          => "Search for {clip(arg(a, "pattern"), 60)}"
         "find"          => "Find {clip(arg(a, "pattern"), 60)}"
-        "ls"            => "List {arg(a, "path")}"
+        "ls"            => "List {path}"
         "web_fetch"     => "Fetch {arg(a, "url")}"
         "todo"          => "Update the todo list"
         "task"          => "Subagent: {clip(jsonx.get_str(a, "description") or arg(a, "prompt"), 80)}"
@@ -170,6 +186,11 @@ pub fn tool_title(call: types.ToolCall) -> str {
 
 /// Files a call touches (absolute, resolved against `cwd`), for the client's "follow along".
 pub fn tool_locations(call: types.ToolCall, cwd: str) -> List[json.Value] {
+    return tool_locations_for(call, cwd, platform.is_windows())
+}
+
+/// `tool_locations` with the platform given, for tests.
+pub fn tool_locations_for(call: types.ToolCall, cwd: str, windows: bool) -> List[json.Value] {
     let a = args_of(call)
     let out: List[json.Value] = []
     if call.name == "read"
@@ -178,7 +199,7 @@ pub fn tool_locations(call: types.ToolCall, cwd: str) -> List[json.Value] {
         || call.name == "hashline_edit" {
         if let some(p) = jsonx.get_str(a, "path") {
             let o = jsonx.obj()
-            o.str("path", support.resolve(cwd, p))
+            o.str("path", native_path_for(support.resolve_for(cwd, p, windows), windows))
             if call.name == "read" {
                 if let some(n) = support.arg_int(a, "offset") {
                     o.int("line", if n > 0 { n - 1 } else { 0 })
@@ -193,11 +214,21 @@ pub fn tool_locations(call: types.ToolCall, cwd: str) -> List[json.Value] {
 /// A `diff` content item for the file-changing calls we can describe up front: `write` (the new
 /// file, `old_text` being what is on disk now) and `edit` (the replaced fragment). `none` otherwise.
 pub fn tool_diff(call: types.ToolCall, cwd: str, old_text: str?) -> json.Value? {
+    return tool_diff_for(call, cwd, old_text, platform.is_windows())
+}
+
+/// `tool_diff` with the platform given, for tests.
+pub fn tool_diff_for(
+    call: types.ToolCall,
+    cwd: str,
+    old_text: str?,
+    windows: bool,
+) -> json.Value? {
     let a = args_of(call)
     let p = jsonx.get_str(a, "path") or return none
     let o = jsonx.obj()
     o.str("type", "diff")
-    o.str("path", support.resolve(cwd, p))
+    o.str("path", native_path_for(support.resolve_for(cwd, p, windows), windows))
     if call.name == "write" {
         o.str("newText", jsonx.get_str(a, "content") or "")
         o.str_opt("oldText", old_text)
@@ -269,12 +300,53 @@ pub fn tool_status_update(id: str, status: str) -> json.Value {
     return o.build()
 }
 
-/// The final `tool_call_update` of a call. `diff` (if the call had one) is kept in the content.
+/// `N:HASH|text` (optionally led by the `>` / space marker of `hashline_edit`'s excerpts) without
+/// the anchor; any other line is returned as is.
+fn strip_anchor(line: str) -> str {
+    let bar = line.find("|") or return line
+    let mut head = line[0..bar].trim()
+    if head.starts_with(">") {
+        head = head[1..head.len()].trim()
+    }
+    let parts = head.split(":")
+    if parts.len() != 2 || parts[0].is_empty() || parts[1].len() != hashline.HASH_LEN {
+        return line
+    }
+    for c in parts[0].chars() {
+        if c < '0' || c > '9' {
+            return line
+        }
+    }
+    for c in parts[1].chars() {
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+            return line
+        }
+    }
+    return line[bar + 1..line.len()]
+}
+
+/// What the client shows for the result of tool `name`: the hashline anchors of `read` and
+/// `hashline_edit` (`12:a3f|code`, there for the model's edits) are dropped, so an editor shows
+/// the file's text. The model's own copy of the result is untouched.
+pub fn display_text(name: str, text: str) -> str {
+    if name != "read" && name != "hashline_edit" {
+        return text
+    }
+    let out: List[str] = []
+    for l in text.split("\n") {
+        out.push(strip_anchor(l))
+    }
+    return out.join("\n")
+}
+
+/// The final `tool_call_update` of a call (`name` is the tool's). `diff` (if the call had one) is
+/// kept in the content.
 pub fn tool_result_update(
     id: str,
     result_text: str,
     is_error: bool,
     diff: json.Value?,
+    name: str = "",
 ) -> json.Value {
     let o = jsonx.obj()
     o.str("sessionUpdate", "tool_call_update")
@@ -285,7 +357,7 @@ pub fn tool_result_update(
         content.push(d)
     }
     if diff.is_none() || is_error {
-        content.push(text_content(limited(result_text)))
+        content.push(text_content(limited(display_text(name, result_text))))
     }
     o.list("content", content)
     let raw = jsonx.obj()
@@ -570,7 +642,7 @@ pub fn replay_updates(messages: List[types.Message], cwd: str) -> List[json.Valu
                     let start = tool_call_update(c.id, tool_title(c), c, cwd, none)
                     out.push(start)
                     if let some(ToolResult(_, _, content, is_err)) = results.get(c.id) {
-                        out.push(tool_result_update(c.id, content, is_err, none))
+                        out.push(tool_result_update(c.id, content, is_err, none, c.name))
                     }
                 }
             }

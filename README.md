@@ -401,8 +401,11 @@ other flags go before `acp` (`mora --model p/m --no-session acp`); logs go to st
 | `session/request_permission` | sent before `write`, `edit`, `hashline_edit` and `bash` (options allow once / always, reject once / always; *always* is remembered per group, edit or execute, for the session); a reject or a cancelled outcome denies the call and the model is told. Also applies to subagents' calls |
 | `fs/read_text_file`, `fs/write_text_file` | used for `read` and `write` when the client advertises them (editor buffers win over disk); on a client error mora falls back to the local file |
 
-Subagent tool calls show up as `tool_call`s with ids `<task>:<call id>` and titles prefixed `[agent]`;
-their text is not streamed. Not implemented: terminals (`bash` runs locally), `session/list`, images and
+Tool call ids are `t<turn>:<call id>` (unique per session, since models reuse call ids); a subagent's
+calls add the task path, `t<turn>:<task>:<call id>`, and their titles are prefixed `[agent]`; their
+text is not streamed. Paths in titles, locations, diffs and `fs/*` requests are absolute and in the
+platform's native form (`E:\proj\a.txt` on Windows). The text of `read` results shown to the client has
+the hashline anchors (`12:a3f|`) removed; the model still gets them. Not implemented: terminals (`bash` runs locally), `session/list`, images and
 audio in prompts, slash commands, other config options than the model.
 
 A session gets the same setup as the CLI: memory tools and the Memories prompt section (`--no-memory`),
