@@ -116,6 +116,21 @@ OUT="$(mora -p "and again" --model mock/default --continue 2>/dev/null)"
 [ "$(req_query 'len(posts[0]["body"]["messages"])')" = 6 ] && ok "--continue replays 4 stored messages + system + new prompt" || bad "--continue message count: $(req_query 'len(posts[0]["body"]["messages"])')"
 [ "$(ls "$MORA_HOME"/sessions/*/*.jsonl | wc -l)" = 1 ] && ok "--continue reuses the session file" || bad "--continue reuses file"
 
+echo "== --continue --fork"
+FORK_HOME="$WORK/fork_home"
+MORA_HOME="$FORK_HOME" mora -p "Read hello.txt" --model mock/default >/dev/null 2>&1
+sleep 1.1
+: > "$WORK/requests.jsonl"
+MORA_HOME="$FORK_HOME" mora -p "and fork" --model mock/default --continue --fork >/dev/null 2>&1
+[ "$(ls "$FORK_HOME"/sessions/*/*.jsonl | wc -l)" = 2 ] && ok "--fork writes a second session file" || bad "--fork file count"
+[ "$(req_query 'len(posts[0]["body"]["messages"])')" = 6 ] && ok "--fork continues with the copied messages" || bad "--fork message count"
+NEWEST="$(ls "$FORK_HOME"/sessions/*/*.jsonl | tail -1)"
+head -1 "$NEWEST" | "${PY[@]}" -c 'import json,sys; h=json.loads(sys.stdin.read()); assert h["parent_session"] and h["parent_entry"]' \
+  && ok "fork header names the parent session and entry" || bad "fork header"
+[ "$(grep -c "and fork" "$FORK_HOME"/sessions/*/*.jsonl | grep -c ':0')" = 1 ] && ok "the parent session was not extended" || bad "parent session untouched"
+MORA_HOME="$FORK_HOME" mora -p "x" --model mock/default --fork >/dev/null 2>"$WORK/err_fork"; RC=$?
+[ "$RC" != 0 ] && contains "$(cat "$WORK/err_fork")" "--fork needs --continue" && ok "--fork alone is refused" || bad "--fork without --continue (rc $RC)"
+
 echo "== compaction"
 : > "$WORK/requests.jsonl"
 OUT="$(mora -p "and once more" --model mock/default --continue --context-window 200 --reserve-tokens 50 --keep-recent-tokens 10 2>"$WORK/err_c1")"

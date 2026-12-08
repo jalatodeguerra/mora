@@ -254,12 +254,17 @@ pub fn commit(changes: List[FileChange]) -> Result[(), str] {
     return ok(())
 }
 
-/// `plan` then `commit`: the changed files, or an error with nothing changed.
+/// `plan` then `commit`: the changed files, or an error with nothing changed. `before_write` is
+/// called with each file before anything is written (checkpoints).
 pub fn apply_workspace_edit(
     edit: json.Value,
     synced: fn(str) -> int?,
+    before_write: fn(str) = fn(p) {},
 ) -> Result[List[FileChange], str] {
     let changes = plan(edit, platform.is_windows(), synced)?
+    for c in changes {
+        before_write(c.path)
+    }
     commit(changes)?
     return ok(changes)
 }

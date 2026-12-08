@@ -8,7 +8,12 @@ pub const KIND_MESSAGE = "message"
 pub const KIND_COMPACTION = "compaction"
 pub const KIND_CUSTOM = "custom"
 
-/// One stored entry. `parent_id` links entries into a tree; the MVP only writes a line.
+/// `custom_type` of the entry that moves the active leaf (a rewind). Its `value` is the id of the
+/// entry that becomes the leaf, or empty for "before the first entry".
+pub const LEAF_TYPE = "leaf"
+
+/// One stored entry. `parent_id` links entries into a tree: a rewind makes the next entry a child of
+/// an older one, which starts a new branch in the same file (see `active_branch`).
 ///
 /// `kind` is `message` (carries `message`), `compaction` (`data` has `summary`,
 /// `first_kept_entry_id`, `tokens_before`) or `custom` (`data` has `custom_type` and `value`; used
@@ -29,16 +34,88 @@ pub interface SessionStore {
 
     /// All entries in the order they were appended.
     fn load(self) -> Result[List[Entry]]
+
+    /// Directory for this session's file checkpoints (see `agent.checkpoint`); empty when the
+    /// store has none (checkpoints are then off).
+    fn checkpoint_dir(self) -> str => ""
+}
+
+/// The `data` of a `leaf` custom entry that makes `id` (or the root, for `none`) the active leaf.
+pub fn leaf_data(id: str?) -> json.Value {
+    let v = jsonx.obj()
+    v.str("custom_type", LEAF_TYPE)
+    v.str("value", id or "")
+    return v.build()
+}
+
+/// Whether `e` is a `leaf` marker.
+pub fn is_leaf(e: Entry) -> bool {
+    return e.kind == KIND_CUSTOM && (jsonx.get_str(e.data, "custom_type") or "") == LEAF_TYPE
+}
+
+/// The id of the active leaf: the newest entry, unless a `leaf` marker after it moved the leaf.
+/// `none` for an empty session or a marker that points before the first entry.
+pub fn active_leaf(entries: List[Entry]) -> str? {
+    let mut leaf: str? = none
+    for e in entries {
+        if is_leaf(e) {
+            let v = jsonx.get_str(e.data, "value") or ""
+            leaf = if v.is_empty() { none } else { some(v) }
+        } else {
+            leaf = some(e.id)
+        }
+    }
+    return leaf
+}
+
+/// The entries on the path from the root to the active leaf, in file order. Files without any
+/// `leaf` marker are linear and come back unchanged; with markers, entries of abandoned branches
+/// (and the markers) are left out, so compaction, todo state and fired rules resolve along the
+/// active branch only.
+pub fn active_branch(entries: List[Entry]) -> List[Entry] {
+    let mut marked = false
+    for e in entries {
+        if is_leaf(e) {
+            marked = true
+        }
+    }
+    if !marked {
+        return entries
+    }
+    let index = Map[str, int]()
+    for (i, e) in entries.iter().enumerate() {
+        index[e.id] = i
+    }
+    let chain: List[Entry] = []
+    let mut cur = active_leaf(entries)
+    while cur.is_some() && chain.len() <= entries.len() {
+        let at = index.get(cur.expect("set")) or break
+        let e = entries[at]
+        chain.push(e)
+        cur = e.parent_id
+    }
+    let out: List[Entry] = []
+    let mut k = chain.len()
+    while k > 0 {
+        k -= 1
+        out.push(chain[k])
+    }
+    return out
 }
 
 /// A store that keeps entries in memory only.
 pub class MemoryStore {
     entries: List[Entry] = []
+    /// Checkpoint directory (empty: none), for tests and library use.
+    pub dir: str = ""
 }
 
 impl MemoryStore {
     /// An empty store.
     pub fn new() -> MemoryStore => MemoryStore {}
+
+    /// An empty store whose file checkpoints go under `dir`.
+    pub fn with_checkpoints(dir: str) -> MemoryStore => MemoryStore { dir: dir }
 }
 
 impl SessionStore for MemoryStore {
@@ -49,4 +126,6 @@ impl SessionStore for MemoryStore {
     }
 
     fn load(self) -> Result[List[Entry]] => ok(self.entries.clone())
+
+    fn checkpoint_dir(self) -> str => self.dir
 }

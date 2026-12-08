@@ -1,0 +1,287 @@
+/// File checkpoints: what `write`, `edit`, `hashline_edit` and `lsp rename` are about to change is
+/// copied aside once per user turn, so `undo` and `rewind` can put the files back.
+///
+/// Layout, next to the session file (see `SessionStore.checkpoint_dir`):
+///
+/// ```text
+/// <session dir>/<session id>.d/checkpoints/<user entry id>/manifest.jsonl
+///                                                         /<blob>   one copy per changed file
+/// ```
+///
+/// A manifest line is either `{"path":P,"existed":true,"blob":B}` / `{"path":P,"existed":false}`
+/// (the state before the turn's first change) or `{"path":P,"after":D}` (what mora last left
+/// there: the SHA-256 of the content, or `-` when the file is gone). Files are copied with
+/// `fs.copy`, so big and binary files work. Only the file tools are tracked: **files changed by
+/// `bash` are not**.
+import fs
+import hash
+import json
+import util.jsonx
+
+/// What `after` holds for a file that does not exist.
+pub const ABSENT = "-"
+
+/// Records the first state of each file per turn. `dir` empty turns everything off.
+pub class Checkpoints {
+    pub dir: str
+    /// The user entry id of the turn in progress.
+    pub turn: str = ""
+    /// Files already snapshotted in this turn.
+    pub seen: List[str] = []
+    /// Whether a file changed since the last `finish`.
+    pub dirty: bool = false
+}
+
+impl Checkpoints {
+    /// Checkpoints stored under `dir` (empty: disabled).
+    pub fn new(dir: str) -> Checkpoints => Checkpoints { dir: dir }
+
+    /// Starts the turn of the user message `entry_id`; closes the previous one.
+    pub fn begin_turn(self, entry_id: str) {
+        self.finish()
+        self.turn = entry_id
+        self.seen = []
+    }
+
+    /// Records, for the files of the turn, what mora left there (the "after" digest used to spot
+    /// edits by someone else). Called when a turn ends.
+    pub fn finish(self) {
+        if !self.dirty || self.dir.is_empty() || self.turn.is_empty() {
+            self.dirty = false
+            return
+        }
+        self.dirty = false
+        for p in self.seen {
+            append_after(self.dir, self.turn, p, digest(p))
+        }
+    }
+
+    /// Saves the current state of `p` before a tool changes it; once per turn and file. Failures
+    /// are ignored: a tool must not fail because a checkpoint could not be made.
+    pub fn snapshot(self, p: str) {
+        if self.dir.is_empty() || self.turn.is_empty() {
+            return
+        }
+        self.dirty = true
+        if self.seen.contains(p) {
+            return
+        }
+        if fs.exists(p) && !fs.is_file(p) {
+            return
+        }
+        let tdir = "{self.dir}/{self.turn}"
+        if fs.create_dir(tdir).is_err() {
+            return
+        }
+        let line = jsonx.obj()
+        line.str("path", p)
+        if fs.is_file(p) {
+            let name = blob_name(p)
+            if fs.copy(p, "{tdir}/{name}").is_err() {
+                return
+            }
+            line.bool("existed", true)
+            line.str("blob", name)
+        } else {
+            line.bool("existed", false)
+        }
+        if fs.append("{tdir}/manifest.jsonl", "{jsonx.stable_encode(line.build())}\n").is_ok() {
+            self.seen.push(p)
+        }
+    }
+}
+
+/// File name of the copy of `p` inside a turn directory.
+fn blob_name(p: str) -> str => hash.sha256_hex(p.to_bytes())[0..24]
+
+/// The SHA-256 of the file as hex, `ABSENT` when it does not exist, `?` when unreadable.
+pub fn digest(p: str) -> str {
+    if !fs.is_file(p) {
+        return ABSENT
+    }
+    return match fs.read_bytes(p) {
+        ok(b)  => hash.sha256_hex(b)
+        err(_) => "?"
+    }
+}
+
+fn append_after(dir: str, turn: str, p: str, d: str) {
+    let line = jsonx.obj()
+    line.str("path", p)
+    line.str("after", d)
+    let _ = fs.append("{dir}/{turn}/manifest.jsonl", "{jsonx.stable_encode(line.build())}\n")
+}
+
+/// One file of a turn, folded from its manifest.
+pub class Change {
+    pub path: str
+    pub existed: bool
+    /// Where the saved copy is (when `existed`).
+    pub blob: str = ""
+    /// Digest of what mora last left in the file, when recorded.
+    pub after: str? = none
+}
+
+/// The files changed in turn `turn`, in the order they were first touched.
+pub fn load_turn(dir: str, turn: str) -> List[Change] {
+    let tdir = "{dir}/{turn}"
+    let out: List[Change] = []
+    let text = fs.read("{tdir}/manifest.jsonl") or return out
+    let index = Map[str, int]()
+    for line in text.lines() {
+        let v = json.parse(line) or continue
+        let p = jsonx.get_str(v, "path") or continue
+        if let some(d) = jsonx.get_str(v, "after") {
+            if let some(i) = index.get(p) {
+                out[i].after = some(d)
+            }
+            continue
+        }
+        if index.contains_key(p) {
+            continue
+        }
+        let existed = jsonx.get_bool(v, "existed") or false
+        let blob = jsonx.get_str(v, "blob") or ""
+        index[p] = out.len()
+        out.push(Change { path: p, existed: existed, blob: "{tdir}/{blob}" })
+    }
+    return out
+}
+
+/// What `restore` did.
+pub class Restored {
+    /// Files put back to their earlier content.
+    pub restored: List[str] = []
+    /// Files that did not exist before and were removed.
+    pub removed: List[str] = []
+    /// Files left alone because they changed after mora's last write (edited by someone else).
+    pub conflicts: List[str] = []
+}
+
+/// Puts the files changed in `turns` (user entry ids, oldest first) back to how they were before
+/// the oldest of those turns changed them. A file whose current content differs from what mora
+/// last wrote there is skipped and listed in `conflicts`, unless `force`.
+pub fn restore(dir: str, turns: List[str], force: bool) -> Restored {
+    let res = Restored {}
+    let first = Map[str, Change]()
+    let order: List[str] = []
+    let expected = Map[str, str]()
+    let last_turn = Map[str, str]()
+    for t in turns {
+        for c in load_turn(dir, t) {
+            if !first.contains_key(c.path) {
+                first[c.path] = c
+                order.push(c.path)
+            }
+            last_turn[c.path] = t
+            if let some(a) = c.after {
+                expected[c.path] = a
+            }
+        }
+    }
+    for p in order {
+        if !force {
+            if let some(want) = expected.get(p) {
+                if want != digest(p) {
+                    res.conflicts.push(p)
+                    continue
+                }
+            }
+        }
+        let c = first[p]
+        if c.existed {
+            if fs.copy(c.blob, p).is_ok() {
+                res.restored.push(p)
+            } else {
+                res.conflicts.push(p)
+                continue
+            }
+        } else if fs.is_file(p) {
+            if fs.remove(p).is_ok() {
+                res.removed.push(p)
+            } else {
+                res.conflicts.push(p)
+                continue
+            }
+        }
+        // a later rewind must see the restored content as "what mora last wrote"
+        append_after(dir, last_turn[p], p, digest(p))
+    }
+    return res
+}
+
+test "snapshot once per turn, restore a modified, a created and a binary file" {
+    let root = fs.make_temp_dir("mora-cp-").expect("tmp")
+    defer fs.remove_tree(root)
+    let cp = Checkpoints.new("{root}/cp")
+    fs.write("{root}/a.txt", "one").expect("write")
+    let bin = Bytes([0, 255, 1, 128, 0])
+    fs.write_bytes("{root}/b.bin", bin).expect("write")
+    cp.begin_turn("u1")
+    cp.snapshot("{root}/a.txt")
+    fs.write("{root}/a.txt", "two").expect("write")
+    cp.snapshot("{root}/a.txt")
+    fs.write("{root}/a.txt", "three").expect("write")
+    cp.snapshot("{root}/b.bin")
+    fs.write_bytes("{root}/b.bin", Bytes([9])).expect("write")
+    cp.snapshot("{root}/new.txt")
+    fs.write("{root}/new.txt", "x").expect("write")
+    cp.finish()
+    let changes = load_turn("{root}/cp", "u1")
+    assert_eq(changes.len(), 3)
+    assert_eq(changes[0].path, "{root}/a.txt")
+    assert_eq(changes[2].existed, false)
+    let r = restore("{root}/cp", ["u1"], false)
+    assert_eq(r.restored.len(), 2)
+    assert_eq(r.removed, ["{root}/new.txt"])
+    assert_eq(r.conflicts.len(), 0)
+    assert_eq(fs.read("{root}/a.txt").expect("read"), "one")
+    assert_eq(fs.read_bytes("{root}/b.bin").expect("read"), bin)
+    assert(!fs.exists("{root}/new.txt"))
+}
+
+test "a file edited by someone else is a conflict and is left alone" {
+    let root = fs.make_temp_dir("mora-cp-").expect("tmp")
+    defer fs.remove_tree(root)
+    let cp = Checkpoints.new("{root}/cp")
+    fs.write("{root}/a.txt", "one").expect("write")
+    fs.write("{root}/c.txt", "keep").expect("write")
+    cp.begin_turn("u1")
+    cp.snapshot("{root}/a.txt")
+    fs.write("{root}/a.txt", "mora").expect("write")
+    cp.snapshot("{root}/c.txt")
+    fs.write("{root}/c.txt", "mora c").expect("write")
+    cp.finish()
+    fs.write("{root}/a.txt", "someone else").expect("write")
+    let r = restore("{root}/cp", ["u1"], false)
+    assert_eq(r.conflicts, ["{root}/a.txt"])
+    assert_eq(fs.read("{root}/a.txt").expect("read"), "someone else")
+    assert_eq(fs.read("{root}/c.txt").expect("read"), "keep")
+    let forced = restore("{root}/cp", ["u1"], true)
+    assert_eq(forced.conflicts.len(), 0)
+    assert_eq(fs.read("{root}/a.txt").expect("read"), "one")
+}
+
+test "the oldest snapshot of several turns wins, and a disabled checkpoint does nothing" {
+    let root = fs.make_temp_dir("mora-cp-").expect("tmp")
+    defer fs.remove_tree(root)
+    let cp = Checkpoints.new("{root}/cp")
+    fs.write("{root}/a.txt", "v0").expect("write")
+    cp.begin_turn("u1")
+    cp.snapshot("{root}/a.txt")
+    fs.write("{root}/a.txt", "v1").expect("write")
+    cp.begin_turn("u2")
+    cp.snapshot("{root}/a.txt")
+    fs.write("{root}/a.txt", "v2").expect("write")
+    cp.finish()
+    let only_last = restore("{root}/cp", ["u2"], false)
+    assert_eq(only_last.restored.len(), 1)
+    assert_eq(fs.read("{root}/a.txt").expect("read"), "v1")
+    let both = restore("{root}/cp", ["u1", "u2"], false)
+    assert_eq(both.conflicts.len(), 0)
+    assert_eq(fs.read("{root}/a.txt").expect("read"), "v0")
+    let off = Checkpoints.new("")
+    off.begin_turn("u9")
+    off.snapshot("{root}/a.txt")
+    assert(!fs.exists("{root}/u9"))
+}

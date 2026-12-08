@@ -33,6 +33,7 @@ $ colibri build . -o mora && ./mora -p "..."                      # one executab
 | `-p, --prompt TEXT` | the prompt (or give it as positional words) |
 | `-m, --model P/M[,P/M...]` | model, then fallbacks. Default: `$MORA_MODEL`, `config.json`, then `opencode-go/deepseek-v4.1-flash` |
 | `-c, --continue` | resume the newest session for the working directory |
+| `--fork` | with `--continue`: copy the latest session into a new session file and continue there |
 | `--no-session` | do not write a session file |
 | `--json` | print agent events as JSONL on stdout |
 | `-v, --verbose` | show thinking, token usage and the session path on stderr |
@@ -226,9 +227,40 @@ Context windows and compaction can also be set in `config.json`: `"context_windo
 the file.
 
 Sessions are JSONL files at `$MORA_HOME/sessions/<cwd-slug>/<timestamp>_<id>.jsonl`: a header line
-(`type`, `version`, `id`, `cwd`, `created`) and one line per message with `id` and `parent_id`
-(a linear chain for now; the ids make a tree possible later). Besides messages a file can hold
-`compaction` entries and `custom` entries (see below); both carry a `data` object.
+(`type`, `version`, `id`, `cwd`, `created`; a fork adds `parent_session` and `parent_entry`) and one
+line per message with `id` and `parent_id`. Besides messages a file can hold `compaction` entries and
+`custom` entries (see below); both carry a `data` object.
+
+### Session tree, undo and checkpoints
+
+Entries form a tree through `parent_id`. Going back (`/undo`, `/rewind`) does not delete anything: it
+appends a `custom` entry with `custom_type: "leaf"` that names the entry the conversation continues
+from, so the next messages become a new branch of the same file. Loading (`--continue`, `/resume`)
+follows the active branch only: compaction entries, the todo list and fired rules are taken from the
+entries on the path to the active leaf, so a compaction on an abandoned branch does not leak into
+the current one. Files without leaf entries are one linear branch and load as before.
+
+**File checkpoints** (the model of Claude Code's `/rewind`): before `write`, `edit`, `hashline_edit`
+and the files of an `lsp` rename change a file, mora copies its previous content (or notes that it
+did not exist) once per user message, in
+`<session dir>/<session id>.d/checkpoints/<user entry id>/` (plain file copies, so big and binary
+files are fine). **Files changed by `bash` are not tracked**, and neither are changes you make
+yourself. Subagent edits belong to the message that started the `task` (unless it runs in an isolated
+worktree). Tools still work without a session: the checkpoint call is a no-op outside an agent.
+
+| Operation | Does |
+| --- | --- |
+| `/undo` | back to before the last message: files changed since are restored from the checkpoints, the conversation returns to the entry before it, and the message text goes back into the editor |
+| `/retry` | `/undo`, then sends the same message again |
+| `/rewind` | picker of the branch's user messages (newest first), then what to put back: conversation and files, conversation only, or files only |
+| `/fork` | copies the active branch into a new session file (header names the parent session and entry) and continues there; the checkpoints come along, so `/undo` works in the fork |
+
+A file whose content is not what mora last wrote there (you edited it meanwhile) is **skipped** and
+listed in the message: nothing of yours is overwritten. From code: `agent.turns()` (user messages,
+newest first), `agent.rewind(entry_id, rewind.Mode.Both | Conversation | Code)` returning a
+`rewind.Report` (`text`, `restored`, `removed`, `conflicts`, `message()`), `agent.undo()`,
+`agent.retry()` and `JsonlStore.fork()`. Print mode: `mora -c --fork -p "..."` forks the latest
+session before running (the original stays as it was).
 
 ## Interactive mode
 
@@ -280,7 +312,8 @@ providers with wire, base URL and key status, then of its models; the choice is 
 in `config.json`; "+ Add a custom provider…" runs a form, Esc cancels it; `/provider remove ID` for
 providers of `config.json`), `/settings` (interactive panel of the settings saved in `config.json`: Up/Down select,
 Left/Right change, Enter edits or picks, Space toggles, `r` resets, Esc closes), `/new`,
-`/resume` (sessions of this directory, newest first), `/compact [focus]`, `/todo`, `/copy` (last
+`/resume` (sessions of this directory, newest first), `/undo`, `/retry`, `/rewind`, `/fork` (see
+Session tree, undo and checkpoints), `/compact [focus]`, `/todo`, `/copy` (last
 answer to the clipboard through OSC 52), `/hotkeys`, `/quit` (`/exit`). Prompt templates appear as
 `/name` and skills as `/skill:name`. `@path` completes files of the project (`.gitignore`
 respected). `!cmd` runs a shell command with the bash tool, shows the output and adds it to the
@@ -801,11 +834,11 @@ subagent/               the task tool: agents (types, discovery), sessions (link
 acp/                    ACP server: proto (wire format and mapping), server (sessions, permissions, client fs); cli/acp_cmd wires it
 agent/                  the loop: tool (Tool interface), hooks, hookcfg/hookrun/cmdhooks (command hooks from hooks.json), store (SessionStore, MemoryStore),
                         events, provider (ModelBackend interface), loop (Agent), compaction, todo, ask (Asker interface),
-                        rules (stream rules), advisor
+                        rules (stream rules), advisor, checkpoint (file checkpoints), rewind (undo / rewind types)
 memory/                 store.colibri: the memory JSONL files, search, prompt section
 tools/                  read write edit hashline bash (jobs, bash_jobs: background commands) grep find ls todo ask_user web_fetch web_search html, support (schemas, globs), all
 resources/              frontmatter, skills, context (AGENTS.md/CLAUDE.md), templates (slash commands), trust (project trust store and gate)
-session/                jsonl.colibri: SessionStore on JSONL files
+session/                jsonl.colibri: SessionStore on JSONL files (branches, fork); rewind_test.colibri: undo/fork tests
 util/                   abort (cancellation), jsonx (deterministic JSON)
 tests/e2e/              run.sh + mock_server.py: the real CLI against a mock provider
 tests/fixtures/         mcp_server.py (a tiny MCP server) and acp_client.py (an ACP test client) used by the tests
@@ -848,8 +881,7 @@ $ tests/e2e/run.sh       # end-to-end against the mock provider (needs python3)
 
 ## Not done yet
 
-In the interactive UI: linking a `task` call to its subagent, Ctrl+Z and an external editor (Colibri #224/#225). A session tree UI (entries carry `parent_id` but only one linear branch is
-written), image output, steering a running turn with an image, extended-thinking signatures on the Anthropic wire (thinking is not requested,
+In the interactive UI: linking a `task` call to its subagent, Ctrl+Z and an external editor (Colibri #224/#225). A browser for abandoned branches (they stay in the file; rewind and fork work on the active branch), undo over ACP, image output, steering a running turn with an image, extended-thinking signatures on the Anthropic wire (thinking is not requested,
 so none are needed), model-catalog lookup of context windows (windows come from flags and
 `config.json`), splitting a single huge turn when compacting, token streaming to stdout (line-granular because Colibri cannot flush partial lines, see
 NOTES-colibri-gaps.md).
