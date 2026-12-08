@@ -48,6 +48,7 @@ $ colibri build . -o mora && ./mora -p "..."                      # one executab
 | `--no-mcp` | do not connect to MCP servers |
 | `--no-lsp` | no language servers: no `lsp` tool, no diagnostics after edits |
 | `--no-rules` | do not load stream rules (`.mora/rules`) |
+| `--no-hooks` | do not run lifecycle hooks (see Lifecycle hooks) |
 | `--no-memory` | no memory tools and no Memories section in the system prompt |
 | `--advisor P/M`, `--advisor-every turn\|tool_batch` | second model that reviews turns and injects guidance (also `advisor` in `config.json`) |
 | `--orchestrator`, `--planner P/M[,..]`, `--executor P/M[,..]`, `--no-orchestrator` | planner/executor mode: a strong model plans and reviews, a cheap one edits (also `orchestrator` in `config.json`; `--planner`/`--executor` imply `--orchestrator`; a missing one is `--model`) |
@@ -406,6 +407,66 @@ gets a short `# Memories` section: a hint that `memory_search` exists and the pi
 that fit in about 400 tokens (built once, so the prompt stays cache-stable). `--no-memory` removes the
 tools and the section. Subagents get the tools and the section too.
 
+### Lifecycle hooks
+
+mora runs user commands at points of the agent's life, in the shape of Claude Code's and Codex's
+`hooks.json` (`agent/hookcfg`, `hookrun`, `cmdhooks`):
+
+```json
+{"hooks": {
+  "PreToolUse": [{"matcher": "Bash|Edit",
+                  "hooks": [{"type": "command", "command": ".mora/hooks/check.sh", "timeout": 60}]}],
+  "Stop": [{"hooks": [{"type": "command", "command": "./run-tests.sh"}]}]
+}}
+```
+
+Files, lowest priority first (all of them run, in this order, identical commands once):
+`$MORA_HOME/hooks.json`, the `hooks` key of `$MORA_HOME/config.json`, then the project's
+`.mora/hooks.json` and the `hooks` key of `.claude/settings.json`. `~/.claude/settings.json` is never
+read (its hooks expect Claude Code). **Project files load only when the project is trusted**; until the
+trust gate lands that means `MORA_TRUST_ALL=1` in the environment. `--no-hooks` turns everything off.
+Hooks work in print mode, the TUI and ACP; subagents run the tool hooks only.
+
+| Event | Fires | Matcher is matched against |
+| --- | --- | --- |
+| `PreToolUse` | before a tool runs | the tool name |
+| `PostToolUse` | after a tool ran | the tool name |
+| `UserPromptSubmit` | the user's prompt, before it is recorded | (none) |
+| `Stop` | the model gave a final answer | (none) |
+| `SessionStart` | before the first run of a session (`startup` or `resume`) | the source |
+| `SessionEnd` | print mode ends, TUI quits or `/new`, an ACP session closes | the reason |
+| `PreCompact` | before compaction (`manual` or `auto`) | the trigger |
+
+Only `"type": "command"` handlers exist. The command runs in the shell of the `bash` tool, in the
+working directory, with `CLAUDE_PROJECT_DIR` and `MORA_PROJECT_DIR` set, a 60 s default `timeout`
+(seconds; the process group is killed at the timeout and on abort), and one JSON object on standard
+input: `session_id`, `transcript_path` (when there is a session file), `cwd`, `permission_mode`,
+`hook_event_name`, plus `tool_name`, `tool_input`, `tool_use_id` (tool events), `tool_response`
+(`content`, `is_error`; PostToolUse), `prompt` (UserPromptSubmit), `stop_hook_active` and
+`last_assistant_message` (Stop), `source`, `reason`, `trigger`. `tool_name` is the Claude Code name
+(`bash` is `Bash`, `read` `Read`, `write` `Write`, `edit` and `hashline_edit` `Edit`, `grep` `Grep`,
+`find` `Glob`, `ls` `LS`, `web_fetch` `WebFetch`, `web_search` `WebSearch`, `task` `Task`, `todo`
+`TodoWrite`, `mcp__*` unchanged); mora's own name is in `mora_tool_name`, and `tool_input` also gets
+`file_path` next to `path`.
+
+Matchers: empty, `*` or missing match everything; letters, digits, `_`, `-` and `|` / `,` are an exact
+list (`Bash|Edit`); anything else is an unanchored regex (`mcp__memory__.*`). A tool matches under its
+mora name and its Claude Code name.
+
+Results, as in Claude Code: exit `0` is fine (stdout is read as JSON when it is one object; for
+`UserPromptSubmit` and `SessionStart` any other stdout becomes context). Exit `2` blocks, with stderr
+as the reason: `PreToolUse` refuses the call (the model sees the reason), `UserPromptSubmit` drops the
+prompt, `Stop` makes the agent continue with the reason as a new user message (at most 3 times per
+run), `PreCompact` skips the compaction, and for `PostToolUse` the reason is appended to the tool
+result. Other exit codes, timeouts and start failures are non-blocking (shown with `--verbose`).
+JSON fields: `hookSpecificOutput.permissionDecision` (`deny` blocks; `ask` is treated as a refusal that
+says so, because there is no prompt to route to), `permissionDecisionReason`,
+`hookSpecificOutput.updatedInput` (replaces the tool's arguments), `additionalContext` (a
+`<system-reminder>` message, or appended to the result for tool events), `decision: "block"` with
+`reason`, `continue: false` with `stopReason` (ends the run after the tool, drops the prompt),
+`systemMessage`. For code, `hooks.Hooks` has the matching default methods (`on_prompt`, `on_stop`,
+`on_session_start`, `on_session_end`, `on_pre_compact`, `bind`) and `ToolDecision.AllowWith(arguments)`.
+
 ### Parallel tools
 
 When the model returns several tool calls they run concurrently (coroutines), with Pi's semantics:
@@ -644,7 +705,7 @@ mcp/                    MCP client: jsonrpc (framing, SSE, result flattening), c
                         tools (McpTool, connect_all)
 subagent/               the task tool: agents (types, discovery), sessions (linked child sessions), worktree (git isolation), task_tool
 acp/                    ACP server: proto (wire format and mapping), server (sessions, permissions, client fs); cli/acp_cmd wires it
-agent/                  the loop: tool (Tool interface), hooks, store (SessionStore, MemoryStore),
+agent/                  the loop: tool (Tool interface), hooks, hookcfg/hookrun/cmdhooks (command hooks from hooks.json), store (SessionStore, MemoryStore),
                         events, provider (ModelBackend interface), loop (Agent), compaction, todo, ask (Asker interface),
                         rules (stream rules), advisor
 memory/                 store.colibri: the memory JSONL files, search, prompt section
