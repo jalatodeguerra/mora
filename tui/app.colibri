@@ -803,6 +803,7 @@ impl Ui {
         if self.running || !self.busy.is_empty() {
             self.commit_items(transcript.stop_now(self.live, time.now()))
         }
+        self.agent.end("exit")
         self.draw()
     }
 
@@ -2022,8 +2023,8 @@ impl Ui {
     }
 
     /// A new agent for `/new` and `/resume` that keeps the model chosen with `/model`.
-    fn fresh_agent(self, st: store.SessionStore, sid: str) -> loop.Agent {
-        let a = self.b.fresh_agent(st, sid)
+    fn fresh_agent(self, st: store.SessionStore, sid: str, path: str = "") -> loop.Agent {
+        let a = self.b.fresh_agent(st, sid, path)
         if let some(ref) = self.model_ref {
             a.set_models([ref])
         }
@@ -2057,7 +2058,8 @@ impl Ui {
             }
         }
         self.drop_shell_output()
-        self.agent = self.fresh_agent(st, sid)
+        self.agent.end("clear")
+        self.agent = self.fresh_agent(st, sid, path)
         self.session_path = path
         self.reset_conversation()
         self.fresh_screen()
@@ -2109,7 +2111,7 @@ impl Ui {
                 return
             }
         }
-        let a = self.fresh_agent(js, js.id)
+        let a = self.fresh_agent(js, js.id, js.path)
         let n = match a.resume() {
             ok(n) => n
             err(e) => {

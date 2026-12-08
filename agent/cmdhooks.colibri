@@ -2,6 +2,7 @@
 /// `hooks.Hooks`: each event runs the matching commands with a JSON description on standard input
 /// and reads their exit code and JSON output the way Claude Code does (`agent.hookrun`).
 import json
+import os
 import ai.types
 import agent.hookcfg
 import agent.hookrun
@@ -9,6 +10,55 @@ import agent.hooks
 import agent.tool
 import util.abort
 import util.jsonx
+
+/// Whether the project's own hook files (`.mora/hooks.json`, `.claude/settings.json`) may run.
+// TODO(trust gate): ask the trust gate whether this project is trusted. Until it lands, project
+// hooks run only with MORA_TRUST_ALL=1.
+pub fn project_hooks_trusted() -> bool => os.env("MORA_TRUST_ALL") == some("1")
+
+/// The hooks of one session: for the agent, and a reduced set for its subagents.
+pub struct Installed {
+    pub hooks: hooks.Hooks
+    /// Only the tool hooks, with a separate instance so subagents do not rebind the agent's.
+    pub child_hooks: hooks.Hooks
+    pub warnings: List[str]
+    /// Number of configured events.
+    pub events: int
+}
+
+/// Loads the hook files (see `agent.hookcfg`) and builds the hooks for `cwd`. With `enabled`
+/// false (`--no-hooks`) nothing is read and the hooks do nothing.
+pub fn install(
+    home: str,
+    cwd: str,
+    enabled: bool,
+    include_project: bool,
+    notify: fn(str),
+) -> Installed {
+    if !enabled {
+        return Installed {
+            hooks: hooks.NoHooks {},
+            child_hooks: hooks.NoHooks {},
+            warnings: [],
+            events: 0,
+        }
+    }
+    let cfg = hookcfg.load(home, cwd, include_project)
+    if cfg.is_empty() {
+        return Installed {
+            hooks: hooks.NoHooks {},
+            child_hooks: hooks.NoHooks {},
+            warnings: cfg.warnings,
+            events: 0,
+        }
+    }
+    return Installed {
+        hooks: CmdHooks.new(cfg, cwd, notify),
+        child_hooks: CmdHooks.new(cfg.only(["PreToolUse", "PostToolUse"]), cwd, notify),
+        warnings: cfg.warnings,
+        events: cfg.events.len(),
+    }
+}
 
 /// Runs the configured command hooks. Create with `CmdHooks.new`.
 pub class CmdHooks {
