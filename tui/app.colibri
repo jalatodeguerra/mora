@@ -1739,17 +1739,21 @@ impl Ui {
     }
 
     fn ask_remove(self, id: str) {
-        if providers.builtin().any(fn(s) => s.id == id) {
-            self.notice(
-                transcript.Level.Error,
-                "`{id}` is a built-in provider and cannot be removed",
-            )
-            return
-        }
+        let is_builtin = providers.builtin().any(fn(s) => s.id == id)
         match config.read_raw(self.b.home) {
             ok(raw) => {
                 if !config.provider_ids(raw).contains(id) {
-                    self.notice(transcript.Level.Error, "`{id}` is not a provider of config.json")
+                    if is_builtin {
+                        self.notice(
+                            transcript.Level.Error,
+                            "`{id}` is a built-in provider and cannot be removed",
+                        )
+                    } else {
+                        self.notice(
+                            transcript.Level.Error,
+                            "`{id}` is not a provider of config.json",
+                        )
+                    }
                     return
                 }
             }
@@ -1763,7 +1767,11 @@ impl Ui {
         self.menu = some(
             commands.Menu.new(
                 commands.MenuKind.Choice,
-                "Enter removes `{id}` from config.json, Esc cancels",
+                if is_builtin {
+                    "Enter removes your `{id}` entry from config.json (the built-in one is used again), Esc cancels"
+                } else {
+                    "Enter removes `{id}` from config.json, Esc cancels"
+                },
                 [
                     commands.MenuItem {
                         value: "remove",
@@ -1778,16 +1786,21 @@ impl Ui {
     fn do_remove(self, id: str) {
         let cur = self.model_ref or self.b.models[0]
         let adv = self.b.parsed.option("advisor") or self.b.cfg.advisor_model
-        if let some(why) = provider.in_use_by(id, cur.to_str(), adv) {
-            self.notice(
-                transcript.Level.Error,
-                "`{id}` is used by {why}; switch to another model first (/model), then remove it",
-            )
-            return
+        // an override of a built-in falls back to it, so the provider stays known
+        let builtin = providers.builtin().filter(fn(s) => s.id == id)
+        if builtin.is_empty() {
+            if let some(why) = provider.in_use_by(id, cur.to_str(), adv) {
+                self.notice(
+                    transcript.Level.Error,
+                    "`{id}` is used by {why}; switch to another model first (/model), then remove it",
+                )
+                return
+            }
         }
         let mut was_default = false
         if let ok(raw) = config.read_raw(self.b.home) {
-            was_default = (jsonx.get_str(raw, "default_model") or "").starts_with("{id}/")
+            was_default = builtin.is_empty()
+                && (jsonx.get_str(raw, "default_model") or "").starts_with("{id}/")
         }
         match config.update(
             self.b.home,
@@ -1803,8 +1816,14 @@ impl Ui {
             }
         }
         self.b.registry.remove(id)
+        for spec in builtin {
+            self.b.registry.add(spec)
+        }
         self.model_rows = []
         self.notice(transcript.Level.Dim, "removed provider {id} from {self.b.home}/config.json")
+        if !builtin.is_empty() {
+            self.notice(transcript.Level.Dim, "`{id}` is the built-in provider again")
+        }
         if was_default {
             self.notice(
                 transcript.Level.Warn,
