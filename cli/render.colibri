@@ -22,16 +22,72 @@ pub fn shorten(s: str, max: int) -> str {
     return "{text.truncate_bytes(s, max - 3)}..."
 }
 
-/// A one-line summary of a tool call's arguments for progress output.
+/// A one-line summary of a tool call's arguments for progress output; empty when there is nothing
+/// worth showing.
 pub fn summarize_call(call: types.ToolCall) -> str {
     let v = json.parse(call.arguments) or return ""
-    for key in ["command", "path", "pattern", "url", "description", "prompt", "op"] {
-        if let some(s) = jsonx.get_str(v, key) {
-            let one = s.replace("\n", " ")
-            return shorten(one, 100)
+    let one = fn(s: str) => shorten(s.replace("\n", " ").trim(), 100)
+    let pick = fn(keys: List[str]) -> str {
+        for key in keys {
+            if let some(s) = jsonx.get_str(v, key) {
+                let t = one(s)
+                if !t.is_empty() {
+                    return t
+                }
+            }
+        }
+        return ""
+    }
+    if call.name == "todo" {
+        let op = pick(["op"])
+        if op == "set" {
+            let n = (jsonx.get_list(v, "items") or []).len()
+            return "set ({n} item{if n == 1 { "" } else { "s" }})"
+        }
+        let id = pick(["id", "content"])
+        return if id.is_empty() { op } else { "{op} {id}" }
+    }
+    if call.name == "lsp" {
+        return "{pick(["op"])} {pick(["path"])}".trim()
+    }
+    let known = pick(
+        [
+            "command",
+            "path",
+            "pattern",
+            "url",
+            "description",
+            "prompt",
+            "op",
+            "query",
+            "content",
+            "id",
+            "text",
+            "name",
+        ],
+    )
+    if !known.is_empty() {
+        return known
+    }
+    // anything else (MCP tools, user tools): the first argument that is a string or a number
+    let m = v.as_map() or return ""
+    for k in m.keys().sorted() {
+        let x = m[k]
+        if let some(t) = x.as_str() {
+            let o = one(t)
+            if !o.is_empty() {
+                return o
+            }
+        } else if let some(n) = x.as_int() {
+            return "{k}={n}"
         }
     }
     return ""
+}
+
+/// `[name] summary` without a trailing space when there is no summary.
+pub fn call_line(name: str, summary: str) -> str {
+    return if summary.is_empty() { "[{name}]" } else { "[{name}] {summary}" }
 }
 
 /// `Usage` as JSON plus `cache_hit`: the share of the prompt served from the cache (0..1).
@@ -240,7 +296,7 @@ impl Renderer {
         match ev {
             ToolStart(c) => {
                 self.flush_sub(task_id, tag)
-                self.eline("{tag} [{c.name}] {summarize_call(c)}")
+                self.eline("{tag} {call_line(c.name, summarize_call(c))}")
             }
             ToolEnd(c, r) => {
                 let first = r.content.lines().first() or ""
@@ -308,7 +364,7 @@ impl Renderer {
                 }
             }
             ToolStart(c) => {
-                self.eline("[{c.name}] {summarize_call(c)}")
+                self.eline(call_line(c.name, summarize_call(c)))
             }
             ToolEnd(c, r) => {
                 let first = r.content.lines().first() or ""
@@ -439,6 +495,25 @@ test "render: tool summaries cover task, web_fetch and todo; call-start events c
     assert_eq(summarize_call(c("task", r#"{"prompt":"do the thing\nnow"}"#)), "do the thing now")
     assert_eq(summarize_call(c("web_fetch", r#"{"url":"https://x.test/a"}"#)), "https://x.test/a")
     assert_eq(summarize_call(c("todo", r#"{"op":"list"}"#)), "list")
+    assert_eq(
+        summarize_call(c("todo", r#"{"op":"set","items":[{"content":"a"},{"content":"b"}]}"#)),
+        "set (2 items)",
+    )
+    assert_eq(summarize_call(c("todo", r#"{"op":"update","id":"3","status":"done"}"#)), "update 3")
+    assert_eq(
+        summarize_call(c("memory_save", r#"{"content":"Use tabs.\nAlways.","tags":"s"}"#)),
+        "Use tabs. Always.",
+    )
+    assert_eq(summarize_call(c("memory_search", r#"{"query":"build","limit":3}"#)), "build")
+    assert_eq(summarize_call(c("memory_forget", r#"{"id":"32d2ed"}"#)), "32d2ed")
+    assert_eq(summarize_call(c("lsp", r#"{"op":"hover","path":"a.rs","line":3}"#)), "hover a.rs")
+    assert_eq(summarize_call(c("mcp__fx__echo", r#"{"msg":"hi there","n":2}"#)), "hi there")
+    assert_eq(summarize_call(c("mcp__fx__count", r#"{"n":2}"#)), "n=2")
+    assert_eq(summarize_call(c("mcp__fx__ping", "{{}}")), "")
+    assert_eq(summarize_call(c("x", "not json")), "")
+    // no trailing space when there is nothing to show
+    assert_eq(call_line("memory_save", ""), "[memory_save]")
+    assert_eq(call_line("read", "a.txt"), "[read] a.txt")
     let j = event_to_json(events.Event.ToolCallStart(id: "call_9", name: "read"))
     assert_eq(jsonx.get_str(j, "id"), some("call_9"))
     assert_eq(jsonx.get_str(j, "name"), some("read"))
