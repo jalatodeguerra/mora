@@ -18,6 +18,7 @@
 /// screen.clear_live()                              // on exit
 /// ```
 import io
+import os
 import tui.ansi
 import tui.text
 
@@ -32,6 +33,8 @@ pub class Screen {
     at_col: int = 0
     cursor: (int, int)? = none
     cursor_visible: bool = false
+    /// Whether the terminal re-wraps the rows of the screen when it is resized.
+    reflow: bool = true
     full: bool = false
     frames: int = 0
 }
@@ -49,6 +52,30 @@ fn rows_of(line: str, width: int) -> int {
     return (w + width - 1) / width
 }
 
+/// Whether the terminal is known to re-wrap its rows when resized (iTerm2, kitty, VTE, Windows
+/// Terminal, WezTerm, Ghostty, Alacritty, foot, tmux ...). xterm and unknown terminals are
+/// assumed not to.
+fn terminal_reflows() -> bool {
+    for v in [
+        "TERM_PROGRAM",
+        "VTE_VERSION",
+        "KITTY_WINDOW_ID",
+        "WT_SESSION",
+        "WEZTERM_PANE",
+        "ALACRITTY_LOG",
+        "TMUX",
+    ] {
+        if os.env(v) != none {
+            return true
+        }
+    }
+    let t = os.env("TERM") or ""
+    return t.starts_with("xterm-kitty")
+        || t.starts_with("alacritty")
+        || t.starts_with("foot")
+        || t.starts_with("xterm-ghostty")
+}
+
 impl Screen {
     /// A screen that sends frames to `write` (tests capture them; the real one is `stdout`).
     pub fn new(width: int, height: int, write: fn(str)) -> Screen {
@@ -56,7 +83,16 @@ impl Screen {
     }
 
     /// A screen on standard output: one `io.write` and `io.flush` per frame.
-    pub fn stdout(width: int, height: int) -> Screen => Screen.new(width, height, flushing_stdout)
+    pub fn stdout(width: int, height: int) -> Screen {
+        let s = Screen.new(width, height, flushing_stdout)
+        s.reflow = terminal_reflows()
+        return s
+    }
+
+    /// Declares whether the terminal re-wraps rows on resize (see `rewind`).
+    pub fn set_reflow(self, on: bool) {
+        self.reflow = on
+    }
 
     /// The size the screen draws for.
     pub fn size(self) -> (int, int) => (self.width, self.height)
@@ -123,11 +159,15 @@ impl Screen {
     }
 
     /// Appends the moves that put the cursor at column 0 of the live area's first row, and
-    /// forgets the previous lines. After a resize the rows are counted as the terminal re-wrapped
-    /// them at the new width.
+    /// forgets the previous lines. After a resize on a terminal that re-wraps (`reflow`) the rows
+    /// are counted as it re-wrapped them at the new width. Elsewhere (xterm, unknown terminals)
+    /// rows keep their number, so the live area is `at_row` rows tall: counting wrapped rows
+    /// there would climb into committed scrollback and erase it. If the guess is wrong the
+    /// worst case is a stale copy of the top of the live area left in the scrollback, which is
+    /// preferred to ever erasing committed lines.
     fn rewind(self, b: StrBuilder) {
         let mut up = self.at_row
-        if self.full {
+        if self.full && self.reflow {
             up = 0
             for i in 0..self.at_row.min(self.live.len()) {
                 up += rows_of(self.live[i], self.width)
@@ -211,17 +251,21 @@ impl Screen {
                 } else {
                     self.move_rows(b, d)
                 }
+                // Erase first, then draw: `CSI J` from column 0 clears this row and everything
+                // below it. Nothing is erased after a line, because a full-width line leaves
+                // xterm-family terminals in the pending-wrap state, where `CSI K` or `CSI J`
+                // would also erase the last column that was just written.
                 b.push("\r")
+                b.push(ansi.erase_below())
                 for i in d..lines.len() {
                     if i > d {
                         b.push("\r\n")
                     }
                     b.push(lines[i])
-                    b.push(ansi.erase_to_eol())
                 }
-                b.push(ansi.erase_below())
                 self.at_row = lines.len() - 1
-                self.at_col = text.visible_width(lines[lines.len() - 1])
+                // a full-width line leaves the cursor in the last cell (pending wrap)
+                self.at_col = text.visible_width(lines[lines.len() - 1]).min(self.width - 1)
             }
         }
 
