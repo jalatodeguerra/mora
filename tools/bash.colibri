@@ -1,7 +1,6 @@
 /// `bash`: run a shell command with a timeout, in its own process group.
 import json
 import process
-import time
 import agent.tool
 import tools.support
 import util.platform
@@ -77,29 +76,40 @@ impl tool.Tool for BashTool {
             let _ = child.kill()
         })
         defer ctx.abort.remove(token)
-        let started = time.now()
-        while true {
-            if ctx.abort.is_aborted() {
-                return ok(tool.ToolResult.error("[aborted]"))
-            }
-            let done = match child.try_wait() {
-                ok(d)  => d
-                err(e) => return ok(tool.ToolResult.error("Command failed: {e.message()}"))
-            }
-            if let some(out) = done {
-                return ok(format_output("{out.stdout}{out.stderr}", out.status))
-            }
-            if time.now() - started > float(timeout) {
-                let partial = match child.kill() {
-                    ok(o)  => "{o.stdout}{o.stderr}"
-                    err(_) => ""
-                }
-                let body = support.keep_tail(partial, MAX_OUTPUT)
-                return ok(
-                    tool.ToolResult.error("{body}\n[timed out after {timeout}s and was killed]"),
-                )
-            }
-            wait(0.02)
+        // Cancelling this coroutine leaves a joined program running: end it (a no-op once the
+        // program was collected).
+        defer {
+            let _ = child.kill()
         }
+        if ctx.abort.is_aborted() {
+            return ok(tool.ToolResult.error("[aborted]"))
+        }
+        let expired = [false]
+        let timer = go expire(child, float(timeout), expired)
+        // `join` suspends only this coroutine; the timer or an abort `kill`s the program, which
+        // wakes it with what the program wrote so far.
+        let joined = child.join()
+        timer.cancel()
+        let out = match joined {
+            ok(o)  => o
+            err(e) => return ok(tool.ToolResult.error("Command failed: {e.message()}"))
+        }
+        if ctx.abort.is_aborted() {
+            return ok(tool.ToolResult.error("[aborted]"))
+        }
+        if expired[0] {
+            let body = support.keep_tail("{out.stdout}{out.stderr}", MAX_OUTPUT)
+            return ok(
+                tool.ToolResult.error("{body}\n[timed out after {timeout}s and was killed]"),
+            )
+        }
+        return ok(format_output("{out.stdout}{out.stderr}", out.status))
     }
+}
+
+/// Kills `child` (and its process group) after `secs` seconds, noting it in `expired`.
+fn expire(child: process.Child, secs: float, expired: List[bool]) {
+    wait(secs)
+    expired[0] = true
+    let _ = child.kill()
 }
