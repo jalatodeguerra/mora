@@ -79,8 +79,13 @@ class ChannelAsker {
 }
 
 impl ask.Asker for ChannelAsker {
-    fn ask(self, q: ask.Question) -> ask.Answer {
+    fn ask(self, q: ask.Question, cancel: abort.Abort) -> ask.Answer {
         let reply = Channel[ask.Answer]()
+        // an abort while the question is open (or one that already happened) unblocks the wait
+        let token = cancel.on_abort(fn() {
+            let _ = reply.try_send(ask.Answer.Dismissed)
+        })
+        defer cancel.remove(token)
         self.ch.send(Msg.Ask(q: q.clone(), reply: reply.clone()))
         return reply.recv() or ask.Answer.Dismissed
     }
@@ -151,6 +156,8 @@ class Ui {
     /// The question of the model on screen, where its answer goes, and what the editor held
     /// before it (given back afterwards).
     asking: question.Panel? = none
+    /// The run was aborted and has not reported back yet: questions that arrive are skipped.
+    aborting: bool = false
     ask_reply: Channel[ask.Answer]? = none
     ask_draft: str = ""
     /// `/settings`: the panel is open (hidden while a picker or an input of a row is up).
@@ -605,6 +612,7 @@ impl Ui {
 
     fn on_done(self, o: events.Outcome) {
         self.running = false
+        self.aborting = false
         // steering that arrived too late for this run is sent as the next message
         let late = self.q.steer.clone()
         if !late.is_empty() {
@@ -758,6 +766,7 @@ impl Ui {
     /// Quitting: aborts a run, a `/compact` or a `!cmd`, lets the run wind down (so subprocesses
     /// are killed) while its events still reach the transcript, and prints what was streamed.
     fn shutdown(self) {
+        self.aborting = true
         self.finish_question(ask.Answer.Dismissed)
         self.q.follow = []
         let _ = self.agent.take_steering()
@@ -775,7 +784,8 @@ impl Ui {
                         Agent(_) | Done(_) | CompactDone(_) | ShellDone(_, _, _, _) => self.handle(
                             m,
                         )
-                        _ => {}
+                        Ask(_, reply) => reply.send(ask.Answer.Dismissed)
+                        _             => {}
                     }
                 }
                 _ => waited += 0.1
@@ -788,6 +798,7 @@ impl Ui {
     }
 
     fn abort_run(self) {
+        self.aborting = self.running
         self.finish_question(ask.Answer.Dismissed)
         let _ = self.agent.take_steering()
         self.give_back(self.q.take_all())
@@ -804,7 +815,7 @@ impl Ui {
     /// The model asks: the question takes the keys (and, for a text answer, the editor) until
     /// it is answered or skipped.
     fn open_question(self, q: ask.Question, reply: Channel[ask.Answer]) {
-        if self.asking.is_some() {
+        if self.asking.is_some() || !self.running || self.aborting {
             // one at a time (the tool is sequential); a stray second one is skipped
             reply.send(ask.Answer.Dismissed)
             return
@@ -1153,6 +1164,7 @@ impl Ui {
     }
 
     fn start_run(self, shown: str, prompt: str) {
+        self.aborting = false
         self.commit_items(transcript.push_user(self.live, shown, time.now()))
         self.running = true
         self.live.running = true

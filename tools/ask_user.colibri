@@ -150,7 +150,10 @@ impl tool.Tool for AskUserTool {
         let q = parse_question(args) or |r| {
             return ok(r)
         }
-        let a = self.asker.ask(q)
+        if ctx.abort.is_aborted() {
+            return ok(tool.ToolResult.text(ask.format_answer(q, ask.Answer.Dismissed)))
+        }
+        let a = self.asker.ask(q, ctx.abort)
         return ok(tool.ToolResult.text(ask.format_answer(q, a)))
     }
 }
@@ -216,7 +219,7 @@ class Scripted {
 }
 
 impl ask.Asker for Scripted {
-    fn ask(self, q: ask.Question) -> ask.Answer => self.answer
+    fn ask(self, q: ask.Question, cancel: abort.Abort) -> ask.Answer => self.answer
 }
 
 test "the tool returns the formatted answer" {
