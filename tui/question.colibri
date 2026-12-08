@@ -20,6 +20,9 @@ pub enum Step {
 /// The row label of "Other...".
 pub const OTHER_LABEL = "Other…"
 
+/// Lines of the question the panel shows at most; a longer one is cut with an ellipsis.
+pub const MAX_QUESTION_ROWS = 4
+
 /// An open question.
 pub class Panel {
     pub q: ask.Question
@@ -160,8 +163,11 @@ impl Panel {
         return "Other: {self.q.text.replace("\n", " ")}"
     }
 
-    /// The rows of the panel, each at most `w` columns.
-    pub fn render(self, w: int, st: viewkit.Style) -> List[str] {
+    /// The rows of the panel, each at most `w` columns and at most `max` rows: the question is
+    /// wrapped to `MAX_QUESTION_ROWS` lines (the rest is cut with an ellipsis) and the options
+    /// scroll with the selection.
+    pub fn render(self, w: int, st: viewkit.Style, max: int = 1000) -> List[str] {
+        let max = max.max(1)
         let out: List[str] = []
         let hint = if self.typing {
             "Enter sends, Esc {if self.q.kind == ask.Kind.Text { "skips" } else { "goes back" }}"
@@ -171,19 +177,36 @@ impl Panel {
             "Up/Down or 1-9, Enter picks, Esc skips"
         }
         let title = if self.q.header.is_empty() { "question" } else { self.q.header }
-        out.push(
-            viewkit.fit(viewkit.paint(st, viewkit.Tone.Dim, "  {title}  ({hint})"), w),
-        )
+        let has_options = self.q.kind != ask.Kind.Text
+        // rows kept for the options: the selected one at least
+        let head_room = if has_options { max - 1 } else { max }
+        let show_title = head_room >= 2
+        let mut q_cap = MAX_QUESTION_ROWS.min(head_room - if show_title { 1 } else { 0 })
+        // one row only: the options win (the question is the line above in the transcript)
+        q_cap = if has_options && max < 2 { 0 } else { q_cap.max(1) }
+        if show_title {
+            out.push(
+                viewkit.fit(viewkit.paint(st, viewkit.Tone.Dim, "  {title}  ({hint})"), w),
+            )
+        }
         let lead = viewkit.paint(st, viewkit.Tone.AccentBold, "? ")
-        for l in viewkit.wrap_prefixed(
+        let qlines = viewkit.wrap_prefixed(
             viewkit.paint(st, viewkit.Tone.Bold, self.q.text),
             w,
             lead,
             "  ",
-        ) {
-            out.push(l)
+        )
+        for (i, l) in qlines.enumerate() {
+            if i >= q_cap {
+                break
+            }
+            if i == q_cap - 1 && qlines.len() > q_cap {
+                out.push(viewkit.fit("{l.strip_ansi()}…", w))
+            } else {
+                out.push(l)
+            }
         }
-        if self.q.kind == ask.Kind.Text {
+        if !has_options {
             return out
         }
         let mut label_w = 0
@@ -194,7 +217,14 @@ impl Panel {
             label_w = label_w.max(viewkit.width(OTHER_LABEL))
         }
         label_w = label_w.min((w / 2).max(8))
-        for i in 0..self.row_count() {
+        let n = self.row_count()
+        let avail = (max - out.len()).max(1)
+        let mut from = 0
+        if n > avail {
+            from = (self.sel - avail / 2).max(0).min(n - avail)
+        }
+        let to = (from + avail).min(n)
+        for i in from..to {
             let label = if self.is_other(i) { OTHER_LABEL } else { self.q.options[i].label }
             let desc = if self.is_other(i) { "" } else { self.q.options[i].description }
             let box = if self.is_multi() {
@@ -225,6 +255,39 @@ impl Panel {
 }
 
 // ---- tests ------------------------------------------------------------------------------------
+
+test "the panel fits the rows it is given: long questions are cut, options scroll" {
+    let st = viewkit.Style { color: false }
+    let opts: List[ask.Choice] = []
+    for i in 0..12 {
+        opts.push(ask.Choice { label: "opt{i}" })
+    }
+    let long = "word ".repeat(120)
+    let p = Panel.new(ask.Question { text: long, kind: ask.Kind.Single, options: opts })
+    for max in [1, 2, 3, 5, 8, 30] {
+        let rows = p.render(40, st, max)
+        assert(rows.len() <= max, "max {max} got {rows.len()}")
+        for r in rows {
+            assert(viewkit.width(r) <= 40)
+        }
+    }
+    let full = p.render(40, st, 30)
+    assert_eq(full.len(), 1 + MAX_QUESTION_ROWS + 12)
+    assert(full[MAX_QUESTION_ROWS].contains("…"))
+    let _ = p.key(k(.Down))
+    let _ = p.key(k(.Down))
+    let _ = p.key(k(.Down))
+    let _ = p.key(k(.Down))
+    let _ = p.key(k(.Down))
+    let _ = p.key(k(.Down))
+    let _ = p.key(k(.Down))
+    let _ = p.key(k(.Down))
+    let _ = p.key(k(.Down))
+    let _ = p.key(k(.Down))
+    let _ = p.key(k(.Down))
+    let scrolled = p.render(40, st, 8).join("\n").strip_ansi()
+    assert(scrolled.contains("› 12. opt11"), scrolled)
+}
 
 fn k(code: term.KeyCode) -> term.Key => term.Key {
     code: code,

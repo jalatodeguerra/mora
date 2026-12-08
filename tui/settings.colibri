@@ -274,7 +274,8 @@ pub fn step(rows: List[Row], sel: int, dir: int) -> int {
     return sel
 }
 
-/// Lines the panel never needs fewer than: the title, one row, the note.
+/// Lines the full panel needs at least: the title, one row, the note (with fewer it shows a
+/// short form).
 pub const MIN_ROWS = 3
 
 /// The note under the rows.
@@ -283,9 +284,30 @@ pub const FOOTER = "edit config.json for LSP servers and the advisor prompt"
 /// The panel: a title, a window of the rows around the selection (a `›` marks it) and a note,
 /// at most `max` lines of at most `w` columns.
 pub fn render(rows: List[Row], sel: int, w: int, max: int, st: viewkit.Style) -> List[str] {
-    let max = max.max(MIN_ROWS)
-    let cap = max - 2
+    if max < 1 {
+        return []
+    }
     let n = rows.len()
+    // too few rows for title, rows and note: show what fits, the selected row first
+    if max < MIN_ROWS {
+        let tight: List[str] = []
+        if max >= 2 {
+            tight.push(
+                viewkit.fit(viewkit.paint(st, viewkit.Tone.Dim, "  settings  (Esc close)"), w),
+            )
+        }
+        if n > 0 {
+            let r = rows[sel.max(0).min(n - 1)]
+            tight.push(
+                viewkit.fit(
+                    "{viewkit.paint(st, viewkit.Tone.Accent, "› ")}{r.name}  {shown_value(r)}",
+                    w,
+                ),
+            )
+        }
+        return tight
+    }
+    let cap = max - 2
     let mut from = 0
     if n > cap {
         from = (sel - cap / 2).max(0).min(n - cap)
@@ -612,15 +634,18 @@ test "changes written through with_path keep unknown keys" {
 test "the panel never exceeds the rows it is given and scrolls with the selection" {
     let rows = build_rows(json.parse("{{}}").expect("p"), env())
     let st = viewkit.Style { color: false }
-    for max in [3, 5, 8, 30] {
+    for max in [0, 1, 2, 3, 5, 8, 30] {
         for sel in [0, 5, 11] {
             let out = render(rows, sel, 60, max, st)
-            assert(out.len() <= max.max(MIN_ROWS))
+            assert(out.len() <= max)
             for l in out {
                 assert(viewkit.width(l) <= 60)
             }
         }
     }
+    let one = render(rows, 11, 80, 1, st)
+    assert_eq(one.len(), 1)
+    assert(one[0].contains("Show thinking"))
     let small = render(rows, 11, 80, 6, st)
     assert_eq(small.len(), 6)
     assert(
