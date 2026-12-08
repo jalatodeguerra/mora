@@ -4,6 +4,7 @@ import json
 import agent.advisor
 import agent.orchestrator
 import agent.compaction
+import agent.cmdhooks
 import agent.hooks
 import agent.rules
 import agent.provider
@@ -43,6 +44,7 @@ pub struct Options {
     pub no_lsp: bool
     pub no_memory: bool
     pub no_rules: bool
+    pub no_hooks: bool
     /// The `lsp` section of config.json.
     pub lsp: json.Value?
     pub web_search: json.Value?
@@ -90,6 +92,20 @@ fn build_session(o: Options, a: server.BuildArgs) -> server.Built {
             warnings.push("{e}")
             setup.install(tool_list, none, a.cwd, true, hooks.NoHooks {}).expect("disabled lsp")
         }
+    }
+    let cmd_hooks = cmdhooks.install(
+        o.home,
+        a.cwd,
+        !o.no_hooks,
+        cmdhooks.project_hooks_trusted(),
+        fn(m) {
+            if o.verbose {
+                io.eprintln(m)
+            }
+        },
+    )
+    for w in cmd_hooks.warnings {
+        warnings.push("hooks: {w}")
     }
     let found_rules: List[rules.Rule] = if o.no_rules {
         []
@@ -152,7 +168,7 @@ fn build_session(o: Options, a: server.BuildArgs) -> server.Built {
                     ) => "{prompt.build_with(ts, a.cwd, files, found_skills)}{memory_section}",
                     agents: found.agents,
                     on_event: a.forward,
-                    hooks: hooks.Chain { items: [a.hooks, lsp_setup.hooks] },
+                    hooks: hooks.Chain { items: [a.hooks, lsp_setup.hooks, cmd_hooks.child_hooks] },
                     home: if o.no_session { none } else { some(o.home) },
                     max_depth: o.subagent_depth,
                     max_steps: o.max_steps,
@@ -173,11 +189,14 @@ fn build_session(o: Options, a: server.BuildArgs) -> server.Built {
         tools: tool_list,
         system: "{prompt.build_with(tool_list, a.cwd, files, found_skills)}{memory_section}",
         close: fn() {
+            for t in tool_list {
+                t.close()
+            }
             mcp_tools.close_all(clients)
             setup.close(lsp_setup)
         },
         warnings: warnings,
-        hooks: lsp_setup.hooks,
+        hooks: hooks.Chain { items: [lsp_setup.hooks, cmd_hooks.hooks] },
         rules: found_rules,
         advisor: o.advisor,
         orchestrator: orch,

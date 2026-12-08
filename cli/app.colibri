@@ -9,6 +9,7 @@ import agent.advisor
 import agent.ask
 import agent.compaction
 import agent.events
+import agent.cmdhooks
 import agent.hooks
 import agent.orchestrator
 import agent.loop
@@ -104,6 +105,7 @@ pub fn make_parser() -> args.Parser {
         help: "Levels of subagents the `task` tool allows (0 disables the tool)",
     )
     p.flag("no-rules", help: "Do not load stream rules (.mora/rules)")
+    p.flag("no-hooks", help: "Do not run lifecycle hooks (hooks.json, config.json `hooks`)")
     p.flag(
         "trust-project",
         help: "Trust this project (remembered, like `mora trust`): its MCP servers load",
@@ -347,6 +349,7 @@ pub fn run(front: fn(Wiring) -> int) -> int {
                 no_lsp: parsed.flag("no-lsp"),
                 no_memory: parsed.flag("no-memory"),
                 no_rules: parsed.flag("no-rules"),
+                no_hooks: parsed.flag("no-hooks"),
                 lsp: cfg.lsp,
                 web_search: cfg.web_search,
                 advisor: advisor_cfg,
@@ -414,6 +417,7 @@ pub fn run(front: fn(Wiring) -> int) -> int {
     let watcher = go watch_interrupts(interrupts, agent)
     let outcome = agent.run(final_prompt)
     watcher.cancel()
+    agent.end("exit")
     built.close()
 
     return match outcome.stop {
@@ -456,8 +460,11 @@ pub class Built {
 }
 
 impl Built {
-    /// Closes the MCP clients and language servers.
+    /// Closes the MCP clients and language servers and ends background commands.
     pub fn close(self) {
+        for t in self.agent_cfg.tools {
+            t.close()
+        }
         mcp_tools.close_all(self.mcp_clients)
         setup.close(self.lsp_setup)
     }
@@ -471,10 +478,16 @@ impl Built {
 
     /// A new agent with the same tools and settings on `store` (`/new`, `/resume`). Subagents
     /// and tools keep forwarding events to the same `on_event`.
-    pub fn fresh_agent(self, st: store.SessionStore, session_id: str) -> loop.Agent {
+    pub fn fresh_agent(
+        self,
+        st: store.SessionStore,
+        session_id: str,
+        transcript_path: str = "",
+    ) -> loop.Agent {
         let mut c = self.agent_cfg
         c.store = st
         c.session_id = session_id
+        c.transcript_path = transcript_path
         return loop.Agent.new(c)
     }
 }
@@ -571,6 +584,21 @@ pub fn build(
 
     let settings = compaction_settings(parsed, cfg, window_model(cfg, models, orch))?
     let lsp_setup = setup.install(tool_list, cfg.lsp, cwd, parsed.flag("no-lsp"), hooks.NoHooks {})?
+    let cmd_hooks = cmdhooks.install(
+        home,
+        cwd,
+        !parsed.flag("no-hooks"),
+        cmdhooks.project_hooks_trusted(),
+        fn(m) {
+            if verbose {
+                io.eprintln(m)
+            }
+        },
+    )
+    for w in cmd_hooks.warnings {
+        io.eprintln("mora: warning: hooks: {w}")
+    }
+    let agent_hooks = hooks.Chain { items: [lsp_setup.hooks, cmd_hooks.hooks] }
     let mcp_clients = add_ecosystem_tools(
         tool_list,
         parsed,
@@ -585,7 +613,7 @@ pub fn build(
         verbose,
         memory_section,
         memory_notes,
-        lsp_setup.hooks,
+        hooks.Chain { items: [lsp_setup.hooks, cmd_hooks.child_hooks] },
     )
     // after the `task` tool took its copy of the tool list: subagents cannot ask the user
     if let some(a) = asker {
@@ -608,7 +636,8 @@ pub fn build(
         cwd: cwd,
         session_id: session_id,
         compaction: settings,
-        hooks: lsp_setup.hooks,
+        hooks: agent_hooks,
+        transcript_path: session_path,
         rules: found_rules,
         advisor: advisor_cfg,
         orchestrator: orch,

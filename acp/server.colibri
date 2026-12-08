@@ -587,6 +587,7 @@ impl Server {
     /// id is forgotten. Its file stays, so `session/load` can open it again.
     fn close_session(self, s: Session) {
         let _ = self.sessions.remove(s.id)
+        s.agent.end("other")
         let close = s.built.close
         close()
     }
@@ -1013,6 +1014,12 @@ impl Server {
                 )
                 let _ = s.diffs.remove(tid)
                 self.forget_alias(s, call.id, tid)
+            }
+            ToolProgress(call_id, text) => {
+                if prefix.is_empty() {
+                    let tid = "t{s.turn}:{call_id}"
+                    self.notify(s.id, proto.tool_progress_update(tid, text))
+                }
             }
             TodoUpdate(items) => {
                 if prefix.is_empty() {

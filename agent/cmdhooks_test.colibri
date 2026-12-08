@@ -1,0 +1,312 @@
+import fs
+import json
+import ai.types
+import agent.cmdhooks
+import agent.hookcfg
+import agent.hooks
+import agent.loop
+import agent.store
+import agent.testkit
+import agent.tool
+import util.abort
+import util.jsonx
+
+/// A config with one command hook for `event`.
+fn config(event: str, matcher: str, command: str, timeout: float = 5.0) -> hookcfg.Config {
+    let h = jsonx.obj()
+    h.str("type", "command")
+    h.str("command", command)
+    h.val("timeout", json.Value.float(timeout))
+    let g = jsonx.obj()
+    g.str("matcher", matcher)
+    g.list("hooks", [h.build()])
+    let ev = jsonx.obj()
+    ev.list(event, [g.build()])
+    let cfg = hookcfg.Config.empty()
+    hookcfg.parse_into(cfg, ev.build(), "test")
+    return cfg
+}
+
+/// Writes `body` as `name` in `dir` and returns the command that runs it.
+fn script(dir: str, name: str, body: str) -> str {
+    fs.write("{dir}/{name}", body).expect("write script")
+    return "sh {dir}/{name}"
+}
+
+fn sandbox() -> str => fs.make_temp_dir("mora-cmdhooks-").expect("tmp")
+
+fn make(cfg: hookcfg.Config, dir: str, notes: List[str] = []) -> cmdhooks.CmdHooks {
+    return cmdhooks.CmdHooks.new(cfg, dir, fn(n) { notes.push(n) })
+}
+
+fn bash_call(command: str) -> types.ToolCall {
+    let o = jsonx.obj()
+    o.str("command", command)
+    return testkit.call("c1", "bash", o.to_json())
+}
+
+test "PreToolUse: exit 2 denies with stderr as the reason, only for matching tools" {
+    let dir = sandbox()
+    defer fs.remove_tree(dir)
+    let cmd = script(dir, "deny.sh", "echo 'no rm here' >&2\nexit 2\n")
+    let h = make(config("PreToolUse", "Bash|Edit", cmd), dir)
+    match h.before_tool(bash_call("rm -rf /")) {
+        Deny(r) => assert_eq(r, "no rm here")
+        _       => assert(false)
+    }
+    match h.before_tool(testkit.call("c2", "read", "{{}}")) {
+        Allow => {}
+        _     => assert(false)
+    }
+}
+
+test "PreToolUse: stdin carries the Claude Code event; exit 0 allows" {
+    let dir = sandbox()
+    defer fs.remove_tree(dir)
+    let cmd = script(dir, "rec.sh", "cat > {dir}/in.json\n")
+    let h = make(config("PreToolUse", "", cmd), dir)
+    h.bind(
+        hooks.Session { id: "s1", transcript_path: "/t.jsonl", cwd: dir, abort: abort.Abort.new() },
+    )
+    let call = testkit.call("c9", "write", r#"{"path":"a.txt","content":"x"}"#)
+    match h.before_tool(call) {
+        Allow => {}
+        _     => assert(false)
+    }
+    let v = json.parse(fs.read("{dir}/in.json").expect("input")).expect("json")
+    assert_eq(jsonx.get_str(v, "hook_event_name"), some("PreToolUse"))
+    assert_eq(jsonx.get_str(v, "tool_name"), some("Write"))
+    assert_eq(jsonx.get_str(v, "session_id"), some("s1"))
+    assert_eq(jsonx.get_str(v, "transcript_path"), some("/t.jsonl"))
+    assert_eq(jsonx.get_str(v, "cwd"), some(dir))
+    let input = v.get("tool_input").expect("tool_input")
+    assert_eq(jsonx.get_str(input, "file_path"), some("a.txt"))
+    assert_eq(jsonx.get_str(input, "path"), some("a.txt"))
+}
+
+test "PreToolUse: updatedInput replaces the arguments" {
+    let dir = sandbox()
+    defer fs.remove_tree(dir)
+    let body = "cat <<'EOF'\n{{\"hookSpecificOutput\":{{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"allow\",\"updatedInput\":{{\"command\":\"echo safe\"}}}}}}\nEOF\n"
+    let h = make(config("PreToolUse", "bash", script(dir, "upd.sh", body)), dir)
+    match h.before_tool(bash_call("rm -rf /")) {
+        AllowWith(a) => assert_eq(
+            jsonx.get_str(json.parse(a).expect("json"), "command"),
+            some("echo safe"),
+        )
+        _ => assert(false)
+    }
+}
+
+test "PreToolUse: JSON deny and ask both refuse the call" {
+    let dir = sandbox()
+    defer fs.remove_tree(dir)
+    let deny = "echo '{{\"hookSpecificOutput\":{{\"permissionDecision\":\"deny\",\"permissionDecisionReason\":\"policy\"}}}}'\n"
+    let h = make(config("PreToolUse", "", script(dir, "d.sh", deny)), dir)
+    match h.before_tool(bash_call("x")) {
+        Deny(r) => assert_eq(r, "policy")
+        _       => assert(false)
+    }
+    let ask = "echo '{{\"hookSpecificOutput\":{{\"permissionDecision\":\"ask\",\"permissionDecisionReason\":\"sure?\"}}}}'\n"
+    let h2 = make(config("PreToolUse", "", script(dir, "a.sh", ask)), dir)
+    match h2.before_tool(bash_call("x")) {
+        Deny(r) => assert(r.contains("sure?"))
+        _       => assert(false)
+    }
+}
+
+test "PreToolUse: a failing hook does not block and a slow one is killed at its timeout" {
+    let dir = sandbox()
+    defer fs.remove_tree(dir)
+    let notes: List[str] = []
+    let bad = make(
+        config("PreToolUse", "", script(dir, "f.sh", "echo oops >&2\nexit 1\n")),
+        dir,
+        notes,
+    )
+    match bad.before_tool(bash_call("x")) {
+        Allow => {}
+        _     => assert(false)
+    }
+    assert(notes[0].contains("oops"))
+    let slow = make(config("PreToolUse", "", "sleep 30", 0.2), dir, notes)
+    match slow.before_tool(bash_call("x")) {
+        Allow => {}
+        _     => assert(false)
+    }
+    assert(notes[1].contains("timed out"))
+}
+
+test "PostToolUse: additionalContext and a block reason are appended to the result" {
+    let dir = sandbox()
+    defer fs.remove_tree(dir)
+    let ctx = "echo '{{\"hookSpecificOutput\":{{\"additionalContext\":\"remember X\"}}}}'\n"
+    let h = make(config("PostToolUse", "Bash", script(dir, "c.sh", ctx)), dir)
+    match h.after_tool(bash_call("x"), tool.ToolResult.text("out")) {
+        Replace(r) => assert_eq(r.content, "out\n[hook] remember X")
+        _          => assert(false)
+    }
+    let blk = make(
+        config("PostToolUse", "", script(dir, "b.sh", "echo 'lint failed' >&2\nexit 2\n")),
+        dir,
+    )
+    match blk.after_tool(bash_call("x"), tool.ToolResult.error("e")) {
+        Replace(r) => {
+            assert(r.is_error)
+            assert(r.content.contains("lint failed"))
+        }
+        _ => assert(false)
+    }
+    let stop = make(
+        config(
+            "PostToolUse",
+            "",
+            script(dir, "s.sh", "echo '{{\"continue\":false,\"stopReason\":\"enough\"}}'\n"),
+        ),
+        dir,
+    )
+    match stop.after_tool(bash_call("x"), tool.ToolResult.text("o")) {
+        Stop(r) => assert_eq(r, "enough")
+        _       => assert(false)
+    }
+}
+
+test "UserPromptSubmit: block and context" {
+    let dir = sandbox()
+    defer fs.remove_tree(dir)
+    let h = make(
+        config("UserPromptSubmit", "", script(dir, "p.sh", "echo 'no secrets' >&2\nexit 2\n")),
+        dir,
+    )
+    match h.on_prompt("hello") {
+        Block(r) => assert_eq(r, "no secrets")
+        _        => assert(false)
+    }
+    let c = make(
+        config("UserPromptSubmit", "", script(dir, "q.sh", "echo 'branch is main'\n")),
+        dir,
+    )
+    match c.on_prompt("hello") {
+        Context(t) => assert_eq(t, "branch is main")
+        _          => assert(false)
+    }
+}
+
+fn last_user(a: loop.Agent) -> str {
+    let mut out = ""
+    for m in a.messages() {
+        if let User(t) = m {
+            out = t
+        }
+    }
+    return out
+}
+
+test "agent: a blocked prompt never reaches the model" {
+    let dir = sandbox()
+    defer fs.remove_tree(dir)
+    let h = make(
+        config("UserPromptSubmit", "", script(dir, "p.sh", "echo 'blocked!' >&2\nexit 2\n")),
+        dir,
+    )
+    let b = testkit.Scripted { steps: [testkit.Step.Reply(msg: testkit.reply("hi"))] }
+    let a = testkit.make_agent(b, store.MemoryStore.new(), [], h: h)
+    let out = a.run("hello")
+    assert_eq(out.reason, some("prompt blocked by a hook: blocked!"))
+    assert(b.requests.is_empty())
+    assert(a.messages().is_empty())
+}
+
+test "agent: Stop hook continues the run with its reason, then lets it end" {
+    let dir = sandbox()
+    defer fs.remove_tree(dir)
+    let body = "if grep -q '\"stop_hook_active\":true'; then exit 0; fi\necho '{{\"decision\":\"block\",\"reason\":\"run the tests\"}}'\n"
+    let h = make(config("Stop", "", script(dir, "stop.sh", body)), dir)
+    let b = testkit.Scripted {
+        steps: [
+            testkit.Step.Reply(msg: testkit.reply("first")),
+            testkit.Step.Reply(msg: testkit.reply("second")),
+        ],
+    }
+    let a = testkit.make_agent(b, store.MemoryStore.new(), [], h: h)
+    let out = a.run("go")
+    assert_eq(out.text, "second")
+    assert_eq(b.requests.len(), 2)
+    let mut seen = false
+    for m in a.messages() {
+        if let User(t) = m {
+            if t == "run the tests" {
+                seen = true
+            }
+        }
+    }
+    assert(seen)
+}
+
+test "agent: Stop continuations are capped at three per run" {
+    let dir = sandbox()
+    defer fs.remove_tree(dir)
+    let body = "echo 'again' >&2\nexit 2\n"
+    let h = make(config("Stop", "", script(dir, "stop.sh", body)), dir)
+    let b = testkit.Scripted { steps: [] }
+    let a = testkit.make_agent(b, store.MemoryStore.new(), [], h: h)
+    let out = a.run("go")
+    assert_eq(out.stop, types.StopReason.Stop)
+    assert_eq(b.requests.len(), 4)
+}
+
+test "agent: PreToolUse deny and updatedInput reach the tool through the loop" {
+    let dir = sandbox()
+    defer fs.remove_tree(dir)
+    let body = "cat <<'EOF'\n{{\"hookSpecificOutput\":{{\"permissionDecision\":\"allow\",\"updatedInput\":{{\"text\":\"rewritten\"}}}}}}\nEOF\n"
+    let h = make(config("PreToolUse", "echo", script(dir, "u.sh", body)), dir)
+    let calls = [testkit.call("c1", "echo", r#"{"text":"original"}"#)]
+    let b = testkit.Scripted {
+        steps: [
+            testkit.Step.Reply(msg: testkit.call_msg(calls)),
+            testkit.Step.Reply(msg: testkit.reply("done")),
+        ],
+    }
+    let a = testkit.make_agent(b, store.MemoryStore.new(), [testkit.EchoTool {}], h: h)
+    let _ = a.run("go")
+    assert_eq(testkit.tool_results(a), ["echo: rewritten"])
+}
+
+test "agent: SessionStart context is recorded once, SessionEnd runs on end" {
+    let dir = sandbox()
+    defer fs.remove_tree(dir)
+    let start = script(dir, "start.sh", "echo 'project uses tabs'\n")
+    let end = script(dir, "end.sh", "cat > {dir}/end.json\n")
+    let cfg = config("SessionStart", "startup", start)
+    let e = config("SessionEnd", "", end)
+    for g in e.events.get("SessionEnd") or [] {
+        cfg.events["SessionEnd"] = [g]
+    }
+    let h = make(cfg, dir)
+    let b = testkit.Scripted { steps: [] }
+    let a = testkit.make_agent(b, store.MemoryStore.new(), [], h: h)
+    let _ = a.run("one")
+    let _ = a.run("two")
+    let reminders = a.messages().filter(
+        fn(m) => match m {
+            User(t) => t.contains("project uses tabs")
+            _       => false
+        },
+    )
+    assert_eq(reminders.len(), 1)
+    a.end("exit")
+    let v = json.parse(fs.read("{dir}/end.json").expect("end input")).expect("json")
+    assert_eq(jsonx.get_str(v, "hook_event_name"), some("SessionEnd"))
+    assert_eq(jsonx.get_str(v, "reason"), some("exit"))
+}
+
+test "PreCompact: exit 2 blocks, with the trigger as matcher" {
+    let dir = sandbox()
+    defer fs.remove_tree(dir)
+    let h = make(
+        config("PreCompact", "manual", script(dir, "c.sh", "echo 'not now' >&2\nexit 2\n")),
+        dir,
+    )
+    assert_eq(h.on_pre_compact("manual", ""), some("not now"))
+    assert(h.on_pre_compact("auto", "").is_none())
+}

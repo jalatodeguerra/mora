@@ -35,6 +35,9 @@ pub class ToolContext {
     /// A tool that ran model calls on the agent's behalf (a subagent) reports the tokens here so
     /// they are part of the run's usage.
     pub add_usage: fn(types.Usage) = fn(u) {}
+    /// A long-running tool reports output as it arrives (a chunk of text); the agent turns it
+    /// into `ToolProgress` events. Call it at most about ten times a second.
+    pub on_progress: fn(str) = fn(s) {}
 }
 
 /// A capability the model can call. `run` returns `err` only for failures the tool cannot
@@ -60,4 +63,8 @@ pub interface Tool {
     /// returns, such as `task` committing a worktree: when several calls run concurrently, the
     /// agent gives it a few seconds after an abort before cancelling its coroutine.
     fn cleans_up_on_abort(self) -> bool => false
+
+    /// Releases what the tool holds (background processes) when the session ends. Called by the
+    /// front ends on the tools of a finished agent; must be safe to call more than once.
+    fn close(self) {}
 }

@@ -1,0 +1,292 @@
+/// Lifecycle hooks from configuration files (`agent.hookcfg`), as an implementation of
+/// `hooks.Hooks`: each event runs the matching commands with a JSON description on standard input
+/// and reads their exit code and JSON output the way Claude Code does (`agent.hookrun`).
+import json
+import os
+import ai.types
+import agent.hookcfg
+import agent.hookrun
+import agent.hooks
+import agent.tool
+import util.abort
+import util.jsonx
+
+/// Whether the project's own hook files (`.mora/hooks.json`, `.claude/settings.json`) may run.
+// TODO(trust gate): ask the trust gate whether this project is trusted. Until it lands, project
+// hooks run only with MORA_TRUST_ALL=1.
+pub fn project_hooks_trusted() -> bool => os.env("MORA_TRUST_ALL") == some("1")
+
+/// The hooks of one session: for the agent, and a reduced set for its subagents.
+pub struct Installed {
+    pub hooks: hooks.Hooks
+    /// Only the tool hooks, with a separate instance so subagents do not rebind the agent's.
+    pub child_hooks: hooks.Hooks
+    pub warnings: List[str]
+    /// Number of configured events.
+    pub events: int
+}
+
+/// Loads the hook files (see `agent.hookcfg`) and builds the hooks for `cwd`. With `enabled`
+/// false (`--no-hooks`) nothing is read and the hooks do nothing.
+pub fn install(
+    home: str,
+    cwd: str,
+    enabled: bool,
+    include_project: bool,
+    notify: fn(str),
+) -> Installed {
+    if !enabled {
+        return Installed {
+            hooks: hooks.NoHooks {},
+            child_hooks: hooks.NoHooks {},
+            warnings: [],
+            events: 0,
+        }
+    }
+    let cfg = hookcfg.load(home, cwd, include_project)
+    if cfg.is_empty() {
+        return Installed {
+            hooks: hooks.NoHooks {},
+            child_hooks: hooks.NoHooks {},
+            warnings: cfg.warnings,
+            events: 0,
+        }
+    }
+    return Installed {
+        hooks: CmdHooks.new(cfg, cwd, notify),
+        child_hooks: CmdHooks.new(cfg.only(["PreToolUse", "PostToolUse"]), cwd, notify),
+        warnings: cfg.warnings,
+        events: cfg.events.len(),
+    }
+}
+
+/// Runs the configured command hooks. Create with `CmdHooks.new`.
+pub class CmdHooks {
+    pub config: hookcfg.Config
+    /// The project directory handed to the hooks (`CLAUDE_PROJECT_DIR`).
+    pub project_dir: str
+    /// Where non-blocking problems go (a hook that failed, timed out, or wrote a message).
+    pub notify: fn(str)
+    session: hooks.Session
+    /// `additionalContext` of PreToolUse hooks by tool call id, appended to the tool's result.
+    pending: Map[str, List[str]] = Map[str, List[str]]()
+}
+
+impl CmdHooks {
+    /// Hooks for `config`, run in `project_dir` until `bind` says which session they serve.
+    pub fn new(config: hookcfg.Config, project_dir: str, notify: fn(str)) -> CmdHooks {
+        return CmdHooks {
+            config: config,
+            project_dir: project_dir,
+            notify: notify,
+            session: hooks.Session { id: "", cwd: project_dir, abort: abort.Abort.new() },
+        }
+    }
+
+    fn base(self, event: str) -> jsonx.Obj {
+        let o = jsonx.obj()
+        o.str("session_id", self.session.id)
+        if !self.session.transcript_path.is_empty() {
+            o.str("transcript_path", self.session.transcript_path)
+        }
+        o.str("cwd", self.session.cwd)
+        o.str("permission_mode", "default")
+        o.str("hook_event_name", event)
+        return o
+    }
+
+    /// Runs every handler of `event` matching `names` with `input` and merges what they say.
+    fn fire(self, event: str, names: List[str], input: jsonx.Obj) -> hookrun.Verdict {
+        let verdict = hookrun.Verdict.new()
+        let handlers = self.config.handlers_for(event, names)
+        if handlers.is_empty() {
+            return verdict
+        }
+        let text = input.to_json()
+        for h in handlers {
+            let ran = hookrun.run(
+                h,
+                text,
+                self.session.cwd,
+                self.project_dir,
+                self.session.abort,
+            )
+            verdict.absorb(hookrun.interpret(event, h, ran))
+        }
+        for n in verdict.notes {
+            self.notify("[hook {event}] {n}")
+        }
+        return verdict
+    }
+
+    fn tool_input(self, call: types.ToolCall) -> json.Value {
+        let raw = if call.arguments.trim().is_empty() { "{{}}" } else { call.arguments }
+        let parsed = json.parse(raw) or return jsonx.empty_obj()
+        let keys = parsed.keys()
+        if keys.is_empty() {
+            return parsed
+        }
+        // Claude Code scripts read `file_path`: offer it next to mora's `path`.
+        let o = jsonx.obj()
+        for k in keys {
+            o.val(k, parsed.get(k) or json.Value.null())
+        }
+        if let some(p) = jsonx.get_str(parsed, "path") {
+            if !keys.contains("file_path") {
+                o.str("file_path", p)
+            }
+        }
+        return o.build()
+    }
+
+    fn tool_event(self, event: str, call: types.ToolCall) -> jsonx.Obj {
+        let o = self.base(event)
+        o.str("tool_name", hookcfg.cc_name(call.name))
+        o.str("mora_tool_name", call.name)
+        o.str("tool_use_id", call.id)
+        o.val("tool_input", self.tool_input(call))
+        return o
+    }
+}
+
+impl hooks.Hooks for CmdHooks {
+    fn bind(self, session: hooks.Session) {
+        self.session = session
+    }
+
+    fn before_tool(self, call: types.ToolCall) -> hooks.ToolDecision {
+        if !self.config.has("PreToolUse") {
+            return hooks.ToolDecision.Allow
+        }
+        let v = self.fire(
+            "PreToolUse",
+            hookcfg.tool_names(call.name),
+            self.tool_event("PreToolUse", call),
+        )
+        if let some(r) = v.block {
+            return hooks.ToolDecision.Deny(reason: r)
+        }
+        if let some(r) = v.stop_reason {
+            return hooks.ToolDecision.Deny(reason: r)
+        }
+        if v.ask {
+            // The prompt of the front end is not reachable from here: refuse, and say why.
+            let why = if v.notes.is_empty() {
+                "a hook asked for confirmation"
+            } else {
+                v.notes.join("; ")
+            }
+            return hooks.ToolDecision.Deny(
+                reason: "{why} (confirmation is not available, the call was refused)",
+            )
+        }
+        if !v.context.is_empty() {
+            self.pending[call.id] = v.context
+        }
+        if let some(u) = v.updated {
+            return hooks.ToolDecision.AllowWith(arguments: u)
+        }
+        return hooks.ToolDecision.Allow
+    }
+
+    fn after_tool(self, call: types.ToolCall, result: tool.ToolResult) -> hooks.AfterTool {
+        let extra: List[str] = self.pending.get(call.id) or []
+        self.pending.remove(call.id)
+        let mut stop: str? = none
+        if self.config.has("PostToolUse") {
+            let o = self.tool_event("PostToolUse", call)
+            let resp = jsonx.obj()
+            resp.str("content", result.content)
+            resp.bool("is_error", result.is_error)
+            o.val("tool_response", resp.build())
+            let v = self.fire("PostToolUse", hookcfg.tool_names(call.name), o)
+            if let some(b) = v.block {
+                extra.push(b)
+            }
+            for c in v.context {
+                extra.push(c)
+            }
+            stop = v.stop_reason
+        }
+        if let some(s) = stop {
+            return hooks.AfterTool.Stop(s)
+        }
+        if extra.is_empty() {
+            return hooks.AfterTool.Keep
+        }
+        let note = extra.map(fn(t) => "[hook] {t}").join("\n")
+        let sep = if result.content.is_empty() || result.content.ends_with("\n") {
+            ""
+        } else {
+            "\n"
+        }
+        return hooks.AfterTool.Replace(
+            tool.ToolResult {
+                content: "{result.content}{sep}{note}",
+                is_error: result.is_error,
+            },
+        )
+    }
+
+    fn on_prompt(self, prompt: str) -> hooks.PromptVerdict {
+        if !self.config.has("UserPromptSubmit") {
+            return hooks.PromptVerdict.Pass
+        }
+        let o = self.base("UserPromptSubmit")
+        o.str("prompt", prompt)
+        let v = self.fire("UserPromptSubmit", [], o)
+        if let some(r) = v.block {
+            return hooks.PromptVerdict.Block(reason: r)
+        }
+        if let some(r) = v.stop_reason {
+            return hooks.PromptVerdict.Block(reason: r)
+        }
+        if !v.context.is_empty() {
+            return hooks.PromptVerdict.Context(text: v.context.join("\n"))
+        }
+        return hooks.PromptVerdict.Pass
+    }
+
+    fn on_stop(self, last_text: str, active: bool) -> hooks.StopVerdict {
+        if !self.config.has("Stop") {
+            return hooks.StopVerdict.Finish
+        }
+        let o = self.base("Stop")
+        o.bool("stop_hook_active", active)
+        o.str("last_assistant_message", last_text)
+        let v = self.fire("Stop", [], o)
+        if let some(r) = v.block {
+            return hooks.StopVerdict.Continue(reason: r)
+        }
+        return hooks.StopVerdict.Finish
+    }
+
+    fn on_session_start(self, source: str) -> str? {
+        if !self.config.has("SessionStart") {
+            return none
+        }
+        let o = self.base("SessionStart")
+        o.str("source", source)
+        let v = self.fire("SessionStart", [source], o)
+        return if v.context.is_empty() { none } else { some(v.context.join("\n")) }
+    }
+
+    fn on_session_end(self, reason: str) {
+        if !self.config.has("SessionEnd") {
+            return
+        }
+        let o = self.base("SessionEnd")
+        o.str("reason", reason)
+        let _ = self.fire("SessionEnd", [reason], o)
+    }
+
+    fn on_pre_compact(self, trigger: str, instructions: str) -> str? {
+        if !self.config.has("PreCompact") {
+            return none
+        }
+        let o = self.base("PreCompact")
+        o.str("trigger", trigger)
+        o.str("custom_instructions", instructions)
+        return self.fire("PreCompact", [trigger], o).block
+    }
+}
