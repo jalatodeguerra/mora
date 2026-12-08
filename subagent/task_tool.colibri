@@ -274,17 +274,25 @@ impl tool.Tool for TaskTool {
             },
         )
         let token = ctx.abort.on_abort(fn() { child.abort() })
-        // The token is removed however this call ends. Wrapping the worktree up cannot be a
-        // `defer`: git runs in a coroutine, and a `defer` that suspends is cut short while its
-        // coroutine is being cancelled. Instead the agent loop gives a task a grace period
-        // after an abort (see `cleans_up_on_abort`; the child sees the abort at once and ends), so the
-        // code below runs.
+        // The token is removed however this call ends. The worktree is wrapped up on the normal
+        // path (below), where its report goes into the result; when this coroutine is cancelled
+        // (the agent loop cancels a task that outlives the grace period after an abort) the
+        // `defer` does it, and cancelled coroutines run their `defer`s to the end.
         defer ctx.abort.remove(token)
+        let wrapped = [false]
+        defer {
+            if !wrapped[0] {
+                if let some(w) = wt {
+                    let _ = worktree.finish(w, description, self.gate)
+                }
+            }
+        }
         let outcome = child.run(task_text(def, wt, prompt))
         ctx.add_usage(outcome.usage)
         let u = outcome.usage
         let mut tree = ""
         if let some(w) = wt {
+            wrapped[0] = true
             tree = "\n\n{worktree.report(w, worktree.finish(w, description, self.gate))}"
         }
         let link = if location.is_empty() { "" } else { ", session {location}" }

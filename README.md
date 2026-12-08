@@ -411,13 +411,11 @@ prompt runs first, then the LSP hook, and a denial or stop from either wins. Rul
 failures and subagents' rule/advisor events are not sent. Subagents get the memory and `lsp` tools too.
 Not carried over: prompt templates (`/name`).
 
-On Unix stdin is read as a file (`/dev/stdin`), which suspends only the reading coroutine, so cancel and
-answers arrive while a turn runs. Windows has no `/dev/stdin` and `io.read_line` blocks every
-coroutine (Colibri #210), so there requests run one at a time: permission and fs answers are still read
-while waiting for them, but `session/cancel` is only noticed at those points (see NOTES-colibri-gaps.md 21).
+Stdin is read with `io.read_line`, which suspends only the reading coroutine (Colibri #210), so cancel and
+answers arrive while a turn runs, on every platform.
 
 Tests: `acp/proto_test.colibri` (mapping), `acp/server_test.colibri` (the server in-process with a scripted model, a
-`Channel` as the transport, including the blocking-transport mode) and `tests/fixtures/acp_client.py`, a real
+`Channel` as the transport) and `tests/fixtures/acp_client.py`, a real
 ACP client that spawns `mora acp` against the e2e mock provider (initialize, turns, permissions, cancel, load,
 client fs, MCP); `acp/client_test.colibri` and `tests/e2e/run.sh` both run it.
 

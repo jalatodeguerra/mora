@@ -7,11 +7,11 @@
 import http
 import json
 import process
-import time
 import mcp.config
 import mcp.jsonrpc
 import util.abort
 import util.jsonx
+import util.proc
 
 /// Protocol revision sent in `initialize`. The server answers with the one it speaks.
 pub const PROTOCOL_VERSION = "2025-06-18"
@@ -209,24 +209,10 @@ impl Client {
             s.close()
         }
         if let some(child) = self.child {
-            let started = time.now()
-            while time.now() - started < 0.5 {
-                match child.try_wait() {
-                    ok(some(_)) => break
-                    ok(none)    => wait(0.01)
-                    err(_)      => break
-                }
-            }
+            let _ = proc.wait_exit(child, 0.5)
             let _ = child.kill()
             // reap it so no zombie is left behind
-            let reaping = time.now()
-            while time.now() - reaping < 0.5 {
-                match child.try_wait() {
-                    ok(some(_)) => break
-                    ok(none)    => wait(0.01)
-                    err(_)      => break
-                }
-            }
+            let _ = proc.wait_exit(child, 0.5)
         }
         self.group.cancel()
         if let some(web) = self.web {

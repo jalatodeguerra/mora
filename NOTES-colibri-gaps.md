@@ -3,6 +3,48 @@
 Tested against `colibri 0.1.0` (`/home/claude/colibri/target/release/colibri`). No GitHub issues were
 opened; this is the list to triage. Already-known issues that mora also runs into are marked **known**.
 
+## Status: fixed in Colibri 97d26fd
+
+All issues mora filed are fixed upstream. This file was written against `colibri 0.1.0`; the items
+below are kept for the history, each marked with what mora did once the fix landed. Verified against
+the binary built from Colibri main at 97d26fd (`colibri test` and `tests/e2e/run.sh` both green).
+
+| Item | Upstream | Fixed in 97d26fd | What mora changed |
+|---|---|---|---|
+| 1 flush stdout | #213 | `io.flush()` | `cli/render` flushes after every text delta in print mode: tokens appear one by one |
+| 2, 17 wait for a child | #214 | `Child.join` suspends only its coroutine; `Child.wait` | `tools/bash` has no 20 ms poll loop: it `join`s, with a timer coroutine and the abort callback calling `kill` (process group, partial output and `[aborted]`/timeout results unchanged). MCP and LSP shutdown wait through `util/proc.wait_exit` (`Child.wait` + `task.select`) instead of `try_wait` + `wait(0.01)` |
+| 4 `json.schema[T]` | #212 | `json.schema[T]()`, `@describe` | not adopted, see below |
+| 5 stdin and terminal | #210, #209 | `io.read_line` is coroutine-friendly; `term` module | see 21; `term` is not used yet (no TUI), see below |
+| 11 display width | #211 | `str.display_width/graphemes/strip_ansi/truncate_width` | not used yet, see below |
+| 18 Windows backslash paths | #216 | `path` reads `\` on Windows, `from_native`/`to_native` | `tools/support.model_path` kept on purpose, comment updated, see 18 |
+| 21 stdin in tasks and `/dev/stdin` workaround | #219, #210 | `io.read_line` works in tasks and on Windows | `mora acp` reads stdin with plain `io.read_line` on every platform; the sequential (blocking transport) mode of `acp/server` is removed |
+| defers that wait (worktree wrap-up) | #218 | cancelled coroutines run their `defer`s to the end | `subagent/task_tool` wraps the worktree up in a `defer` too when its coroutine is cancelled (tested); the grace period of the agent loop stays, because a task that is not cancelled returns its worktree report in the result |
+
+Not adopted, and why:
+
+- **`json.schema[T]` for tool parameter schemas.** Tried on a typical tool: it writes
+  `additionalProperties: false`, an optional `T?` as `anyOf [T, null]` (the hand-written schemas say
+  plainly "string", and models should omit an argument, not send `null`), and enum variants by their
+  Colibri names (`"Set"`, not `"set"`). It also needs a second, typed arguments struct per tool next to
+  the tolerant hand parsing in `run` (numbers sent as strings are accepted). The result is not at least as
+  good as `support.object_schema` (and would change the tools part of every request), so the schemas stay
+  hand-written.
+- **`tools/support.model_path` and `util/platform.normalize_for`.** `path` now understands `C:\dir\f` and
+  `\\host\share` on Windows, so the backslash conversion is redundant there, but it is harmless, the
+  helpers are unit-tested with an explicit `windows` flag, and they also cover `~\x`, the drive-relative
+  `E:f` (which `path` treats as relative on purpose) and trailing separators of `%USERPROFILE%`. Windows
+  cannot be tested here, so nothing was removed.
+- **Polling of flags** (`wait(0.01)` while a reader notices a dead server, the worktree gate, a starting
+  LSP server) is not about child processes or stdin and stays.
+- **The agent loop's `ABORT_GRACE`**, see the table.
+
+What `term` and display width make possible (not built): an interactive mode in one process: raw mode with
+`term.raw()`, a coroutine reading `term.read_event()` (keys, pastes, resizes) while the model streams, a
+prompt line editor with cursor movement and history, Ctrl-C as a key that aborts the run, the bottom status
+line (`display_width`/`truncate_width` fit tool summaries and `[usage]` lines to `term.size()`, ANSI-aware
+through `strip_ansi`), live re-layout on `Event.Resize`, wide-character safe cursor math with `graphemes`,
+and `term.is_tty` to pick the TUI or plain print mode. #210 means a read of stdin no longer stops the stream.
+
 ## 1. No way to flush stdout (partial lines are held back)
 
 - **What:** `io.write` / `print` output only reaches a pipe or terminal when a newline is written

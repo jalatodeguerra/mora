@@ -14,6 +14,7 @@ import lsp.frame
 import lsp.uri
 import mcp.jsonrpc
 import util.jsonx
+import util.proc
 import util.text
 
 /// One diagnostic as the server sent it: 0-based line, UTF-16 column.
@@ -353,23 +354,10 @@ impl Connection {
             s.close()
         }
         if let some(child) = self.child {
-            let started = time.now()
-            while time.now() - started < 0.5 {
-                match child.try_wait() {
-                    ok(some(_)) => break
-                    ok(none)    => wait(0.01)
-                    err(_)      => break
-                }
-            }
+            let _ = proc.wait_exit(child, 0.5)
             let _ = child.kill()
-            let reaping = time.now()
-            while time.now() - reaping < 0.5 {
-                match child.try_wait() {
-                    ok(some(_)) => break
-                    ok(none)    => wait(0.01)
-                    err(_)      => break
-                }
-            }
+            // reap it so no zombie is left behind
+            let _ = proc.wait_exit(child, 0.5)
         }
         self.group.cancel()
     }

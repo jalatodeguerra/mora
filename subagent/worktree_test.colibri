@@ -363,3 +363,35 @@ test "finish keeps a worktree that holds ignored files and names them" {
     assert(!f2.kept)
     assert(!fs.exists(wt2.path))
 }
+
+test "a cancelled worktree task still commits the child's work (its defer runs to the end)" {
+    if !have_git() {
+        return
+    }
+    let repo = make_repo()
+    defer fs.remove_tree(repo)
+    // the child writes a note, then hangs in its next model call
+    let hang = Brain {
+        answer: fn(req) {
+            if req.messages.len() == 1 {
+                return types.AssistantMessage {
+                    tool_calls: [types.ToolCall { id: "w1", name: "scribble", arguments: "{{}}" }],
+                    stop: types.StopReason.ToolUse,
+                    usage: types.Usage { input: 1, output: 1 },
+                }
+            }
+            wait(30.0)
+            return say("never")
+        },
+    }
+    let tt = tool_for(hang)
+    let co = go tt.run(args([("isolation", "worktree"), ("description", "add a note")]), ctx(repo))
+    wait(1.0)
+    co.cancel()
+    let _ = co.join_result()
+    assert_eq(
+        git_out(repo, ["log", "-1", "--format=%s", "mora/abcdef01-t1"]),
+        "mora task t1: add a note",
+    )
+    assert_eq(git_out("{repo}/.mora/worktrees/t1", ["status", "--porcelain"]), "")
+}
