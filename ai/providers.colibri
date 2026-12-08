@@ -109,8 +109,30 @@ pub fn command_code() -> ProviderSpec {
     }
 }
 
+/// OpenRouter: one OpenAI-wire endpoint for many vendors' models. `cache_control` breakpoints
+/// are passed through for Anthropic and Gemini models (other models ignore them and cache
+/// automatically); the usage object reports `prompt_tokens_details.cached_tokens` and
+/// `cache_write_tokens`, the stream carries reasoning in `delta.reasoning`. The key comes from
+/// `OPENROUTER_API_KEY`, else the `openrouter` entry of the OpenCode CLI's auth store. The
+/// referer and title headers are OpenRouter's app attribution.
+pub fn openrouter() -> ProviderSpec {
+    return ProviderSpec {
+        id: "openrouter",
+        openai_base: "https://openrouter.ai/api/v1",
+        models_url: "https://openrouter.ai/api/v1/models",
+        key_envs: ["OPENROUTER_API_KEY"],
+        opencode_auth_ids: ["openrouter"],
+        headers: {
+            "User-Agent": USER_AGENT,
+            "HTTP-Referer": "https://github.com/jalatodeguerra/mora",
+            "X-Title": "mora",
+        },
+        explicit_cache: true,
+    }
+}
+
 /// All built-in providers.
-pub fn builtin() -> List[ProviderSpec] => [opencode_go(), command_code()]
+pub fn builtin() -> List[ProviderSpec] => [opencode_go(), command_code(), openrouter()]
 
 fn trim_slashes(s: str) -> str => s.trim().trim_end_matches("/")
 
@@ -597,4 +619,40 @@ test "routing: the project id is a stable 32-digit hash of the path" {
     assert_eq(a, project_routing_id("/work/proj"))
     assert(a != project_routing_id("/work/other"))
     assert_eq(project_routing_id(""), "e3b0c44298fc1c149afbf4c8996fb924")
+}
+
+test "openrouter: spec, attribution headers and key resolution" {
+    let spec = openrouter()
+    assert_eq(spec.id, "openrouter")
+    assert_eq(endpoint_url(spec, Wire.OpenAi), "https://openrouter.ai/api/v1/chat/completions")
+    assert_eq(pick_wire(spec, "anthropic/claude-sonnet-4.5", []).to_str(), "openai")
+    assert_eq(spec.models_url, "https://openrouter.ai/api/v1/models")
+    assert(spec.explicit_cache)
+    assert_eq(spec.key_envs, ["OPENROUTER_API_KEY"])
+    assert_eq(spec.opencode_auth_ids, ["openrouter"])
+    let h = build_headers_with(spec, Wire.OpenAi, some("k"), "s", none)
+    assert_eq(h["HTTP-Referer"], "https://github.com/jalatodeguerra/mora")
+    assert_eq(h["X-Title"], "mora")
+    assert_eq(h["authorization"], "Bearer k")
+    assert(!h.contains_key("x-opencode-session"))
+    assert(Registry.new().get("openrouter").is_some())
+}
+
+test "openrouter: key from the OpenCode auth store entry" {
+    let dir = fs.make_temp_dir("mora-or-").expect("tmp")
+    defer fs.remove_tree(dir)
+    fs.write(
+        "{dir}/auth.json",
+        r#"{"openrouter":{"type":"api","key":"sk-or-1"},"opencode":{"type":"api","key":"other"}}"#,
+    )
+        .expect("w")
+    assert_eq(read_opencode_keys("{dir}/auth.json", openrouter().opencode_auth_ids), ["sk-or-1"])
+}
+
+test "openrouter: catalog context_length is parsed" {
+    let ms = parse_models(
+        r#"{"data":[{"id":"anthropic/claude-sonnet-4.5","name":"Anthropic: Claude Sonnet 4.5","context_length":1000000}]}"#,
+    ).expect("parses")
+    assert_eq(ms[0].context_length, 1000000)
+    assert_eq(ms[0].id, "anthropic/claude-sonnet-4.5")
 }
