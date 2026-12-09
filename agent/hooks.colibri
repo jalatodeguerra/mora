@@ -106,7 +106,21 @@ pub interface Hooks {
     /// Why a request to `url` (a redirect hop of `web_fetch`) must not be made without asking, or
     /// none.
     fn url_blocked(self, url: str) -> str? => none
+
+    /// Seconds, in total so far, this hook spent waiting for a person (permission questions). The
+    /// `python` tool does not count them against a cell's timeout.
+    fn waited(self) -> float => 0.0
 }
+
+/// Marks the id of a tool call a running tool made through `ToolContext.call_tool` (the `python`
+/// cell's `mora` module): `{parent id}::py{n}`.
+pub const NESTED_MARK = "::py"
+
+/// Whether a tool call id is that of a nested call.
+pub fn is_nested(id: str) -> bool => id.contains(NESTED_MARK)
+
+/// The prefix of a question raised by a call made from a `python` cell, else empty.
+pub fn from_cell(id: str) -> str => if is_nested(id) { "from python cell: " } else { "" }
 
 /// The hooks that do nothing.
 pub class NoHooks {}
@@ -211,6 +225,14 @@ impl Hooks for Chain {
             }
         }
         return none
+    }
+
+    fn waited(self) -> float {
+        let mut total = 0.0
+        for h in self.items {
+            total += h.waited()
+        }
+        return total
     }
 
     fn transform_context(self, messages: List[types.Message]) -> List[types.Message] {

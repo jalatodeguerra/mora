@@ -147,9 +147,13 @@ pub fn format_cell(c: pykernel.Cell, timeout: int, before: str) -> tool.ToolResu
         Finished => {}
         TimedOut => {
             failed = true
-            parts.push(
-                "[timed out after {timeout}s: the cell was interrupted; the session and its variables are still there]",
-            )
+            if c.limit.is_empty() {
+                parts.push(
+                    "[timed out after {timeout}s: the cell was interrupted; the session and its variables are still there]",
+                )
+            } else {
+                parts.push("[{c.limit}]")
+            }
         }
         Aborted => {
             failed = true
@@ -176,7 +180,7 @@ impl tool.Tool for PythonTool {
     fn sequential(self) -> bool => true
 
     fn description(self) -> str {
-        return "Run Python 3 code in a persistent session: variables, imports and functions stay defined between calls (pass reset=true to start over). Use it for data work that would take many tool calls: parse or aggregate files, loop over search hits, transform text, small calculations. Output is what the cell prints (stdout and stderr) followed by the repr of its last expression, like a notebook cell; an exception shows its traceback. Output is truncated to the last 30000 bytes; print summaries, not whole data. Cells time out after 60 seconds unless timeout_s is given (at most 600): the cell is interrupted and the session survives.\n\nThe `mora` module runs mora's tools from the cell, with the same permission rules, hooks and sandbox as if you had called them yourself (a refused call raises mora.ToolError): mora.read(path, offset=None, limit=None) -> str (file text without line numbers), mora.grep(pattern, path='.', glob=None, ignore_case=False) -> str, mora.find(glob, path='.') -> list of paths, mora.bash(cmd, timeout=None) -> str (has .ok and .code; a failing command does not raise), mora.write(path, text), mora.edit(path, old, new), and mora.tool(name, **args) for any other tool. Relative paths of mora.* are relative to the project directory, not to os.getcwd() after a chdir. Plain open() and subprocess also work (and are confined only by the sandbox, if one is active).\n\nThe interpreter starts in the project directory with an isolated environment (no PYTHON* variables, secrets scrubbed). Files you save (plots, CSVs) stay where you write them.{self.sb.describe()}"
+        return "Run Python 3 code in a persistent session: variables, imports and functions stay defined between calls (pass reset=true to start over). Use it for data work that would take many tool calls: parse or aggregate files, loop over search hits, transform text, small calculations. Output is what the cell prints (stdout and stderr) followed by the repr of its last expression, like a notebook cell; an exception shows its traceback. Output is truncated to the last 30000 bytes; print summaries, not whole data. Cells time out after 60 seconds unless timeout_s is given (at most 600): the cell is interrupted and the session survives (time spent waiting for the user's answers does not count, up to 3x the timeout in all; a cell may make at most 500 mora calls).\n\nThe `mora` module runs mora's tools from the cell, with the same permission rules, hooks and sandbox as if you had called them yourself (a refused call raises mora.ToolError): mora.read(path, offset=None, limit=None) -> str (the exact file text, at most 10 MB; offset and limit count lines), mora.grep(pattern, path='.', glob=None, ignore_case=False) -> str, mora.find(glob, path='.') -> list of paths, mora.bash(cmd, timeout=None) -> str (has .ok and .code; a failing command does not raise), mora.write(path, text), mora.edit(path, old, new), and mora.tool(name, **args) for any other tool. Relative paths of mora.* are relative to the project directory, not to os.getcwd() after a chdir. Plain open() and subprocess also work (and are confined only by the sandbox, if one is active).\n\nThe interpreter starts in the project directory with an isolated environment (no PYTHON* variables, secrets scrubbed). Files you save (plots, CSVs) stay where you write them.{self.sb.describe()}"
     }
 
     fn schema(self) -> json.Value {

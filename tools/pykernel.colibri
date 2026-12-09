@@ -6,13 +6,17 @@
 /// `ToolContext.call_tool`, which runs it through the agent's whole tool pipeline, and sends the
 /// result back as a `reply`.
 import json
+import fs
 import os
+import path
 import process
+import rand
 import time
 import agent.tool
 import tools.jobs
 import tools.pydriver
 import tools.sandbox
+import tools.support
 import util.envscrub
 import util.jsonx
 import util.proc
@@ -26,6 +30,16 @@ pub const INTERRUPT_GRACE = 3.0
 
 /// Most bytes of one frame mora reads from the kernel.
 const LINE_LIMIT = 67108864
+
+/// Most bridged tool calls one cell may make.
+pub const MAX_CALLS = 500
+
+/// A cell is interrupted when it has run this many times its timeout, even though the time it
+/// waited for the user does not count.
+pub const WALL_FACTOR = 3.0
+
+/// Largest file `mora.read` returns whole.
+pub const RAW_READ_MAX = 10485760
 
 /// How a cell ended.
 pub enum Status {
@@ -52,24 +66,75 @@ pub struct Cell {
     pub cut: int = 0
     /// Why the kernel is gone (`Lost`): what it printed on standard error, or how it ended.
     pub detail: str = ""
+    /// Why the cell was interrupted besides the timeout (too many bridged calls, the wall cap).
+    pub limit: str = ""
 }
 
 /// The interpreter named by `configured`, else `python3`, else `python` (on Windows `python`
-/// first); `none` when none of them is a Python 3.8 or newer.
+/// first), as an absolute path found by searching `PATH` (never the current directory: a bare
+/// name is not looked up in a relative `PATH` entry); `none` when there is none. Nothing is
+/// started here (the version is checked when the kernel starts: `Kernel.start`).
 pub fn find_interpreter(configured: str) -> str? {
+    let windows = os.platform() == "windows"
+    let pv = os.env("PATH") or (os.env("Path") or "")
+    return find_interpreter_with(configured, windows, pv, fn(p) => fs.is_file(p))
+}
+
+/// `find_interpreter` with the platform, the `PATH` and the file test given, for tests.
+pub fn find_interpreter_with(
+    configured: str,
+    windows: bool,
+    path_var: str,
+    is_file: fn(str) -> bool,
+) -> str? {
     let candidates: List[str] = []
     if !configured.trim().is_empty() {
         candidates.push(configured.trim())
-    } else if os.platform() == "windows" {
+    } else if windows {
         candidates.push("python")
         candidates.push("python3")
     } else {
         candidates.push("python3")
         candidates.push("python")
     }
+    let sep = if windows { ";" } else { ":" }
+    let safe = path_var
+        .split(sep)
+        .filter(
+            fn(d) {
+                let t = d.trim().trim_matches("\"")
+                return !t.is_empty() && (path.is_absolute(t) || (windows && t.contains(":")))
+            },
+        )
+        .join(sep)
     for c in candidates {
-        if works(c) {
-            return some(c)
+        if let some(f) = locate(c, windows, safe, is_file) {
+            return some(f)
+        }
+    }
+    return none
+}
+
+/// `command` as given when it has a directory part, else the first of the directories in
+/// `path_var` that holds it (with the executable extensions on Windows).
+fn locate(command: str, windows: bool, path_var: str, is_file: fn(str) -> bool) -> str? {
+    let exts = if windows { ["", ".exe", ".cmd", ".bat", ".com"] } else { [""] }
+    let cmd = if windows { command.replace("\\", "/") } else { command }
+    let dirs: List[str] = if cmd.contains("/") {
+        [""]
+    } else {
+        path_var.split(if windows { ";" } else { ":" })
+            .map(fn(d) => d.trim().trim_matches("\"").replace("\\", "/"))
+    }
+    for d in dirs {
+        if d.is_empty() && !cmd.contains("/") {
+            continue
+        }
+        let base = if d.is_empty() { cmd } else { "{d}/{cmd}" }
+        for e in exts {
+            if is_file("{base}{e}") {
+                return some("{base}{e}")
+            }
         }
     }
     return none
@@ -83,6 +148,16 @@ fn works(program: str) -> bool {
         ok(o)  => o.status == 0 && o.stdout.trim() == "1"
         err(_) => false
     }
+}
+
+/// A random token for one cell.
+fn make_nonce() -> str {
+    let sb = StrBuilder()
+    sb.push("{int(time.now() * 1000000.0) % 4294967296:08x}")
+    for _ in 0..3 {
+        sb.push("{rand.int(0, 4294967295):08x}")
+    }
+    return sb.to_str()
 }
 
 /// The argument list of the kernel process: isolated mode (no environment variables, no user
@@ -101,6 +176,8 @@ pub class Kernel {
     group: CoGroup = CoGroup()
     lease: sandbox.Lease = sandbox.Lease {}
     err_tail: str = ""
+    /// Whether the interpreter was found to be Python 3.8+.
+    verified: bool = false
     /// The number of the last cell sent.
     cell: int = 0
     /// How many times the process was started.
@@ -124,6 +201,12 @@ impl Kernel {
     /// Starts the process in `cwd` and waits for its first frame.
     pub fn start(self, cwd: str) -> Result[(), str] {
         self.stop()
+        if !self.verified {
+            if !works(self.interpreter) {
+                return err("`{self.interpreter}` is not a working Python 3.8 or newer")
+            }
+            self.verified = true
+        }
         let mut opts = process.options()
         opts.cwd = some(cwd)
         opts.group = true
@@ -262,10 +345,11 @@ impl Kernel {
     }
 
     /// Runs `code` as one cell in `cwd`, starting the kernel first when it is not running. After
-    /// `timeout` seconds (not counting the time spent in bridged tool calls, which may wait for
-    /// the user) or an abort of `ctx` the cell is interrupted; a kernel that does not end it
-    /// within `INTERRUPT_GRACE` seconds is killed. Output while the cell runs and a line per
-    /// bridged call go to `ctx.on_progress`.
+    /// `timeout` seconds (not counting the time spent waiting for the user in bridged calls:
+    /// permission questions and `ask_user`) or an abort of `ctx` the cell is interrupted; so it is
+    /// after `WALL_FACTOR` times the timeout in all, and after `MAX_CALLS` bridged calls. A kernel
+    /// that does not end it within `INTERRUPT_GRACE` seconds is killed. Output while the cell
+    /// runs and a line per bridged call go to `ctx.on_progress`.
     pub fn execute(
         self,
         code: str,
@@ -279,17 +363,23 @@ impl Kernel {
         }
         self.cell += 1
         let id = self.cell
+        let nonce = make_nonce()
         let req = jsonx.obj()
         req.str("t", "run")
         req.int("id", id)
+        req.str("n", nonce)
         req.str("code", code)
         if !self.send(req.build()) {
             self.stop()
             return err("Cannot send the cell to Python (it exited); run again to restart it")
         }
-        let mut deadline = time.now() + timeout
+        let began_cell = time.now()
+        let mut deadline = began_cell + timeout
+        let wall = began_cell + timeout * WALL_FACTOR
         let mut interrupted = 0.0
         let mut why = Status.Finished
+        let mut limit = ""
+        let mut calls = 0
         let ended = [false]
         while true {
             if ctx.abort.is_aborted() && interrupted == 0.0 {
@@ -297,6 +387,11 @@ impl Kernel {
                 interrupted = self.interrupt(id)
             }
             let now = time.now()
+            if interrupted == 0.0 && now >= wall {
+                why = Status.TimedOut
+                limit = "the cell ran for {int(timeout * WALL_FACTOR)}s ({WALL_FACTOR:.0}x its timeout, whatever it waited for) and was interrupted; the session and its variables are still there"
+                interrupted = self.interrupt(id)
+            }
             if interrupted == 0.0 && now >= deadline {
                 why = Status.TimedOut
                 interrupted = self.interrupt(id)
@@ -331,13 +426,39 @@ impl Kernel {
                 }
             }
             let t = jsonx.get_str(m, "t") or ""
+            let stale = (jsonx.get_str(m, "n") or "") != nonce
             if t == "call" {
-                let began = time.now()
                 let k = jsonx.get_int(m, "id") or 0
                 let name = jsonx.get_str(m, "name") or ""
                 let args = m.get("args") or jsonx.empty_obj()
-                on_call(name, args)
-                let r = ctx.call_tool(name, args)
+                let mut r = tool.ToolResult.error("")
+                if stale {
+                    // a frame of an earlier cell, or one that is not the driver's own
+                    r = tool.ToolResult.error("mora calls work only while their cell runs")
+                } else if interrupted > 0.0 {
+                    r = tool.ToolResult.error("the cell was interrupted")
+                } else if calls >= MAX_CALLS {
+                    r = tool.ToolResult.error(
+                        "a cell may make at most {MAX_CALLS} mora calls; do the work in fewer calls",
+                    )
+                    why = Status.TimedOut
+                    limit = "the cell made more than {MAX_CALLS} mora calls and was interrupted; the session and its variables are still there"
+                    interrupted = self.interrupt(id)
+                } else {
+                    calls += 1
+                    let began = time.now()
+                    let w0 = ctx.waited()
+                    on_call(if name == "_read_raw" { "read" } else { name }, args)
+                    r = self.serve(name, args, ctx)
+                    let waited = if name == "ask_user" {
+                        time.now() - began
+                    } else {
+                        ctx.waited() - w0
+                    }
+                    if waited > 0.0 {
+                        deadline += waited
+                    }
+                }
                 let reply = jsonx.obj()
                 reply.str("t", "reply")
                 reply.int("id", k)
@@ -347,21 +468,32 @@ impl Kernel {
                     self.stop()
                     return ok(Cell { status: Status.Lost, detail: "Python exited" })
                 }
-                deadline += time.now() - began
                 continue
             }
-            if t == "done" && (jsonx.get_int(m, "id") or 0) == id {
+            if t == "done" && !stale && (jsonx.get_int(m, "id") or 0) == id {
+                let note = self.sb.sweep(self.lease)
+                let printed = jsonx.get_str(m, "out") or ""
                 return ok(
                     Cell {
                         status: why,
-                        out: jsonx.get_str(m, "out") or "",
+                        out: if note.is_empty() { printed } else { "{printed.trim_end()}\n{note}" },
                         value: jsonx.get_str(m, "value"),
                         error: jsonx.get_str(m, "error"),
                         cut: jsonx.get_int(m, "cut") or 0,
+                        limit: limit,
                     },
                 )
             }
         }
+    }
+
+    /// Serves one bridged call: `_read_raw` here (the file's exact text), everything else through
+    /// the agent's pipeline.
+    fn serve(self, name: str, args: json.Value, ctx: tool.ToolContext) -> tool.ToolResult {
+        if name == "_read_raw" {
+            return raw_read(args, ctx)
+        }
+        return ctx.call_tool(name, args)
     }
 
     /// Asks the kernel to interrupt cell `id`; the time of the request.
@@ -388,4 +520,38 @@ fn pump_frames(s: process.Stream, ch: Channel[str]) {
     }
     ch.send("")
     ch.close()
+}
+
+/// `mora.read`: the exact text of a file. The permission decision of a `read` of it (rules, hooks,
+/// questions) comes first, through the agent's pipeline; then the file is read here, so what the
+/// cell gets is the text, not the numbered and clipped listing the `read` tool shows. A file a
+/// `Read` deny rule hides stays hidden, secrets are masked, and a file over `RAW_READ_MAX` bytes
+/// is an error.
+fn raw_read(args: json.Value, ctx: tool.ToolContext) -> tool.ToolResult {
+    let p = jsonx.get_str(args, "path") or return tool.ToolResult.error("Missing argument `path`.")
+    let gate = jsonx.obj()
+    gate.str("path", p)
+    gate.int("limit", 1)
+    let g = ctx.call_tool("read", gate.build())
+    if g.is_error {
+        return g
+    }
+    let full = support.resolve(ctx.cwd, p)
+    if ctx.read_hidden(full) {
+        return tool.ToolResult.error("Cannot read `{p}`: it is hidden by a permission rule")
+    }
+    let st = match fs.stat(full) {
+        ok(x)  => x
+        err(e) => return tool.ToolResult.error("Cannot read `{p}`: {e.message()}")
+    }
+    if st.size > RAW_READ_MAX {
+        return tool.ToolResult.error(
+            "`{p}` is {st.size} bytes; mora.read returns at most {RAW_READ_MAX} bytes (read part of it with open())",
+        )
+    }
+    let text = match fs.read(full) {
+        ok(t)  => t
+        err(e) => return tool.ToolResult.error("Cannot read `{p}`: {e.message()}")
+    }
+    return tool.ToolResult.text(ctx.redact(text))
 }

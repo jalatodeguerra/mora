@@ -4,264 +4,330 @@
 /// output (moved to a private descriptor, so output of the cells and of programs they start cannot
 /// corrupt the protocol; fds 1 and 2 go to a scratch file that is read back after each cell).
 ///
-/// Requests (from mora): `{"t":"run","id":N,"code":S}`, `{"t":"reply","id":K,"ok":B,"text":S}`
+/// Requests (from mora): `{"t":"run","id":N,"n":NONCE,"code":S}`, `{"t":"reply","id":K,"ok":B,"text":S}`
 /// (the answer to a bridge call), `{"t":"interrupt","id":N}` (SIGINT to the main thread while
 /// cell N runs), `{"t":"quit"}`.
-/// Frames (to mora): `{"t":"ready"}`, `{"t":"call","id":K,"name":S,"args":{..}}` (a bridge call
-/// made by the `mora` module, answered by a `reply`), `{"t":"done","id":N,"out":S,"value":S|null,
+/// Frames (to mora): `{"t":"ready"}`, `{"t":"call","id":K,"n":NONCE,"name":S,"args":{..}}` (a bridge call
+/// made by the `mora` module, answered by a `reply`), `{"t":"done","id":N,"n":NONCE,"out":S,"value":S|null,
 /// "error":S|null,"cut":N}`.
+///
+/// `NONCE` is chosen by mora per cell and kept in a closure of the driver; mora drops frames with
+/// another one. Nothing here is a boundary against code that goes looking (it runs in the same
+/// process), the nonce keeps stale and stray frames out. The project directory is not put on
+/// `sys.path` (the working directory is the project, `-I` leaves it off the path).
 ///
 /// The cell runs in one persistent globals dict; the value of a last expression is its `repr`
 /// (like a notebook). The `mora` module (read, grep, find, bash, write, edit, tool) is injected.
 pub const SOURCE = r#"import sys, os, json, threading, queue, ast, traceback, signal, types, linecache, re
 
-_proto = os.fdopen(os.dup(1), "w", encoding="utf-8", errors="replace", buffering=1)
-_inp = os.fdopen(os.dup(0), "r", encoding="utf-8", errors="replace")
-_nul = os.open(os.devnull, os.O_RDONLY)
-os.dup2(_nul, 0)
-os.close(_nul)
-_lock = threading.Lock()
+def _driver():
+    proto = os.fdopen(os.dup(1), "w", encoding="utf-8", errors="replace", buffering=1)
+    inp = os.fdopen(os.dup(0), "r", encoding="utf-8", errors="replace")
+    nul = os.open(os.devnull, os.O_RDONLY)
+    os.dup2(nul, 0)
+    os.close(nul)
+    wlock = threading.Lock()
+    # the nonce of the running cell lives only in this closure; frames of a cell carry it and mora
+    # drops those that do not. (Cell code runs in this process: this guards against stray and stale
+    # frames, it is not a boundary against code that goes looking.)
+    nonce = [""]
+    FRAME_MAX = 64 * 1024 * 1024 - 4096
+    has_mask = hasattr(signal, "pthread_sigmask")
 
-def _send(m):
-    s = json.dumps(m)
-    with _lock:
-        _proto.write(s + "\n")
-        _proto.flush()
-
-_CAP = 200000
-_capfd = -1
-try:
-    import tempfile
-    _cap = tempfile.TemporaryFile()
-    _capfd = _cap.fileno()
-    sys.stdout.flush()
-    sys.stderr.flush()
-    os.dup2(_capfd, 1)
-    os.dup2(_capfd, 2)
-except Exception:
-    _capfd = -1
-_sink = None
-if _capfd < 0:
-    import io
-    _sink = io.StringIO()
-    sys.stdout = _sink
-    sys.stderr = _sink
-
-signal.signal(signal.SIGINT, signal.default_int_handler)
-_q = queue.Queue()
-_replies = queue.Queue()
-_cur = [0]
-_pending = [0]
-_main = threading.main_thread().ident
-
-def _interrupt(n):
-    if _cur[0] != n:
-        return
-    if hasattr(signal, "pthread_kill"):
-        signal.pthread_kill(_main, signal.SIGINT)
-    else:
-        import _thread
-        _thread.interrupt_main()
-
-def _reader():
-    for line in _inp:
+    def send(m):
+        s = json.dumps(m)
+        if len(s) > FRAME_MAX:
+            raise ValueError("a message to mora is larger than 64 MB")
+        if has_mask and threading.current_thread() is threading.main_thread():
+            old = signal.pthread_sigmask(signal.SIG_BLOCK, [signal.SIGINT])
+        else:
+            old = None
         try:
-            m = json.loads(line)
-        except Exception:
-            continue
-        t = m.get("t")
-        if t == "run":
-            _q.put(m)
-        elif t == "reply":
-            _replies.put(m)
-        elif t == "interrupt":
-            _interrupt(m.get("id"))
-        elif t == "quit":
-            break
-    os._exit(0)
+            with wlock:
+                proto.write(s + "\n")
+                proto.flush()
+        finally:
+            if old is not None:
+                signal.pthread_sigmask(signal.SIG_SETMASK, old)
 
-class ToolError(Exception):
-    pass
-
-class _Out(str):
-    ok = True
-    code = 0
-
-_calls = [0]
-
-def _call(name, args):
-    _calls[0] += 1
-    k = _calls[0]
-    _send({"t": "call", "id": k, "name": name, "args": args})
-    while True:
-        r = _replies.get()
-        if r.get("id") == k:
-            break
-    if r.get("ok"):
-        return r.get("text", "")
-    raise ToolError(r.get("text", ""))
-
-_NUM = re.compile(r"^\s*\d+\t")
-_ANCHOR = re.compile(r"^\d+:\w+\|")
-
-def _read(path, offset=None, limit=None, raw=False):
-    a = {"path": path, "limit": 1000000 if limit is None else limit}
-    if offset is not None:
-        a["offset"] = offset
-    text = _call("read", a)
-    if raw:
-        return text
-    if text == "(empty file)":
-        return ""
-    lines = text.split("\n")
-    if lines and lines[-1] == "":
-        lines.pop()
-    if lines and (lines[-1].startswith("[showing lines") or lines[-1].startswith("[offset ")):
-        lines.pop()
-    out = []
-    for l in lines:
-        m = _NUM.match(l) or _ANCHOR.match(l)
-        out.append(l[m.end():] if m else l)
-    return "\n".join(out) + ("\n" if out else "")
-
-def _grep(pattern, path=".", glob=None, ignore_case=False):
-    a = {"pattern": pattern, "path": path}
-    if glob is not None:
-        a["glob"] = glob
-    if ignore_case:
-        a["ignore_case"] = True
-    return _call("grep", a)
-
-def _find(glob, path="."):
-    text = _call("find", {"pattern": glob, "path": path})
-    if text.startswith("No files match"):
-        return []
-    return [l for l in text.split("\n") if l and not l.startswith("[")]
-
-_EXIT = re.compile(r"\[exit code (-?\d+)\]\s*$")
-
-def _bash(cmd, timeout=None):
-    a = {"command": cmd}
-    if timeout is not None:
-        a["timeout"] = timeout
+    CAP = 200000
+    SCRATCH_MAX = 50 * 1024 * 1024
+    capfd = -1
     try:
-        return _Out(_call("bash", a))
-    except ToolError as e:
-        text = str(e)
-        m = _EXIT.search(text)
-        if m is None:
-            raise
-        o = _Out(text[:m.start()].rstrip("\n"))
-        o.ok = False
-        o.code = int(m.group(1))
-        return o
-
-def _write(path, text):
-    return _call("write", {"path": path, "content": text})
-
-def _edit(path, old, new):
-    return _call("edit", {"path": path, "old_string": old, "new_string": new})
-
-def _tool(name, **args):
-    return _call(name, args)
-
-mora = types.ModuleType("mora")
-mora.__doc__ = "Bridge to mora's tools: read, grep, find, bash, write, edit, tool."
-for _n, _f in (("read", _read), ("grep", _grep), ("find", _find), ("bash", _bash),
-               ("write", _write), ("edit", _edit), ("tool", _tool), ("ToolError", ToolError)):
-    setattr(mora, _n, _f)
-sys.modules["mora"] = mora
-try:
-    _cwd = os.getcwd()
-    if _cwd not in sys.path:
-        sys.path.append(_cwd)
-except Exception:
-    pass
-
-_G = {"__name__": "__main__", "__builtins__": __builtins__, "mora": mora}
-
-def _fmt(et, ev, tb):
-    frames = [f for f in traceback.extract_tb(tb) if f.filename != "<string>"]
-    s = ""
-    if frames:
-        s = "Traceback (most recent call last):\n" + "".join(traceback.format_list(frames))
-    return s + "".join(traceback.format_exception_only(et, ev))
-
-def _exec(src, n):
-    fname = "<cell %d>" % n
-    linecache.cache[fname] = (len(src), None, src.splitlines(True), fname)
-    tree = ast.parse(src, fname, "exec")
-    last = None
-    if tree.body and isinstance(tree.body[-1], ast.Expr):
-        last = ast.Expression(tree.body.pop().value)
-        ast.fix_missing_locations(last)
-    exec(compile(tree, fname, "exec"), _G)
-    if last is not None:
-        v = eval(compile(last, fname, "eval"), _G)
-        if v is not None:
-            _G["_"] = v
-            return repr(v)
-    return None
-
-def _grab():
-    try:
+        import tempfile
+        cap = tempfile.TemporaryFile()
+        capfd = cap.fileno()
         sys.stdout.flush()
         sys.stderr.flush()
+        os.dup2(capfd, 1)
+        os.dup2(capfd, 2)
     except Exception:
-        pass
-    if _capfd < 0:
-        t = _sink.getvalue()
-        _sink.seek(0)
-        _sink.truncate(0)
-        cut = max(0, len(t) - _CAP)
-        return t[cut:], cut
-    size = os.lseek(_capfd, 0, os.SEEK_END)
-    start = max(0, size - _CAP)
-    os.lseek(_capfd, start, os.SEEK_SET)
-    data = b""
-    want = size - start
-    while len(data) < want:
-        chunk = os.read(_capfd, want - len(data))
-        if not chunk:
-            break
-        data += chunk
-    os.ftruncate(_capfd, 0)
-    os.lseek(_capfd, 0, os.SEEK_SET)
-    return data.decode("utf-8", "replace"), start
+        capfd = -1
+    sink = None
+    if capfd < 0:
+        import io
+        sink = io.StringIO()
+        sys.stdout = sink
+        sys.stderr = sink
+    dropped = [0]
 
-def _cell(m):
-    n = m["id"]
-    _pending[0] = n
-    _grab()
-    _cur[0] = n
-    value = None
-    error = None
-    try:
-        value = _exec(m["code"], n)
-    except BaseException:
-        et, ev, tb = sys.exc_info()
-        error = _fmt(et, ev, tb)
-    _cur[0] = 0
-    _done(n, value, error)
+    tlock = threading.Lock()
 
-def _done(n, value, error):
-    out, cut = _grab()
-    if value is not None and len(value) > _CAP:
-        value = value[:_CAP] + "..."
-    _send({"t": "done", "id": n, "out": out, "value": value, "error": error, "cut": cut})
-    _pending[0] = 0
+    def trim_locked():
+        # keeps the scratch file below SCRATCH_MAX: the tail stays (as the output cap does)
+        try:
+            size = os.fstat(capfd).st_size
+            if size <= SCRATCH_MAX:
+                return
+            start = size - CAP
+            os.lseek(capfd, start, os.SEEK_SET)
+            data = os.read(capfd, CAP)
+            os.ftruncate(capfd, 0)
+            os.lseek(capfd, 0, os.SEEK_SET)
+            os.write(capfd, data)
+            dropped[0] += start
+        except Exception:
+            pass
 
-threading.Thread(target=_reader, daemon=True).start()
-_send({"t": "ready", "python": sys.version.split()[0]})
-while True:
-    try:
-        _cell(_q.get())
-    except BaseException:
-        _cur[0] = 0
-        n = _pending[0]
-        if n:
+    def trim_scratch():
+        if capfd >= 0:
+            with tlock:
+                trim_locked()
+
+    def watchdog():
+        import time
+        while True:
+            time.sleep(0.5)
+            trim_scratch()
+
+    signal.signal(signal.SIGINT, signal.default_int_handler)
+    jobs = queue.Queue()
+    cur = [0]
+    pending = [0]
+    main_id = threading.main_thread().ident
+    slots = {}
+    slock = threading.Lock()
+    counter = [0]
+
+    def interrupt(n):
+        if cur[0] != n:
+            return
+        if hasattr(signal, "pthread_kill"):
+            signal.pthread_kill(main_id, signal.SIGINT)
+        else:
+            import _thread
+            _thread.interrupt_main()
+
+    def reader():
+        for line in inp:
             try:
-                _done(n, None, "KeyboardInterrupt\n")
-            except BaseException:
+                m = json.loads(line)
+            except Exception:
+                continue
+            t = m.get("t")
+            if t == "run":
+                jobs.put(m)
+            elif t == "reply":
+                with slock:
+                    slot = slots.get(m.get("id"))
+                if slot is not None:
+                    slot[1] = m
+                    slot[0].set()
+            elif t == "interrupt":
+                interrupt(m.get("id"))
+            elif t == "quit":
+                break
+        os._exit(0)
+
+    class ToolError(Exception):
+        pass
+
+    class Out(str):
+        ok = True
+        code = 0
+
+    def call(name, args):
+        if cur[0] == 0:
+            raise ToolError("mora calls work only while a cell runs")
+        ev = threading.Event()
+        slot = [ev, None]
+        with slock:
+            counter[0] += 1
+            k = counter[0]
+            slots[k] = slot
+        try:
+            try:
+                send({"t": "call", "id": k, "n": nonce[0], "name": name, "args": args})
+            except ValueError as e:
+                raise ToolError(str(e))
+            while not ev.wait(0.5):
                 pass
+        finally:
+            with slock:
+                slots.pop(k, None)
+        r = slot[1]
+        if r.get("ok"):
+            return r.get("text", "")
+        raise ToolError(r.get("text", ""))
+
+    NUM = re.compile(r"^\s*\d+\t")
+    ANCHOR = re.compile(r"^\d+:\w+\|")
+
+    def read(path, offset=None, limit=None, raw=False):
+        if raw:
+            a = {"path": path, "limit": 1000000 if limit is None else limit}
+            if offset is not None:
+                a["offset"] = offset
+            return call("read", a)
+        text = call("_read_raw", {"path": path})
+        if offset is None and limit is None:
+            return text
+        lines = text.splitlines(True)
+        start = 0 if offset is None else max(0, offset - 1)
+        end = len(lines) if limit is None else start + max(0, limit)
+        return "".join(lines[start:end])
+
+    def grep(pattern, path=".", glob=None, ignore_case=False):
+        a = {"pattern": pattern, "path": path}
+        if glob is not None:
+            a["glob"] = glob
+        if ignore_case:
+            a["ignore_case"] = True
+        return call("grep", a)
+
+    def find(glob, path="."):
+        text = call("find", {"pattern": glob, "path": path})
+        if text.startswith("No files match"):
+            return []
+        return [l for l in text.split("\n") if l and not l.startswith("[")]
+
+    EXIT = re.compile(r"\[exit code (-?\d+)\]\s*$")
+
+    def bash(cmd, timeout=None):
+        a = {"command": cmd}
+        if timeout is not None:
+            a["timeout"] = timeout
+        try:
+            return Out(call("bash", a))
+        except ToolError as e:
+            text = str(e)
+            m = EXIT.search(text)
+            if m is None:
+                raise
+            o = Out(text[:m.start()].rstrip("\n"))
+            o.ok = False
+            o.code = int(m.group(1))
+            return o
+
+    def write(path, text):
+        return call("write", {"path": path, "content": text})
+
+    def edit(path, old, new):
+        return call("edit", {"path": path, "old_string": old, "new_string": new})
+
+    def tool(name, **args):
+        return call(name, args)
+
+    mora = types.ModuleType("mora")
+    mora.__doc__ = "Bridge to mora's tools: read, grep, find, bash, write, edit, tool."
+    for n_, f_ in (("read", read), ("grep", grep), ("find", find), ("bash", bash),
+                   ("write", write), ("edit", edit), ("tool", tool), ("ToolError", ToolError)):
+        setattr(mora, n_, f_)
+    sys.modules["mora"] = mora
+
+    G = {"__name__": "__main__", "__builtins__": __builtins__, "mora": mora}
+
+    def fmt(et, ev, tb):
+        frames = [f for f in traceback.extract_tb(tb) if f.filename != "<string>"]
+        s = ""
+        if frames:
+            s = "Traceback (most recent call last):\n" + "".join(traceback.format_list(frames))
+        return s + "".join(traceback.format_exception_only(et, ev))
+
+    def run_src(src, n):
+        fname = "<cell %d>" % n
+        linecache.cache[fname] = (len(src), None, src.splitlines(True), fname)
+        tree = ast.parse(src, fname, "exec")
+        last = None
+        if tree.body and isinstance(tree.body[-1], ast.Expr):
+            last = ast.Expression(tree.body.pop().value)
+            ast.fix_missing_locations(last)
+        exec(compile(tree, fname, "exec"), G)
+        if last is not None:
+            v = eval(compile(last, fname, "eval"), G)
+            if v is not None:
+                G["_"] = v
+                return repr(v)
+        return None
+
+    def grab():
+        try:
+            sys.stdout.flush()
+            sys.stderr.flush()
+        except Exception:
+            pass
+        if capfd < 0:
+            t = sink.getvalue()
+            sink.seek(0)
+            sink.truncate(0)
+            cut = max(0, len(t) - CAP)
+            return t[cut:], cut
+        with tlock:
+            trim_locked()
+            size = os.lseek(capfd, 0, os.SEEK_END)
+            start = max(0, size - CAP)
+            os.lseek(capfd, start, os.SEEK_SET)
+            data = b""
+            want = size - start
+            while len(data) < want:
+                chunk = os.read(capfd, want - len(data))
+                if not chunk:
+                    break
+                data += chunk
+            os.ftruncate(capfd, 0)
+            os.lseek(capfd, 0, os.SEEK_SET)
+        cut = start + dropped[0]
+        dropped[0] = 0
+        return data.decode("utf-8", "replace"), cut
+
+    def finish(n, value, error):
+        out, cut = grab()
+        if value is not None and len(value) > CAP:
+            value = value[:CAP] + "..."
+        send({"t": "done", "id": n, "n": nonce[0], "out": out, "value": value,
+              "error": error, "cut": cut})
+        pending[0] = 0
+
+    def cell(m):
+        n = m["id"]
+        nonce[0] = m.get("n", "")
+        pending[0] = n
+        cur[0] = n
+        grab()
+        value = None
+        error = None
+        try:
+            value = run_src(m["code"], n)
+        except BaseException:
+            et, ev, tb = sys.exc_info()
+            error = fmt(et, ev, tb)
+        cur[0] = 0
+        finish(n, value, error)
+
+    threading.Thread(target=reader, daemon=True).start()
+    threading.Thread(target=watchdog, daemon=True).start()
+    send({"t": "ready", "python": sys.version.split()[0]})
+    while True:
+        try:
+            cell(jobs.get())
+        except BaseException:
+            cur[0] = 0
+            n = pending[0]
+            if n:
+                try:
+                    finish(n, None, "KeyboardInterrupt\n")
+                except BaseException:
+                    pass
+
+_driver()
 "#

@@ -757,14 +757,19 @@ language and `eval` suggests a shell or JavaScript `eval`; rules spell it `Pytho
   notebook cell, the output is what the cell printed (stdout and stderr, also from programs it ran)
   followed by the `repr` of its last expression; an exception shows its traceback and the call is an
   error. Output keeps the last 30000 bytes. Files the cell saves (plots, CSVs; `MPLBACKEND=Agg` is set)
-  stay where it writes them. The project directory is appended to `sys.path`.
+  stay where it writes them. The working directory is the project, but it is not put on `sys.path` (`-I`); add it with `sys.path.append('.')` to import a module from the project. A request or reply over 64 MB is an error in the cell.
 - **Timeout.** 60 s (`python.timeout_s`, or `timeout_s` per call, at most 600). The cell is interrupted
   (`KeyboardInterrupt`; the session and its variables survive). A kernel that does not stop within 3 s
   (a C extension, an ignored signal) is killed, and the result says that all state was lost; the next
-  call starts a fresh session. Time spent in bridged calls (a permission question, a long build) does
-  not count. Ctrl-C / an ACP cancel interrupt the cell the same way.
+  call starts a fresh session. Only time spent waiting for you (permission questions, `ask_user`) does not
+  count; a long command run through `mora.bash` does, and a cell is interrupted after 3 times its
+  timeout whatever it waited for. A cell may make at most 500 bridged calls (then it is interrupted with
+  a message). Ctrl-C / an ACP cancel interrupt the cell the same way. On Windows there is no way to
+  deliver the interrupt to code that is not at a Python statement boundary, so a timeout there more
+  often ends with the kernel killed (state lost).
 - **The `mora` module** runs mora's tools from the cell: `mora.read(path, offset=None, limit=None)`
-  (text without line numbers), `mora.grep(pattern, path=".", glob=None, ignore_case=False)`,
+  (the exact text of the file, at most 10 MB; `offset` and `limit` count lines. It asks the same Read
+  question as the `read` tool, honours `Read` deny rules, and masks secrets), `mora.grep(pattern, path=".", glob=None, ignore_case=False)`,
   `mora.find(glob, path=".")` (a list), `mora.bash(cmd, timeout=None)` (a `str` with `.ok` and `.code`;
   a failing command does not raise), `mora.write(path, text)`, `mora.edit(path, old, new)` and
   `mora.tool(name, **args)` for any other tool. A refusal raises `mora.ToolError`.
@@ -772,20 +777,30 @@ language and `eval` suggests a shell or JavaScript `eval`; rules spell it `Pytho
   (`PreToolUse`/`PostToolUse`), the permission engine (rules, mode, protected paths, questions to you,
   print-mode denial, the safety judge), LSP diagnostics, secret redaction and the bash sandbox. A bridged
   call is never more privileged than a direct one. Each shows as a `[mora.read path]` progress line on
-  the `python` call. `python` itself and the orchestrator's switch tools cannot be called from a cell.
+  the `python` call, appears in the transcript, is announced to ACP clients as its own tool call
+  (`python: ...`), and is recorded in the session file (`python_call` entries); a question it raises says
+  `from python cell`. `python` itself and the orchestrator's switch tools cannot be called from a cell.
 - **Permissions.** Running code is like a command that cannot be read as read-only: `default`,
-  `accept_edits` and `smart` ask (the prompt shows the whole code; "don't ask again" adds `Python`),
-  `bypass` allows, `plan` mode and print mode deny unless a rule allows it: `--allow 'Python(*)'`
-  (`Python` is the same). `--deny Python` blocks it in every mode. The judge of `smart` mode sees the
-  code as the bash command (one escaped string between random markers). **Limit:** code can use
-  `open()` and `subprocess` directly, which no `Bash` or `Read` rule sees; only the OS sandbox confines
-  those, so allow `Python(*)` only where you would allow arbitrary commands.
+  `accept_edits` and `smart` ask (the prompt shows the whole code and offers only "yes, once": there
+  is no "always" rule, and the `smart` judge is never asked, it goes to you, or is denied in print
+  mode), `bypass` allows, `plan` mode always denies. Only a rule you write yourself allows it in the
+  other modes: `--allow 'Python(*)'` (`Python` is the same), which is as wide as allowing every bash
+  command. `--deny Python` blocks it in every mode. Specifiers must name a key, `Python(code:pattern)`
+  (also `timeout_s:` and `reset:`); a plain `Python(foo)` is a config error. **Limits:** code patterns
+  in deny rules are easy to evade (`getattr`, string building, `eval`), so a `Python(code:...)` deny
+  rule is a speed bump, not a barrier; and code can use `open()` and `subprocess` directly, which no
+  `Bash` or `Read` rule sees; only the OS sandbox confines those. Each cell's frames carry a random
+  nonce kept in a closure of the driver, so stale or stray frames are dropped; code that runs in the
+  same process can still find it, it is not a security boundary.
 - **Sandbox and environment.** With the OS sandbox on, the kernel runs inside it with the policy of
   `bash` (project writable, protected paths read-only, network per config); a required sandbox that is
-  unavailable refuses the tool. Secret-named environment variables are scrubbed as for `bash`
+  unavailable refuses the tool. The kernel is one long-lived process, so its placeholders for protected
+  names that do not exist yet are held for its whole life (a namespace cannot change between cells); a
+  `.env*` file a cell creates is moved aside when the cell ends, as after a `bash` command. Secret-named environment variables are scrubbed as for `bash`
   (`env` section), `PYTHON*` variables are ignored (`-I`), and the same git hardening applies.
-- **Availability and lifetime.** Offered when a Python 3.8+ is found (`python3`, then `python`; on
-  Windows `python` first), unless `--no-python` or `python.enabled: false`; never to the read-only
+- **Availability and lifetime.** Offered when a Python is found on `PATH` (`python3`, then `python`; on
+  Windows `python` first; relative `PATH` entries are ignored, nothing is started until the first cell,
+  which checks that it is 3.8+), unless `--no-python` or `python.enabled: false`; never to the read-only
   reviewer or the planner phase. Config: `"python": {"enabled": true, "interpreter": "python3",
   "timeout_s": 60}`. Subagents get their own kernel (closed when the subagent ends); a kernel is killed at
   the end of the session, on `/new` and `/resume`, and when an ACP session closes.
