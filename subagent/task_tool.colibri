@@ -11,6 +11,7 @@ import agent.compaction
 import agent.hooks
 import agent.loop
 import agent.provider
+import agent.structured
 import agent.tool
 import agent.vision
 import ai.types
@@ -194,6 +195,11 @@ impl tool.Tool for TaskTool {
                     "Model override: provider/model, or a model id on the current provider",
                 ),
                 support.opt(
+                    "output_schema",
+                    "object",
+                    "A JSON Schema object. When given, the subagent must end with a single JSON value that matches it (it is told so and gets one retry); the result is that JSON text. On failure the result says so and lists the errors.",
+                ),
+                support.opt(
                     "isolation",
                     "string",
                     "\"none\" (default: share the working directory) or \"worktree\": run in a new git worktree on its own branch (needs a git repository). Use worktree when the subagent edits files, especially several in parallel; the result names the branch, path and diff. Nothing is merged for you. The child starts from HEAD, so your uncommitted edits are not visible to it (commit first if it needs them), and it must use paths relative to its working directory.",
@@ -220,6 +226,16 @@ impl tool.Tool for TaskTool {
             none => return fail(
                 "Unknown agent type `{agent_name}`. Available:\n{self.catalog()}",
             )
+        }
+        let schema: json.Value? = match args.get("output_schema") {
+            some(v) => if v.is_null() {
+                def.output_schema
+            } else if v.kind() == "map" {
+                some(v)
+            } else {
+                return fail("`output_schema` must be a JSON Schema object.")
+            }
+            none => def.output_schema
         }
         let model_spec = jsonx.get_str(args, "model") or (def.model or "")
         let models = if model_spec.trim().is_empty() {
@@ -307,7 +323,25 @@ impl tool.Tool for TaskTool {
                 }
             }
         }
-        let outcome = child.run(task_text(def, wt, prompt))
+        let first = task_text(def, wt, prompt)
+        let mut outcome = events.Outcome {
+            text: "",
+            stop: types.StopReason.Stop,
+            usage: types.Usage {},
+            steps: 0,
+        }
+        let mut structured_value: json.Value? = none
+        let mut structured_errors: List[str] = []
+        if let some(sch) = schema {
+            // the instruction goes into the user turn: the system prompt stays as the parent's
+            let r = structured.drive(fn(m) => child.run(m), first, sch)
+            outcome = r.outcome
+            outcome.usage = r.usage
+            structured_value = r.value
+            structured_errors = r.errors
+        } else {
+            outcome = child.run(first)
+        }
         ctx.add_usage(outcome.usage)
         let u = outcome.usage
         let mut tree = ""
@@ -321,6 +355,23 @@ impl tool.Tool for TaskTool {
             "(the subagent produced no output)"
         } else {
             outcome.text
+        }
+        if schema.is_some() {
+            if let some(v) = structured_value {
+                // exactly the JSON, so a caller can parse the result
+                return ok(tool.ToolResult.text("{v.to_json() or "null"}{tree}"))
+            }
+            let reason = if outcome.stop == types.StopReason.Stop {
+                "its final answer did not match the output_schema:\n{structured_errors.map(fn(e) => "- {e}").join("\n")}\nLast answer: {text}"
+            } else {
+                "{structured_errors.join("; ")}\n{text}"
+            }
+            let head = if outcome.stop == types.StopReason.Aborted {
+                "[aborted]"
+            } else {
+                "Subagent failed: {reason}"
+            }
+            return fail("{head}\n{note}{tree}")
         }
         return match outcome.stop {
             Aborted => fail("[aborted]\n{note}{tree}")

@@ -7,6 +7,7 @@
 /// tools: read, grep, find, ls
 /// model: opencode-go/deepseek-v4.1-flash
 /// isolation: worktree        (optional: run in a git worktree of its own)
+/// output_schema: {"type":"object","required":["answer"]}   (optional: one-line JSON Schema)
 /// ---
 /// You are a careful code reviewer. ...
 /// ```
@@ -14,6 +15,7 @@
 /// Files are discovered in `~/.claude/agents`, `~/.mora/agents`, `<cwd>/.claude/agents` and
 /// `<cwd>/.mora/agents` (later wins). `general` is built in and can be overridden by name.
 import fs
+import json
 import path
 
 /// One agent type.
@@ -30,6 +32,9 @@ pub struct AgentDef {
     /// `none` or `worktree`: whether the agent runs in its own git worktree (the `task` call can
     /// override it).
     pub isolation: str = "none"
+    /// A JSON Schema the agent's final answer must match (a single-line JSON object in the file's
+    /// `output_schema:` key). A `task` call's `output_schema` takes precedence.
+    pub output_schema: json.Value? = none
     /// Where it was loaded from (`built-in` for `general`).
     pub source: str = "built-in"
 }
@@ -125,6 +130,14 @@ pub fn parse(text: str, fallback_name: str, source: str) -> Result[AgentDef] {
                 } else if !v.is_empty() {
                     return err("unknown isolation `{v}` (use none or worktree)")
                 }
+            } else if key == "output_schema" {
+                let schema = json.parse(val).map_err(
+                    fn(e) => error("output_schema is not valid JSON: {e.message()}"),
+                )?
+                if schema.kind() != "map" {
+                    return err("output_schema must be a JSON object on one line")
+                }
+                def.output_schema = some(schema)
             } else if key == "tools" {
                 list_key = "tools"
                 for t in parse_list(val) {
@@ -279,4 +292,16 @@ test "discovery layers directories and overrides by name" {
     assert_eq(f.agents.map(fn(a) => a.name), ["a", "bee", "general"])
     assert_eq(f.agents[0].description, "from mora")
     assert_eq(f.warnings.len(), 1)
+}
+
+test "frontmatter output_schema is one-line JSON" {
+    let d = parse(
+        "---\nname: a\ndescription: d\noutput_schema: {{\"type\":\"object\",\"required\":[\"x\"]}}\n---\nbody",
+        "a",
+        "x.md",
+    ).expect("parses")
+    let s = d.output_schema.expect("schema")
+    assert_eq(s.get("type").expect("type").as_str(), some("object"))
+    assert(parse("---\noutput_schema: {{nope\n---\nb", "a", "x").is_err())
+    assert(parse("---\noutput_schema: [1]\n---\nb", "a", "x").is_err())
 }

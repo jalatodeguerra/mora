@@ -542,3 +542,69 @@ test "every subagent gets its own hooks instance" {
     assert(made[1].binds.all(fn(t) => t == 1))
     assert(!made[0].binds.is_empty() && !made[1].binds.is_empty())
 }
+
+fn schema_args(prompt: str) -> json.Value {
+    let o = jsonx.obj()
+    o.str("prompt", prompt)
+    o.val(
+        "output_schema",
+        json.parse(r#"{"type":"object","properties":{"n":{"type":"integer"}},"required":["n"]}"#)
+            .expect("schema"),
+    )
+    return o.build()
+}
+
+test "output_schema: the child is told the schema, retried once, and the result is the JSON" {
+    let b = Brain {
+        answer: fn(req, ab) {
+            // first answer is wrong, the follow-up gets it right
+            if req.messages.len() == 1 {
+                return say(r#"{"n":"seven"}"#)
+            }
+            return say("```json\n{{\"n\": 7}}\n```")
+        },
+    }
+    let tt = task_tool.TaskTool.new(config(b, []))
+    let r = tt.run(schema_args("count"), ctx()).expect("ran")
+    assert(!r.is_error)
+    assert_eq(r.content, r#"{"n":7}"#)
+    assert_eq(b.requests.len(), 2)
+    // the schema is in the user turn, the system prompt is untouched
+    assert(first_user(b.requests[0]).contains("# Required output format"))
+    assert_eq(b.requests[0].system, "BASE with 4 tools")
+    let mut follow = ""
+    for m in b.requests[1].messages {
+        if let User(text, _) = m {
+            follow = text
+        }
+    }
+    assert(follow.contains("$.n: expected integer, got string"))
+}
+
+test "output_schema: a child that keeps answering wrongly makes the task fail with the errors" {
+    let b = Brain { answer: fn(req, ab) => say("nothing useful") }
+    let tt = task_tool.TaskTool.new(config(b, []))
+    let r = tt.run(schema_args("count"), ctx()).expect("ran")
+    assert(r.is_error)
+    assert(r.content.contains("did not match the output_schema"))
+    assert(r.content.contains("no valid JSON value"))
+    assert_eq(b.requests.len(), 2)
+}
+
+test "output_schema: an agent definition can carry the schema, a bad argument is refused" {
+    let b = Brain { answer: fn(req, ab) => say(r#"{"ok":true}"#) }
+    let def = agents.parse(
+        "---\nname: typed\ndescription: d\noutput_schema: {{\"type\":\"object\",\"required\":[\"ok\"]}}\n---\nbody",
+        "typed",
+        "x",
+    )
+        .expect("def")
+    let tt = task_tool.TaskTool.new(config(b, [], defs: [agents.general(), def]))
+    let r = tt.run(args("go", [("agent", "typed")]), ctx()).expect("ran")
+    assert(!r.is_error)
+    assert_eq(r.content, r#"{"ok":true}"#)
+    let o = jsonx.obj()
+    o.str("prompt", "x")
+    o.str("output_schema", "not an object")
+    assert(tt.run(o.build(), ctx()).expect("ran").is_error)
+}
