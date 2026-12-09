@@ -53,6 +53,7 @@ $ colibri build . -o mora && ./mora -p "..."                      # one executab
 | `--since SPAN` | with `usage`: only turns of the last span (`7d`, `12h`, `30m`, `2w`) |
 | `--trust-project` | trust the project (its MCP servers load; remembered, like `mora trust`) |
 | `--no-lsp` | no language servers: no `lsp` tool, no diagnostics after edits |
+| `--no-python` | do not offer the `python` tool (see [Python kernel](#python-kernel-python-tool)) |
 | `--no-rules` | do not load stream rules (`.mora/rules`) |
 | `--no-hooks` | do not run lifecycle hooks (see Lifecycle hooks) |
 | `--permission-mode MODE` | `default`, `accept_edits`, `plan`, `bypass` or `smart` (see [Permissions](#permissions); also `permissions.mode` in `config.json`) |
@@ -204,7 +205,7 @@ an unknown `/name` is sent unchanged. `mora config` lists everything that was di
 ```
 
 Other sections: `web_search` (see [web_search tool](#web_search-tool)), `web_fetch` (`allow_private`, see [web_fetch tool](#web_fetch-tool)),
-`sandbox` (see [Sandbox](#sandbox)), `env` (see [Secrets in child processes](#secrets-in-child-processes-and-redaction)), `notify`
+`sandbox` (see [Sandbox](#sandbox)), `python` (see [Python kernel](#python-kernel-python-tool)), `env` (see [Secrets in child processes](#secrets-in-child-processes-and-redaction)), `notify`
 and `pricing` (see [Notify and usage](#notify-and-usage)), `lsp`, `models` (see [Model roles](#model-roles)), `advisor`, `review` (`{"model": "p/m"}`, see [Review](#review)), `vision`,
 `orchestrator`, `compaction`, `permissions` (see [Permissions](#permissions)).
 
@@ -742,6 +743,52 @@ the last five lines under the running tool, `--json` prints `{"type":"tool_progr
 and ACP sends a `tool_call_update` with status `in_progress` and the latest chunk. A foreground command
 that exits while a program it started still holds its output pipes returns 0.3 s later and that group is
 ended.
+
+### Python kernel (`python` tool)
+
+`python {code, timeout_s?, reset?}` runs Python cells in one persistent session, for data work that
+would take many tool calls (parse a log, aggregate files, loop over search hits). It is modelled on the
+`eval` tool of oh-my-pi and on Hermes Agent's `execute_code`; it is called `python` because it runs one
+language and `eval` suggests a shell or JavaScript `eval`; rules spell it `Python`.
+
+- **Session.** The first call starts one `python3 -u -I -X utf8` child in the project directory (the
+  small driver of `tools/pydriver.colibri` is passed with `-c`, so there is no file to place inside a
+  sandbox); variables, imports and functions persist between calls. `reset: true` restarts it. Like a
+  notebook cell, the output is what the cell printed (stdout and stderr, also from programs it ran)
+  followed by the `repr` of its last expression; an exception shows its traceback and the call is an
+  error. Output keeps the last 30000 bytes. Files the cell saves (plots, CSVs; `MPLBACKEND=Agg` is set)
+  stay where it writes them. The project directory is appended to `sys.path`.
+- **Timeout.** 60 s (`python.timeout_s`, or `timeout_s` per call, at most 600). The cell is interrupted
+  (`KeyboardInterrupt`; the session and its variables survive). A kernel that does not stop within 3 s
+  (a C extension, an ignored signal) is killed, and the result says that all state was lost; the next
+  call starts a fresh session. Time spent in bridged calls (a permission question, a long build) does
+  not count. Ctrl-C / an ACP cancel interrupt the cell the same way.
+- **The `mora` module** runs mora's tools from the cell: `mora.read(path, offset=None, limit=None)`
+  (text without line numbers), `mora.grep(pattern, path=".", glob=None, ignore_case=False)`,
+  `mora.find(glob, path=".")` (a list), `mora.bash(cmd, timeout=None)` (a `str` with `.ok` and `.code`;
+  a failing command does not raise), `mora.write(path, text)`, `mora.edit(path, old, new)` and
+  `mora.tool(name, **args)` for any other tool. A refusal raises `mora.ToolError`.
+  Every bridged call goes through **the same pipeline as a call of the model**: command hooks
+  (`PreToolUse`/`PostToolUse`), the permission engine (rules, mode, protected paths, questions to you,
+  print-mode denial, the safety judge), LSP diagnostics, secret redaction and the bash sandbox. A bridged
+  call is never more privileged than a direct one. Each shows as a `[mora.read path]` progress line on
+  the `python` call. `python` itself and the orchestrator's switch tools cannot be called from a cell.
+- **Permissions.** Running code is like a command that cannot be read as read-only: `default`,
+  `accept_edits` and `smart` ask (the prompt shows the whole code; "don't ask again" adds `Python`),
+  `bypass` allows, `plan` mode and print mode deny unless a rule allows it: `--allow 'Python(*)'`
+  (`Python` is the same). `--deny Python` blocks it in every mode. The judge of `smart` mode sees the
+  code as the bash command (one escaped string between random markers). **Limit:** code can use
+  `open()` and `subprocess` directly, which no `Bash` or `Read` rule sees; only the OS sandbox confines
+  those, so allow `Python(*)` only where you would allow arbitrary commands.
+- **Sandbox and environment.** With the OS sandbox on, the kernel runs inside it with the policy of
+  `bash` (project writable, protected paths read-only, network per config); a required sandbox that is
+  unavailable refuses the tool. Secret-named environment variables are scrubbed as for `bash`
+  (`env` section), `PYTHON*` variables are ignored (`-I`), and the same git hardening applies.
+- **Availability and lifetime.** Offered when a Python 3.8+ is found (`python3`, then `python`; on
+  Windows `python` first), unless `--no-python` or `python.enabled: false`; never to the read-only
+  reviewer or the planner phase. Config: `"python": {"enabled": true, "interpreter": "python3",
+  "timeout_s": 60}`. Subagents get their own kernel (closed when the subagent ends); a kernel is killed at
+  the end of the session, on `/new` and `/resume`, and when an ACP session closes.
 
 ### Sandbox
 
@@ -1452,7 +1499,7 @@ agent/                  the loop: tool (Tool interface), hooks, hookcfg/hookrun/
                         rules (stream rules), structured (JSON Schema validator and the validate-and-retry driver), reflect (the learning loop: post-run memory and skill proposals), advisor, vision (images for text-only models), checkpoint (file checkpoints), rewind (undo / rewind types)
 memory/                 store.colibri: the memory JSONL files, dedupe, search, injected notes block
 session/                jsonl (session files), search (past-session search)
-tools/                  read write edit hashline bash (jobs, bash_jobs: background commands; sandbox: bwrap/Seatbelt) grep find ls todo ask_user web_fetch web_search look_at_image session_search memory html, support (schemas, globs), all
+tools/                  read write edit hashline bash (jobs, bash_jobs: background commands; sandbox: bwrap/Seatbelt) python (pytool, pykernel, pydriver: the Python session) grep find ls todo ask_user web_fetch web_search look_at_image session_search memory html, support (schemas, globs), all
 resources/              frontmatter, skills, context (AGENTS.md/CLAUDE.md), templates (slash commands), trust (project trust store and gate)
 session/                jsonl.colibri: SessionStore on JSONL files (branches, fork); rewind_test.colibri: undo/fork tests
 util/                   abort (cancellation), jsonx (deterministic JSON), envscrub (child environment), redact (secret masking), netguard (private-address check)

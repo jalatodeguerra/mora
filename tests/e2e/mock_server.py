@@ -239,6 +239,20 @@ class Handler(BaseHTTPRequestHandler):
             self.sse_start()
             self.emit_text(wire, [f"{model} answers (user messages: {users})"], usage=True)
             return self.sse_end()
+        if model in ("pystate", "pybridge", "pyrefuse") and wire == "openai":
+            # python tool: state across two cells; a bridged read; a bridged read refused by a deny rule
+            n = dump.count('"role": "tool"')
+            self.sse_start()
+            codes = {
+                "pystate": ["x = 20\nx", "x + 22"],
+                "pybridge": ["print(mora.read('hello.txt').strip())"],
+                "pyrefuse": ["try:\n    mora.read('hello.txt')\nexcept mora.ToolError as e:\n    print('refused:', e)"],
+            }[model]
+            if n < len(codes):
+                self.emit_named_call("python", json.dumps({"code": codes[n]}))
+            else:
+                self.emit_text(wire, [model + " said: " + (tool_text or "").replace("\n", "|")], usage=True)
+            return self.sse_end()
         if model in ("mcp", "delegate", "lspedit", "acpwrite", "wtwrite", "slowtask", "bashrun", "readimg", "envwrite", "rmroot", "gitpush", "envdump", "leak"):
             return self.scripted(body, wire, model, tool_text)
         self.sse_start()
