@@ -1225,7 +1225,7 @@ impl Agent {
             some(o) => o.models_for(o.state.phase)
             none    => self.cfg.models
         }
-        for model in chain {
+        for (mi, model) in chain.iter().enumerate() {
             let mut attempt = 0
             while true {
                 let messages = self.for_model(model, base)
@@ -1308,25 +1308,41 @@ impl Agent {
                             some(api) => api.skip_model
                             none      => false
                         }
-                        if skip || attempt >= self.cfg.max_retries {
+                        // all keys cooling: another model later in the chain is tried at once;
+                        // on the last one, wait for the first key (like a single-key user)
+                        let key_wait = match e.as[errors.ApiError]() {
+                            some(api) => api.retry_after
+                            none      => 0.0
+                        }
+                        let wait_here = skip
+                            && mi + 1 >= chain.len()
+                            && key_wait > 0.0
+                            && attempt < self.cfg.max_retries
+                        if !wait_here && (skip || attempt >= self.cfg.max_retries) {
                             self.emit(
                                 events.Event.Retry(
                                     model: model.to_str(),
                                     attempt: attempt,
                                     delay: 0.0,
-                                    reason: "giving up on {model.to_str()}: {e}",
+                                    reason: self.cfg.redactor.apply(
+                                        "giving up on {model.to_str()}: {e}",
+                                    ),
                                 ),
                             )
                             break
                         }
-                        let delay = self.cfg.retry_base_delay * float(1 << attempt)
+                        let delay = if wait_here {
+                            key_wait
+                        } else {
+                            self.cfg.retry_base_delay * float(1 << attempt)
+                        }
                         attempt += 1
                         self.emit(
                             events.Event.Retry(
                                 model: model.to_str(),
                                 attempt: attempt,
                                 delay: delay,
-                                reason: "{e}",
+                                reason: self.cfg.redactor.apply("{e}"),
                             ),
                         )
                         self.pause(delay)

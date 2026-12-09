@@ -35,6 +35,18 @@ pub struct Alt {
     pub headers: Map[str, str]
 }
 
+/// Longest the agent sleeps for a cooling key before it tries again.
+pub const MAX_KEY_WAIT = 60.0
+
+/// How long to sleep when every key cools: until the first is back, at most `MAX_KEY_WAIT`; 0
+/// when none will come back (all disabled).
+pub fn wait_hint(w: float) -> float {
+    if w >= 1.0e8 {
+        return 0.0
+    }
+    return if w > MAX_KEY_WAIT { MAX_KEY_WAIT } else { w }
+}
+
 /// Resolves provider, wire, credentials and builds the HTTP request (no I/O except the catalog
 /// fetch some providers use to choose the wire).
 pub fn prepare(reg: providers.Registry, req: request.Request) -> Result[Prepared] {
@@ -60,6 +72,7 @@ pub fn prepare(reg: providers.Registry, req: request.Request) -> Result[Prepared
                 message: "all {all_keys.len()} API keys for provider `{spec.id}` are cooling down or disabled ({when})",
                 retryable: true,
                 context_overflow: false,
+                retry_after: wait_hint(w),
                 skip_model: true,
             },
         )
@@ -155,8 +168,8 @@ pub fn stream(
 /// for the run) or out of quota (429, 402, quota text: cooling down for `Retry-After` or 30 s,
 /// doubling per failure up to 15 min), the request is repeated with the next usable key before
 /// the error goes up; the key that works is remembered (the same key is kept until it fails, for
-/// the prompt cache). When no key is left the error says `skip_model`, so the caller moves on
-/// to the next model. A provider with one key is not touched: its errors are retried as before.
+/// the prompt cache). When no key is left the error says `skip_model` (with `retry_after`: how long until a key is back), so the
+/// caller moves on to the next model, or waits when this was the last one. A provider with one key is not touched: its errors are retried as before.
 /// Rotations are reported to the notice sink with masked keys only.
 pub fn stream_with_fallback(
     reg: providers.Registry,
@@ -202,7 +215,11 @@ pub fn stream_with_fallback(
         }
         i += 1
         if i >= cands.len() {
-            let all_gone = errors.ApiError { skip_model: true, ..a }
+            let hint = match reg.get(p.provider) {
+                some(spec) => wait_hint(reg.wait_for_key(spec))
+                none       => 0.0
+            }
+            let all_gone = errors.ApiError { skip_model: true, retry_after: hint, ..a }
             reg.notice(
                 "mora: key {keystore.mask(cur.key)} of `{p.provider}` {what}; no other key left",
             )

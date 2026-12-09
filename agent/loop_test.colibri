@@ -380,6 +380,33 @@ test "an error that says skip_model goes to the next model without retrying" {
     assert_eq(b.requests.map(fn(r) => r.model.model), ["a", "b"])
 }
 
+test "all keys cooling: skip to a later model, but wait and retry on the last one" {
+    let cooled = errors.ApiError {
+        status: 429,
+        message: "all keys cooling down",
+        retryable: true,
+        context_overflow: false,
+        retry_after: 0.01,
+        skip_model: true,
+    }
+    let b = Scripted { steps: [Step.Fail(error: cooled), Step.Reply(msg: reply("from b"))] }
+    let a = make_agent(b, store.MemoryStore.new(), [], models: [model("p/a"), model("p/b")])
+    assert_eq(a.run("hi").text, "from b")
+    assert_eq(b.requests.map(fn(r) => r.model.model), ["a", "b"])
+    // the only model: sleep until a key is back, then ask again
+    let b2 = Scripted { steps: [Step.Fail(error: cooled), Step.Reply(msg: reply("back"))] }
+    let evs: List[events.Event] = []
+    let a2 = make_agent(b2, store.MemoryStore.new(), [], evs: evs, models: [model("p/a")])
+    assert_eq(a2.run("hi").text, "back")
+    assert_eq(b2.requests.map(fn(r) => r.model.model), ["a", "a"])
+    // nothing to wait for (every key refused): gives up
+    let dead = errors.ApiError { retry_after: 0.0, ..cooled }
+    let b3 = Scripted { steps: [Step.Fail(error: dead)] }
+    let a3 = make_agent(b3, store.MemoryStore.new(), [], models: [model("p/a")])
+    assert_eq(a3.run("hi").stop, types.StopReason.Error)
+    assert_eq(b3.requests.len(), 1)
+}
+
 test "a retry that succeeds keeps the primary model" {
     let flaky = errors.ApiError {
         status: 429,

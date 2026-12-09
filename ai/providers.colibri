@@ -816,6 +816,11 @@ impl Registry {
     /// Takes `key` out for `cooldown_secs(retry_after, strikes)`; returns those seconds.
     pub fn cool_key(self, provider: str, key: str, retry_after: float) -> float {
         let id = "{provider}|{key}"
+        // a key already cooling (a concurrent subagent failed with it too) gets no second strike
+        let until = self.cooling.get(id) or 0.0
+        if until > self.now() {
+            return until - self.now()
+        }
         let n = (self.strikes.get(id) or 0) + 1
         self.strikes[id] = n
         let d = cooldown_secs(retry_after, n)

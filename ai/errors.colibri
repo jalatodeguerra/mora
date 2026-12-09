@@ -137,8 +137,27 @@ const QUOTA_MARKERS = [
     "rate_limit",
 ]
 
-/// The failure says the API key itself was refused (401/403): the key is disabled for the run.
-pub fn key_rejected(e: ApiError) -> bool => e.status == 401 || e.status == 403
+/// What a 403 body says when the key itself is bad (other 403s are ordinary errors: a model or
+/// region the key may not use, a policy block).
+const REJECT_MARKERS = ["invalid api key", "invalid_api_key", "unauthorized", "authentication"]
+
+/// The failure says the API key itself was refused: a 401, or a 403 whose message clearly says
+/// the key is invalid or unauthorized. The key is disabled for the run.
+pub fn key_rejected(e: ApiError) -> bool {
+    if e.status == 401 {
+        return true
+    }
+    if e.status != 403 {
+        return false
+    }
+    let low = e.message.to_lower()
+    for m in REJECT_MARKERS {
+        if low.contains(m) {
+            return true
+        }
+    }
+    return false
+}
 
 /// The failure says the key is out of capacity (429, 402, or a 4xx that talks about quota or
 /// credit): the key cools down and another one is tried.
@@ -254,7 +273,19 @@ test "retry-after and key failure classification" {
     assert(!key_exhausted(from_http(500, "quota")))
     assert(!key_exhausted(from_http(401, "no")))
     assert(key_rejected(from_http(401, "no")))
-    assert(key_rejected(from_http(403, "no")))
+    assert(!key_rejected(from_http(403, "no")))
+    assert(
+        !key_rejected(
+            from_http(403, r#"{"error":{"message":"model not available in your region"}}"#),
+        ),
+    )
+    assert(key_rejected(from_http(403, r#"{"error":{"message":"Invalid API key provided"}}"#)))
+    assert(
+        key_rejected(
+            from_http(403, r#"{"error":{"message":"authentication failed"}}"#),
+        ),
+    )
+    assert(key_rejected(from_http(403, "Unauthorized")))
     assert(!key_rejected(from_http(429, "no")))
 }
 
