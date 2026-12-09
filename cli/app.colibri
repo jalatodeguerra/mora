@@ -6,6 +6,8 @@ import rand
 import str
 import term
 import agent.advisor
+import agent.vision
+import tools.look_at_image
 import agent.ask
 import agent.compaction
 import agent.events
@@ -128,6 +130,10 @@ pub fn make_parser() -> args.Parser {
     p.option(
         "advisor",
         help: "provider/model of an advisor that reviews each turn and injects guidance (config.json: advisor.model)",
+    )
+    p.option(
+        "vision-model",
+        help: "provider/model that describes images for models that cannot see them (config.json: vision.model)",
     )
     p.option("advisor-every", help: "When the advisor looks: turn (default) or tool_batch")
     p.flag(
@@ -363,6 +369,10 @@ pub fn run(front: fn(Wiring) -> int) -> int {
                 lsp: cfg.lsp,
                 web_search: cfg.web_search,
                 advisor: advisor_cfg,
+                vision: match vision_settings(parsed, cfg, reg) {
+                    ok(v)  => v
+                    err(e) => return fail("{e}")
+                },
                 orchestrator: orch,
             },
         )
@@ -563,6 +573,15 @@ pub fn build(
         d.rules
     }
     let advisor_cfg = advisor_settings(parsed, cfg)?
+    let vision_cfg = vision_settings(parsed, cfg, reg)?
+    if vision_cfg.model.is_some() {
+        tool_list.push(
+            look_at_image.LookAtImageTool {
+                backend: provider.RegistryBackend { registry: reg },
+                settings: vision_cfg,
+            },
+        )
+    }
     let orch = orchestrator_settings(parsed, cfg, models)?
     if orch.is_some() && advisor_cfg.is_some() {
         io.eprintln("mora: warning: the advisor is ignored in orchestrator mode")
@@ -643,6 +662,7 @@ pub fn build(
         memory_section,
         memory_notes,
         hooks.Chain { items: [lsp_setup.hooks, cmd_hooks.child_hooks] },
+        vision_cfg,
     )
     // after the `task` tool took its copy of the tool list: subagents cannot ask the user
     if let some(a) = asker {
@@ -669,6 +689,7 @@ pub fn build(
         transcript_path: session_path,
         rules: found_rules,
         advisor: advisor_cfg,
+        vision: vision_cfg,
         orchestrator: orch,
         memories: memory_notes,
     }
@@ -719,6 +740,28 @@ pub fn advisor_settings(parsed: args.Parsed, cfg: config.Config) -> Result[advis
     }
     return ok(
         some(advisor.Settings { model: model, every: every, prompt: cfg.advisor_prompt or "" }),
+    )
+}
+
+/// The vision settings: `--vision-model` then `vision.model` of the config, the `vision.models`
+/// overrides, and the catalog of `reg` as the source of per-model image support.
+pub fn vision_settings(
+    parsed: args.Parsed,
+    cfg: config.Config,
+    reg: providers.Registry,
+) -> Result[vision.Settings] {
+    let model = match parsed.option("vision-model") or cfg.vision_model {
+        some(spec) => some(
+            types.ModelRef.parse(spec).map_err(fn(e) => error("--vision-model: {e.message()}"))?,
+        )
+        none => none
+    }
+    return ok(
+        vision.Settings {
+            model: model,
+            overrides: cfg.vision_models,
+            catalog: fn(m) => reg.accepts_images(m.provider, m.model),
+        },
     )
 }
 
@@ -881,6 +924,7 @@ fn add_ecosystem_tools(
     memory_section: str,
     memory_notes: str,
     child_hooks: hooks.Hooks,
+    vision_cfg: vision.Settings,
 ) -> List[mcp_client.Client] {
     let clients: List[mcp_client.Client] = []
     if !parsed.flag("no-mcp") {
@@ -930,6 +974,7 @@ fn add_ecosystem_tools(
                     max_steps: parsed.int_option("max-steps") or MAX_STEPS_DEFAULT,
                     compaction: settings,
                     memories: memory_notes,
+                    vision: vision_cfg,
                 },
             ),
         )
@@ -959,6 +1004,33 @@ fn open_session(home: str, cwd: str, resume: bool, fork: bool) -> Result[jsonl.J
         }
     }
     return jsonl.JsonlStore.create_lazy(home, cwd)
+}
+
+test "vision settings: flag beats config, overrides come from config" {
+    let cfg = config.parse(r#"{"vision":{"model":"a/b","models":{"p/m":false}}}"#).expect("parses")
+    let p = make_parser()
+    let reg = providers.Registry.new()
+    let from_cfg = vision_settings(p.parse(["mora"]).expect("parses"), cfg, reg).expect("ok")
+    assert_eq(from_cfg.model, some(types.ModelRef { provider: "a", model: "b" }))
+    assert_eq(from_cfg.overrides["p/m"], false)
+    let flagged = vision_settings(
+        p.parse(["mora", "--vision-model", "x/y"]).expect("parses"),
+        cfg,
+        reg,
+    ).expect("ok")
+    assert_eq(flagged.model, some(types.ModelRef { provider: "x", model: "y" }))
+    assert(
+        vision_settings(
+            p.parse(["mora", "--vision-model", "bad"]).expect("parses"),
+            cfg,
+            reg,
+        ).is_err(),
+    )
+    assert(
+        vision_settings(p.parse(["mora"]).expect("parses"), config.Config {}, reg)
+            .expect("ok").model
+            .is_none(),
+    )
 }
 
 test "model lists split on commas" {

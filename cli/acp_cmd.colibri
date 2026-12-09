@@ -2,6 +2,8 @@
 import io
 import json
 import agent.advisor
+import agent.vision
+import tools.look_at_image
 import agent.orchestrator
 import agent.compaction
 import agent.cmdhooks
@@ -50,6 +52,7 @@ pub struct Options {
     pub lsp: json.Value?
     pub web_search: json.Value?
     pub advisor: advisor.Settings?
+    pub vision: vision.Settings
     /// Orchestrator mode; every session gets its own state.
     pub orchestrator: orchestrator.Settings?
 }
@@ -142,6 +145,14 @@ fn build_session(o: Options, a: server.BuildArgs) -> server.Built {
             clients.push(c)
         }
     }
+    if o.vision.model.is_some() {
+        tool_list.push(
+            look_at_image.LookAtImageTool {
+                backend: provider.RegistryBackend { registry: o.registry },
+                settings: o.vision,
+            },
+        )
+    }
     let files = prompt.load_context_files(o.home, a.cwd)
     let found_skills: List[skills.Skill] = if o.no_skills {
         []
@@ -175,6 +186,7 @@ fn build_session(o: Options, a: server.BuildArgs) -> server.Built {
                     max_steps: o.max_steps,
                     compaction: o.settings,
                     memories: memory_notes,
+                    vision: o.vision,
                 },
             ),
         )
@@ -200,6 +212,7 @@ fn build_session(o: Options, a: server.BuildArgs) -> server.Built {
         hooks: hooks.Chain { items: [lsp_setup.hooks, cmd_hooks.hooks] },
         rules: found_rules,
         advisor: o.advisor,
+        vision: o.vision,
         orchestrator: orch,
         memories: memory_notes,
     }

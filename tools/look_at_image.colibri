@@ -1,0 +1,63 @@
+/// `look_at_image`: ask the vision model a question about an image file.
+import json
+import agent.provider
+import agent.tool
+import agent.vision
+import ai.image
+import tools.support
+
+/// Asks the configured vision model about an image. Only offered when a vision model is set.
+pub class LookAtImageTool {
+    pub backend: provider.ModelBackend
+    pub settings: vision.Settings
+}
+
+impl tool.Tool for LookAtImageTool {
+    fn name(self) -> str => "look_at_image"
+
+    fn description(self) -> str {
+        return "Ask a vision model a specific question about an image file (PNG, JPEG, GIF, WebP): read text or code from a screenshot, check a UI layout, explain a chart. Returns the vision model's answer as text."
+    }
+
+    fn schema(self) -> json.Value {
+        return support.object_schema(
+            [
+                support.req(
+                    "path",
+                    "string",
+                    "Image file (relative to the working directory or absolute)",
+                ),
+                support.req("question", "string", "What you want to know about the image"),
+            ],
+        )
+    }
+
+    fn run(self, args: json.Value, ctx: tool.ToolContext) -> Result[tool.ToolResult] {
+        let p = support.arg_str(args, "path") or |r| {
+            return ok(r)
+        }
+        let question = support.arg_str(args, "question") or |r| {
+            return ok(r)
+        }
+        let model = self.settings.model or {
+            return ok(tool.ToolResult.error("No vision model is configured (vision.model)."))
+        }
+        let im = image.load(support.resolve(ctx.cwd, p)) or |e| {
+            return ok(tool.ToolResult.error("Cannot read image: {e.message()}"))
+        }
+        let a = match vision.ask(
+            self.backend,
+            self.settings,
+            model,
+            im,
+            question,
+            ctx.abort,
+            if ctx.routing_id.is_empty() { ctx.session_id } else { ctx.routing_id },
+        ) {
+            ok(a)  => a
+            err(e) => return ok(tool.ToolResult.error("The vision model failed: {e}"))
+        }
+        ctx.add_usage(a.usage)
+        return ok(tool.ToolResult.text(a.text))
+    }
+}

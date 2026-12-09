@@ -16,6 +16,7 @@ import agent.rules
 import agent.store
 import agent.todo
 import agent.tool
+import agent.vision
 import memory.store as memstore
 import util.abort
 import util.jsonx
@@ -55,6 +56,9 @@ pub struct AgentConfig {
     /// Orchestrator mode (see `agent.orchestrator`): planner and executor models take turns. When
     /// set, the advisor is not used.
     pub orchestrator: orchestrator.Settings? = none
+    /// The auxiliary vision model and image capability overrides (see `agent.vision`). Images are
+    /// converted to text for models that cannot see them.
+    pub vision: vision.Settings = vision.Settings {}
     /// The session's memory notes (`memory.store.notes_block`), a `<system-reminder>` user message
     /// recorded before the first prompt of a new session. Never part of `system`.
     pub memories: str = ""
@@ -159,13 +163,21 @@ pub class Agent {
     started: bool = false
     /// File checkpoints of the turn in progress.
     cp: checkpoint.Checkpoints = checkpoint.Checkpoints.new("")
+    /// Describes images for text-only models and caches the descriptions.
+    describer: vision.Describer
+    /// Tokens of the vision model in the current run (also part of the run's usage).
+    vision_usage: types.Usage = types.Usage {}
 }
 
 impl Agent {
     /// A fresh agent with an empty history.
     pub fn new(cfg: AgentConfig) -> Agent {
         let dir = if cfg.checkpoints { cfg.store.checkpoint_dir() } else { "" }
-        return Agent { cfg: cfg, cp: checkpoint.Checkpoints.new(dir) }
+        return Agent {
+            cfg: cfg,
+            cp: checkpoint.Checkpoints.new(dir),
+            describer: vision.Describer.new(cfg.backend, cfg.vision),
+        }
     }
 
     /// Loads the history from the store (for `--continue`): the active branch of the session
@@ -184,6 +196,16 @@ impl Agent {
             none    => self.todos.load(json.Value.list([]))
         }
         self.fired_rules = r.rules
+        for e in entries {
+            if e.kind == store.KIND_CUSTOM
+                && (jsonx.get_str(e.data, "custom_type") or "") == vision.CUSTOM_TYPE {
+                if let some(v) = e.data.get("value") {
+                    if let some(k) = jsonx.get_str(v, "hash") {
+                        self.describer.load(k, jsonx.get_str(v, "text") or "")
+                    }
+                }
+            }
+        }
         return ok(self.history.len())
     }
 
@@ -368,6 +390,7 @@ impl Agent {
     pub fn run(self, prompt: str) -> events.Outcome {
         self.current = abort.Abort.new()
         self.child_usage = types.Usage {}
+        self.vision_usage = types.Usage {}
         self.bind_hooks()
         let st = RunState { task: prompt }
         self.emit(events.Event.AgentStart)
@@ -603,9 +626,10 @@ impl Agent {
         return events.Outcome {
             text: st.text,
             stop: stop,
-            usage: st.usage + self.child_usage,
+            usage: st.usage + self.child_usage + self.vision_usage,
             children: self.child_usage,
             advisor: st.advisor_usage,
+            vision: self.vision_usage,
             planner: st.planner_usage,
             steps: st.steps,
             reason: reason,
@@ -1063,10 +1087,44 @@ impl Agent {
         return true
     }
 
+    /// `messages` as `model` can take them: images turned into text when it cannot see them. New
+    /// descriptions are stored in the session, warnings reported, tokens counted.
+    fn for_model(
+        self,
+        model: types.ModelRef,
+        messages: List[types.Message],
+    ) -> List[types.Message] {
+        let out = self.describer.prepare(model, messages, self.current, self.routing())
+        self.vision_usage = self.vision_usage + self.describer.take_usage()
+        for (key, text) in self.describer.take_fresh() {
+            let v = jsonx.obj()
+            v.str("hash", key)
+            v.str("text", text)
+            let d = jsonx.obj()
+            d.str("custom_type", vision.CUSTOM_TYPE)
+            d.val("value", v.build())
+            let saved = self.cfg.store.append(
+                store.Entry {
+                    id: "",
+                    parent_id: self.last_id,
+                    kind: store.KIND_CUSTOM,
+                    data: d.build(),
+                },
+            )
+            if let ok(id) = saved {
+                self.last_id = some(id)
+            }
+        }
+        for n in self.describer.take_notes() {
+            self.emit(events.Event.Warning(text: n))
+        }
+        return out
+    }
+
     /// One assistant message, with retries and model fallback. `rules_on` says whether stream
     /// rules are checked; when one matches, `rule_hit` is set and the (partial) message returned.
     fn call_model(self, rules_on: bool) -> Result[types.AssistantMessage] {
-        let messages = self.cfg.hooks.transform_context(history.repair(self.history))
+        let base = self.cfg.hooks.transform_context(history.repair(self.history))
         let defs = self.tool_defs()
         let mut last: Error = error("no model configured")
         let chain = match self.cfg.orchestrator {
@@ -1076,6 +1134,7 @@ impl Agent {
         for model in chain {
             let mut attempt = 0
             while true {
+                let messages = self.for_model(model, base)
                 let req = request.Request {
                     model: model,
                     system: self.cfg.system,
@@ -1137,6 +1196,13 @@ impl Agent {
                             return ok(types.AssistantMessage { stop: types.StopReason.Aborted })
                         }
                         last = e
+                        // the model refused the images: describe them with the vision model and
+                        // ask again (once per model, `reject` is false the second time)
+                        if vision.has_images(base) && errors.is_image_unsupported("{e}") {
+                            if self.describer.reject(model) {
+                                continue
+                            }
+                        }
                         let retryable = match e.as[errors.ApiError]() {
                             some(api) => api.retryable
                             none      => false

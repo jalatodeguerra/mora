@@ -27,6 +27,7 @@ import util.abort
 import util.jsonx
 import agent.compaction
 import agent.advisor
+import agent.vision
 import agent.orchestrator
 import agent.rules
 
@@ -58,6 +59,8 @@ pub struct Built {
     /// Stream rules and the advisor, as in the CLI.
     pub rules: List[rules.Rule] = []
     pub advisor: advisor.Settings? = none
+    /// The vision model and image capability overrides.
+    pub vision: vision.Settings = vision.Settings {}
     /// Orchestrator mode (its tools are already in `tools`).
     pub orchestrator: orchestrator.Settings? = none
     /// The memory notes message (`memory.store.notes_block`), recorded first in a new session.
@@ -555,6 +558,7 @@ impl Server {
                 hooks: chain,
                 rules: built.rules,
                 advisor: built.advisor,
+                vision: built.vision,
                 orchestrator: built.orchestrator,
                 memories: built.memories,
                 max_steps: some(self.env.max_steps),
@@ -1045,6 +1049,11 @@ impl Server {
                 }
             }
             AdvisorError(_) => {}
+            Warning(text) => {
+                if prefix.is_empty() {
+                    self.notify(s.id, proto.text_chunk("agent_thought_chunk", "[warning] {text}\n"))
+                }
+            }
             Phase(phase, reason, model) => {
                 if prefix.is_empty() {
                     self.notify(

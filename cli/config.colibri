@@ -9,6 +9,7 @@
 ///   "context_windows": {"opencode-go/deepseek-v4.1-flash": 200000},
 ///   "compaction": {"enabled": true, "reserve_tokens": 16384, "keep_recent_tokens": 20000},
 ///   "advisor": {"model": "opencode-go/glm-5.4", "every": "turn", "prompt": "..."},
+///   "vision": {"model": "openrouter/google/gemini-2.5-flash", "models": {"opencode-go/glm-5.1": false}},
 ///   "tui": {"show_thinking": false},
 ///   "orchestrator": {"planner": "p/strong", "executor": "p/cheap,p/fallback", "enabled": true,
 ///     "review": true, "max_reviews": 2, "check_every": 15, "escalate_after": 2,
@@ -55,6 +56,10 @@ pub struct Config {
     pub advisor_model: str? = none
     pub advisor_every: str? = none
     pub advisor_prompt: str? = none
+    /// `vision.model` (`provider/model`): the model that describes images for models that cannot
+    /// see them; `vision.models`: `provider/model` -> whether that model takes images.
+    pub vision_model: str? = none
+    pub vision_models: Map[str, bool] = Map[str, bool]()
     /// The `orchestrator` section (see `agent.orchestrator`): `planner` and `executor` are
     /// `provider/model[,fallback...]` lists; `enabled` turns the mode on (`--orchestrator` too).
     pub orchestrator_planner: str? = none
@@ -120,6 +125,15 @@ pub fn parse(text: str) -> Result[Config] {
     web_search.parse_settings(v.get("web_search"))?
     let comp = v.get("compaction") or jsonx.empty_obj()
     let adv = v.get("advisor") or jsonx.empty_obj()
+    let vis = v.get("vision") or jsonx.empty_obj()
+    let vision_models = Map[str, bool]()
+    if let some(m) = vis.get("models") {
+        for k in m.keys() {
+            vision_models[k] = jsonx.get_bool(m, k) or return err(
+                "`vision.models.{k}` must be true or false",
+            )
+        }
+    }
     let tui = v.get("tui") or jsonx.empty_obj()
     let orch = v.get("orchestrator") or jsonx.empty_obj()
     let mut planner_tools: List[str]? = none
@@ -152,6 +166,8 @@ pub fn parse(text: str) -> Result[Config] {
             advisor_model: jsonx.get_str(adv, "model"),
             advisor_every: jsonx.get_str(adv, "every"),
             advisor_prompt: jsonx.get_str(adv, "prompt"),
+            vision_model: jsonx.get_str(vis, "model"),
+            vision_models: vision_models,
             orchestrator_planner: jsonx.get_str(orch, "planner"),
             orchestrator_executor: jsonx.get_str(orch, "executor"),
             orchestrator_enabled: jsonx.get_bool(orch, "enabled") or false,
@@ -394,6 +410,19 @@ test "config reads the advisor section" {
     assert_eq(c.advisor_every, some("tool_batch"))
     assert_eq(c.advisor_prompt, some("Be strict."))
     assert_eq(parse("{{}}").expect("parses").advisor_model, none)
+}
+
+test "config reads the vision section" {
+    let c = parse(
+        r#"{"vision":{"model":"p/v","models":{"a/b":false,"c/d":true}}}"#,
+    ).expect("parses")
+    assert_eq(c.vision_model, some("p/v"))
+    assert_eq(c.vision_models["a/b"], false)
+    assert_eq(c.vision_models["c/d"], true)
+    let d = parse("{{}}").expect("parses")
+    assert_eq(d.vision_model, none)
+    assert(d.vision_models.is_empty())
+    assert(parse(r#"{"vision":{"models":{"a/b":"no"}}}"#).is_err())
 }
 
 test "config reads the routing mode" {

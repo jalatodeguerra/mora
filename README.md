@@ -54,6 +54,7 @@ $ colibri build . -o mora && ./mora -p "..."                      # one executab
 | `--no-hooks` | do not run lifecycle hooks (see Lifecycle hooks) |
 | `--no-memory` | no memory tools and no Memories section in the system prompt |
 | `--advisor P/M`, `--advisor-every turn\|tool_batch` | second model that reviews turns and injects guidance (also `advisor` in `config.json`) |
+| `--vision-model P/M` | model that describes images for models that cannot see them (also `vision.model` in `config.json`; see Images) |
 | `--orchestrator`, `--planner P/M[,..]`, `--executor P/M[,..]`, `--no-orchestrator` | planner/executor mode: a strong model plans and reviews, a cheap one edits (also `orchestrator` in `config.json`; `--planner`/`--executor` imply `--orchestrator`; a missing one is `--model`) |
 | `--subagent-depth N` | levels of subagents the `task` tool allows (default 1; 0 removes the tool) |
 | `--base-url URL --wire openai\|anthropic --api-key-env VAR` | define the `--model` provider as any compatible endpoint (local servers, mocks) |
@@ -188,7 +189,7 @@ an unknown `/name` is sent unchanged. `mora config` lists everything that was di
 }
 ```
 
-Other sections: `web_search` (see [web_search tool](#web_search-tool)), `lsp`, `advisor`, `orchestrator`,
+Other sections: `web_search` (see [web_search tool](#web_search-tool)), `lsp`, `advisor`, `vision`, `orchestrator`,
 `compaction`.
 
 `/provider` in the interactive UI edits this file for you: pick a provider and a model (saved as
@@ -197,20 +198,20 @@ key variable, optional model; mora never asks for or stores the key). `/provider
 provider of `config.json`. Other keys of the file are kept as they are; the file is rewritten atomically
 with 2-space indentation, and an invalid file is never overwritten.
 
-`/settings` is an interactive panel over the same file, grouped under Model, Agent, Compaction, Advisor,
+`/settings` is an interactive panel over the same file, grouped under Model, Agent, Compaction, Advisor, Orchestrator, Vision,
 Interface and Info. Every row is edited in place with an inline control: toggles `[on]`, choices
 `‹ hashline ›`, numbers `‹ 16384 ›` and models `name ▸`. Up/Down select; Left/Right change the value
 (toggles flip, choices cycle, numbers step: reserve and keep-recent tokens by 1024, the context window
 through 8k, 16k, 32k, 64k, 128k, 200k, 256k, 400k and 1M; Shift/Alt+arrow or PageUp/PageDown step ten
 times as far), clamped to what is valid (the window must exceed reserve + keep). Space toggles; Enter
-cycles a choice, opens the shared model picker on the Model and Advisor model rows (also Right; Esc comes
+cycles a choice, opens the shared model picker on the Model, Advisor model and Vision model rows (also Right; Esc comes
 back to the same row), opens the `/provider` picker on Providers, and types an exact value into the
 row on the number rows and Shell (empty unsets). `r`, Delete or Backspace reset a row to its default
 (the key is removed from `config.json`). Each change is saved at once, only that key (nested ones as
 nested objects), and the row shows a `saved` mark for a moment; held-down number steps are written
 once, 0.4 s after the last one. Unset rows show the default dimmed with `default`; the selected row's
 description is shown under the rows. The model, show thinking, compaction and the token numbers apply
-at once; edit mode, routing, shell and the advisor say `(next start)`. LSP servers and the advisor prompt
+at once; edit mode, routing, shell, the advisor and the vision model say `(next start)`. LSP servers and the advisor prompt
 are edited in `config.json` directly. The panel scrolls with the selection on short terminals.
 
 Prompt-cache routing: providers such as OpenCode Go key their prompt cache on a session header
@@ -301,7 +302,7 @@ expanded when sent. Images show as `[image #1 name.png]` (see Images).
 
 Menus and pickers show as many rows as fit above the input box (3 to 20 for pickers) and scroll:
 a dim `↑ 12 more  ↓ 40 more` line says how many rows are out of view. The **model picker** (`/model`,
-the Model and Advisor model rows of `/settings`) lists the models of every provider grouped under
+the Model, Advisor model and Vision model rows of `/settings`) lists the models of every provider grouped under
 the provider's name; catalogs that are still loading show `loading models…` and fill in as they
 arrive, a provider that fails shows a dim error row. Type to filter, or type `provider/model` and
 press Enter when nothing matches to use an id by hand. The advisor picker has an `off` row first
@@ -348,6 +349,49 @@ keep their text and one user message with the images, each group labeled with it
 last of them. Compaction counts an image as 1500 tokens and sends the summarizer a placeholder line instead
 of the bytes. When the provider answers that the model does not accept images, mora reports
 "this model does not accept images; remove the image or switch to a vision-capable model".
+
+#### Models that cannot see images (vision model)
+
+When the model in use takes no images, mora turns every image of the outgoing messages into text
+before each model call (on a copy: the stored history keeps the image, and a later switch to a
+vision-capable model sends it again). With a vision model configured, that model describes each image
+once (system prompt: describe it for a coding assistant that cannot see, transcribe text, code and
+errors exactly, describe the UI layout, at most about 300 words; the user's message is given as
+context) and the main model gets `[image: shot.png] <description>`. Without one, the image becomes a
+placeholder saying the model cannot see images and pointing at `vision.model`, and a `Warning` event
+is shown once per model.
+
+```json
+"vision": {"model": "openrouter/google/gemini-2.5-flash", "models": {"opencode-go/glm-5.1": false}}
+```
+
+`--vision-model P/M` overrides `vision.model`; the `/settings` panel has a Vision model row (same
+picker as the advisor's, with an `off` row). ACP sessions and subagents use the same settings.
+
+Whether a model takes images is decided in this order:
+
+1. `vision.models`: `"provider/model": true|false` in `config.json`.
+2. A provider refusal earlier in the run (the image-unsupported error above), when a vision model is
+   configured: the model counts as text-only from then on, the images are converted and that call is
+   retried once.
+3. The provider's `/models` catalog when it lists input modalities (OpenRouter:
+   `architecture.input_modalities` contains `image`; also a top-level `input_modalities` or
+   `modalities.input`). The catalog is only fetched when a message holds an image.
+4. A short list of model families: ids containing `claude`, `gpt-4o`, `gpt-4.1`, `gpt-5`, `gemini`,
+   `grok-4`, `kimi-k2.5`, `kimi-k2.6`, `pixtral`, `llava`, `qwen...vl` and `glm-<n>v` take images,
+   `deepseek` (without `vl`) does not.
+5. Anything else is assumed to take images (the behaviour without this feature).
+
+Descriptions are cached by the SHA-256 of the image data, in memory and as session entries
+(`custom_type` `image_description`, `value` `{hash, text}`), so later turns and resumed sessions send
+the very same text (prompt caching stays stable) and a session never describes an image twice. A
+description that fails becomes a note in the text and a `Warning`, and is not cached. The tokens of
+the vision calls are part of `Outcome.usage` and reported as `Outcome.vision` (`--json`
+`agent_end.vision_usage`, `-v` done line).
+
+With a vision model configured the **`look_at_image`** tool is available (also to vision-capable main
+models): `look_at_image {path, question}` asks the vision model a specific question about an image
+file and returns its answer. Its tokens count as subagent tokens (`Outcome.children`).
 
 ### Compaction
 
@@ -835,9 +879,9 @@ subagent/               the task tool: agents (types, discovery), sessions (link
 acp/                    ACP server: proto (wire format and mapping), server (sessions, permissions, client fs); cli/acp_cmd wires it
 agent/                  the loop: tool (Tool interface), hooks, hookcfg/hookrun/cmdhooks (command hooks from hooks.json), store (SessionStore, MemoryStore),
                         events, provider (ModelBackend interface), loop (Agent), compaction, todo, ask (Asker interface),
-                        rules (stream rules), advisor, checkpoint (file checkpoints), rewind (undo / rewind types)
+                        rules (stream rules), advisor, vision (images for text-only models), checkpoint (file checkpoints), rewind (undo / rewind types)
 memory/                 store.colibri: the memory JSONL files, search, prompt section
-tools/                  read write edit hashline bash (jobs, bash_jobs: background commands) grep find ls todo ask_user web_fetch web_search html, support (schemas, globs), all
+tools/                  read write edit hashline bash (jobs, bash_jobs: background commands) grep find ls todo ask_user web_fetch web_search look_at_image html, support (schemas, globs), all
 resources/              frontmatter, skills, context (AGENTS.md/CLAUDE.md), templates (slash commands), trust (project trust store and gate)
 session/                jsonl.colibri: SessionStore on JSONL files (branches, fork); rewind_test.colibri: undo/fork tests
 util/                   abort (cancellation), jsonx (deterministic JSON)

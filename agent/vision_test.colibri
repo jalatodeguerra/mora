@@ -1,0 +1,278 @@
+import json
+import ai.errors
+import ai.types
+import agent.events
+import agent.store
+import agent.testkit
+import agent.tool
+import agent.vision
+import util.jsonx
+
+fn png(name: str, data: str = "QUJD") -> types.Image {
+    return types.Image { media_type: "image/png", data: data, name: name }
+}
+
+fn routes(
+    main: List[testkit.Step],
+    vis: List[testkit.Step],
+) -> (testkit.ByModel, testkit.Scripted, testkit.Scripted) {
+    let m = testkit.Scripted { steps: main }
+    let v = testkit.Scripted { steps: vis }
+    let r = Map[str, testkit.Scripted]()
+    r["m"] = m
+    r["vis"] = v
+    return (testkit.ByModel { routes: r }, m, v)
+}
+
+fn text_only(model: str = "p/vis") -> vision.Settings {
+    let o = Map[str, bool]()
+    o["p/m"] = false
+    return vision.Settings { model: some(testkit.model(model)), overrides: o }
+}
+
+fn user_text(m: types.Message) -> str {
+    if let User(t, _) = m {
+        return t
+    }
+    return ""
+}
+
+fn image_rejection() -> errors.ApiError {
+    return errors.from_http(
+        400,
+        r#"{"error":{"message":"this model does not support image input"}}"#,
+    )
+}
+
+test "capability: config override, then rejection, catalog, heuristic, unknown" {
+    let s = vision.Settings {
+        overrides: Map[str, bool](),
+        catalog: fn(m) => if m.model == "cat-yes" {
+            some(true)
+        } else if m.model == "cat-no" {
+            some(false)
+        } else {
+            none
+        },
+    }
+    s.overrides["p/claude-x"] = false
+    s.overrides["p/deepseek-x"] = true
+    let d = vision.Describer.new(testkit.Scripted { steps: [] }, s)
+    assert(!d.accepts(testkit.model("p/claude-x")))
+    assert(d.accepts(testkit.model("p/deepseek-x")))
+    assert(d.accepts(testkit.model("p/cat-yes")))
+    assert(!d.accepts(testkit.model("p/cat-no")))
+    assert(d.accepts(testkit.model("p/gpt-5")))
+    assert(!d.accepts(testkit.model("p/deepseek-v4")))
+    assert(d.accepts(testkit.model("p/mystery")))
+}
+
+test "capability: a rejection counts only with a vision model configured" {
+    let none_cfg = vision.Describer.new(testkit.Scripted { steps: [] }, vision.Settings {})
+    assert(!none_cfg.reject(testkit.model("p/mystery")))
+    assert(none_cfg.accepts(testkit.model("p/mystery")))
+    let d = vision.Describer.new(
+        testkit.Scripted { steps: [] },
+        vision.Settings { model: some(testkit.model("p/vis")) },
+    )
+    assert(d.reject(testkit.model("p/mystery")))
+    assert(!d.reject(testkit.model("p/mystery")))
+    assert(!d.accepts(testkit.model("p/mystery")))
+}
+
+test "conversion: the model gets text, the history keeps the image, the second turn hits the cache" {
+    let (backend, m, v) = routes(
+        [
+            testkit.Step.Reply(msg: testkit.reply("I see a button")),
+            testkit.Step.Reply(msg: testkit.reply("still a button")),
+        ],
+        [testkit.Step.Reply(msg: testkit.reply("A red OK button"))],
+    )
+    let st = store.MemoryStore.new()
+    let a = testkit.make_agent(backend, st, [], vis: text_only())
+    let out = a.run_with_images("what is this?", [png("shot.png")])
+    assert_eq(out.text, "I see a button")
+    // the vision model got the image and the user's text
+    assert_eq(v.requests.len(), 1)
+    assert_eq(v.requests[0].system, vision.DEFAULT_PROMPT)
+    if let User(t, images) = v.requests[0].messages[0] {
+        assert_eq(images.len(), 1)
+        assert(t.contains("what is this?"))
+    } else {
+        assert(false)
+    }
+    // the main model got text only
+    if let User(t, images) = m.requests[0].messages[0] {
+        assert_eq(images.len(), 0)
+        assert_eq(t, "what is this?\n[image: shot.png] A red OK button")
+    } else {
+        assert(false)
+    }
+    // the stored history is untouched
+    if let User(t, images) = a.messages()[0] {
+        assert_eq(t, "what is this?")
+        assert_eq(images.len(), 1)
+    } else {
+        assert(false)
+    }
+    // vision tokens are part of the usage and reported separately
+    assert_eq(out.vision.input, 10)
+    assert_eq(out.usage.input, 20)
+    // second turn: same text, no new vision call
+    let out2 = a.run("and now?")
+    assert_eq(out2.text, "still a button")
+    assert_eq(v.requests.len(), 1)
+    assert_eq(user_text(m.requests[1].messages[0]), user_text(m.requests[0].messages[0]))
+    assert_eq(out2.vision.total(), 0)
+    // the description was stored as a custom entry
+    let mut found = 0
+    for e in st.load().expect("load") {
+        if e.kind == store.KIND_CUSTOM
+            && jsonx.get_str(e.data, "custom_type") == some(vision.CUSTOM_TYPE) {
+            found += 1
+            let val = e.data.get("value").expect("value")
+            assert_eq(jsonx.get_str(val, "text"), some("A red OK button"))
+            assert_eq(jsonx.get_str(val, "hash"), some(vision.image_key(png("x"))))
+        }
+    }
+    assert_eq(found, 1)
+}
+
+test "conversion: a resumed session reuses the stored descriptions" {
+    let (backend, m, v) = routes(
+        [testkit.Step.Reply(msg: testkit.reply("one"))],
+        [testkit.Step.Reply(msg: testkit.reply("A diagram"))],
+    )
+    let st = store.MemoryStore.new()
+    let a = testkit.make_agent(backend, st, [], vis: text_only())
+    a.run_with_images("look", [png("d.png")])
+    assert_eq(v.requests.len(), 1)
+    let (backend2, m2, v2) = routes([testkit.Step.Reply(msg: testkit.reply("two"))], [])
+    let b = testkit.make_agent(backend2, st, [], vis: text_only())
+    assert_eq(b.resume().expect("resumes"), 2)
+    let out = b.run("and?")
+    assert_eq(out.text, "two")
+    assert_eq(v2.requests.len(), 0)
+    assert_eq(user_text(m2.requests[0].messages[0]), "look\n[image: d.png] A diagram")
+    assert_eq(user_text(m.requests[0].messages[0]), user_text(m2.requests[0].messages[0]))
+}
+
+test "conversion: tool result images are described with the user's text as context" {
+    let call = testkit.call("c1", "snap", "{{}}")
+    let (backend, m, v) = routes(
+        [
+            testkit.Step.Reply(msg: testkit.call_msg([call])),
+            testkit.Step.Reply(msg: testkit.reply("done")),
+        ],
+        [testkit.Step.Reply(msg: testkit.reply("A login form"))],
+    )
+    let a = testkit.make_agent(backend, store.MemoryStore.new(), [SnapTool {}], vis: text_only())
+    a.run("check the page")
+    if let User(t, _) = v.requests[0].messages[0] {
+        assert(t.contains("check the page"))
+    }
+    let msgs = m.requests[1].messages
+    if let ToolResult(_, _, content, _, images) = msgs[msgs.len() - 1] {
+        assert_eq(images.len(), 0)
+        assert_eq(content, "[snap.png]\n[image: snap.png] A login form")
+    } else {
+        assert(false)
+    }
+}
+
+class SnapTool {}
+
+impl tool.Tool for SnapTool {
+    fn name(self) -> str => "snap"
+
+    fn description(self) -> str => "screenshot"
+
+    fn schema(self) -> json.Value => testkit.empty_schema()
+
+    fn run(self, args: json.Value, ctx: tool.ToolContext) -> Result[tool.ToolResult] {
+        return ok(tool.ToolResult.with_images("[snap.png]", [png("snap.png")]))
+    }
+}
+
+test "without a vision model a text-only model gets a placeholder and one warning" {
+    let (backend, m, _) = routes(
+        [
+            testkit.Step.Reply(msg: testkit.reply("ok")),
+            testkit.Step.Reply(msg: testkit.reply("ok2")),
+        ],
+        [],
+    )
+    let o = Map[str, bool]()
+    o["p/m"] = false
+    let evs: List[events.Event] = []
+    let a = testkit.make_agent(
+        backend,
+        store.MemoryStore.new(),
+        [],
+        evs: evs,
+        vis: vision.Settings { overrides: o },
+    )
+    a.run_with_images("see", [png("a.png")])
+    a.run("again")
+    let t = user_text(m.requests[0].messages[0])
+    assert(t.contains("[image: a.png]"))
+    assert(t.contains("vision.model"))
+    let mut warnings = 0
+    for e in evs {
+        if let Warning(text) = e {
+            warnings += 1
+            assert(text.contains("vision.model"))
+        }
+    }
+    assert_eq(warnings, 1)
+}
+
+test "an image error from an unknown model converts the images and retries once" {
+    let (backend, m, v) = routes(
+        [
+            testkit.Step.Fail(error: image_rejection()),
+            testkit.Step.Reply(msg: testkit.reply("fine")),
+            testkit.Step.Reply(msg: testkit.reply("next")),
+        ],
+        [testkit.Step.Reply(msg: testkit.reply("A cat"))],
+    )
+    let a = testkit.make_agent(
+        backend,
+        store.MemoryStore.new(),
+        [],
+        vis: vision.Settings { model: some(testkit.model("p/vis")) },
+    )
+    let out = a.run_with_images("what?", [png("c.png")])
+    assert_eq(out.text, "fine")
+    assert_eq(m.requests.len(), 2)
+    if let User(_, images) = m.requests[0].messages[0] {
+        assert_eq(images.len(), 1)
+    }
+    assert_eq(user_text(m.requests[1].messages[0]), "what?\n[image: c.png] A cat")
+    // remembered for the run: the next turn converts at once
+    a.run("more")
+    assert_eq(m.requests.len(), 3)
+    assert_eq(user_text(m.requests[2].messages[0]), "what?\n[image: c.png] A cat")
+    assert_eq(v.requests.len(), 1)
+}
+
+test "an image error without a vision model stays an error" {
+    let (backend, m, _) = routes([testkit.Step.Fail(error: image_rejection())], [])
+    let a = testkit.make_agent(backend, store.MemoryStore.new(), [])
+    let out = a.run_with_images("what?", [png("c.png")])
+    assert_eq(out.stop, types.StopReason.Error)
+    assert_eq(m.requests.len(), 1)
+}
+
+test "a failed description becomes a note and is not cached" {
+    let (backend, m, v) = routes(
+        [testkit.Step.Reply(msg: testkit.reply("ok"))],
+        [testkit.Step.Fail(error: testkit.errors_fatal())],
+    )
+    let evs: List[events.Event] = []
+    let a = testkit.make_agent(backend, store.MemoryStore.new(), [], evs: evs, vis: text_only())
+    a.run_with_images("see", [png("a.png")])
+    assert(user_text(m.requests[0].messages[0]).contains("not described"))
+    assert(testkit.event_names(evs).contains("warning"))
+    assert_eq(v.requests.len(), 1)
+}

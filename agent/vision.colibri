@@ -1,0 +1,374 @@
+/// The auxiliary vision model: for a main model that cannot take images, every image of the
+/// outgoing messages is described once by a configured vision model, and the main model gets the
+/// description as text. The stored history is never changed; the conversion happens on a copy of the
+/// messages before each model call.
+///
+/// Whether a model takes images is decided, in this order, by the config overrides
+/// (`vision.models`), a rejection by the provider earlier in the run, the provider's catalog, a
+/// short list of well-known model families, and finally by assuming it does (the behaviour without
+/// this module).
+import hash
+import ai.types
+import ai.request
+import agent.provider
+import util.abort
+
+/// Tokens a description may use.
+pub const MAX_TOKENS = 700
+
+/// Longest user text given to the vision model as context, in bytes.
+const MAX_CONTEXT = 1500
+
+/// The vision model's system prompt unless the settings give one.
+pub const DEFAULT_PROMPT = "You describe an image for a coding assistant that cannot see it. Transcribe any text, code, error messages and numbers in the image exactly. Describe the layout of a user interface (windows, panels, buttons, their state), the structure of a diagram or chart, and anything else that matters for the task. Focus on what the user's message asks about. Be factual and do not guess what you cannot see. At most 300 words."
+
+/// `custom_type` of the session entry that stores one description (`value` has `hash` and `text`).
+pub const CUSTOM_TYPE = "image_description"
+
+/// How images are handled. The default (no model, no overrides) still converts images for models
+/// known to be text-only, into a placeholder.
+pub struct Settings {
+    /// The model that describes images; `none`: images become a placeholder for text-only models.
+    pub model: types.ModelRef? = none
+    /// `provider/model` -> whether that model takes images (`vision.models` in the config).
+    pub overrides: Map[str, bool] = Map[str, bool]()
+    /// Replaces the default system prompt when not empty.
+    pub prompt: str = ""
+    pub max_tokens: int = MAX_TOKENS
+    /// What the provider's catalog says about a model (`none`: nothing). Only asked when a message
+    /// holds an image.
+    pub catalog: fn(types.ModelRef) -> bool? = fn(m) => none
+}
+
+/// Whether the well-known model family of `id` takes images: `some(true)`, `some(false)` for a
+/// known text-only one, `none` for an unknown model.
+pub fn heuristic(id: str) -> bool? {
+    let low = id.to_lower()
+    if low.contains("deepseek") && !low.contains("vl") {
+        return some(false)
+    }
+    for k in [
+        "claude", "gpt-4o", "gpt-4.1", "gpt-5", "gemini", "grok-4", "kimi-k2.5", "kimi-k2.6",
+        "pixtral", "llava",
+    ] {
+        if low.contains(k) {
+            return some(true)
+        }
+    }
+    if low.contains("qwen") && low.contains("vl") {
+        return some(true)
+    }
+    // glm-4.5v, glm-4.6v-flash, glm-5v: the version token of a GLM model ends in `v`
+    let parts = low.replace("/", "-").split("-")
+    for i in 1..parts.len() {
+        let t = parts[i]
+        if parts[i - 1] == "glm" && t.len() >= 2 && t.ends_with("v") {
+            return some(true)
+        }
+    }
+    return none
+}
+
+/// The key of an image in the description cache: the SHA-256 of its base64 data.
+pub fn image_key(im: types.Image) -> str => hash.sha256_hex(im.data.to_bytes())
+
+/// Whether any message of `messages` has an image.
+pub fn has_images(messages: List[types.Message]) -> bool {
+    for m in messages {
+        match m {
+            User(_, images)                => if !images.is_empty() { return true }
+            ToolResult(_, _, _, _, images) => if !images.is_empty() { return true }
+            _                              => {}
+        }
+    }
+    return false
+}
+
+fn clip(s: str, max: int) -> str {
+    if s.len() <= max {
+        return s
+    }
+    return "{s[0..max]}..."
+}
+
+fn label_of(im: types.Image) -> str => if im.name.is_empty() { "image" } else { im.name }
+
+/// The text a described image becomes.
+pub fn described(im: types.Image, description: str) -> str {
+    return "[image: {label_of(im)}] {description.trim()}"
+}
+
+/// The text an image becomes when there is no vision model to describe it.
+pub fn placeholder(im: types.Image) -> str {
+    return "[image: {label_of(im)}] (omitted: this model cannot see images; configure a vision model with `vision.model` in config.json or --vision-model)"
+}
+
+/// The user message of a description request: the user's own message as context.
+pub fn describe_text(context: str) -> str {
+    if context.trim().is_empty() {
+        return "Describe this image."
+    }
+    return "The user's message, for context:\n<message>\n{clip(context, MAX_CONTEXT)}\n</message>\n\nDescribe this image."
+}
+
+/// What a vision call produced.
+pub struct Answer {
+    pub text: str
+    pub usage: types.Usage
+}
+
+/// Asks `model` about `im`: `text` is the whole user message (`describe_text`, or the question of
+/// the `look_at_image` tool). `err` for any failure, an empty answer included.
+pub fn ask(
+    backend: provider.ModelBackend,
+    s: Settings,
+    model: types.ModelRef,
+    im: types.Image,
+    text: str,
+    abort: abort.Abort,
+    session_id: str,
+) -> Result[Answer] {
+    let req = request.Request {
+        model: model,
+        system: if s.prompt.trim().is_empty() { DEFAULT_PROMPT } else { s.prompt },
+        messages: [types.Message.user_with(text, [im])],
+        tools: [],
+        max_tokens: some(s.max_tokens),
+        session_id: session_id,
+    }
+    let m = backend.stream(req, abort, fn(ev) {})?
+    if abort.is_aborted() || m.stop == types.StopReason.Aborted {
+        return err("aborted")
+    }
+    if m.stop == types.StopReason.Error {
+        return err(m.error or "vision model error")
+    }
+    if m.text.trim().is_empty() {
+        return err("the vision model returned no text")
+    }
+    return ok(Answer { text: m.text.trim(), usage: m.usage })
+}
+
+/// Converts images for text-only models and remembers the descriptions. One per agent.
+pub class Describer {
+    backend: provider.ModelBackend
+    pub settings: Settings
+    cache: Map[str, str] = Map[str, str]()
+    /// Models the provider refused images for, in this run.
+    rejected: List[str] = []
+    /// Descriptions made since the last `take_fresh` (to be stored in the session).
+    fresh: List[(str, str)] = []
+    /// Notices since the last `take_notes`.
+    notes: List[str] = []
+    /// Tokens of the vision calls since the last `take_usage`.
+    usage: types.Usage = types.Usage {}
+    warned: List[str] = []
+}
+
+impl Describer {
+    /// A describer over `backend`.
+    pub fn new(backend: provider.ModelBackend, settings: Settings) -> Describer {
+        return Describer { backend: backend, settings: settings }
+    }
+
+    /// Adds a stored description (from a session file) to the cache.
+    pub fn load(self, key: str, text: str) {
+        self.cache[key] = text
+    }
+
+    /// Number of cached descriptions.
+    pub fn cached(self) -> int => self.cache.len()
+
+    /// The descriptions made since the last call, as `(key, text)`.
+    pub fn take_fresh(self) -> List[(str, str)] {
+        let out = self.fresh
+        self.fresh = []
+        return out
+    }
+
+    /// The notices (warnings) since the last call.
+    pub fn take_notes(self) -> List[str] {
+        let out = self.notes
+        self.notes = []
+        return out
+    }
+
+    /// The vision model's tokens since the last call.
+    pub fn take_usage(self) -> types.Usage {
+        let u = self.usage
+        self.usage = types.Usage {}
+        return u
+    }
+
+    /// Remembers that `model` refused images. True when this is news and a vision model is
+    /// configured, so converting the messages and trying again can help.
+    pub fn reject(self, model: types.ModelRef) -> bool {
+        let k = model.to_str()
+        if self.rejected.contains(k) || self.settings.model.is_none() {
+            return false
+        }
+        self.rejected.push(k)
+        return true
+    }
+
+    /// Whether `model` takes images, as far as is known (unknown counts as yes).
+    pub fn accepts(self, model: types.ModelRef) -> bool {
+        let k = model.to_str()
+        if let some(b) = self.settings.overrides.get(k) {
+            return b
+        }
+        if self.rejected.contains(k) {
+            return false
+        }
+        if let some(b) = (self.settings.catalog)(model) {
+            return b
+        }
+        return heuristic(model.model) or true
+    }
+
+    fn note_once(self, key: str, text: str) {
+        if !self.warned.contains(key) {
+            self.warned.push(key)
+            self.notes.push(text)
+        }
+    }
+
+    /// The text for `im`: cached, or described now by the vision model.
+    fn text_for(
+        self,
+        im: types.Image,
+        context: str,
+        abort: abort.Abort,
+        session_id: str,
+    ) -> str {
+        let vm = self.settings.model or {
+            return placeholder(im)
+        }
+        let key = image_key(im)
+        if let some(d) = self.cache.get(key) {
+            return described(im, d)
+        }
+        match ask(self.backend, self.settings, vm, im, describe_text(context), abort, session_id) {
+            ok(a) => {
+                self.usage = self.usage + a.usage
+                self.cache[key] = a.text
+                self.fresh.push((key, a.text))
+                return described(im, a.text)
+            }
+            err(e) => {
+                self.notes.push("vision: cannot describe {label_of(im)}: {e}")
+                return "[image: {label_of(im)}] (not described: {e})"
+            }
+        }
+    }
+
+    /// `messages` for `model`: unchanged when it takes images (or there are none), else with
+    /// every image replaced by its description (or a placeholder without a vision model).
+    pub fn prepare(
+        self,
+        model: types.ModelRef,
+        messages: List[types.Message],
+        abort: abort.Abort,
+        session_id: str,
+    ) -> List[types.Message] {
+        if !has_images(messages) || self.accepts(model) {
+            return messages
+        }
+        if self.settings.model.is_none() {
+            self.note_once(
+                model.to_str(),
+                "{model.to_str()} cannot see images; they are left out. Set `vision.model` in config.json (or pass --vision-model) to have a vision model describe them.",
+            )
+        }
+        let out: List[types.Message] = []
+        let mut context = ""
+        for m in messages {
+            match m {
+                User(text, images) => {
+                    if !text.starts_with("<system-reminder>") {
+                        context = text
+                    }
+                    if images.is_empty() {
+                        out.push(m)
+                        continue
+                    }
+                    let sb = StrBuilder()
+                    sb.push(text)
+                    for im in images {
+                        if sb.len() > 0 {
+                            sb.push("\n")
+                        }
+                        sb.push(self.text_for(im, text, abort, session_id))
+                    }
+                    out.push(types.Message.user(sb.to_str()))
+                }
+                ToolResult(id, name, content, is_error, images) => {
+                    if images.is_empty() {
+                        out.push(m)
+                        continue
+                    }
+                    let sb = StrBuilder()
+                    sb.push(content)
+                    for im in images {
+                        if sb.len() > 0 {
+                            sb.push("\n")
+                        }
+                        sb.push(self.text_for(im, context, abort, session_id))
+                    }
+                    out.push(
+                        types.Message.ToolResult(
+                            call_id: id,
+                            name: name,
+                            content: sb.to_str(),
+                            is_error: is_error,
+                            images: [],
+                        ),
+                    )
+                }
+                _ => out.push(m)
+            }
+        }
+        return out
+    }
+}
+
+test "heuristic: families" {
+    assert_eq(heuristic("claude-sonnet-4.5"), some(true))
+    assert_eq(heuristic("anthropic/claude-3-opus"), some(true))
+    assert_eq(heuristic("gpt-4o-mini"), some(true))
+    assert_eq(heuristic("gpt-4.1"), some(true))
+    assert_eq(heuristic("gpt-5-codex"), some(true))
+    assert_eq(heuristic("gemini-2.5-pro"), some(true))
+    assert_eq(heuristic("qwen3-vl-235b"), some(true))
+    assert_eq(heuristic("qwen3-coder"), none)
+    assert_eq(heuristic("glm-4.5v"), some(true))
+    assert_eq(heuristic("z-ai/glm-4.6v-flash"), some(true))
+    assert_eq(heuristic("glm-5.1"), none)
+    assert_eq(heuristic("glm-4.6"), none)
+    assert_eq(heuristic("kimi-k2.5"), some(true))
+    assert_eq(heuristic("kimi-k2-thinking"), none)
+    assert_eq(heuristic("grok-4-fast"), some(true))
+    assert_eq(heuristic("deepseek-v3.2"), some(false))
+    assert_eq(heuristic("deepseek/deepseek-chat"), some(false))
+    assert_eq(heuristic("mystery-model"), none)
+}
+
+test "image_key hashes the data and is stable" {
+    let a = types.Image { media_type: "image/png", data: "QUJD", name: "a.png" }
+    let b = types.Image { media_type: "image/png", data: "QUJD", name: "other.png" }
+    let c = types.Image { media_type: "image/png", data: "QUJE" }
+    assert_eq(image_key(a), image_key(b))
+    assert(image_key(a) != image_key(c))
+    assert_eq(image_key(a).len(), 64)
+}
+
+test "text forms" {
+    let im = types.Image { media_type: "image/png", data: "QUJD", name: "a.png" }
+    assert_eq(described(im, " a button \n"), "[image: a.png] a button")
+    assert(placeholder(im).contains("vision.model"))
+    assert(
+        placeholder(types.Image { media_type: "image/png", data: "" }).starts_with(
+            "[image: image]",
+        ),
+    )
+}
