@@ -35,6 +35,7 @@ $ colibri build . -o mora && ./mora -p "..."                      # one executab
 | `-c, --continue` | resume the newest session for the working directory |
 | `--fork` | with `--continue`: copy the latest session into a new session file and continue there |
 | `--no-session` | do not write a session file |
+| `--sandbox`, `--no-sandbox` | run `bash` commands in an OS sandbox / without one (overrides `config.json`; see [Sandbox](#sandbox)) |
 | `--json` | print agent events as JSONL on stdout |
 | `-v, --verbose` | show thinking, token usage and the session path on stderr |
 | `--cwd DIR` | working directory for tools (default: current) |
@@ -189,8 +190,8 @@ an unknown `/name` is sent unchanged. `mora config` lists everything that was di
 }
 ```
 
-Other sections: `web_search` (see [web_search tool](#web_search-tool)), `lsp`, `advisor`, `vision`, `orchestrator`,
-`compaction`.
+Other sections: `web_search` (see [web_search tool](#web_search-tool)), `sandbox` (see [Sandbox](#sandbox)), `lsp`, `advisor`, `vision`,
+`orchestrator`, `compaction`.
 
 `/provider` in the interactive UI edits this file for you: pick a provider and a model (saved as
 `default_model`), or add a custom provider with a short form (id, wire, base URL, the *name* of the
@@ -605,6 +606,42 @@ and ACP sends a `tool_call_update` with status `in_progress` and the latest chun
 that exits while a program it started still holds its output pipes returns 0.3 s later and that group is
 ended.
 
+### Sandbox
+
+An optional OS sandbox for the commands the `bash` tool runs, foreground and background (off by
+default). Turn it on in `$MORA_HOME/config.json` or per run with `--sandbox` (`--no-sandbox` wins over both):
+
+```json
+{"sandbox": {"enabled": true, "network": false, "allow_write": ["~/.cache/pip"], "deny_read": ["~/.ssh", "secrets.json"], "required": false}}
+```
+
+- Writable: the project (the git root of the working directory, else the working directory itself; never
+  `/` or the home directory), a private per-session temp directory (`/tmp` inside bubblewrap,
+  `$TMPDIR` on macOS; removed when mora exits) and the `allow_write` paths (absolute, `~/` or relative to
+  the project; paths that do not exist are skipped). Everything else is read-only.
+- Network: off unless `"network": true`.
+- Read-only even inside the project: `.git/hooks`, `.git/config`, `.mora`, `.claude/settings*.json`,
+  `.mcp.json` and `.env*` (only those that exist when the command starts). `deny_read` paths are hidden:
+  directories are replaced by an empty tmpfs, files by an empty file.
+- Linux: [bubblewrap](https://github.com/containers/bubblewrap) (`bwrap`): `--ro-bind / /`, `--dev /dev`,
+  `--proc /proc`, `--unshare-pid`, `--unshare-net`, `--die-with-parent`, `--new-session`, then the binds
+  above. Killing a job (`bash_kill`, timeout, abort, session end) kills the `bwrap` process group; its PID
+  namespace and `--die-with-parent` take the command's children with it.
+- macOS: `sandbox-exec -p <profile>` with a generated Seatbelt profile (allow everything, deny
+  `file-write*`, allow the writable paths, deny the protected ones again, deny `file-read*` for
+  `deny_read`, `(deny network*)` unless enabled). Not tested on real macOS yet; the profile text is unit
+  tested.
+- Windows: no sandbox. When enabled, mora prints one warning and runs commands unsandboxed.
+- Availability is probed at startup (`bwrap --ro-bind / / --dev /dev --proc /proc --unshare-pid
+  --unshare-net true`, so user namespaces blocked by a container are noticed). When the sandbox is enabled
+  but unavailable mora prints one warning and runs unsandboxed, unless `"required": true`: then every
+  `bash` call returns an error.
+- The `bash` tool description says, once and unchanged for the session (it stays cache-stable), that
+  commands are sandboxed, whether there is network and which directories are writable. A failed command
+  whose output shows `Read-only file system` or a network failure gets a short `[sandbox: ...]` hint.
+- Not sandboxed: MCP servers, LSP servers, hooks and the TUI's `!command` shell escape. Tools like `git`
+  or package managers that write to `$HOME` (caches, credentials) need an `allow_write` entry.
+
 ### Parallel tools
 
 When the model returns several tool calls they run concurrently (coroutines), with Pi's semantics:
@@ -890,7 +927,7 @@ agent/                  the loop: tool (Tool interface), hooks, hookcfg/hookrun/
                         events, provider (ModelBackend interface), loop (Agent), compaction, todo, ask (Asker interface),
                         rules (stream rules), advisor, vision (images for text-only models), checkpoint (file checkpoints), rewind (undo / rewind types)
 memory/                 store.colibri: the memory JSONL files, search, prompt section
-tools/                  read write edit hashline bash (jobs, bash_jobs: background commands) grep find ls todo ask_user web_fetch web_search look_at_image html, support (schemas, globs), all
+tools/                  read write edit hashline bash (jobs, bash_jobs: background commands; sandbox: bwrap/Seatbelt) grep find ls todo ask_user web_fetch web_search look_at_image html, support (schemas, globs), all
 resources/              frontmatter, skills, context (AGENTS.md/CLAUDE.md), templates (slash commands), trust (project trust store and gate)
 session/                jsonl.colibri: SessionStore on JSONL files (branches, fork); rewind_test.colibri: undo/fork tests
 util/                   abort (cancellation), jsonx (deterministic JSON)

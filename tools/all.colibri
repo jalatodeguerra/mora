@@ -9,6 +9,7 @@ import tools.hashline
 import tools.jobs
 import tools.ls
 import tools.read
+import tools.sandbox
 import tools.todo
 import tools.web_fetch
 import tools.web_search
@@ -16,8 +17,8 @@ import tools.write
 
 /// `bash` with its companions `bash_output` and `bash_kill`, sharing one set of background jobs
 /// (killed by `close` on any of them).
-fn shell_tools() -> List[tool.Tool] {
-    let js = jobs.Jobs.new()
+fn shell_tools(sb: sandbox.Sandbox) -> List[tool.Tool] {
+    let js = jobs.Jobs.with_sandbox(sb)
     return [
         bash.BashTool { jobs: js },
         bash_jobs.BashOutputTool { jobs: js },
@@ -26,8 +27,8 @@ fn shell_tools() -> List[tool.Tool] {
 }
 
 /// The tools both edit modes share, after the file tools: the shell tools, then the searches.
-fn common_tools() -> List[tool.Tool] {
-    let out = shell_tools()
+fn common_tools(sb: sandbox.Sandbox) -> List[tool.Tool] {
+    let out = shell_tools(sb)
     out.push(grep.GrepTool {})
     out.push(find.FindTool {})
     out.push(ls.LsTool {})
@@ -37,8 +38,8 @@ fn common_tools() -> List[tool.Tool] {
     return out
 }
 
-fn with_files(files: List[tool.Tool]) -> List[tool.Tool] {
-    for t in common_tools() {
+fn with_files(files: List[tool.Tool], sb: sandbox.Sandbox) -> List[tool.Tool] {
+    for t in common_tools(sb) {
         files.push(t)
     }
     return files
@@ -46,14 +47,19 @@ fn with_files(files: List[tool.Tool]) -> List[tool.Tool] {
 
 /// read, write, edit, bash (with bash_output and bash_kill), grep, find, ls, todo, web_fetch and web_search.
 pub fn default_tools() -> List[tool.Tool] {
-    return with_files([read.ReadTool {}, write.WriteTool {}, edit.EditTool {}])
+    return with_files([read.ReadTool {}, write.WriteTool {}, edit.EditTool {}], sandbox.disabled())
 }
 
 /// The tool set for an edit mode: `hashline` (read shows anchors, `hashline_edit` edits by them)
 /// or `replace` (the string-replace `edit`). Anything else is an error.
 pub fn tools_for(edit_mode: str) -> Result[List[tool.Tool], str] {
+    return tools_with(edit_mode, sandbox.disabled())
+}
+
+/// `tools_for` with `bash` (and its background jobs) confined by `sb`.
+pub fn tools_with(edit_mode: str, sb: sandbox.Sandbox) -> Result[List[tool.Tool], str] {
     if edit_mode == "replace" {
-        return ok(default_tools())
+        return ok(with_files([read.ReadTool {}, write.WriteTool {}, edit.EditTool {}], sb))
     }
     if edit_mode != "hashline" {
         return err("unknown edit mode `{edit_mode}` (use hashline or replace)")
@@ -61,6 +67,7 @@ pub fn tools_for(edit_mode: str) -> Result[List[tool.Tool], str] {
     return ok(
         with_files(
             [read.ReadTool { hashline: true }, write.WriteTool {}, hashline.HashlineEditTool {}],
+            sb,
         ),
     )
 }

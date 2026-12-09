@@ -3,6 +3,7 @@
 /// waited for and killed later.
 import process
 import time
+import tools.sandbox
 import util.platform
 import util.proc
 
@@ -60,7 +61,7 @@ fn watch(job: Job) {
 impl Job {
     /// Starts `command` in the platform shell (`sh -c`, as the `bash` tool always did) in `cwd`,
     /// in a process group of its own, with standard error merged into standard output.
-    pub fn start(id: str, command: str, cwd: str) -> Result[Job, str] {
+    pub fn start(id: str, command: str, cwd: str, sb: sandbox.Sandbox) -> Result[Job, str] {
         let mut opts = process.options()
         opts.cwd = some(cwd)
         opts.group = true
@@ -71,7 +72,13 @@ impl Job {
             argv.push(a)
         }
         argv.push(platform.command_text(sh, command))
-        let child = match process.spawn_with(sh.program, argv, opts) {
+        // under bubblewrap the command runs inside it; killing the group kills bwrap, whose
+        // --die-with-parent and PID namespace take the rest down
+        let launch = sb.wrap(cwd, sh.program, argv)
+        for (k, v) in launch.env {
+            opts.env[k] = v
+        }
+        let child = match process.spawn_with(launch.program, launch.args, opts) {
             ok(c)  => c
             err(e) => return err("Cannot start the shell: {e.message()}")
         }
@@ -191,11 +198,16 @@ impl Job {
 pub class Jobs {
     jobs: List[Job] = []
     next: int = 1
+    /// What commands are confined by (`sandbox.disabled()` for none).
+    pub sandbox: sandbox.Sandbox = sandbox.disabled()
 }
 
 impl Jobs {
     /// An empty set.
     pub fn new() -> Jobs => Jobs {}
+
+    /// An empty set whose commands run under `sb`.
+    pub fn with_sandbox(sb: sandbox.Sandbox) -> Jobs => Jobs { sandbox: sb }
 
     /// Starts a background job, `err` when too many are running or the shell cannot start.
     pub fn start(self, command: str, cwd: str) -> Result[Job, str] {
@@ -206,7 +218,7 @@ impl Jobs {
             )
         }
         self.prune()
-        let job = Job.start("j{self.next}", command, cwd)?
+        let job = Job.start("j{self.next}", command, cwd, self.sandbox)?
         self.next += 1
         self.jobs.push(job)
         return ok(job)

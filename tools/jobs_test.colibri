@@ -9,6 +9,7 @@ import tools.all
 import tools.bash
 import tools.bash_jobs
 import tools.jobs
+import tools.sandbox
 import util.abort
 import util.jsonx
 
@@ -28,7 +29,7 @@ fn ctx(cwd: str) -> tool.ToolContext {
     return tool.ToolContext { cwd: cwd, abort: abort.Abort.new() }
 }
 
-fn sandbox() -> str => fs.make_temp_dir("mora-jobs-").expect("tmp dir")
+fn scratch() -> str => fs.make_temp_dir("mora-jobs-").expect("tmp dir")
 
 /// The three shell tools over one set of jobs.
 fn shell() -> (bash.BashTool, bash_jobs.BashOutputTool, bash_jobs.BashKillTool) {
@@ -46,7 +47,7 @@ fn run_bg(b: bash.BashTool, dir: str, command: str) -> tool.ToolResult {
 }
 
 test "background: returns a job id and early output, then bash_output reads the rest" {
-    let dir = sandbox()
+    let dir = scratch()
     defer fs.remove_tree(dir)
     let (b, out, _) = shell()
     defer b.close()
@@ -77,7 +78,7 @@ test "background: returns a job id and early output, then bash_output reads the 
 }
 
 test "background: a quick command reports its exit at once; the list and unknown ids" {
-    let dir = sandbox()
+    let dir = scratch()
     defer fs.remove_tree(dir)
     let (b, out, _) = shell()
     defer b.close()
@@ -95,7 +96,7 @@ test "background: a quick command reports its exit at once; the list and unknown
 }
 
 test "bash_output with wait returns as soon as new output arrives" {
-    let dir = sandbox()
+    let dir = scratch()
     defer fs.remove_tree(dir)
     let (b, out, _) = shell()
     defer b.close()
@@ -108,7 +109,7 @@ test "bash_output with wait returns as soon as new output arrives" {
 }
 
 test "bash_kill ends the whole process group" {
-    let dir = sandbox()
+    let dir = scratch()
     defer fs.remove_tree(dir)
     let (b, out, k) = shell()
     defer b.close()
@@ -125,7 +126,7 @@ test "bash_kill ends the whole process group" {
 }
 
 test "closing the tool kills every background job" {
-    let dir = sandbox()
+    let dir = scratch()
     defer fs.remove_tree(dir)
     let js = jobs.Jobs.new()
     let b = bash.BashTool { jobs: js }
@@ -140,7 +141,7 @@ test "closing the tool kills every background job" {
 }
 
 test "stop_background kills the running jobs, forgets them, and the tool stays usable" {
-    let dir = sandbox()
+    let dir = scratch()
     defer fs.remove_tree(dir)
     let js = jobs.Jobs.new()
     let b = bash.BashTool { jobs: js }
@@ -156,7 +157,7 @@ test "stop_background kills the running jobs, forgets them, and the tool stays u
 }
 
 test "exited jobs whose output was read are pruned once the list is long" {
-    let dir = sandbox()
+    let dir = scratch()
     defer fs.remove_tree(dir)
     let js = jobs.Jobs.new()
     let b = bash.BashTool { jobs: js }
@@ -176,10 +177,10 @@ test "exited jobs whose output was read are pruned once the list is long" {
 }
 
 test "job buffer keeps only the tail and says how much was dropped" {
-    let dir = sandbox()
+    let dir = scratch()
     defer fs.remove_tree(dir)
     let job = jobs.Job
-        .start("", "head -c 2500000 /dev/zero | tr '\\000' a; echo END", dir)
+        .start("", "head -c 2500000 /dev/zero | tr '\\000' a; echo END", dir, sandbox.disabled())
         .expect("start")
     defer job.shutdown()
     assert(jobs.poll_until(20.0, fn() => job.settled()))
@@ -193,7 +194,7 @@ test "job buffer keeps only the tail and says how much was dropped" {
 }
 
 test "foreground: output is reported while the command runs, throttled" {
-    let dir = sandbox()
+    let dir = scratch()
     defer fs.remove_tree(dir)
     let chunks: List[str] = []
     let c = tool.ToolContext {
@@ -218,7 +219,7 @@ test "foreground: output is reported while the command runs, throttled" {
 }
 
 test "foreground: a program left holding the pipes does not hold the call up" {
-    let dir = sandbox()
+    let dir = scratch()
     defer fs.remove_tree(dir)
     let started = time.now()
     let r = (bash.BashTool {})
@@ -229,7 +230,7 @@ test "foreground: a program left holding the pipes does not hold the call up" {
 }
 
 test "the loop turns tool progress into events between ToolStart and ToolEnd" {
-    let dir = sandbox()
+    let dir = scratch()
     defer fs.remove_tree(dir)
     let evs: List[events.Event] = []
     let command = "echo one; sleep 0.5; echo two; sleep 0.3"

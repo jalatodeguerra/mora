@@ -13,6 +13,7 @@ import agent.rules
 import agent.provider
 import agent.tool
 import acp.server
+import tools.sandbox
 import tools.web_search
 import ai.providers
 import ai.types
@@ -51,6 +52,8 @@ pub struct Options {
     /// The `lsp` section of config.json.
     pub lsp: json.Value?
     pub web_search: json.Value?
+    /// Confines the `bash` tool (shared by all sessions of the agent process).
+    pub sandbox: sandbox.Sandbox
     pub advisor: advisor.Settings?
     pub vision: vision.Settings
     /// Orchestrator mode; every session gets its own state.
@@ -75,7 +78,7 @@ fn stdin_source() -> fn() -> str? {
 /// wrapped for the client), MCP servers from mora's config plus the client's, the `task` tool.
 fn build_session(o: Options, a: server.BuildArgs) -> server.Built {
     let warnings: List[str] = []
-    let base = match all.tools_for(o.edit_mode) {
+    let base = match all.tools_with(o.edit_mode, o.sandbox) {
         ok(t)  => web_search.configure(t, o.web_search)
         err(_) => []
     }
