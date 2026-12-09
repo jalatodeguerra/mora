@@ -700,7 +700,7 @@ the draft comes back afterwards). The question and the answer are committed to t
 ### web_fetch tool
 
 `web_fetch {url, max_chars?, timeout?}` GETs an http(s) URL (other schemes are refused), follows up
-to 10 redirects, reads at most 5 MB and gives the model readable text: HTML is converted to markdown
+to 10 redirects (each hop is checked against the permission rules), reads at most 5 MB and gives the model readable text: HTML is converted to markdown
 in pure Colibri (`tools/html.colibri`: script/style/nav/head/svg dropped, headings, links, lists,
 `pre` blocks, inline code, emphasis, images, simple tables, entities decoded, whitespace collapsed),
 plain text, JSON, XML and markdown pass through, other types are an error. Output is cut at
@@ -792,15 +792,23 @@ protected paths. `agent/permissions.colibri` (the engine), `permbash` (shell ana
 | `bypass` | allowed | allowed, protected paths too | allowed | allowed |
 | `smart` | allowed | as `default`, but what would ask goes to the advisor model first | | |
 
-*Workspace* is the working directory, the project root (git root) and `additional_directories`.
+*Workspace* is the working directory, the project root (git root) and `additional_directories`. A
+directory that is the home, `/` or above the home is never a workspace (started in `~`, nothing
+counts as inside it: writes ask).
 `smart` needs an advisor model (`--advisor`, `advisor.model`): it answers `ALLOW` (runs), `DENY`
 (refused, the model hears why) or `ASK` (you decide); an error or the 20 second timeout asks you, and
-with nobody to ask (print mode) denies. Without an advisor `smart` is `default`.
+with nobody to ask (print mode) denies. Without an advisor `smart` is `default`. Only the plain
+"needs your approval" asks go to the judge: a protected path, a path outside the workspace, a path that
+cannot be told in advance, a rule that asks, a hook's ask and an unanalysable command always ask you
+(print mode: denied). The judge is shown the whole call (the command, the full content or edit) as one
+JSON string between random marker lines, told it is untrusted data, and answers `ASK` for a call longer
+than 12000 characters (it is never shown a cut call). The judge stops when the turn is cancelled (ACP too).
 
 Order of evaluation, first match wins: **hard blocklist** (every mode, even `bypass`: `rm -rf` of `/`,
 `/*`, `~`, `$HOME`; `mkfs*`; `dd of=/dev/sd*` (also hd, vd, nvme, mmcblk); the fork bomb;
 `chmod -R 777 /`; a redirect into a disk device; `shutdown`, `reboot`, `halt`, `poweroff`,
-`systemctl reboot` etc.; also inside `sudo` and `sh -c`) → **deny rules** → `plan` mode → **ask rules** →
+`systemctl reboot`, `shred`, `wipefs`, `find / -delete`, `dd of=/dev/mapper/*` etc.; also by path
+(`/bin/rm -rf /`), as `rm -rf //`, `~/.`, and inside `sudo`, `eval` and `sh -c`) → **deny rules** → `plan` mode → **ask rules** →
 `bypass` → **protected paths** → **allow rules** → writes outside the workspace ask → `accept_edits` →
 the mode's default. Deny beats ask beats allow.
 
@@ -829,27 +837,70 @@ matches at any depth; `src/**` in a deny or ask rule also matches nested `src` d
 allow rule only the top one. Windows paths are compared case-insensitively, with `\` or `/`, and
 `C:\Work` is `/c/work` (`//c/**/.env`).
 
-**Bash commands** are split at `&&`, `||`, `;`, `|`, `|&`, `&` and newlines (quotes respected), the
-leading `NAME=value` (any for deny/ask, a short list of harmless ones for allow) and the wrappers
-`timeout`, `time`, `nice`, `nohup`, `stdbuf`, `command`, `builtin` are looked through. An *allow* needs
-every part allowed (a rule, or a read-only command); any part matching a *deny* denies, and an *ask*
-rule asks. Command substitution (`$(`, backticks, `<(`), subshells, unbalanced quotes and a dangling
-operator are never auto-allowed by an allow rule (they ask; in `plan` they are refused), but a deny
-rule still sees the commands inside. Redirects (`> f`, `>> f`, `&> f`) and `tee f` are writes to that
-path: they go through the `Edit` rules and the protected paths. *Read-only* commands: `ls`, `cat`,
-`head`, `tail`, `grep`, `rg` (not `--pre`), `find` (not `-exec`, `-delete`, `-fprint`...), `git status|diff|log|show|blame|ls-files|rev-parse|...`
-(not `-C`, `-c` or `--output`), `pwd`, `echo`, `wc`, `which`, `stat`, `du`, `diff`, `cd` and a few more; they run in
-`default` and `accept_edits` and are all `plan` allows. Like Claude Code, a deny rule is not a
-security boundary around a program (`/usr/bin/curl`, `sh -c`, `git -C . push` are other spellings):
-use `--permission-mode plan`, an OS sandbox, or a PreToolUse hook for that.
+**Bash commands** are split at `&&`, `||`, `;`, `|`, `|&`, `&` and newlines (quotes, comments and
+here-documents respected: an unquoted `#` at the start of a word comments out the rest of the line and
+a quote in it opens nothing; a here-document body ends only at a line that is exactly its delimiter),
+the leading `NAME=value` and the wrappers `timeout`, `time`, `nice`, `nohup`, `stdbuf`, `command`,
+`builtin` are looked through. Only a short list of harmless variables (`LANG`, `LC_*`, `TZ`, `TERM`,
+`COLUMNS`, `NO_COLOR`, `FORCE_COLOR`, `CI`, `NODE_ENV`, `RUST_BACKTRACE`, `RUST_LOG`,
+`PYTHONUNBUFFERED`) may precede a command that an allow rule or the read-only list lets through;
+`GIT_*`, `LD_*`, `PATH`, `PAGER`, `BASH_ENV`... make the command ask (a suggested "always" rule is
+never offered for it). A deny or ask rule also matches the unquoted words and the command without its
+directory: `'rm' -rf`, `\rm` and `/bin/rm -rf` match `Bash(rm *)`. An *allow* needs every part allowed
+(a rule, or a read-only command); any part matching a *deny* denies, and an *ask* rule asks. What the
+parser does not model exactly makes the line *unanalysable*: command substitution (`$(`, backticks,
+`<(`), subshells, unbalanced quotes, a dangling operator or redirect, `$'...\...'` (escapes), `${x:-..}`
+(only `${NAME}` is understood), odd here-document delimiters, nesting deeper than 64 or a line over 64 KB.
+Such a line is never auto-allowed by an allow rule (it asks; in `plan` it is refused), but a deny rule
+still sees the commands inside (for an unanalysable line, every piece split at an operator
+character). Redirects (`> f`, `>> f`, `&> f`, `>| f`, and `>&WORD`/`<&WORD` unless WORD is a number or
+`-`) and `tee f` are writes to that path: they go through the `Edit` rules and the protected paths; a
+path that cannot be told in advance (`$X`, a glob, `{a,b}`, `~user`, a UNC path) asks, and so does any
+relative path after a `cd`, `pushd` or `popd` in the same command. In `accept_edits`, `mkdir`, `touch`,
+`mv` and `cp` run when all their paths (also `-t DIR`, `-tDIR`, `--target-directory[=]DIR`) are in the
+workspace, not protected and not behind a symbolic link.
+
+*Read-only* commands, each reviewed (`permbash.colibri` says why): `ls`, `cat`, `head`, `tail`, `nl`,
+`cut`, `wc`, `grep`/`egrep`/`fgrep`, `which`, `pwd`, `stat`, `du`, `basename`, `dirname`, `realpath`,
+`readlink`, `echo`, `true`, `false`, `whoami`, `uname`, `cd`, `diff` (not `--output`), `rg` (not `--pre*`,
+`--hostname-bin*`, `-z`, `--search-zip`), `find` (not `-exec*`, `-ok*`, `-delete`, `-fprint*`, `-fls`),
+`tree` (not `-o`, `--fromfile`), `date` (only `+FORMAT`), `uniq` (one file), and `git status|diff|log|show|
+blame|ls-files|ls-tree|rev-parse|describe|shortlog|cat-file|show-ref|grep` (not `-c`, `--output*`,
+`--ext-diff`, `--textconv`, `--open-files-in-pager`, `-O`, also abbreviated; nothing before the
+subcommand). Not read-only, whatever they are given: `sed`, `awk`, `sort`, `tee`, `less`/`more`/`man`,
+`xargs`, `env`, `watch`, `curl`/`wget`, `git config|branch|tag|stash|checkout`. A command whose name or
+argument expands (`$X`) is not judged read-only (except `echo`), nor is `git`, `rg` or `find` with a
+glob argument (it may expand to a file named like an option). They run in `default` and
+`accept_edits` and are all `plan` allows. Like Claude Code, a deny rule is not a
+security boundary around a program (`sh -c`, `git -C . push` are other spellings): use
+`--permission-mode plan`, an OS sandbox, or a PreToolUse hook for that.
+
+**Read deny rules** also hide files from the `grep`, `find` and `ls` tools (denied files are left out of
+their results; a denied file given to `grep` is an error), and from bash: `cat .env` is denied; with a
+`Read` deny rule present, a search that could reach a denied file (`grep -r`, `rg`, `find`, `tree`, `du`,
+`ls -R`, `git grep|log|show|...`) asks, and so does a read-only command whose path cannot be told in
+advance (`cat *`, `cat $F`). A symbolic link in the workspace on the way to a file also asks when such
+a rule exists. `web_fetch` follows redirects one hop at a time and checks every address against the
+`WebFetch` rules; a hop that is denied or would ask is not followed (the model can fetch it directly,
+which asks). `memory_save` with `scope: global` asks (allow it with `memory_save(scope:global)`); in
+`plan` mode a `task` with `isolation: worktree` is refused; `lsp` rename asks in `default` and in
+`accept_edits` (it writes every file that mentions the symbol) unless an `Edit` rule allows it.
 
 ### Protected paths
 
 Writes there ask even when an allow rule or `accept_edits` would allow them, and are denied in
-`plan`; only `bypass` lets them through: `.git/` (anywhere), `.mora/`, `.claude/settings*.json`,
-`.mcp.json`, `.env*`, `~/.ssh`, `~/.aws`, and `$MORA_HOME`'s `config.json`, `trust.json`,
-`hooks.json`, `auth.json` and `mcp.json`. A write outside the workspace asks (unless a rule names
-the path).
+`plan`; only `bypass` lets them through: anywhere in the tree `.git/` (all of it), `.mora/`, the whole
+`.claude/`, `.husky/`, `.vscode/`, `.idea/`, `.direnv/`, `.mcp.json`, `.env*`, `.envrc`, `.gitconfig`,
+`.gitmodules`, `.npmrc`, `.yarnrc*`; below the home `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.config/fish`,
+`~/.config/git`, `~/.config/systemd`, `~/.local/bin`, `~/Library/LaunchAgents` and the shell start-up
+files (`.bashrc`, `.bash_profile`, `.bash_login`, `.profile`, `.zshrc`, `.zprofile`, `.zshenv`, `.zlogin`...);
+and `$MORA_HOME`'s `config.json`, `trust.json`, `hooks.json`, `auth.json` and `mcp.json`. Names are
+compared in lower case (macOS and Windows ignore case) and without trailing dots and spaces or `::$DATA`
+streams, and deny and ask rules match those spellings too. On Windows `\\?\C:\x` is `C:\x`, and UNC paths,
+other `\\?\` forms, 8.3 short names (`PROGRA~1`) and `name:stream` always ask. A path that goes through a
+symbolic link inside the workspace asks (the file written is not the one named: `cfg -> .git/config`);
+the link is not resolved, so a link to an ordinary file asks too. A write outside the workspace asks
+(unless a rule names the path).
 
 ### Where rules come from
 
@@ -877,9 +928,12 @@ When a call asks:
 - **TUI**: the question panel of `ask_user` opens with the tool, a one-line summary (the command, the
   path with `(12 lines)` or `(-3 +5 lines)`, the URL) and why it asks; options: *Yes, once*; *Yes, this session*
   (adds the suggested rule, such as `Bash(cargo build *)` or `Edit(/src/**)`, for the session); *Yes, always*
-  (also saves it to the project's `.mora/settings.json` when the project is trusted, else to
-  `$MORA_HOME/config.json`); *No*; *No, and tell the model why* (type a reason, the model receives it).
-  Esc refuses. Prompts of parallel calls and subagents queue up. `/permissions` lists the mode and
+  (also saves it to the project's `.mora/settings.json` when the project is trusted; in a project that
+  is not trusted it lasts for the session only and `config.json` is never written); *No*; *No, and tell
+  the model why* (type a reason, the model receives it). Esc refuses. The reason is the first line and is
+  never cut; the whole command follows, and when it is longer than the panel `e` shows all of it. Control
+  characters, ESC, CR, C1 and bidi overrides in a command or path are shown escaped (`\x1b`, `\u202e`);
+  ACP permission titles are escaped the same way. Prompts of parallel calls and subagents queue up. `/permissions` lists the mode and
   every rule with its source and removes a rule of this session.
 - **ACP**: `session/request_permission` with allow once / always, reject once / always; *always*
   adds a session rule (allow or deny) for the suggested rule. Subagents' prompts go to the same client. `session/set_mode`
