@@ -1,6 +1,7 @@
 /// The pure logic of the interactive UI: input parsing (`/command`, `!shell`), menus with fuzzy
 /// filtering, the queue of steering / follow-up messages and the footer. Nothing here touches the
 /// terminal or the agent, so it is all unit tested.
+import tui.ansi
 import tui.viewkit
 
 // ---- slash commands -------------------------------------------------------------------------
@@ -244,10 +245,13 @@ impl Menu {
         return m
     }
 
-    /// Item rows to show: `avail` rows are free for the menu (its title and scroll hint take 2),
+    /// Item rows to show: `avail` rows are free for the menu (its title and scroll hint take 2, the
+    /// box of a picker 2 more),
     /// at least `PICKER_MIN_ROWS` and at most `cap`.
     pub fn fit_rows(self, avail: int, cap: int) {
-        self.rows = (avail - 2).max(PICKER_MIN_ROWS).min(cap)
+        // a picker's box takes two more rows (its borders)
+        let chrome = if self.kind.is_picker() { 4 } else { 2 }
+        self.rows = (avail - chrome).max(PICKER_MIN_ROWS).min(cap)
     }
 
     /// Re-filters; the selection returns to the best match.
@@ -360,10 +364,28 @@ impl Menu {
     /// The rows, each at most `w` columns: an optional title row, a window of `rows` items
     /// around the selection with a `›` mark, a dim scroll hint when the list scrolls, and a dim
     /// "no match" row when nothing matches.
+    ///
+    /// Pickers (not the slash and file menus) are drawn in a rounded box of border grey.
     pub fn render(self, w: int, st: viewkit.Style) -> List[str] {
+        if !self.kind.is_picker() || w < 24 {
+            return self.render_rows(w, st)
+        }
+        let bw = w.min(100)
+        let inner = bw - 4
+        let bar = viewkit.paint(st, viewkit.Tone.Border, "│")
+        let rule = "─".repeat(bw - 2)
+        let out: List[str] = [viewkit.paint(st, viewkit.Tone.Border, "╭{rule}╮")]
+        for l in self.render_rows(inner, st) {
+            out.push("{bar} {viewkit.pad_to(l, inner)} {bar}")
+        }
+        out.push(viewkit.paint(st, viewkit.Tone.Border, "╰{rule}╯"))
+        return out
+    }
+
+    fn render_rows(self, w: int, st: viewkit.Style) -> List[str] {
         let out: List[str] = []
         if !self.title.is_empty() {
-            out.push(viewkit.fit(viewkit.paint(st, viewkit.Tone.Dim, "  {self.title}"), w))
+            out.push(viewkit.fit(viewkit.paint(st, viewkit.Tone.Bold, "  {self.title}"), w))
         }
         if self.shown.is_empty() {
             out.push(viewkit.paint(st, viewkit.Tone.Dim, "  no match"))
@@ -381,7 +403,7 @@ impl Menu {
         for i in from..to {
             let it = self.shown[i]
             if it.skip {
-                let tone = if it.header { viewkit.Tone.Bold } else { viewkit.Tone.Dim }
+                let tone = if it.header { viewkit.Tone.Accent } else { viewkit.Tone.Dim }
                 let pre = if it.header { "" } else { "  " }
                 out.push(viewkit.fit(viewkit.paint(st, tone, "{pre}  {it.label}"), w))
                 continue
@@ -393,12 +415,8 @@ impl Menu {
                 "  {viewkit.paint(st, viewkit.Tone.Dim, it.desc.replace("\n", " "))}"
             }
             if i == self.sel {
-                out.push(
-                    viewkit.fit(
-                        "{viewkit.paint(st, viewkit.Tone.Accent, "› ")}{viewkit.paint(st, viewkit.Tone.AccentBold, label)}{desc}",
-                        w,
-                    ),
-                )
+                let line = "{viewkit.paint(st, viewkit.Tone.Accent, "▌")} {viewkit.paint(st, viewkit.Tone.Bold, label)}{desc}"
+                out.push(viewkit.band(st, ansi.Hue.Select, viewkit.fit(line, w), w))
             } else {
                 out.push(viewkit.fit("  {label}{desc}", w))
             }
@@ -960,14 +978,15 @@ test "fit_rows keeps 3..cap item rows and render shows the hint" {
     assert_eq(m.rows, 20)
     m.fit_rows(1, PICKER_MAX_ROWS)
     assert_eq(m.rows, PICKER_MIN_ROWS)
-    m.fit_rows(7, PICKER_MAX_ROWS)
+    m.fit_rows(9, PICKER_MAX_ROWS)
     assert_eq(m.rows, 5)
     m.rows = 4
     let ls = m.render(40, viewkit.Style {})
-    // title, 4 rows, hint
-    assert_eq(ls.len(), 6)
-    assert(ls[5].contains("↓ 6 more"))
+    // box, title, 4 rows, hint, box
+    assert_eq(ls.len(), 8)
+    assert(ls[0].strip_ansi().starts_with("╭") && ls[7].strip_ansi().starts_with("╰"))
+    assert(ls[6].contains("↓ 6 more"))
     m.end()
     let ls2 = m.render(40, viewkit.Style {})
-    assert(ls2[ls2.len() - 1].contains("↑ "))
+    assert(ls2[ls2.len() - 2].contains("↑ "))
 }

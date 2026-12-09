@@ -3,6 +3,7 @@
 import str
 import term
 import agent.ask
+import tui.ansi
 import tui.viewkit
 
 /// What a key or a typed answer led to.
@@ -240,12 +241,8 @@ impl Panel {
                 "  {viewkit.paint(st, viewkit.Tone.Dim, desc.replace("\n", " "))}"
             }
             if i == self.sel && !self.typing {
-                out.push(
-                    viewkit.fit(
-                        "{viewkit.paint(st, viewkit.Tone.Accent, "› ")}{box}{viewkit.paint(st, viewkit.Tone.AccentBold, "{num}{name}")}{tail}",
-                        w,
-                    ),
-                )
+                let line = "{viewkit.paint(st, viewkit.Tone.Accent, "▌")} {box}{viewkit.paint(st, viewkit.Tone.Bold, "{num}{name}")}{tail}"
+                out.push(viewkit.band(st, ansi.Hue.Select, viewkit.fit(line, w), w))
             } else {
                 out.push(viewkit.fit("  {box}{num}{name}{tail}", w))
             }
@@ -286,7 +283,7 @@ test "the panel fits the rows it is given: long questions are cut, options scrol
     let _ = p.key(k(.Down))
     let _ = p.key(k(.Down))
     let scrolled = p.render(40, st, 8).join("\n").strip_ansi()
-    assert(scrolled.contains("› 12. opt11"), scrolled)
+    assert(scrolled.contains("▌ 12. opt11"), scrolled)
 }
 
 fn k(code: term.KeyCode) -> term.Key => term.Key {
@@ -392,7 +389,7 @@ test "rendering: question, options with descriptions, checkboxes, every row fits
     let rows = p.render(40, st)
     assert(rows[1].strip_ansi().starts_with("? Which database?"))
     let joined = rows.join("\n").strip_ansi()
-    assert(joined.contains("› ☑ 1. Postgres"))
+    assert(joined.contains("▌ ☑ 1. Postgres"))
     assert(joined.contains("☐ 2. SQLite"))
     assert(joined.contains("☐ 4. Other…"))
     assert(joined.contains("relational"))
@@ -400,5 +397,5 @@ test "rendering: question, options with descriptions, checkboxes, every row fits
         assert(viewkit.width(r) <= 40)
     }
     let s = Panel.new(question(ask.Kind.Single, false))
-    assert(s.render(60, st).join("\n").strip_ansi().contains("› 1. Postgres"))
+    assert(s.render(60, st).join("\n").strip_ansi().contains("▌ 1. Postgres"))
 }
