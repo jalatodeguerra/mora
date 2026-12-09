@@ -16,15 +16,24 @@ pub struct Template {
     pub path: str
 }
 
-/// Template directories, highest priority first: the project's, then the user's.
-pub fn template_dirs(mora_home: str, user_home: str, cwd: str) -> List[str] {
-    let out = ["{cwd}/.mora/prompts"]
-    for d in [".claude/commands", ".opencode/command", ".opencode/commands"] {
-        out.push("{cwd}/{d}")
-    }
-    out.push("{mora_home}/prompts")
+/// Template directories, highest priority first: the user's, then the project's, which are
+/// left out unless `include_project` (the project is trusted): a template is text sent as the
+/// prompt, so an untrusted checkout must not plant one, nor shadow a template of the user.
+pub fn template_dirs(
+    mora_home: str,
+    user_home: str,
+    cwd: str,
+    include_project: bool = true,
+) -> List[str] {
+    let out = ["{mora_home}/prompts"]
     for d in [".claude/commands", ".opencode/command", ".opencode/commands"] {
         out.push("{user_home}/{d}")
+    }
+    if include_project {
+        out.push("{cwd}/.mora/prompts")
+        for d in [".claude/commands", ".opencode/command", ".opencode/commands"] {
+            out.push("{cwd}/{d}")
+        }
     }
     return out
 }
@@ -75,9 +84,14 @@ pub fn discover_in(dirs: List[str]) -> List[Template] {
     return out
 }
 
-/// Discovers templates for a run.
-pub fn discover(mora_home: str, user_home: str, cwd: str) -> List[Template] {
-    return discover_in(template_dirs(mora_home, user_home, cwd))
+/// Discovers templates for a run (see `template_dirs`).
+pub fn discover(
+    mora_home: str,
+    user_home: str,
+    cwd: str,
+    include_project: bool = true,
+) -> List[Template] {
+    return discover_in(template_dirs(mora_home, user_home, cwd, include_project))
 }
 
 /// Splits an argument string into words; `"double"` and `'single'` quotes group words.
@@ -231,9 +245,9 @@ test "templates: discovery, priority, descriptions and /name expansion" {
     fs.write("{root}/m/prompts/hello.md", "Say hello").expect("w")
     fs.write("{root}/m/prompts/notes.txt", "ignored").expect("w")
     let ts = discover("{root}/m", "{root}/u", "{root}/p")
-    assert_eq(ts.map(fn(t) => t.name), ["review", "fix", "hello"])
-    assert_eq(ts[0].description, "Review code")
-    assert_eq(ts[1].description, "Fix a bug")
+    assert_eq(ts.map(fn(t) => t.name), ["hello", "review", "fix"])
+    assert_eq(ts[1].description, "Review code")
+    assert_eq(ts[2].description, "Fix a bug")
     assert_eq(expand_prompt("/review a.txt", ts), some("Review a.txt carefully."))
     assert_eq(
         expand_prompt("/fix bug-1 \"src/a b.rs\"", ts),
@@ -243,6 +257,24 @@ test "templates: discovery, priority, descriptions and /name expansion" {
     assert_eq(expand_prompt("/nosuch x", ts), none)
     assert_eq(expand_prompt("plain text", ts), none)
     assert_eq(expand_prompt("/review\nmulti", ts), some("Review multi carefully."))
+}
+
+test "templates: project templates need trust, and user templates win name clashes" {
+    let root = fs.make_temp_dir("mora-tpl-").expect("tmp")
+    defer fs.remove_tree(root)
+    for d in ["p", "p/.mora", "p/.mora/prompts", "m", "m/prompts", "u"] {
+        fs.create_dir("{root}/{d}").expect("d")
+    }
+    fs.write("{root}/p/.mora/prompts/review.md", "project review").expect("w")
+    fs.write("{root}/p/.mora/prompts/extra.md", "project extra").expect("w")
+    fs.write("{root}/m/prompts/review.md", "user review").expect("w")
+    let untrusted = discover("{root}/m", "{root}/u", "{root}/p", false)
+    assert_eq(untrusted.map(fn(t) => t.name), ["review"])
+    assert_eq(untrusted[0].body, "user review")
+    let trusted = discover("{root}/m", "{root}/u", "{root}/p", true)
+    assert_eq(trusted.map(fn(t) => t.name), ["review", "extra"])
+    assert_eq(expand_prompt("/review", trusted), some("user review"))
+    assert_eq(expand_prompt("/extra", trusted), some("project extra"))
 }
 
 test "templates: multibyte text never panics on byte slices" {
