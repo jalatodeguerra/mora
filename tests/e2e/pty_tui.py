@@ -400,7 +400,6 @@ check("a base URL without http is refused", t.wait_for("must start with http"), 
 t.send("\x15")
 t.send(base + "\r")
 check("the form asks for the key variable", t.wait_for("add provider (4/5)"), plain(t.buf[-600:]))
-t.send("sk-abc\r")
 check("the key step explains key or $VAR and hides what is typed", t.wait_for("hidden as typed") and t.wait_for("$ENV_VAR"), plain(t.buf[-600:]))
 t.send("two words\r")
 check("a key with spaces is refused without echoing it", t.wait_for("no spaces") and "two words" not in plain(t.buf), plain(t.buf[-600:]))
