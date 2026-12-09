@@ -5,21 +5,98 @@ import fs
 import os
 import path
 
-/// The editor command as a list: program first, then its arguments. `$VISUAL`, else `$EDITOR`
-/// (empty and blank values count as unset), else `notepad` on Windows and `vi` elsewhere.
-pub fn resolve_editor(lookup: fn(str) -> str?, windows: bool) -> List[str] {
+/// The editor command as the user wrote it: `$VISUAL`, else `$EDITOR` (empty and blank values
+/// count as unset), trimmed; else `notepad` on Windows and `vi` elsewhere.
+pub fn resolve_editor(lookup: fn(str) -> str?, windows: bool) -> str {
     for name in ["VISUAL", "EDITOR"] {
         if let some(v) = lookup(name) {
-            let parts = split_command(v)
-            if !parts.is_empty() {
-                return parts
+            let t = v.trim()
+            if !t.is_empty() {
+                return t
             }
         }
     }
-    return [if windows { "notepad" } else { "vi" }]
+    return if windows { "notepad" } else { "vi" }
 }
 
-/// Splits a command line on white space. A word may be quoted with `'` or `"` (the quotes are
+/// What the Windows branch of `editor_argv` asks about the file system.
+pub struct Probe {
+    /// Is this path an existing file?
+    pub is_file: fn(str) -> bool
+    /// Is there an executable `WORD.exe` (next to a path, or on `PATH` for a bare name)?
+    pub has_exe: fn(str) -> bool
+}
+
+/// The program and arguments that open `file` in the editor `raw` (the `$VISUAL` / `$EDITOR`
+/// text). Unix: through the shell, as git does (`sh -c 'EDITOR "$1"' sh FILE`), so `code --wait`,
+/// `~/bin/ed` and escapes work. Windows: no shell; the whole value is one word when it is an
+/// existing file (`C:\Program Files\Notepad++\notepad++.exe`), else it is split. A first word
+/// with an extension or an `.exe` runs directly; any other (`code` is `code.cmd`, which a
+/// process start does not find) runs through `cmd /d /s /c`. `file` gets backslashes there.
+pub fn editor_argv(raw: str, file: str, windows: bool, probe: Probe) -> List[str] {
+    if !windows {
+        return ["sh", "-c", "{raw} \"$1\"", "sh", file]
+    }
+    let f = file.replace("/", "\\")
+    if probe.is_file(raw) {
+        return [raw, f]
+    }
+    let words = split_command(raw)
+    if words.is_empty() {
+        return ["notepad", f]
+    }
+    let first = words[0]
+    if has_extension(first) || probe.has_exe(first) {
+        let argv = words.clone()
+        argv.push(f)
+        return argv
+    }
+    let all = words.clone()
+    all.push(f)
+    let line: List[str] = []
+    for w in all {
+        line.push(quote_word(w))
+    }
+    return ["cmd", "/d", "/s", "/c", line.join(" ")]
+}
+
+/// Does the last path component of `p` have an extension?
+fn has_extension(p: str) -> bool {
+    let norm = p.replace("\\", "/")
+    let name = match norm.rsplit_once("/") {
+        some(pair) => pair.1
+        none       => norm
+    }
+    return name.contains(".")
+}
+
+/// `w` in double quotes when it is empty or has white space.
+fn quote_word(w: str) -> str {
+    if w.is_empty() || w.contains(" ") || w.contains("\t") {
+        return "\"{w}\""
+    }
+    return w
+}
+
+/// A `Probe` on the real file system: `.exe` next to a path, else along `PATH`.
+pub fn real_probe(path_var: str) -> Probe {
+    return Probe {
+        is_file: fn(p: str) -> bool => fs.exists(p) && !fs.is_dir(p),
+        has_exe: fn(w: str) -> bool {
+            if w.contains("/") || w.contains("\\") {
+                return fs.exists("{w}.exe")
+            }
+            for d in path_var.split(";") {
+                if !d.is_empty() && fs.exists("{d.replace("\\", "/")}/{w}.exe") {
+                    return true
+                }
+            }
+            return false
+        },
+    }
+}
+
+/// Splits a command line on white space (the Windows path of `editor_argv`). A word may be quoted with `'` or `"` (the quotes are
 /// dropped, white space inside is kept); there is no escape character, so Windows paths with
 /// backslashes survive. An unterminated quote runs to the end.
 pub fn split_command(s: str) -> List[str] {
@@ -75,27 +152,30 @@ pub enum Edit {
 }
 
 /// Writes `text` to a new temp file (`.md`, in a folder of its own under the OS temp
-/// directory), calls `run` with the full command (editor words, then the file) and reads the
+/// directory), calls `run` with `command(file)` (the full command) and reads the
 /// file back. `run` gives `none` when the editor exited 0, else why it did not. The file and
 /// its folder are removed in every case.
-pub fn edit_text(text: str, editor: List[str], run: fn(List[str]) -> str?) -> Edit {
+pub fn edit_text(text: str, command: fn(str) -> List[str], run: fn(List[str]) -> str?) -> Edit {
     let dir = match fs.make_temp_dir("mora-edit-") {
         ok(d)  => d
         err(e) => return Edit.Failed(reason: "cannot make a temp file: {e}")
     }
     let file = "{dir}/prompt.md"
-    let result = edit_in(file, text, editor, run)
+    let result = edit_in(file, text, command, run)
     let _ = fs.remove_tree(dir)
     return result
 }
 
-fn edit_in(file: str, text: str, editor: List[str], run: fn(List[str]) -> str?) -> Edit {
+fn edit_in(
+    file: str,
+    text: str,
+    command: fn(str) -> List[str],
+    run: fn(List[str]) -> str?,
+) -> Edit {
     if let err(e) = fs.write(file, text) {
         return Edit.Failed(reason: "cannot write the temp file: {e}")
     }
-    let cmd = editor.clone()
-    cmd.push(file)
-    if let some(why) = run(cmd) {
+    if let some(why) = run(command(file)) {
         return Edit.Failed(reason: why)
     }
     if !fs.exists(file) {
@@ -119,6 +199,9 @@ pub struct Owner {
     pub secret: bool
     /// The composer is the input of a settings row, a form or a provider entry.
     pub input: bool
+    /// A run, a `!cmd` job or a compaction is in progress (the VM is blocked while the editor
+    /// is open, so the run would freeze and could not be aborted).
+    pub busy: bool
     /// Images are attached to the composer (the editor round trip would lose them).
     pub images: bool
 }
@@ -130,6 +213,9 @@ pub fn refusal(o: Owner) -> str? {
     }
     if o.asking {
         return some("Ctrl+G: answer the question first")
+    }
+    if o.busy {
+        return some("Ctrl+G: wait for the run to finish (or Esc to stop it)")
     }
     if o.panel || o.picker {
         return some("Ctrl+G: close the panel first (Esc)")
@@ -158,19 +244,73 @@ fn env_of(visual: str?, editor: str?) -> fn(str) -> str? {
 }
 
 test "resolve_editor prefers VISUAL, then EDITOR, then the platform default" {
-    assert_eq(resolve_editor(env_of(some("nano"), some("vim")), false), ["nano"])
-    assert_eq(resolve_editor(env_of(none, some("vim")), false), ["vim"])
-    assert_eq(resolve_editor(env_of(some("  "), some("vim")), false), ["vim"])
-    assert_eq(resolve_editor(env_of(some(""), none), false), ["vi"])
-    assert_eq(resolve_editor(env_of(none, none), false), ["vi"])
-    assert_eq(resolve_editor(env_of(none, none), true), ["notepad"])
+    assert_eq(resolve_editor(env_of(some("nano"), some("vim")), false), "nano")
+    assert_eq(resolve_editor(env_of(none, some("vim")), false), "vim")
+    assert_eq(resolve_editor(env_of(some("  "), some("vim")), false), "vim")
+    assert_eq(resolve_editor(env_of(some(""), none), false), "vi")
+    assert_eq(resolve_editor(env_of(none, none), false), "vi")
+    assert_eq(resolve_editor(env_of(none, none), true), "notepad")
+    assert_eq(resolve_editor(env_of(some("  code --wait "), none), false), "code --wait")
 }
 
-test "resolve_editor splits arguments" {
-    assert_eq(resolve_editor(env_of(none, some("code --wait")), false), ["code", "--wait"])
+fn probe_of(files: List[str], exes: List[str]) -> Probe {
+    return Probe {
+        is_file: fn(p: str) -> bool => files.contains(p),
+        has_exe: fn(w: str) -> bool => exes.contains(w),
+    }
+}
+
+test "editor_argv on Unix goes through the shell with the raw value" {
+    let p = probe_of([], [])
     assert_eq(
-        resolve_editor(env_of(some("emacsclient -t  -a ''"), none), false),
-        ["emacsclient", "-t", "-a", ""],
+        editor_argv("vi", "/tmp/x/prompt.md", false, p),
+        ["sh", "-c", "vi \"$1\"", "sh", "/tmp/x/prompt.md"],
+    )
+    assert_eq(
+        editor_argv("code --wait", "/tmp/f.md", false, p),
+        ["sh", "-c", "code --wait \"$1\"", "sh", "/tmp/f.md"],
+    )
+    assert_eq(
+        editor_argv("~/bin/my\\ ed -n", "/tmp/f.md", false, p)[2],
+        "~/bin/my\\ ed -n \"$1\"",
+    )
+}
+
+test "editor_argv on Windows: a whole existing file is one word" {
+    let exe = "C:\\Program Files\\Notepad++\\notepad++.exe"
+    assert_eq(
+        editor_argv(exe, "C:/Users/me/T/prompt.md", true, probe_of([exe], [])),
+        [exe, "C:\\Users\\me\\T\\prompt.md"],
+    )
+}
+
+test "editor_argv on Windows: programs with an extension or an .exe run directly" {
+    assert_eq(
+        editor_argv("notepad", "C:/t/p.md", true, probe_of([], ["notepad"])),
+        ["notepad", "C:\\t\\p.md"],
+    )
+    assert_eq(
+        editor_argv("\"C:\\Ed\\ed.exe\" -w", "C:/t/p.md", true, probe_of([], [])),
+        ["C:\\Ed\\ed.exe", "-w", "C:\\t\\p.md"],
+    )
+    assert_eq(
+        editor_argv("code.cmd --wait", "C:/t/p.md", true, probe_of([], [])),
+        ["code.cmd", "--wait", "C:\\t\\p.md"],
+    )
+}
+
+test "editor_argv on Windows: other programs go through cmd with quoted words" {
+    assert_eq(
+        editor_argv("code --wait", "C:/t/p.md", true, probe_of([], [])),
+        ["cmd", "/d", "/s", "/c", "code --wait C:\\t\\p.md"],
+    )
+    assert_eq(
+        editor_argv("code --wait", "C:/Users/a b/p.md", true, probe_of([], [])),
+        ["cmd", "/d", "/s", "/c", "code --wait \"C:\\Users\\a b\\p.md\""],
+    )
+    assert_eq(
+        editor_argv("   ", "C:/t/p.md", true, probe_of([], [])),
+        ["notepad", "C:\\t\\p.md"],
     )
 }
 
@@ -201,7 +341,7 @@ test "edit_text round trip: the editor sees the text, its result comes back with
     let seen: List[str] = []
     let r = edit_text(
         "hello",
-        ["myed", "--wait"],
+        fn(f: str) => ["myed", "--wait", f],
         fn(cmd: List[str]) -> str? {
             seen.push(cmd[0])
             seen.push(cmd[1])
@@ -225,7 +365,7 @@ test "edit_text: a failing editor or a missing file keeps the old text" {
     let seen: List[str] = []
     let r = edit_text(
         "x",
-        ["ed"],
+        fn(f: str) => ["ed", f],
         fn(cmd: List[str]) -> str? {
             seen.push(cmd[1])
             return some("the editor exited with status 1")
@@ -235,7 +375,7 @@ test "edit_text: a failing editor or a missing file keeps the old text" {
     assert(!fs.exists(seen[0]))
     let r2 = edit_text(
         "x",
-        ["ed"],
+        fn(f: str) => ["ed", f],
         fn(cmd: List[str]) -> str? {
             let _ = fs.remove(cmd[1])
             return none
@@ -247,7 +387,7 @@ test "edit_text: a failing editor or a missing file keeps the old text" {
 test "edit_text keeps an empty result and inner newlines" {
     let r = edit_text(
         "abc",
-        ["ed"],
+        fn(f: str) => ["ed", f],
         fn(cmd: List[str]) -> str? {
             let _ = fs.write(cmd[1], "")
             return none
@@ -256,7 +396,7 @@ test "edit_text keeps an empty result and inner newlines" {
     assert_eq(r, Edit.Done(text: ""))
     let r2 = edit_text(
         "",
-        ["ed"],
+        fn(f: str) => ["ed", f],
         fn(cmd: List[str]) -> str? {
             let _ = fs.write(cmd[1], "a\n\nb\n")
             return none
@@ -273,6 +413,7 @@ fn idle_owner() -> Owner {
         secret: false,
         input: false,
         images: false,
+        busy: false,
     }
 }
 
@@ -293,6 +434,9 @@ test "refusal rules" {
     o = idle_owner()
     o.images = true
     assert(refusal(o).expect("refused").contains("images"))
+    o = idle_owner()
+    o.busy = true
+    assert(refusal(o).expect("refused").contains("wait for the run to finish (or Esc to stop it)"))
     o = idle_owner()
     o.secret = true
     o.asking = true

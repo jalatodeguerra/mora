@@ -690,9 +690,20 @@ impl Ui {
         self.repaint = true
     }
 
+    /// Undoes what a crashed editor or a stopped job may have left on: alternate screen, scroll
+    /// region, attributes and the mouse modes. All harmless when they were off.
+    fn reset_terminal(self) {
+        io.write(
+            "\u{1b}[?1049l\u{1b}[r\u{1b}[0m\u{1b}[?1000l\u{1b}[?1002l\u{1b}[?1003l\u{1b}[?1006l",
+        )
+        io.flush()
+    }
+
     /// Ctrl+Z: stop like a shell job. The live region is erased as on exit (what was committed
     /// stays on screen), `term.suspend` gives the terminal back and stops the process, and
-    /// the repaint follows when the shell continues it. Windows has no job control.
+    /// the repaint follows when the shell continues it. Windows has no job control. (Colibri
+    /// does not say whether `suspend` came back in the foreground; after `bg` the repaint
+    /// goes over the shell until the user does `fg`.)
     fn suspend_ui(self) {
         if platform.is_windows() {
             self.set_hint("Ctrl+Z (suspend) is not available on Windows", 2.5)
@@ -700,39 +711,52 @@ impl Ui {
         }
         self.scr.clear_live()
         let r = term.suspend()
+        self.reset_terminal()
         self.terminal_returned()
         if let err(e) = r {
             self.set_hint("cannot suspend: {e}", 3.0)
         }
     }
 
-    /// Ctrl+G and `/editor`: edit the composer text in `$VISUAL` / `$EDITOR`. The terminal is
-    /// handed over (only the input reader pauses, nothing is drawn while this waits, so a run
-    /// goes on in the background and its events are shown afterwards).
-    fn open_editor(self) {
+    /// Why the editor may not open now (`external.refusal`), `none` when it may.
+    fn editor_refusal(self) -> str? {
         let mut picker = false
         if let some(m) = self.menu {
             picker = m.kind.is_picker()
         }
-        if let some(why) = external.refusal(
+        return external.refusal(
             external.Owner {
                 asking: self.asking.is_some(),
                 panel: self.panel_visible(),
                 picker: picker,
                 secret: self.secret_input(),
                 input: self.set_input || self.entry.is_some() || self.form.is_some(),
+                busy: self.running || !self.busy.is_empty() || !self.live.compacting.is_empty(),
                 images: !self.ed.images().is_empty(),
             },
-        ) {
+        )
+    }
+
+    /// Ctrl+G and `/editor`: edit the composer text in `$VISUAL` / `$EDITOR`. The terminal is
+    /// handed over and the VM waits for the editor (nothing runs meanwhile), so it is refused
+    /// while a run, a `!cmd` job or a compaction is in progress. `seed` replaces the composer
+    /// text first (`/editor some text`).
+    fn open_editor(self, seed: str? = none) {
+        if let some(why) = self.editor_refusal() {
             self.set_hint(why, 2.5)
             return
         }
-        let editor = external.resolve_editor(fn(n: str) => os.env(n), platform.is_windows())
+        if let some(t) = seed {
+            self.ed.set_text(t)
+        }
+        let windows = platform.is_windows()
+        let editor = external.resolve_editor(fn(n: str) => os.env(n), windows)
+        let probe = external.real_probe(os.env("PATH") or "")
         let cwd = self.b.cwd
         self.scr.clear_live()
         let r = external.edit_text(
             self.ed.text(),
-            editor,
+            fn(file: str) => external.editor_argv(editor, file, windows, probe),
             fn(cmd: List[str]) -> str? {
                 let mut o = process.options()
                 o.terminal = true
@@ -750,6 +774,7 @@ impl Ui {
                 }
             },
         )
+        self.reset_terminal()
         self.terminal_returned()
         match r {
             Done(text) => {
@@ -1464,8 +1489,11 @@ impl Ui {
         match name {
             "quit" | "exit" => self.quit = true
             "editor" => {
-                self.ed.clear()
-                self.open_editor()
+                if let some(why) = self.editor_refusal() {
+                    self.set_hint(why, 2.5)
+                } else {
+                    self.open_editor(some(args))
+                }
             }
             "hotkeys" => {
                 let items: List[transcript.Item] = []

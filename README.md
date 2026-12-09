@@ -293,7 +293,7 @@ only the status line above the input box shows it.
 | Tab | complete `/command` or `@file` |
 | Up / Down, PageUp / PageDown, Home / End | in a menu or picker: move the selection (Home / End only in pickers, they keep moving the cursor in the `/` and `@` menus); typing filters (fuzzy), Enter picks, Esc closes |
 | Ctrl+T | show/hide thinking (committed in full for later turns) |
-| Ctrl+G, `/editor` | edit the message in `$VISUAL`, else `$EDITOR`, else `vi` (`notepad` on Windows); the text comes back into the input box when the editor exits 0 (refused in panels, questions and while typing an API key; a run goes on meanwhile) |
+| Ctrl+G, `/editor` | edit the message in `$VISUAL`, else `$EDITOR`, else `vi` (`notepad` on Windows); the text comes back into the input box when the editor exits 0 (refused in panels, questions, while typing an API key and while a run, `!cmd` or /compact is in progress) |
 | Ctrl+Z | suspend mora like a shell job (`fg` continues, and the screen is repainted); not available on Windows |
 | Ctrl+A/E, Alt+B/F, Ctrl+W, Ctrl+U/K, Alt+Backspace | editing |
 
