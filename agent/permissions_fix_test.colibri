@@ -58,6 +58,13 @@ fn kind_of(v: permissions.Verdict) -> str {
     }
 }
 
+fn suggestion_of(v: permissions.Verdict) -> str {
+    return match v {
+        Ask(_, s) => s
+        _         => ""
+    }
+}
+
 fn decide(e: permissions.Engine, c: types.ToolCall) -> str => kind_of(e.decide(c))
 
 fn b(e: permissions.Engine, cmd: str) -> str => decide(e, bash(cmd))
@@ -569,4 +576,25 @@ test "P2: tree -R is not read-only" {
     assert_eq(b(p, "tree -o out"), "deny")
     assert_eq(b(p, "tree --fromfile x"), "deny")
     assert_eq(b(p, "tree -L 2"), "allow")
+}
+
+test "Windows: a temp-dir root with backslashes, mixed-separator paths, rules and suggestions" {
+    let s = permissions.Settings {
+        cwd: "C:\\Users\\u\\AppData\\Local\\Temp\\x",
+        root: "C:\\Users\\u\\AppData\\Local\\Temp\\x",
+        home: "/nonexistent-home",
+        mora_home: "/nonexistent-home/.mora",
+        additional: [],
+        windows: true,
+    }
+    let e = make(permissions.Mode.Default, ["Edit(/ok/**)"], ["Edit(/secret/**)"], s)
+    let dir = "C:\\Users\\u\\AppData\\Local\\Temp\\x"
+    assert_eq(decide(e, pcall("write", "{dir}/ok/a.txt")), "allow")
+    assert_eq(decide(e, pcall("write", "{dir}\\ok\\a.txt")), "allow")
+    assert_eq(decide(e, pcall("write", "c:/users/u/appdata/local/temp/x/secret/b.txt")), "deny")
+    let v = e.decide(pcall("write", "{dir}/other/1.txt"))
+    assert_eq(kind_of(v), "ask")
+    assert_eq(suggestion_of(v), "Edit(/other/**)")
+    e.add_rule(rule(permissions.Kind.Allow, suggestion_of(v)))
+    assert_eq(decide(e, pcall("write", "{dir}/other/2.txt")), "allow")
 }
