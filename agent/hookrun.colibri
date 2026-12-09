@@ -7,6 +7,7 @@ import agent.hookcfg
 import util.abort
 import util.jsonx
 import util.platform
+import util.proc
 
 /// What a hook process did.
 pub struct Ran {
@@ -66,7 +67,7 @@ impl Verdict {
 fn expire(child: process.Child, secs: float, expired: List[bool]) {
     wait(secs)
     expired[0] = true
-    let _ = child.kill()
+    proc.kill_tree(child)
 }
 
 /// Runs `h.command` in the shell of the `bash` tool, in `cwd`, with `input` on its standard
@@ -104,11 +105,11 @@ pub fn run(
         }
     }
     let token = ab.on_abort(fn() {
-        let _ = child.kill()
+        proc.kill_tree(child)
     })
     defer ab.remove(token)
     defer {
-        let _ = child.kill()
+        proc.kill_tree(child)
     }
     let expired = [false]
     let timer = go expire(child, h.timeout, expired)

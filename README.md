@@ -587,7 +587,9 @@ tools manage the jobs (`tools/jobs`, `tools/bash_jobs`):
   (`[running]`, `[exited N]` or `[killed]`). `wait` (seconds, at most 300) waits until the job exits or
   new output arrives. Without `id` it lists the jobs. Only the last 1 MB of a job's output is kept; a
   reader that fell behind is told how many bytes were dropped.
-- `bash_kill {id}` kills the job's whole process group and returns its last unread output.
+- `bash_kill {id}` kills the job's whole process group and returns its last unread output. Windows has
+  no process groups for Colibri's `Options.group`, so there (for `bash_kill`, timeouts, aborts, session
+  close and command hooks) the tree is ended with `taskkill /T /F /PID <pid>` (`util/proc.colibri`).
 
 At most 16 jobs run at once. Every job is killed when the session ends: print mode finishes, the TUI
 quits, an ACP session is closed (tools have a `close()` hook; `Built.close` and the ACP session close
