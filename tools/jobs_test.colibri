@@ -51,17 +51,27 @@ test "background: returns a job id and early output, then bash_output reads the 
     let (b, out, _) = shell()
     defer b.close()
     let started = time.now()
-    let r = run_bg(b, dir, "echo first; sleep 1.5; echo last-$((1+1))")
-    assert(time.now() - started < 1.4)
+    // the call waits about a second for early output; the command runs far longer (slow
+    // process start on Windows must not let it finish first)
+    let r = run_bg(b, dir, "echo first; sleep 4; echo last-$((1+1))")
+    assert(time.now() - started < 3.5)
     assert(!r.is_error)
     assert(r.content.starts_with("Started background job j1: "))
     assert(r.content.contains("first"))
     assert(!r.content.contains("last-2"))
     assert(r.content.contains("[running]"))
-    let more = out.run(args([("id", s("j1")), ("wait", n(10))]), ctx(dir)).expect("run")
-    assert(more.content.contains("last-2"))
-    assert(!more.content.contains("first"))
-    assert(more.content.ends_with("[exited 0]"))
+    // the last line can arrive a moment before the exit is seen: read until the job has exited
+    let mut more = out.run(args([("id", s("j1")), ("wait", n(10))]), ctx(dir)).expect("run").content
+    let mut tries = 0
+    while !more.ends_with("[exited 0]") && tries < 5 {
+        tries += 1
+        more = more +
+            "\n" +
+            out.run(args([("id", s("j1")), ("wait", n(10))]), ctx(dir)).expect("run").content
+    }
+    assert(more.contains("last-2"))
+    assert(!more.contains("first"))
+    assert(more.ends_with("[exited 0]"), more)
     let again = out.run(args([("id", s("j1"))]), ctx(dir)).expect("run")
     assert_eq(again.content, "(no new output)\n[exited 0]")
 }
@@ -191,17 +201,17 @@ test "foreground: output is reported while the command runs, throttled" {
         abort: abort.Abort.new(),
         on_progress: fn(t) { chunks.push(t) },
     }
-    let command = "i=0; while [ $i -lt 40 ]; do echo tick-$i; i=$((i+1)); sleep 0.05; done"
+    // bursts of 20 lines: one chunk per line would be 100 chunks; throttled it is ~10 a second
+    let command = "i=0; while [ $i -lt 100 ]; do echo tick-$i; i=$((i+1)); [ $((i % 20)) -eq 0 ] && sleep 0.3; done; true"
     let started = time.now()
     let r = (bash.BashTool {}).run(args([("command", s(command))]), c).expect("run")
     let elapsed = time.now() - started
-    assert(r.content.contains("tick-39"))
-    assert(chunks.len() >= 3, "{chunks.len()} chunks")
-    // about ten a second: the bound follows the real run time (slower shells on Windows), and
-    // stays well under one chunk per line (40)
+    assert(r.content.contains("tick-99"))
+    assert(chunks.len() >= 2, "{chunks.len()} chunks")
+    // about ten a second: the bound follows the real run time (slower shells on Windows)
     let limit = int(elapsed * 10.0) + 3
     assert(chunks.len() <= limit, "{chunks.len()} chunks in {elapsed}s")
-    assert(chunks.len() < 40, "{chunks.len()} chunks")
+    assert(chunks.len() < 100, "{chunks.len()} chunks: not throttled")
     assert(chunks[0].starts_with("tick-0"))
     // chunks are consecutive pieces of the output
     assert(r.content.starts_with(chunks.join("")))
