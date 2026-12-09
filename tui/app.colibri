@@ -2,10 +2,12 @@
 /// agent coroutine, a timer and the signal watcher all feed. State changes happen only in
 /// `Ui.handle`; `Ui.draw` turns the state into one frame (commit finished lines, redraw the live
 /// area) through `tui.screen`.
+import fs
 import io
 import os
 import term
 import time
+import agent.ask
 import agent.events
 import agent.loop
 import agent.store
@@ -18,10 +20,15 @@ import resources.templates
 import session.jsonl
 import tools.bash
 import tui.ansi
+import tui.banner
 import tui.commands
 import tui.editor
 import tui.history
+import tui.picker
+import tui.provider
+import tui.question
 import tui.screen
+import tui.settings
 import tui.sources
 import tui.transcript
 import tui.viewkit
@@ -45,8 +52,15 @@ pub enum Msg {
     Settled(seq: int)
     /// SIGINT / SIGTERM.
     Signal(terminate: bool)
-    /// The model catalogs were fetched.
-    Models(items: List[commands.MenuItem], windows: Map[str, int])
+    /// The catalog of provider `id` was fetched (`error` set when it failed); `added`: the
+    /// provider was just added with the form.
+    ProviderModels(
+        id: str,
+        items: List[commands.MenuItem],
+        windows: Map[str, int],
+        error: str?,
+        added: bool,
+    )
     /// A `/compact` finished (`error` set when it failed).
     CompactDone(error: str?)
     /// A `!cmd` finished.
@@ -55,10 +69,35 @@ pub enum Msg {
     Files(files: List[str])
     /// A warning from a background job that must not write to the terminal itself.
     Warn(text: str)
+    /// The `ask_user` tool asks; the answer goes back through `reply`.
+    Ask(q: ask.Question, reply: Channel[ask.Answer])
+}
+
+/// What the `ask_user` tool calls (in the agent's coroutine): it hands the question to the UI
+/// and waits for the user's answer.
+class ChannelAsker {
+    ch: Channel[Msg]
+}
+
+impl ask.Asker for ChannelAsker {
+    fn ask(self, q: ask.Question, cancel: abort.Abort) -> ask.Answer {
+        let reply = Channel[ask.Answer]()
+        // an abort while the question is open (or one that already happened) unblocks the wait
+        let token = cancel.on_abort(fn() {
+            let _ = reply.try_send(ask.Answer.Dismissed)
+        })
+        defer cancel.remove(token)
+        self.ch.send(Msg.Ask(q: q.clone(), reply: reply.clone()))
+        return reply.recv() or ask.Answer.Dismissed
+    }
 }
 
 /// Seconds the second Ctrl+C has to come within to exit.
 const CTRL_C_WINDOW = 0.5
+/// Stepped numbers of `/settings` are written once the keys stop for this long (seconds).
+const STEP_DEBOUNCE = 0.4
+/// How long the `saved` mark of a setting stays.
+const SAVED_SECS = 1.5
 
 class Ui {
     b: cli_app.Built
@@ -76,6 +115,9 @@ class Ui {
     running: bool = false
     /// `compact` or `shell` while one of those jobs runs, else empty.
     busy: str = ""
+    /// What the busy job shows in the running line (`running !ls`, `compacting`), and when it began.
+    busy_label: str = ""
+    busy_start: float = 0.0
     menu: commands.Menu? = none
     frame: int = 0
     tick_pending: bool = false
@@ -98,6 +140,8 @@ class Ui {
     run_cache: int = 0
     ctx_tokens: int = 0
     ctx_window: int = 0
+    /// The last run ended with an error (the footer dot turns rose).
+    last_failed: bool = false
     model_name: str = ""
     /// Model picked with `/model`; `/new` and `/resume` build their agent with it.
     model_ref: types.ModelRef? = none
@@ -108,7 +152,39 @@ class Ui {
     files_loaded: bool = false
     files_loading: bool = false
     slash_rows: List[commands.MenuItem] = []
-    model_rows: List[commands.MenuItem] = []
+    /// The model picker: what it is for and what it does with the pick, the catalogs fetched so
+    /// far (rows, errors, the providers still being asked).
+    pick: picker.Spec? = none
+    pick_cb: fn(str) = fn(v: str) {}
+    cat_rows: Map[str, List[commands.MenuItem]] = Map[str, List[commands.MenuItem]]()
+    cat_err: Map[str, str] = Map[str, str]()
+    cat_loading: Set[str] = Set[str]()
+    /// `/provider`: the "add a custom provider" form in progress.
+    form: provider.Form? = none
+    /// Provider a pending `/provider remove` confirmation is about.
+    confirm_id: str = ""
+    /// The question of the model on screen, where its answer goes, and what the editor held
+    /// before it (given back afterwards).
+    asking: question.Panel? = none
+    /// The run was aborted and has not reported back yet: questions that arrive are skipped.
+    aborting: bool = false
+    ask_reply: Channel[ask.Answer]? = none
+    ask_draft: str = ""
+    /// `/settings`: the panel is open (hidden while a picker or an input of a row is up).
+    settings_open: bool = false
+    set_rows: List[settings.Row] = []
+    set_sel: int = 0
+    /// Key of the row being edited with a picker or the editor, empty while the panel has the keys.
+    set_key: str = ""
+    /// The editor takes the value of the row `set_key`.
+    set_input: bool = false
+    /// A stepped number waits here (debounced) to be written: key, text and when it is due.
+    pend_key: str = ""
+    pend_text: str = ""
+    pend_at: float = 0.0
+    /// The row just saved shows a `saved` mark until `saved_until`.
+    saved_key: str = ""
+    saved_until: float = 0.0
     windows: Map[str, int] = Map[str, int]()
     shell_abort: abort.Abort? = none
     compact_events: bool = false
@@ -178,10 +254,43 @@ fn compact_job(agent: loop.Agent, focus: str, ch: Channel[Msg]) {
     }
 }
 
-fn load_models(reg: providers.Registry, ch: Channel[Msg]) {
+fn load_provider_models(reg: providers.Registry, id: str, added: bool, ch: Channel[Msg]) {
     let windows = Map[str, int]()
-    let items = sources.model_items(reg, windows)
-    ch.send(Msg.Models(items: items.clone(), windows: windows.clone()))
+    let spec = reg.get(id) or {
+        ch.send(
+            Msg.ProviderModels(
+                id: id,
+                items: [],
+                windows: windows.clone(),
+                error: some("unknown provider"),
+                added: added,
+            ),
+        )
+        return
+    }
+    match reg.catalog(spec) {
+        ok(cat) => {
+            let items = sources.catalog_items(id, cat, windows)
+            ch.send(
+                Msg.ProviderModels(
+                    id: id,
+                    items: items.clone(),
+                    windows: windows.clone(),
+                    error: none,
+                    added: added,
+                ),
+            )
+        }
+        err(e) => ch.send(
+            Msg.ProviderModels(
+                id: id,
+                items: [],
+                windows: windows.clone(),
+                error: some("{e}"),
+                added: added,
+            ),
+        )
+    }
 }
 
 fn files_job(cwd: str, ch: Channel[Msg]) {
@@ -214,16 +323,48 @@ fn clip(s: str, n: int) -> str {
     return "{s.get(0..cut) or ""}…"
 }
 
-fn banner_text() -> str {
-    return "mora {providers.VERSION} · / for commands · @ for files · ! for shell"
-}
-
 impl Ui {
+    /// What the start screen says about this session.
+    fn banner_info(self, resumed: int) -> banner.Info {
+        let extra: List[str] = []
+        if fs.exists("{self.b.cwd}/AGENTS.md") {
+            extra.push("AGENTS.md")
+        } else if fs.exists("{self.b.cwd}/CLAUDE.md") {
+            extra.push("CLAUDE.md")
+        }
+        let ns = self.b.skills.len()
+        if ns > 0 {
+            extra.push("{ns} skill{if ns == 1 { "" } else { "s" }}")
+        }
+        let mut mode = ""
+        if let some(o) = self.b.agent_cfg.orchestrator {
+            if !o.planner.is_empty() && !o.executor.is_empty() {
+                mode = "planner {o.planner[0].model} → executor {o.executor[0].model}"
+            }
+        }
+        let model = match self.model_ref {
+            some(m) => m.to_str()
+            none    => self.b.models[0].to_str()
+        }
+        return banner.Info {
+            version: providers.VERSION,
+            model: model,
+            ctx_window: self.ctx_window,
+            cwd: commands.short_cwd(self.b.cwd, self.home_dir),
+            project_extra: extra.join(" · "),
+            mode: mode,
+            session: if resumed > 0 { "resumed {resumed} messages" } else { "new" },
+            resume_hint: resumed == 0,
+        }
+    }
+
     fn animating(self) -> bool {
         return self.running
             || !self.busy.is_empty()
             || !self.live.compacting.is_empty()
             || (!self.hint.is_empty() && self.hint_until > 0.0)
+            || !self.pend_key.is_empty()
+            || !self.saved_key.is_empty()
     }
 
     fn notice(self, level: transcript.Level, text: str) {
@@ -265,7 +406,7 @@ impl Ui {
             cwd: commands.short_cwd(self.b.cwd, self.home_dir),
             branch: self.branch,
             model: self.model_name,
-            working: self.running || !self.busy.is_empty(),
+            waiting: self.asking.is_some(),
             frame: self.frame,
             ctx_tokens: self.ctx_tokens,
             ctx_window: self.ctx_window,
@@ -276,6 +417,7 @@ impl Ui {
             todo_total: n,
             subagents: self.live.subs.len(),
             hint: self.hint,
+            failed: self.last_failed,
         }
     }
 
@@ -322,21 +464,87 @@ impl Ui {
     fn live_frame(self) -> (List[str], (int, int)?) {
         let now = time.now()
         let lines: List[str] = transcript.render_live(self.live, self.w, self.st, self.frame, now)
+        if !self.running && !self.busy.is_empty() && self.live.compacting.is_empty() {
+            lines.push(
+                transcript.busy_line(
+                    self.busy_label,
+                    self.busy_start,
+                    self.w,
+                    self.st,
+                    self.frame,
+                    now,
+                ),
+            )
+        }
         let below: List[str] = self.q.render(self.w, self.st)
         if let some(m) = self.menu {
+            // as many rows as fit above the editor box (3 rows) and the footer
+            let cap = if m.kind.is_picker() { commands.PICKER_MAX_ROWS } else { commands.MENU_ROWS }
+            m.fit_rows(self.h - lines.len() - below.len() - 4, cap)
             for l in m.render(self.w, self.st) {
                 below.push(l)
             }
         }
-        let border = if self.running || !self.busy.is_empty() {
-            ansi.WARN_SGR
+        let working = self.running || !self.busy.is_empty()
+        let border = self.theme.code(if working { ansi.Hue.Border } else { ansi.Hue.Berry })
+        let mut hint = if self.running {
+            "⏎ steer · alt+⏎ queue"
         } else {
-            ansi.GREY_SGR
+            "⏎ send · ctrl+j newline"
         }
-        let view = self.ed.render(self.w, self.theme, border, placeholder: "Message mora")
+        let mut ph = "Ask mora to build, fix or explain…"
+        if let some(p) = self.asking {
+            // rows left for the panel: the editor box (at least 3) and the footer stay
+            let room = self.h - lines.len() - below.len() - 4
+            for l in p.render(self.w, self.st, room) {
+                below.push(l)
+            }
+            ph = if p.typing { p.placeholder() } else { "Answer the question above" }
+            hint = ""
+        }
+        if let some(f) = self.form {
+            ph = f.placeholder()
+            hint = ""
+            if self.menu.is_none() {
+                below.push(
+                    viewkit.fit(viewkit.paint(self.st, viewkit.Tone.Dim, "  {f.header()}"), self.w),
+                )
+            }
+        }
+        if self.set_input {
+            ph = "value, or empty"
+            hint = ""
+            for r in self.set_rows {
+                if r.key == self.set_key {
+                    below.push(
+                        viewkit.fit(
+                            viewkit.paint(
+                                self.st,
+                                viewkit.Tone.Dim,
+                                "  {settings.input_header(r)}",
+                            ),
+                            self.w,
+                        ),
+                    )
+                }
+            }
+        }
+        let view = self.ed.render(self.w, self.theme, border, placeholder: ph, hint: hint)
         let panel = self.expanded_panel(lines.len() + below.len() + view.lines.len() + 1)
         for l in panel {
             lines.push(l)
+        }
+        if self.panel_shown() {
+            let room = self.h - lines.len() - below.len() - view.lines.len() - 1
+            let sv = settings.View {
+                editing: self.set_input,
+                text: self.ed.text(),
+                saved_key: self.saved_key,
+                path: commands.short_cwd("{self.b.home}/config.json", self.home_dir),
+            }
+            for l in settings.render(self.set_rows, self.set_sel, self.w, room, self.st, sv) {
+                lines.push(l)
+            }
         }
         for l in below {
             lines.push(l)
@@ -371,6 +579,7 @@ impl Ui {
             Tick => {
                 self.tick_pending = false
                 self.frame += 1
+                self.settings_tick()
             }
             Settled(seq) => {
                 if seq == self.resize_seq {
@@ -387,17 +596,10 @@ impl Ui {
                 self.files_loaded = true
                 self.update_menu()
             }
-            Warn(text) => self.notice(transcript.Level.Warn, text)
-            Models(items, windows) => {
-                self.model_rows = items
-                for (k, v) in windows {
-                    self.windows[k] = v
-                }
-                if let some(menu) = self.menu {
-                    if menu.kind == commands.MenuKind.Model {
-                        self.open_model_menu(menu.query)
-                    }
-                }
+            Warn(text)    => self.notice(transcript.Level.Warn, text)
+            Ask(q, reply) => self.open_question(q, reply)
+            ProviderModels(id, items, windows, error, added) => {
+                self.on_provider_models(id, items, windows, error, added)
             }
             CompactDone(error) => {
                 self.busy = ""
@@ -457,6 +659,7 @@ impl Ui {
                 self.refresh_ctx()
             }
             AgentEnd(o) => {
+                self.last_failed = o.stop == types.StopReason.Error
                 self.tok_in += o.usage.input
                 self.tok_out += o.usage.output
                 self.cache_read += o.usage.cache_read
@@ -471,6 +674,7 @@ impl Ui {
 
     fn on_done(self, o: events.Outcome) {
         self.running = false
+        self.aborting = false
         // steering that arrived too late for this run is sent as the next message
         let late = self.q.steer.clone()
         if !late.is_empty() {
@@ -501,7 +705,23 @@ impl Ui {
     // ---- keys ----
 
     fn on_key(self, k: term.Key) {
+        if self.asking.is_some() {
+            self.on_question_key(k)
+            return
+        }
         if self.on_menu_key(k) {
+            return
+        }
+        if self.panel_visible() {
+            self.on_settings_key(k)
+            return
+        }
+        if self.set_input && k.code == .Esc {
+            self.cancel_setting_input()
+            return
+        }
+        if self.form.is_some() && k.code == .Esc {
+            self.cancel_form()
             return
         }
         if self.expanded && k.code == .Esc {
@@ -561,6 +781,14 @@ impl Ui {
     }
 
     fn ctrl_c(self) {
+        if self.set_input {
+            self.cancel_setting_input()
+            return
+        }
+        if self.form.is_some() {
+            self.cancel_form()
+            return
+        }
         let now = time.now()
         if !self.ed.is_empty() {
             self.ed.clear()
@@ -600,6 +828,10 @@ impl Ui {
     /// Quitting: aborts a run, a `/compact` or a `!cmd`, lets the run wind down (so subprocesses
     /// are killed) while its events still reach the transcript, and prints what was streamed.
     fn shutdown(self) {
+        // a stepped number still waiting for its debounce is written before quitting
+        self.flush_pending()
+        self.aborting = true
+        self.finish_question(ask.Answer.Dismissed)
         self.q.follow = []
         let _ = self.agent.take_steering()
         if self.running || self.busy == "compact" {
@@ -616,7 +848,8 @@ impl Ui {
                         Agent(_) | Done(_) | CompactDone(_) | ShellDone(_, _, _, _) => self.handle(
                             m,
                         )
-                        _ => {}
+                        Ask(_, reply) => reply.send(ask.Answer.Dismissed)
+                        _             => {}
                     }
                 }
                 _ => waited += 0.1
@@ -629,6 +862,8 @@ impl Ui {
     }
 
     fn abort_run(self) {
+        self.aborting = self.running
+        self.finish_question(ask.Answer.Dismissed)
         let _ = self.agent.take_steering()
         self.give_back(self.q.take_all())
         if self.running || self.busy == "compact" {
@@ -637,6 +872,89 @@ impl Ui {
         if let some(a) = self.shell_abort {
             a.abort()
         }
+    }
+
+    // ---- questions of the model ----
+
+    /// The model asks: the question takes the keys (and, for a text answer, the editor) until
+    /// it is answered or skipped.
+    fn open_question(self, q: ask.Question, reply: Channel[ask.Answer]) {
+        if self.asking.is_some() || !self.running || self.aborting {
+            // one at a time (the tool is sequential); a stray second one is skipped
+            reply.send(ask.Answer.Dismissed)
+            return
+        }
+        self.ask_draft = self.ed.text()
+        self.ed.clear()
+        self.menu = none
+        self.expanded = false
+        self.asking = some(question.Panel.new(q))
+        self.ask_reply = some(reply)
+    }
+
+    fn on_question_key(self, k: term.Key) {
+        let p = self.asking or return
+        if k.ctrl && k.code == .Char('d') {
+            self.quit = true
+            return
+        }
+        if k.ctrl && k.code == .Char('c') {
+            // abort the run: the question is skipped on the way
+            self.abort_run()
+            return
+        }
+        let mut step = question.Step.Idle
+        if p.typing {
+            if k.code == .Esc {
+                step = p.typing_esc()
+                self.ed.clear()
+            } else {
+                match self.ed.handle_key(k) {
+                    Submit | SubmitAlt => step = p.submit_text(self.ed.submit_text())
+                    _                  => {}
+                }
+            }
+        } else {
+            step = p.key(k)
+        }
+        match step {
+            Done(a) => self.finish_question(a)
+            Dismiss => self.finish_question(ask.Answer.Dismissed)
+            Type    => self.ed.clear()
+            Idle    => {}
+        }
+    }
+
+    /// Ends the open question (if any) with `a`: both lines go to the scrollback and the tool
+    /// gets its answer.
+    fn finish_question(self, a: ask.Answer) {
+        let p = self.asking or return
+        let skipped = match a {
+            Dismissed => true
+            _         => false
+        }
+        let shown = match a {
+            Dismissed           => "skipped"
+            Text(t)             => t
+            Unavailable(reason) => reason
+            Picked(labels, other) => {
+                let parts = labels.clone()
+                if let some(o) = other {
+                    parts.push("Other: {o}")
+                }
+                if parts.is_empty() { "(none selected)" } else { parts.join(", ") }
+            }
+        }
+        self.commit_items(
+            [transcript.Item.Asked(question: p.q.text, answer: shown, skipped: skipped)],
+        )
+        self.asking = none
+        self.ed.set_text(self.ask_draft)
+        self.ask_draft = ""
+        if let some(r) = self.ask_reply {
+            r.send(a.clone())
+        }
+        self.ask_reply = none
     }
 
     // ---- menus ----
@@ -648,8 +966,15 @@ impl Ui {
         match k.code {
             .Esc => {
                 self.menu = none
-                if menu.kind == commands.MenuKind.Model || menu.kind == commands.MenuKind.Session {
+                if menu.kind.is_picker() {
                     self.ed.clear()
+                }
+                self.pick = none
+                self.confirm_id = ""
+                // back to the panel (when a row of it opened this menu)
+                self.set_key = ""
+                if self.form.is_some() {
+                    self.cancel_form()
                 }
                 return true
             }
@@ -662,6 +987,27 @@ impl Ui {
             .Down => {
                 if plain {
                     menu.down()
+                    return true
+                }
+            }
+            .PageUp => {
+                menu.page(-1)
+                return true
+            }
+            .PageDown => {
+                menu.page(1)
+                return true
+            }
+            .Home => {
+                // Home / End keep moving the cursor of the editor in the slash and file menus
+                if menu.kind.is_picker() {
+                    menu.home()
+                    return true
+                }
+            }
+            .End => {
+                if menu.kind.is_picker() {
+                    menu.end()
                     return true
                 }
             }
@@ -705,11 +1051,25 @@ impl Ui {
                 self.update_menu()
             }
             Model => {
-                let typed = self.ed.text().trim()
-                let value = if let some(it) = sel { it.value } else { typed }
+                let spec = self.pick or return
+                let value = if let some(it) = sel {
+                    it.value
+                } else {
+                    match picker.typed_value(spec, self.ed.text()) {
+                        ok(v) => v
+                        err(e) => {
+                            if !self.ed.text().trim().is_empty() {
+                                self.notice(transcript.Level.Error, "{e}")
+                            }
+                            return
+                        }
+                    }
+                }
+                let cb = self.pick_cb
                 self.menu = none
+                self.pick = none
                 self.ed.clear()
-                self.switch_model(value)
+                cb(value)
             }
             Session => {
                 let it = sel or return
@@ -717,14 +1077,45 @@ impl Ui {
                 self.ed.clear()
                 self.resume_session(it.value)
             }
+            Provider => {
+                let it = sel or return
+                self.menu = none
+                self.ed.clear()
+                if it.value == provider.ADD_ROW {
+                    self.start_form()
+                } else {
+                    self.pick_provider(it.value)
+                }
+            }
+            Choice => {
+                let it = sel or return
+                self.menu = none
+                self.ed.clear()
+                self.on_choice(it.value)
+            }
+            Setting => {
+                let it = sel or return
+                self.menu = none
+                self.ed.clear()
+                let key = self.set_key
+                if self.save_setting(key, it.value, false) {
+                    self.set_key = ""
+                    let _ = self.load_settings_rows()
+                }
+            }
         }
     }
 
     /// Opens, updates or closes the slash / file menu to match the editor text. Pickers (model,
     /// session) filter by the editor text instead.
     fn update_menu(self) {
+        if self.set_input {
+            // a value such as `/bin/zsh` is not a command
+            self.menu = none
+            return
+        }
         if let some(m) = self.menu {
-            if m.kind == commands.MenuKind.Model || m.kind == commands.MenuKind.Session {
+            if m.kind.is_picker() {
                 m.set_query(self.ed.text().trim())
                 return
             }
@@ -779,33 +1170,19 @@ impl Ui {
         self.menu = none
     }
 
-    fn open_model_menu(self, query: str) {
-        let rows: List[commands.MenuItem] = []
-        let seen = Set[str]()
-        for m in self.model_rows {
-            rows.push(m)
-            seen.add(m.value)
-        }
-        for ref in self.b.models {
-            let v = ref.to_str()
-            if !seen.contains(v) {
-                rows.insert(0, commands.MenuItem { value: v, label: v, desc: "current" })
-            }
-        }
-        let m = commands.Menu.new(
-            commands.MenuKind.Model,
-            "model (type to filter, provider/model to enter one)",
-            rows,
-        )
-        m.set_query(query)
-        self.menu = some(m)
-    }
-
     // ---- submit and commands ----
 
     fn submit(self, alt: bool) {
         let text = self.ed.submit_text()
         self.menu = none
+        if self.set_input {
+            self.setting_submit(text)
+            return
+        }
+        if self.form.is_some() {
+            self.form_submit(text)
+            return
+        }
         match commands.parse_input(text) {
             Empty => {}
             Shell(cmd, send) => {
@@ -849,6 +1226,7 @@ impl Ui {
     }
 
     fn start_run(self, shown: str, prompt: str) {
+        self.aborting = false
         self.commit_items(transcript.push_user(self.live, shown, time.now()))
         self.running = true
         self.live.running = true
@@ -906,19 +1284,29 @@ impl Ui {
             "compact" => {
                 if self.need_idle("/compact") {
                     self.busy = "compact"
+                    self.busy_label = "compacting"
+                    self.busy_start = time.now()
                     self.compact_events = false
                     let _ = go compact_job(self.agent, args, self.ch)
                 }
             }
             "model" => {
                 if args.is_empty() {
-                    if self.model_rows.is_empty() {
-                        let _ = go load_models(self.b.registry, self.ch)
-                    }
                     self.ed.clear()
-                    self.open_model_menu("")
+                    let cur = self.model_ref or self.b.models[0]
+                    self.open_model_picker(
+                        "Model",
+                        cur.to_str(),
+                        fn(v: str) { self.switch_model(v) },
+                    )
                 } else {
                     self.switch_model(args)
+                }
+            }
+            "provider" => self.provider_command(args)
+            "settings" => {
+                if self.need_idle("/settings") {
+                    self.open_settings()
                 }
             }
             _ => {
@@ -948,6 +1336,11 @@ impl Ui {
     }
 
     fn switch_model(self, spec: str) {
+        let _ = self.apply_model(spec)
+    }
+
+    /// Switches to `spec` (`provider/model`); the full name when it worked.
+    fn apply_model(self, spec: str) -> str? {
         match types.ModelRef.parse(spec) {
             ok(ref) => {
                 self.agent.set_models([ref])
@@ -956,10 +1349,732 @@ impl Ui {
                 let full = ref.to_str()
                 self.ctx_window = self.windows.get(full)
                     or config.context_window_for(self.b.cfg, full)
+                // compaction measures against the window of the model now in use
+                if self.ctx_window > 0 {
+                    let mut cs = self.agent.compaction_settings()
+                    cs.context_window = self.ctx_window
+                    self.b.set_compaction(cs)
+                }
                 self.refresh_ctx()
                 self.notice(transcript.Level.Dim, "model: {full}")
+                return some(full)
             }
-            err(e) => self.notice(transcript.Level.Error, "{e}")
+            err(e) => {
+                self.notice(transcript.Level.Error, "{e}")
+                return none
+            }
+        }
+    }
+
+    // ---- /settings ----
+
+    /// The panel has the keys.
+    fn panel_visible(self) -> bool {
+        return self.settings_open
+            && self.asking.is_none()
+            && self.menu.is_none()
+            && self.set_key.is_empty()
+    }
+
+    /// The panel is on screen: also while a row is typed into.
+    fn panel_shown(self) -> bool {
+        return self.settings_open
+            && self.asking.is_none()
+            && self.menu.is_none()
+            && (self.set_key.is_empty() || self.set_input)
+    }
+
+    /// Reads config.json into the rows of the panel; `false` (with a notice) when it is unreadable.
+    fn load_settings_rows(self) -> bool {
+        match config.read_raw(self.b.home) {
+            ok(raw) => {
+                let env = settings.Env {
+                    home: self.b.home,
+                    session_path: self.session_path,
+                    version: providers.VERSION,
+                }
+                self.set_rows = settings.build_rows(raw, env)
+                if self.set_sel >= self.set_rows.len() {
+                    self.set_sel = 0
+                }
+                return true
+            }
+            err(e) => {
+                self.notice(transcript.Level.Error, "{e}")
+                return false
+            }
+        }
+    }
+
+    fn open_settings(self) {
+        self.ed.clear()
+        self.menu = none
+        self.set_key = ""
+        self.set_input = false
+        self.set_sel = 0
+        self.expanded = false
+        if self.load_settings_rows() {
+            self.settings_open = true
+        }
+    }
+
+    fn close_settings(self) {
+        self.flush_pending()
+        self.settings_open = false
+        self.set_key = ""
+        self.set_input = false
+        self.saved_key = ""
+    }
+
+    /// Writes a stepped number that is due (or all of them with `force`).
+    fn settings_tick(self) {
+        if !self.pend_key.is_empty() && time.now() >= self.pend_at {
+            self.flush_pending()
+        }
+        if !self.saved_key.is_empty() && time.now() >= self.saved_until {
+            self.saved_key = ""
+        }
+    }
+
+    fn flush_pending(self) {
+        if self.pend_key.is_empty() {
+            return
+        }
+        let key = self.pend_key
+        let text = self.pend_text
+        self.pend_key = ""
+        self.pend_text = ""
+        if self.save_setting(key, text, true) {
+            self.mark_saved(key)
+        } else {
+            let _ = self.load_settings_rows()
+        }
+    }
+
+    fn mark_saved(self, key: str) {
+        self.saved_key = key
+        self.saved_until = time.now() + SAVED_SECS
+    }
+
+    fn setting_limits(self) -> settings.Limits {
+        return settings.limits_of(self.set_rows, self.agent.compaction_settings().context_window)
+    }
+
+    fn on_settings_key(self, k: term.Key) {
+        let plain = !k.alt && !k.ctrl && !k.shift
+        let big = k.alt || k.shift
+        match k.code {
+            .Esc => self.close_settings()
+            .Up => {
+                if plain {
+                    self.set_sel = settings.step(self.set_rows, self.set_sel, -1)
+                }
+            }
+            .Down => {
+                if plain {
+                    self.set_sel = settings.step(self.set_rows, self.set_sel, 1)
+                }
+            }
+            .Left => {
+                if !k.ctrl {
+                    self.act_setting(if big { settings.Input.BigLeft } else { settings.Input.Left })
+                }
+            }
+            .Right => {
+                if !k.ctrl {
+                    self.act_setting(
+                        if big { settings.Input.BigRight } else { settings.Input.Right },
+                    )
+                }
+            }
+            .PageUp   => self.act_setting(settings.Input.BigRight)
+            .PageDown => self.act_setting(settings.Input.BigLeft)
+            .Enter => {
+                if plain {
+                    self.act_setting(settings.Input.Enter)
+                }
+            }
+            .Delete | .Backspace => {
+                if plain {
+                    self.act_setting(settings.Input.Reset)
+                }
+            }
+            .Char(c) => {
+                if plain && c == ' ' {
+                    self.act_setting(settings.Input.Space)
+                } else if plain && (c == 'r' || c == 'R') {
+                    self.act_setting(settings.Input.Reset)
+                } else if k.ctrl {
+                    match self.ed.handle_key(k) {
+                        CtrlC => self.close_settings()
+                        CtrlD => self.quit = true
+                        _     => {}
+                    }
+                    self.ed.clear()
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// What key `inp` does on the selected row.
+    fn act_setting(self, inp: settings.Input) {
+        if self.set_sel < 0 || self.set_sel >= self.set_rows.len() {
+            return
+        }
+        let r = self.set_rows[self.set_sel]
+        let act = settings.react(r, inp, self.setting_limits())
+        match act {
+            Nothing => {}
+            Save(text) => {
+                if r.kind == settings.Kind.Number {
+                    self.step_setting(self.set_sel, r.key, text)
+                } else {
+                    self.flush_pending()
+                    if self.save_setting(r.key, text, true) {
+                        self.mark_saved(r.key)
+                    }
+                    let _ = self.load_settings_rows()
+                }
+            }
+            Reset => {
+                self.flush_pending()
+                self.reset_setting(r)
+            }
+            Type => {
+                self.flush_pending()
+                self.set_key = r.key
+                self.set_input = true
+                self.ed.set_text(r.stored)
+            }
+            PickModel => {
+                self.flush_pending()
+                let cur = self.model_ref or self.b.models[0]
+                self.set_key = r.key
+                self.open_model_picker(
+                    "Model",
+                    cur.to_str(),
+                    fn(v: str) {
+                        self.set_key = ""
+                        if self.pick_model(v) {
+                            self.mark_saved("default_model")
+                        }
+                        let _ = self.load_settings_rows()
+                    },
+                )
+            }
+            PickAdvisor => {
+                self.flush_pending()
+                self.set_key = r.key
+                self.open_picker(
+                    picker.Spec {
+                        label: r.name,
+                        current: r.stored,
+                        off: true,
+                        off_desc: settings.off_desc(r.key),
+                    },
+                    fn(v: str) {
+                        self.set_key = ""
+                        if self.save_setting(r.key, v, true) {
+                            self.mark_saved(r.key)
+                        }
+                        let _ = self.load_settings_rows()
+                    },
+                )
+            }
+            Providers => {
+                self.flush_pending()
+                self.close_settings()
+                self.provider_command("")
+            }
+        }
+    }
+
+    /// A number stepped with the arrows: shown at once, written once the keys stop for a moment.
+    fn step_setting(self, i: int, key: str, text: str) {
+        if !self.pend_key.is_empty() && self.pend_key != key {
+            self.flush_pending()
+        }
+        self.set_rows[i].value = text
+        self.set_rows[i].stored = text
+        self.set_rows[i].unset = false
+        self.pend_key = key
+        self.pend_text = text
+        self.pend_at = time.now() + STEP_DEBOUNCE
+        self.saved_key = ""
+    }
+
+    /// Removes the key of `r` from config.json (back to the default).
+    fn reset_setting(self, r: settings.Row) {
+        let ch = settings.reset_change(r)
+        match config.set_path(self.b.home, ch.path, ch.val) {
+            ok(_) => {}
+            err(e) => {
+                self.notice(transcript.Level.Error, "{r.key} not reset: {e}")
+                return
+            }
+        }
+        let later = if ch.next { " (applies at next start)" } else { "" }
+        self.notice(transcript.Level.Dim, "reset {r.key} to its default{later}")
+        self.apply_setting_live(r.key, ch)
+        self.mark_saved(r.key)
+        let _ = self.load_settings_rows()
+    }
+
+    fn cancel_setting_input(self) {
+        self.set_input = false
+        self.set_key = ""
+        self.ed.clear()
+    }
+
+    fn setting_submit(self, text: str) {
+        let key = self.set_key
+        if self.save_setting(key, text, true) {
+            self.mark_saved(key)
+            self.set_input = false
+            self.set_key = ""
+            self.ed.clear()
+            let _ = self.load_settings_rows()
+        }
+    }
+
+    /// Validates `text` for `key`, writes only that key to config.json and applies it live where
+    /// that is cheap. `false` (with a notice) when it was refused: an editor then stays open.
+    fn save_setting(self, key: str, text: str, quiet: bool) -> bool {
+        let lim = self.setting_limits()
+        let ch = match settings.change_for(
+            key,
+            text,
+            lim.window,
+            lim.reserve,
+            lim.keep,
+            self.b.registry.ids(),
+        ) {
+            ok(c) => c
+            err(e) => {
+                self.notice(transcript.Level.Error, "{e}")
+                return false
+            }
+        }
+        match config.set_path(self.b.home, ch.path, ch.val) {
+            ok(_) => {}
+            err(e) => {
+                self.notice(transcript.Level.Error, "{key} not saved: {e}")
+                return false
+            }
+        }
+        if !quiet {
+            let later = if ch.next { " (applies at next start)" } else { "" }
+            self.notice(transcript.Level.Dim, "saved {key} = {ch.shown}{later}")
+        }
+        self.apply_setting_live(key, ch)
+        return true
+    }
+
+    fn apply_setting_live(self, key: str, ch: settings.Change) {
+        if key == "tui.show_thinking" {
+            let on = if let some(v) = ch.val { v.as_bool() or false } else { false }
+            self.live.show_thinking = on
+            return
+        }
+        if key.starts_with("compaction.") || key == "context_window" {
+            match config.load(self.b.home) {
+                ok(c) => {
+                    self.b.cfg = c
+                    let primary = self.model_ref or self.b.models[0]
+                    match cli_app.compaction_settings(self.b.parsed, c, primary) {
+                        ok(computed) => {
+                            // like `apply_model`: the catalog window of the model in use stands,
+                            // unless the window itself was just set or a flag gives one
+                            let mut s = computed
+                            if key != "context_window"
+                                && self.b.parsed.option("context-window").is_none() {
+                                s.context_window = self.windows.get(primary.to_str())
+                                    or computed.context_window
+                            }
+                            self.b.set_compaction(s)
+                            self.ctx_window = s.context_window
+                            self.refresh_ctx()
+                        }
+                        err(e) => self.notice(transcript.Level.Warn, "not applied now: {e}")
+                    }
+                }
+                err(e) => self.notice(transcript.Level.Warn, "not applied now: {e}")
+            }
+        }
+    }
+
+    // ---- /provider ----
+
+    fn provider_command(self, args: str) {
+        let a = args.trim()
+        if a.is_empty() {
+            self.ed.clear()
+            self.menu = some(
+                commands.Menu.new(
+                    commands.MenuKind.Provider,
+                    "provider (type to filter)",
+                    provider.provider_rows(self.b.registry),
+                ),
+            )
+            return
+        }
+        let parts = a.split(" ").filter(fn(p) => !p.is_empty())
+        if parts[0] == "remove" && parts.len() == 2 {
+            self.ask_remove(parts[1])
+            return
+        }
+        self.notice(transcript.Level.Warn, "usage: /provider  |  /provider remove ID")
+    }
+
+    /// Opens the model picker of provider `id` (after `/provider` or the add form); `extra` is
+    /// `provider/model` to offer as the current one.
+    fn open_provider_models(self, id: str, extra: str, added: bool) {
+        self.open_picker(
+            picker.Spec { label: "models", current: extra, scope: id, added: added },
+            fn(v: str) { let _ = self.pick_model(v) },
+        )
+    }
+
+    fn pick_provider(self, id: str) {
+        let mut extra = ""
+        if let some(cur) = self.model_ref {
+            if cur.provider == id {
+                extra = cur.to_str()
+            }
+        }
+        self.open_provider_models(id, extra, false)
+    }
+
+    // ---- the model picker ----
+
+    /// Opens the model picker over the models of every provider, grouped by provider (the
+    /// catalogs load in the background and fill in). `label` names what is chosen, `current` is
+    /// the `provider/model` selected first, `on_pick` gets the chosen `provider/model`.
+    /// For other pickers (an `off` row, one provider only) use `open_picker`.
+    fn open_model_picker(self, label: str, current: str, on_pick: fn(str)) {
+        self.open_picker(picker.Spec { label: label, current: current }, on_pick)
+    }
+
+    /// Opens the model picker described by `spec`; `on_pick` runs with the picked value (a
+    /// `provider/model`, or `off` for the off row) once Enter is pressed, after the picker closed.
+    fn open_picker(self, spec: picker.Spec, on_pick: fn(str)) {
+        self.pick = some(spec)
+        self.pick_cb = on_pick
+        self.menu = none
+        let ids = if spec.scope.is_empty() { self.b.registry.ids() } else { [spec.scope] }
+        for id in ids {
+            // one provider is always asked again (it doubles as the check of a new one); in the
+            // list of all, the ones that answered stay
+            let have = self.cat_rows.contains_key(id)
+            if !self.cat_loading.contains(id) && (!have || !spec.scope.is_empty()) {
+                self.cat_loading.add(id)
+                self.cat_err.remove(id)
+                let _ = go load_provider_models(self.b.registry, id, spec.added, self.ch)
+            }
+        }
+        self.rebuild_picker("")
+    }
+
+    /// The picker's menu from the catalogs so far; a selection the user moved stays on its row.
+    fn rebuild_picker(self, query: str) {
+        let spec = self.pick or return
+        let rows = picker.rows(
+            spec,
+            self.b.registry.ids(),
+            self.cat_rows,
+            self.cat_err,
+            self.cat_loading,
+        )
+        let m = commands.Menu.new(
+            commands.MenuKind.Model,
+            picker.title(spec, self.cat_loading),
+            rows,
+        )
+        m.set_query(query)
+        let mut kept = false
+        if let some(old) = self.menu {
+            if old.kind == commands.MenuKind.Model && old.moved {
+                if let some(prev) = old.selected() {
+                    kept = m.select_value(prev.value)
+                    m.moved = kept
+                }
+            }
+        }
+        if !kept && query.is_empty() && !spec.current.is_empty() {
+            let _ = m.select_value(spec.current)
+        }
+        self.menu = some(m)
+    }
+
+    fn on_provider_models(
+        self,
+        id: str,
+        items: List[commands.MenuItem],
+        windows: Map[str, int],
+        error: str?,
+        added: bool,
+    ) {
+        for (k, v) in windows {
+            self.windows[k] = v
+        }
+        self.cat_loading.remove(id)
+        let one = if let some(spec) = self.pick { spec.scope == id } else { false }
+        if let some(e) = error {
+            self.cat_err[id] = e
+            self.cat_rows.remove(id)
+            if added {
+                self.notice(
+                    transcript.Level.Warn,
+                    "could not list the models of {id} ({e}); the provider is saved anyway. Check the base URL, the wire and ${self.key_hint(id)}",
+                )
+            } else if one {
+                self.notice(
+                    transcript.Level.Warn,
+                    "could not list the models of {id}: {e} (you can still type a model id)",
+                )
+            }
+        } else {
+            self.cat_err.remove(id)
+            self.cat_rows[id] = items
+        }
+        if let some(menu) = self.menu {
+            if menu.kind == commands.MenuKind.Model {
+                self.rebuild_picker(menu.query)
+            }
+        }
+    }
+
+    /// Forgets the fetched catalogs (a provider was added or removed).
+    fn clear_catalogs(self) {
+        self.cat_rows = Map[str, List[commands.MenuItem]]()
+        self.cat_err = Map[str, str]()
+    }
+
+    fn key_hint(self, id: str) -> str {
+        let spec = self.b.registry.get(id) or return "the key variable"
+        return spec.key_envs.first() or "the key variable"
+    }
+
+    /// Switches to `value` (`provider/model`) and saves it as `default_model`.
+    /// Switches to `value` and saves it as default_model; false when nothing was saved (an
+    /// unknown provider is refused, so a typed `ghost/x` never reaches config.json).
+    fn pick_model(self, value: str) -> bool {
+        match settings.check_model_ref(value, self.b.registry.ids()) {
+            ok(_) => {}
+            err(e) => {
+                self.notice(transcript.Level.Error, "{e}")
+                return false
+            }
+        }
+        let full = self.apply_model(value) or return false
+        match config.update(self.b.home, fn(raw) => config.with_default_model(raw, full)) {
+            ok(_) => {
+                self.notice(
+                    transcript.Level.Dim,
+                    "saved default_model = {full} in {self.b.home}/config.json",
+                )
+                return true
+            }
+            err(e) => {
+                self.notice(
+                    transcript.Level.Error,
+                    "switched to {full}, but config.json was not updated: {e}",
+                )
+                return false
+            }
+        }
+    }
+
+    fn start_form(self) {
+        self.form = some(provider.Form.new())
+        self.ed.clear()
+    }
+
+    fn cancel_form(self) {
+        self.form = none
+        self.ed.clear()
+        self.notice(transcript.Level.Dim, "add provider: cancelled")
+    }
+
+    fn form_submit(self, text: str) {
+        let f = self.form or return
+        if let some(e) = f.accept(text, self.b.registry.ids()) {
+            self.notice(transcript.Level.Error, e)
+            return
+        }
+        self.ed.clear()
+        self.advance_form()
+    }
+
+    fn advance_form(self) {
+        let f = self.form or return
+        match f.step {
+            Wire => {
+                self.menu = some(
+                    commands.Menu.new(
+                        commands.MenuKind.Choice,
+                        f.header(),
+                        [
+                            commands.MenuItem {
+                                value: "openai",
+                                label: "openai",
+                                desc: "/chat/completions",
+                            },
+                            commands.MenuItem {
+                                value: "anthropic",
+                                label: "anthropic",
+                                desc: "/v1/messages",
+                            },
+                        ],
+                    ),
+                )
+            }
+            Done => self.finish_form(f)
+            _    => {}
+        }
+    }
+
+    /// Saves the provider in `config.json`, adds it to the registry and opens its model picker
+    /// (the catalog fetch doubles as the check that the server answers).
+    fn finish_form(self, f: provider.Form) {
+        self.form = none
+        let spec = f.spec()
+        let wire = f.wire.to_str()
+        match config.update(
+            self.b.home,
+            fn(raw) => config.with_provider(raw, f.id, wire, f.base_url, f.key_env),
+        ) {
+            ok(_) => {}
+            err(e) => {
+                self.notice(transcript.Level.Error, "provider not saved: {e}")
+                return
+            }
+        }
+        self.b.registry.add(spec)
+        self.clear_catalogs()
+        self.notice(
+            transcript.Level.Dim,
+            "added provider {f.id} ({wire}, {f.base_url}) to {self.b.home}/config.json",
+        )
+        if !f.key_env.is_empty() && os.env(f.key_env).is_none() {
+            self.notice(
+                transcript.Level.Warn,
+                "{f.key_env} is not set in this environment; export it before using {f.id}",
+            )
+        }
+        let extra = if f.model.is_empty() { "" } else { "{f.id}/{f.model}" }
+        self.open_provider_models(f.id, extra, true)
+    }
+
+    fn on_choice(self, value: str) {
+        if self.form.is_some() {
+            let f = self.form or return
+            if let some(e) = f.accept(value, []) {
+                self.notice(transcript.Level.Error, e)
+                return
+            }
+            self.advance_form()
+            return
+        }
+        if value == "remove" && !self.confirm_id.is_empty() {
+            let id = self.confirm_id
+            self.confirm_id = ""
+            self.do_remove(id)
+        }
+    }
+
+    fn ask_remove(self, id: str) {
+        let is_builtin = providers.builtin().any(fn(s) => s.id == id)
+        match config.read_raw(self.b.home) {
+            ok(raw) => {
+                if !config.provider_ids(raw).contains(id) {
+                    if is_builtin {
+                        self.notice(
+                            transcript.Level.Error,
+                            "`{id}` is a built-in provider and cannot be removed",
+                        )
+                    } else {
+                        self.notice(
+                            transcript.Level.Error,
+                            "`{id}` is not a provider of config.json",
+                        )
+                    }
+                    return
+                }
+            }
+            err(e) => {
+                self.notice(transcript.Level.Error, "{e}")
+                return
+            }
+        }
+        self.confirm_id = id
+        self.ed.clear()
+        self.menu = some(
+            commands.Menu.new(
+                commands.MenuKind.Choice,
+                if is_builtin {
+                    "Enter removes your `{id}` entry from config.json (the built-in one is used again), Esc cancels"
+                } else {
+                    "Enter removes `{id}` from config.json, Esc cancels"
+                },
+                [
+                    commands.MenuItem {
+                        value: "remove",
+                        label: "Remove {id}",
+                        desc: "from config.json",
+                    },
+                ],
+            ),
+        )
+    }
+
+    fn do_remove(self, id: str) {
+        let cur = self.model_ref or self.b.models[0]
+        let adv = self.b.parsed.option("advisor") or self.b.cfg.advisor_model
+        // an override of a built-in falls back to it, so the provider stays known
+        let builtin = providers.builtin().filter(fn(s) => s.id == id)
+        if builtin.is_empty() {
+            if let some(why) = provider.in_use_by(id, cur.to_str(), adv) {
+                self.notice(
+                    transcript.Level.Error,
+                    "`{id}` is used by {why}; switch to another model first (/model), then remove it",
+                )
+                return
+            }
+        }
+        let mut was_default = false
+        if let ok(raw) = config.read_raw(self.b.home) {
+            was_default = builtin.is_empty()
+                && (jsonx.get_str(raw, "default_model") or "").starts_with("{id}/")
+        }
+        match config.update(
+            self.b.home,
+            fn(raw) {
+                let (w, _) = config.without_provider(raw, id)
+                return w
+            },
+        ) {
+            ok(_) => {}
+            err(e) => {
+                self.notice(transcript.Level.Error, "provider not removed: {e}")
+                return
+            }
+        }
+        self.b.registry.remove(id)
+        for spec in builtin {
+            self.b.registry.add(spec)
+        }
+        self.clear_catalogs()
+        self.notice(transcript.Level.Dim, "removed provider {id} from {self.b.home}/config.json")
+        if !builtin.is_empty() {
+            self.notice(transcript.Level.Dim, "`{id}` is the built-in provider again")
+        }
+        if was_default {
+            self.notice(
+                transcript.Level.Warn,
+                "default_model in config.json still names {id}; pick another with /provider",
+            )
         }
     }
 
@@ -1014,7 +2129,7 @@ impl Ui {
         }
         self.scr.reset()
         self.history = []
-        self.commit_items([transcript.Item.Banner(text: banner_text())])
+        self.commit_items([transcript.Item.Splash(info: self.banner_info(0))])
     }
 
     fn reset_conversation(self) {
@@ -1098,6 +2213,8 @@ impl Ui {
             return
         }
         self.busy = "shell"
+        self.busy_label = "running !{cmd}"
+        self.busy_start = time.now()
         let ab = abort.Abort.new()
         self.shell_abort = some(ab)
         self.pending.push(
@@ -1162,6 +2279,7 @@ pub fn launch(wr: cli_app.Wiring) -> int {
         wr.tool_list,
         fn(e) { ch.send(Msg.Agent(ev: e.clone())) },
         wr.parsed.flag("continue"),
+        some(ChannelAsker { ch: ch.clone() }),
     ) {
         ok(b) => b
         err(e) => {
@@ -1212,16 +2330,16 @@ fn run(b: cli_app.Built, ch: Channel[Msg]) -> int {
     defer {
         ui.scr.clear_live()
     }
+    ui.live.show_thinking = b.cfg.show_thinking or false
     ui.refresh_ctx()
     let sig = os.interrupted()
     let _ = go watch_signals(sig, ch)
     let reader = go read_terminal(ch)
     let timer = go ticker(ui)
 
-    ui.commit_items([transcript.Item.Banner(text: banner_text())])
+    ui.commit_items([transcript.Item.Splash(info: ui.banner_info(b.agent.messages().len()))])
     if !b.agent.messages().is_empty() {
         ui.replay(b.agent.messages(), 12)
-        ui.notice(transcript.Level.Dim, "resumed {b.agent.messages().len()} messages")
     }
     ui.draw()
 

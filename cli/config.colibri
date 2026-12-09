@@ -9,6 +9,7 @@
 ///   "context_windows": {"opencode-go/deepseek-v4.1-flash": 200000},
 ///   "compaction": {"enabled": true, "reserve_tokens": 16384, "keep_recent_tokens": 20000},
 ///   "advisor": {"model": "opencode-go/glm-5.4", "every": "turn", "prompt": "..."},
+///   "tui": {"show_thinking": false},
 ///   "orchestrator": {"planner": "p/strong", "executor": "p/cheap,p/fallback", "enabled": true,
 ///     "review": true, "max_reviews": 2, "check_every": 15, "escalate_after": 2,
 ///     "planner_tools": ["read", "grep"]},
@@ -20,6 +21,9 @@
 /// ```
 import fs
 import json
+import os
+import rand
+import time
 import agent.compaction
 import ai.providers
 import util.jsonx
@@ -64,6 +68,8 @@ pub struct Config {
     /// shared by every session there (so provider prompt caches survive between runs);
     /// `session`: a fresh id per session.
     pub routing: str? = none
+    /// `tui.show_thinking`: start the interactive UI with the thinking expanded.
+    pub show_thinking: bool? = none
 }
 
 /// The context window to assume for `model` (`provider/model`): the per-model entry, then the
@@ -110,6 +116,7 @@ pub fn parse(text: str) -> Result[Config] {
     }
     let comp = v.get("compaction") or jsonx.empty_obj()
     let adv = v.get("advisor") or jsonx.empty_obj()
+    let tui = v.get("tui") or jsonx.empty_obj()
     let orch = v.get("orchestrator") or jsonx.empty_obj()
     let mut planner_tools: List[str]? = none
     if let some(items) = jsonx.get_list(orch, "planner_tools") {
@@ -150,6 +157,7 @@ pub fn parse(text: str) -> Result[Config] {
             orchestrator_escalate_after: jsonx.get_int(orch, "escalate_after"),
             orchestrator_planner_tools: planner_tools,
             routing: routing,
+            show_thinking: jsonx.get_bool(tui, "show_thinking"),
         },
     )
 }
@@ -162,6 +170,185 @@ pub fn load(home: str) -> Result[Config] {
     }
     let text = fs.read(file)?
     return parse(text).map_err(fn(e) => error("{file}: {e}"))
+}
+
+// ---- editing the file (for `/provider`) ---------------------------------------------------------
+
+/// The config file as a raw JSON object, so that edits keep every key mora does not know. A
+/// missing file is an empty object; invalid JSON, or JSON that is not an object, is an error (the
+/// file is then never overwritten).
+pub fn read_raw(home: str) -> Result[json.Value] {
+    let file = "{home}/config.json"
+    if !fs.exists(file) {
+        return ok(jsonx.empty_obj())
+    }
+    let text = fs.read(file)?
+    let v = json.parse(text)
+        .map_err(fn(e) => error("{file} is not valid JSON ({e}); fix it first"))?
+    if v.kind() != "map" {
+        return err("{file} is not a JSON object; fix it first")
+    }
+    return ok(v)
+}
+
+/// Writes `v` as `<home>/config.json` (2-space indent): to a uniquely named temporary file next
+/// to it (the permissions of the old file kept), then renamed over it; the temporary file is
+/// removed when anything fails. A `config.json` that is a symbolic link is written through, in
+/// place, so dotfile setups keep their link. Creates `home` when missing.
+pub fn write_raw(home: str, v: json.Value) -> Result[()] {
+    fs.create_dir(home)?
+    let text = "{json.pretty(v)?}\n"
+    let file = "{home}/config.json"
+    if let ok(st) = fs.stat(file) {
+        if st.kind == "symlink" {
+            return fs.write(file, text)
+        }
+    }
+    rand.seed(int(time.now() * 1000000.0) + os.pid())
+    let tmp = "{file}.{os.pid()}.{rand.int(0, 1000000000)}.tmp"
+    if fs.exists(file) {
+        // Copies the mode; the write below keeps it.
+        if let err(e) = fs.copy(file, tmp) {
+            fs.remove(tmp) or {}
+            return err(e)
+        }
+    }
+    if let err(e) = fs.write(tmp, text) {
+        fs.remove(tmp) or {}
+        return err(e)
+    }
+    if let err(e) = fs.rename(tmp, file) {
+        fs.remove(tmp) or {}
+        return err(e)
+    }
+    return ok(())
+}
+
+fn with_key(v: json.Value, key: str, val: json.Value) -> json.Value {
+    let m = Map[str, json.Value]()
+    for k in v.keys() {
+        if let some(x) = v.get(k) {
+            m[k] = x
+        }
+    }
+    m[key] = val
+    return json.Value.map(m)
+}
+
+fn provider_entries(v: json.Value) -> List[json.Value] => jsonx.get_list(v, "providers") or []
+
+/// The ids of the `providers` entries of a raw config.
+pub fn provider_ids(v: json.Value) -> List[str] {
+    let out: List[str] = []
+    for p in provider_entries(v) {
+        if let some(id) = jsonx.get_str(p, "id") {
+            out.push(id)
+        }
+    }
+    return out
+}
+
+/// `v` with a provider entry appended to `providers` (an entry with the same id is replaced in
+/// place). Other entries, with all their fields, stay as they are. The key itself is never
+/// stored: only the name of the environment variable that holds it.
+pub fn with_provider(
+    v: json.Value,
+    id: str,
+    wire: str,
+    base_url: str,
+    key_env: str,
+) -> json.Value {
+    let e = jsonx.obj()
+    e.str("id", id)
+    e.str("wire", wire)
+    e.str("base_url", base_url)
+    e.str("api_key_env", key_env)
+    let entry = e.build()
+    let out: List[json.Value] = []
+    let mut replaced = false
+    for p in provider_entries(v) {
+        if (jsonx.get_str(p, "id") or "") == id {
+            out.push(entry)
+            replaced = true
+        } else {
+            out.push(p)
+        }
+    }
+    if !replaced {
+        out.push(entry)
+    }
+    return with_key(v, "providers", json.Value.list(out))
+}
+
+/// `v` without the `providers` entry `id`; the flag says whether there was one.
+pub fn without_provider(v: json.Value, id: str) -> (json.Value, bool) {
+    let out: List[json.Value] = []
+    let mut found = false
+    for p in provider_entries(v) {
+        if (jsonx.get_str(p, "id") or "") == id {
+            found = true
+        } else {
+            out.push(p)
+        }
+    }
+    if !found {
+        return (v, false)
+    }
+    return (with_key(v, "providers", json.Value.list(out)), true)
+}
+
+/// `v` with `default_model` set.
+pub fn with_default_model(v: json.Value, model: str) -> json.Value {
+    return with_key(v, "default_model", json.Value.str(model))
+}
+
+fn without_key(v: json.Value, key: str) -> json.Value {
+    let m = Map[str, json.Value]()
+    for k in v.keys() {
+        if k != key {
+            if let some(x) = v.get(k) {
+                m[k] = x
+            }
+        }
+    }
+    return json.Value.map(m)
+}
+
+/// `v` with the value at `path` (`["advisor", "model"]` is `advisor.model`) set, or removed when
+/// `val` is `none` (an object left empty by that is removed too). Missing objects on the way are
+/// created; every other key stays. An existing non-object on the way is an error: it is never
+/// overwritten.
+pub fn with_path(v: json.Value, path: List[str], val: json.Value?) -> Result[json.Value] {
+    let key = path[0]
+    if path.len() == 1 {
+        if let some(x) = val {
+            return ok(with_key(v, key, x))
+        }
+        return ok(without_key(v, key))
+    }
+    let child = v.get(key) or jsonx.empty_obj()
+    if child.kind() != "map" {
+        return err("`{key}` in config.json is not an object; fix it first")
+    }
+    let inner = with_path(child, path[1..], val)?
+    if val.is_none() && inner.keys().is_empty() {
+        return ok(without_key(v, key))
+    }
+    return ok(with_key(v, key, inner))
+}
+
+/// Sets (or, with `none`, removes) the value at `path` in `<home>/config.json`, read-modify-write
+/// like `update`: only that key changes, an invalid file is refused and left alone.
+pub fn set_path(home: str, path: List[str], val: json.Value?) -> Result[()] {
+    let raw = read_raw(home)?
+    return write_raw(home, with_path(raw, path, val)?)
+}
+
+/// Reads the file, applies `edit` and writes it back; an unreadable or invalid file is an error
+/// and stays untouched.
+pub fn update(home: str, edit: fn(json.Value) -> json.Value) -> Result[()] {
+    let raw = read_raw(home)?
+    return write_raw(home, edit(raw))
 }
 
 test "config parses providers and default model" {
@@ -209,6 +396,112 @@ test "config reads the routing mode" {
     assert_eq(parse(r#"{"routing":"session"}"#).expect("parses").routing, some("session"))
     assert_eq(parse("{{}}").expect("parses").routing, none)
     assert(parse(r#"{"routing":"global"}"#).is_err())
+}
+
+test "raw edits keep unknown keys and other providers" {
+    let src = r#"{"theme":{"a":[1,2]},"default_model":"x/y","providers":[{"id":"p1","base_url":"http://a","headers":{"X":"1"},"extra":true}]}"#
+    let v = json.parse(src).expect("parses")
+    let w = with_provider(v, "p2", "anthropic", "http://b/v1", "KEY_B")
+    assert_eq(provider_ids(w), ["p1", "p2"])
+    assert_eq(jsonx.get_str(w, "default_model"), some("x/y"))
+    assert(w.get("theme").is_some())
+    let p1 = jsonx.get_list(w, "providers").expect("list")[0]
+    assert_eq(jsonx.get_bool(p1, "extra"), some(true))
+    assert_eq(jsonx.get_str(p1.get("headers").expect("h"), "X"), some("1"))
+    // the new entry parses back through the normal loader
+    let c = parse(json.encode(w).expect("encodes")).expect("parses")
+    assert_eq(c.providers.len(), 2)
+    assert_eq(c.providers[1].key_envs, ["KEY_B"])
+    // same id replaces in place
+    let r = with_provider(w, "p1", "openai", "http://c", "")
+    assert_eq(provider_ids(r), ["p1", "p2"])
+    let (d, found) = without_provider(r, "p2")
+    assert(found)
+    assert_eq(provider_ids(d), ["p1"])
+    let (_, missing) = without_provider(d, "nope")
+    assert(!missing)
+    assert_eq(jsonx.get_str(with_default_model(d, "p1/m"), "default_model"), some("p1/m"))
+}
+
+test "config reads tui.show_thinking" {
+    assert_eq(parse(r#"{"tui":{"show_thinking":true}}"#).expect("parses").show_thinking, some(true))
+    assert_eq(parse("{{}}").expect("parses").show_thinking, none)
+}
+
+test "with_path writes nested keys, keeps unknown ones and removes empty objects" {
+    let src = r#"{"x":{"y":[1]},"advisor":{"model":"a/b","prompt":"P"},"compaction":5}"#
+    let v = json.parse(src).expect("parses")
+    let w = with_path(v, ["advisor", "every"], some(json.Value.str("tool_batch"))).expect("sets")
+    let c = parse(json.encode(w).expect("encodes")).expect("parses")
+    assert_eq(c.advisor_every, some("tool_batch"))
+    assert_eq(c.advisor_model, some("a/b"))
+    assert_eq(c.advisor_prompt, some("P"))
+    assert(w.get("x").is_some())
+    let t = with_path(v, ["tui", "show_thinking"], some(json.Value.bool(true))).expect("creates")
+    assert_eq(parse(json.encode(t).expect("encodes")).expect("parses").show_thinking, some(true))
+    let r = with_path(v, ["advisor", "model"], none).expect("removes")
+    assert_eq(jsonx.get_str(r.get("advisor").expect("kept"), "prompt"), some("P"))
+    assert(r.get("advisor").expect("kept").get("model").is_none())
+    let r2 = with_path(r, ["advisor", "prompt"], none).expect("removes")
+    assert(r2.get("advisor").is_none())
+    assert(with_path(v, ["compaction", "enabled"], some(json.Value.bool(false))).is_err())
+    let top = with_path(v, ["edit_mode"], some(json.Value.str("replace"))).expect("sets")
+    assert_eq(jsonx.get_str(top, "edit_mode"), some("replace"))
+}
+
+test "set_path edits one key atomically and refuses invalid files" {
+    let d = fs.make_temp_dir("mora-cfg2") or panic("tmp")
+    fs.write("{d}/config.json", r#"{"keep":{"a":1},"compaction":{"reserve_tokens":5}}"#).expect("w")
+    set_path(d, ["compaction", "enabled"], some(json.Value.bool(false))).expect("sets")
+    let c = load(d).expect("loads")
+    assert(!c.compaction_enabled)
+    assert_eq(c.reserve_tokens, some(5))
+    assert(read_raw(d).expect("raw").get("keep").is_some())
+    assert(!fs.exists("{d}/config.json.tmp"))
+    fs.write("{d}/config.json", "\{ nope").expect("w")
+    assert(set_path(d, ["shell"], some(json.Value.str("sh"))).is_err())
+    assert_eq(fs.read("{d}/config.json").expect("r"), "\{ nope")
+    let _ = fs.remove_tree(d)
+}
+
+test "write_raw writes through a symlinked config.json and leaves no temp files" {
+    let d = fs.make_temp_dir("mora-cfg3") or panic("tmp")
+    fs.create_dir("{d}/dots").expect("dir")
+    fs.create_dir("{d}/home").expect("dir")
+    fs.write("{d}/dots/config.json", r#"{"keep":1}"#).expect("w")
+    // Creating a symlink needs admin rights or Developer Mode on Windows: skip when refused.
+    if fs.symlink("{d}/dots/config.json", "{d}/home/config.json").is_err() {
+        let _ = fs.remove_tree(d)
+        return
+    }
+    set_path("{d}/home", ["shell"], some(json.Value.str("sh"))).expect("sets")
+    let st = fs.stat("{d}/home/config.json").expect("stat")
+    assert_eq(st.kind, "symlink")
+    assert(fs.read("{d}/dots/config.json").expect("r").contains("\"shell\""))
+    assert_eq(fs.list("{d}/home").expect("ls"), ["config.json"])
+    assert_eq(fs.list("{d}/dots").expect("ls"), ["config.json"])
+    set_path("{d}/dots", ["shell"], some(json.Value.str("zsh"))).expect("sets")
+    assert_eq(fs.list("{d}/dots").expect("ls"), ["config.json"])
+    let _ = fs.remove_tree(d)
+}
+
+test "update writes atomically, creates the home and refuses invalid files" {
+    let d = fs.make_temp_dir("mora-cfg") or panic("tmp")
+    let home = "{d}/nested/home"
+    update(home, fn(v) => with_default_model(v, "a/b")).expect("creates the file")
+    assert_eq(load(home).expect("loads").default_model, some("a/b"))
+    assert(!fs.exists("{home}/config.json.tmp"))
+    update(home, fn(v) => with_provider(v, "loc", "openai", "http://h:1/v1", "")).expect("adds")
+    let c = load(home).expect("loads")
+    assert_eq(c.default_model, some("a/b"))
+    assert_eq(c.providers.len(), 1)
+    assert(fs.read("{home}/config.json").expect("reads").contains("\n  \"default_model\""))
+    fs.write("{home}/config.json", "\{ nope").expect("writes")
+    assert(update(home, fn(v) => with_default_model(v, "c/d")).is_err())
+    assert_eq(fs.read("{home}/config.json").expect("reads"), "\{ nope")
+    fs.write("{home}/config.json", "[1]").expect("writes")
+    assert(read_raw(home).is_err())
+    let _ = fs.remove_tree(d)
 }
 
 test "config reads the orchestrator section" {

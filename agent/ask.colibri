@@ -1,0 +1,118 @@
+/// Questions the model asks the user (the `ask_user` tool) and the interface a front end
+/// implements to put them to the user.
+import util.abort
+
+/// What kind of answer a question wants.
+pub enum Kind {
+    /// Pick one of the options.
+    Single
+    /// Pick any number of the options.
+    Multi
+    /// Free text.
+    Text
+}
+
+impl Kind {
+    /// `single`, `multi` or `text`.
+    pub fn name(self) -> str {
+        return match self {
+            Single => "single"
+            Multi  => "multi"
+            Text   => "text"
+        }
+    }
+
+    /// The kind called `s`, if there is one.
+    pub fn parse(s: str) -> Kind? {
+        return match s {
+            "single" => some(Kind.Single)
+            "multi"  => some(Kind.Multi)
+            "text"   => some(Kind.Text)
+            _        => none
+        }
+    }
+}
+
+/// One option of a choice question.
+pub struct Choice {
+    pub label: str
+    pub description: str = ""
+}
+
+/// A validated question.
+pub struct Question {
+    /// Short title shown above the question (may be empty).
+    pub header: str = ""
+    pub text: str
+    pub kind: Kind
+    /// 2 to 8 options for `Single` and `Multi`, empty for `Text`.
+    pub options: List[Choice] = []
+    /// The user may also type an answer of their own ("Other...").
+    pub allow_other: bool = false
+}
+
+/// What the user did.
+pub enum Answer {
+    /// The user closed the question without answering.
+    Dismissed
+    /// Chosen option labels (one for `Single`, none or more for `Multi`) and the text typed under
+    /// "Other", if any.
+    Picked(labels: List[str], other: str?)
+    /// The text of a `Text` question.
+    Text(text: str)
+    /// The front end cannot ask this kind of question; the text tells the model what to do
+    /// instead.
+    Unavailable(reason: str)
+}
+
+/// Shown to the model when the user dismisses a question.
+pub const DISMISSED_TEXT = "The user dismissed the question without answering."
+
+/// The tool result text for `a`.
+pub fn format_answer(q: Question, a: Answer) -> str {
+    return match a {
+        Dismissed           => DISMISSED_TEXT
+        Text(t)             => t
+        Unavailable(reason) => reason
+        Picked(labels, other) => {
+            let lines: List[str] = []
+            for l in labels {
+                lines.push(l)
+            }
+            if let some(o) = other {
+                lines.push("Other: {o}")
+            }
+            if lines.is_empty() {
+                "(none selected)"
+            } else if q.kind == Kind.Single {
+                lines[0]
+            } else {
+                lines.join("\n")
+            }
+        }
+    }
+}
+
+/// Puts questions to the user. `ask` blocks until the user answers or dismisses, or until the
+/// run is aborted (`cancel`); it is called from the agent's coroutine.
+pub interface Asker {
+    fn ask(self, q: Question, cancel: abort.Abort) -> Answer
+}
+
+test "answers are formatted for the model" {
+    let single = Question { text: "db?", kind: Kind.Single }
+    assert_eq(format_answer(single, Answer.Picked(labels: ["Postgres"], other: none)), "Postgres")
+    assert_eq(
+        format_answer(single, Answer.Picked(labels: [], other: some("Mongo"))),
+        "Other: Mongo",
+    )
+    let multi = Question { text: "which?", kind: Kind.Multi }
+    assert_eq(
+        format_answer(multi, Answer.Picked(labels: ["a", "b"], other: some("c"))),
+        "a\nb\nOther: c",
+    )
+    assert_eq(format_answer(multi, Answer.Picked(labels: [], other: none)), "(none selected)")
+    let text = Question { text: "name?", kind: Kind.Text }
+    assert_eq(format_answer(text, Answer.Text(text: "mora")), "mora")
+    assert_eq(format_answer(text, Answer.Dismissed), DISMISSED_TEXT)
+}

@@ -1,0 +1,381 @@
+/// The pure parts of `/provider`: the provider rows, the guided "add a custom provider" form and
+/// its validation. Nothing here touches the terminal, the network or the config file.
+import ai.providers
+import tui.commands
+
+/// Value of the last row of the provider picker.
+pub const ADD_ROW = "+add"
+
+/// Characters an id may contain besides letters and digits.
+const ID_EXTRA = "-_"
+
+fn is_alnum(c: str) -> bool {
+    return (c >= "a" && c <= "z") || (c >= "A" && c <= "Z") || (c >= "0" && c <= "9")
+}
+
+/// Why `id` cannot name a new provider, or `none` when it can. `taken` are the ids in use.
+pub fn check_id(id: str, taken: List[str]) -> str? {
+    if id.is_empty() {
+        return some("the id cannot be empty")
+    }
+    if id.len() > 40 {
+        return some("the id is too long (40 characters at most)")
+    }
+    for c in id.graphemes() {
+        if !is_alnum(c) && !ID_EXTRA.contains(c) {
+            return some("use only letters, digits, - and _ in the id")
+        }
+    }
+    if taken.contains(id) {
+        return some("a provider named `{id}` exists already")
+    }
+    return none
+}
+
+/// Why `url` is no base URL, or `none`.
+pub fn check_url(url: str) -> str? {
+    let rest = if url.starts_with("https://") {
+        url.get(8..url.len()) or ""
+    } else if url.starts_with("http://") {
+        url.get(7..url.len()) or ""
+    } else {
+        return some("the base URL must start with http:// or https://")
+    }
+    if rest.is_empty() || rest.starts_with("/") {
+        return some("the base URL needs a host")
+    }
+    for c in url.graphemes() {
+        if c == " " || c == "\t" {
+            return some("the base URL cannot contain spaces")
+        }
+    }
+    return none
+}
+
+/// Why `name` is no environment variable name, or `none`. Empty is fine (a local server). The
+/// rejected input is never echoed: it may be a key.
+pub fn check_key_env(name: str) -> str? {
+    if name.is_empty() {
+        return none
+    }
+    if name.len() > 64 {
+        return some("enter the NAME of an environment variable (like GROQ_API_KEY), not the key")
+    }
+    let mut first = true
+    for c in name.graphemes() {
+        let upper = c >= "A" && c <= "Z"
+        let digit = c >= "0" && c <= "9"
+        if !(upper || digit || c == "_") || (first && digit) {
+            return some(
+                "enter the NAME of an environment variable (like GROQ_API_KEY), not the key",
+            )
+        }
+        first = false
+    }
+    return none
+}
+
+/// Where `id` is still in use, given the model ref (`provider/model`) of the session and the
+/// advisor's, or `none` when nothing needs it. A provider in use cannot be removed: the next
+/// step would look it up and fail with "unknown provider".
+pub fn in_use_by(id: str, model: str, advisor: str?) -> str? {
+    if model.starts_with("{id}/") {
+        return some("the current model ({model})")
+    }
+    if let some(a) = advisor {
+        if a.starts_with("{id}/") {
+            return some("the advisor ({a})")
+        }
+    }
+    return none
+}
+
+/// Why `model` is no model id, or `none`. Empty is fine.
+pub fn check_model(model: str) -> str? {
+    for c in model.graphemes() {
+        if c == " " || c == "\t" {
+            return some("a model id has no spaces")
+        }
+    }
+    return none
+}
+
+/// What the form is asking.
+pub enum Step {
+    Id
+    Wire
+    BaseUrl
+    KeyEnv
+    Model
+    Done
+}
+
+/// The guided form of `+ Add a custom provider…`, one field per step.
+pub class Form {
+    pub step: Step = Step.Id
+    pub id: str = ""
+    pub wire: providers.Wire = providers.Wire.OpenAi
+    pub base_url: str = ""
+    pub key_env: str = ""
+    /// Optional default model id (bare, without the provider prefix).
+    pub model: str = ""
+}
+
+impl Form {
+    pub fn new() -> Form => Form {}
+
+    /// 1-based number of the current step out of 5.
+    pub fn number(self) -> int {
+        return match self.step {
+            Id      => 1
+            Wire    => 2
+            BaseUrl => 3
+            KeyEnv  => 4
+            _       => 5
+        }
+    }
+
+    /// The question of the current step.
+    pub fn prompt(self) -> str {
+        return match self.step {
+            Id      => "provider id (letters, digits, - _)"
+            Wire    => "wire: openai or anthropic"
+            BaseUrl => "base URL (http:// or https://, e.g. http://localhost:11434/v1)"
+            KeyEnv  => "API key environment variable NAME (empty: no key needed; never the key itself)"
+            Model   => "default model id (optional, Enter to skip)"
+            Done    => ""
+        }
+    }
+
+    /// Short text for the editor placeholder.
+    pub fn placeholder(self) -> str {
+        return match self.step {
+            Id      => "provider id"
+            Wire    => "openai or anthropic"
+            BaseUrl => "base URL"
+            KeyEnv  => "key variable name, or empty"
+            Model   => "model id, or empty"
+            Done    => ""
+        }
+    }
+
+    /// The line above the editor.
+    pub fn header(self) -> str {
+        return "add provider ({self.number()}/5): {self.prompt()}  (Esc cancels)"
+    }
+
+    /// Takes the answer of the current step. `taken` are the provider ids in use. Returns the
+    /// reason when it is not acceptable (the step stays), else `none` and the form moves on.
+    pub fn accept(self, text: str, taken: List[str]) -> str? {
+        let t = text.trim()
+        match self.step {
+            Id => {
+                if let some(e) = check_id(t, taken) {
+                    return some(e)
+                }
+                self.id = t
+                self.step = Step.Wire
+            }
+            Wire => {
+                let w = providers.Wire.parse(t) or {
+                    return some("the wire is `openai` or `anthropic`")
+                }
+                self.wire = w
+                self.step = Step.BaseUrl
+            }
+            BaseUrl => {
+                if let some(e) = check_url(t) {
+                    return some(e)
+                }
+                self.base_url = t
+                self.step = Step.KeyEnv
+            }
+            KeyEnv => {
+                if let some(e) = check_key_env(t) {
+                    return some(e)
+                }
+                self.key_env = t
+                self.step = Step.Model
+            }
+            Model => {
+                let prefix = "{self.id}/"
+                let m = if t.starts_with(prefix) { t.get(prefix.len()..t.len()) or "" } else { t }
+                if let some(e) = check_model(m) {
+                    return some(e)
+                }
+                self.model = m
+                self.step = Step.Done
+            }
+            Done => {}
+        }
+        return none
+    }
+
+    /// The provider the form describes.
+    pub fn spec(self) -> providers.ProviderSpec {
+        return providers.custom(self.id, self.wire, self.base_url, self.key_env)
+    }
+}
+
+/// `https://api.example.com/very/long/path` as `api.example.com/very/long/…` (at most `max`
+/// characters).
+pub fn short_url(url: str, max: int) -> str {
+    let mut s = url
+    for p in ["https://", "http://"] {
+        if s.starts_with(p) {
+            s = s.get(p.len()..s.len()) or s
+            break
+        }
+    }
+    s = s.trim_end_matches("/")
+    let gs = s.graphemes()
+    if gs.len() <= max {
+        return s
+    }
+    return "{gs[0..max - 1].join("")}…"
+}
+
+/// `openai`, `anthropic` or `openai+anthropic`.
+pub fn wires_of(spec: providers.ProviderSpec) -> str {
+    let a = !spec.openai_base.is_empty()
+    let b = !spec.anthropic_base.is_empty()
+    if a && b {
+        return "openai+anthropic"
+    }
+    return if b { "anthropic" } else { "openai" }
+}
+
+/// `key set`, `no key: set $VAR` or `no key needed`.
+pub fn key_status(spec: providers.ProviderSpec, has_key: bool) -> str {
+    if !spec.requires_key {
+        return "no key needed"
+    }
+    if has_key {
+        return "key set"
+    }
+    let name = spec.key_envs.first() or "an API key"
+    return "no key: set ${name}"
+}
+
+/// One row of the provider picker.
+pub fn provider_row(spec: providers.ProviderSpec, has_key: bool) -> commands.MenuItem {
+    let url = if spec.openai_base.is_empty() { spec.anthropic_base } else { spec.openai_base }
+    return commands.MenuItem {
+        value: spec.id,
+        label: spec.id,
+        desc: "{wires_of(spec)}  {short_url(url, 36)}  {key_status(spec, has_key)}",
+    }
+}
+
+/// The rows of `/provider`: every provider of the registry, then the "add" row.
+pub fn provider_rows(reg: providers.Registry) -> List[commands.MenuItem] {
+    let out: List[commands.MenuItem] = []
+    for id in reg.ids() {
+        let spec = reg.get(id) or continue
+        out.push(provider_row(spec, providers.resolve_api_key(spec).is_some()))
+    }
+    out.push(commands.MenuItem { value: ADD_ROW, label: "+ Add a custom provider…" })
+    return out
+}
+
+// ---- tests ------------------------------------------------------------------------------------
+
+test "check_id accepts names and refuses clashes and odd characters" {
+    assert(check_id("my-llm_2", ["opencode-go"]).is_none())
+    assert(check_id("", []).is_some())
+    assert(check_id("a b", []).is_some())
+    assert(check_id("a/b", []).is_some())
+    assert(check_id("opencode-go", ["opencode-go"]).is_some())
+    assert(check_id("é", []).is_some())
+}
+
+test "check_url wants http or https and a host" {
+    assert(check_url("http://localhost:11434/v1").is_none())
+    assert(check_url("https://api.example.com").is_none())
+    assert(check_url("ftp://x").is_some())
+    assert(check_url("localhost:1").is_some())
+    assert(check_url("http://").is_some())
+    assert(check_url("http:///x").is_some())
+    assert(check_url("http://a b").is_some())
+}
+
+test "check_key_env takes names, not keys" {
+    assert(check_key_env("").is_none())
+    assert(check_key_env("MY_API_KEY").is_none())
+    assert(check_key_env("_K2").is_none())
+    assert(check_key_env("_k2").is_some())
+    assert(check_key_env("gsk_abc123").is_some())
+    assert(check_key_env("hf_abc").is_some())
+    assert(check_key_env("A".repeat(65)).is_some())
+    assert(check_key_env("A".repeat(64)).is_none())
+    let e = check_key_env("gsk_SECRET") or ""
+    assert(!e.contains("SECRET"))
+    assert(check_key_env("sk-abc123").is_some())
+    assert(check_key_env("2KEY").is_some())
+    assert(check_key_env("A B").is_some())
+}
+
+test "in_use_by names the model or advisor that needs the provider" {
+    assert(in_use_by("groq", "groq/llama", none).is_some())
+    assert(in_use_by("groq", "other/x", some("groq/y")).is_some())
+    assert(in_use_by("groq", "other/x", some("o/y")).is_none())
+    assert(in_use_by("groq", "groqx/x", none).is_none())
+}
+
+test "the form walks its steps and keeps a step on bad input" {
+    let f = Form.new()
+    assert_eq(f.number(), 1)
+    assert(f.accept("opencode-go", ["opencode-go"]).is_some())
+    assert_eq(f.number(), 1)
+    assert(f.accept(" local ", ["opencode-go"]).is_none())
+    assert_eq(f.id, "local")
+    assert(f.accept("smtp", []).is_some())
+    assert(f.accept("anthropic", []).is_none())
+    assert(f.accept("localhost:1", []).is_some())
+    assert(f.accept("http://localhost:1/v1/", []).is_none())
+    assert(f.accept("sk-secret", []).is_some())
+    assert(f.accept("", []).is_none())
+    assert(f.accept("local/qwen", []).is_none())
+    assert_eq(f.model, "qwen")
+    assert(f.step == Step.Done)
+    let s = f.spec()
+    assert_eq(s.id, "local")
+    assert_eq(s.anthropic_base, "http://localhost:1/v1")
+    assert(!s.requires_key)
+    assert(f.header().contains("5/5"))
+}
+
+test "provider rows show id, wire, short url and key status" {
+    let reg = providers.Registry.new()
+    reg.add(providers.custom("loc", providers.Wire.OpenAi, "http://localhost:11434/v1"))
+    reg.add(
+        providers.custom(
+            "needs",
+            providers.Wire.Anthropic,
+            "https://x.example/api",
+            "NEEDS_KEY_ZZ",
+        ),
+    )
+    let rows = provider_rows(reg)
+    assert_eq(rows[rows.len() - 1].value, ADD_ROW)
+    assert_eq(rows[rows.len() - 1].label, "+ Add a custom provider…")
+    let by = Map[str, commands.MenuItem]()
+    for r in rows {
+        by[r.value] = r
+    }
+    assert(by["loc"].desc.contains("openai"))
+    assert(by["loc"].desc.contains("localhost:11434/v1"))
+    assert(by["loc"].desc.contains("no key needed"))
+    assert(by["needs"].desc.contains("anthropic"))
+    assert(by["needs"].desc.contains("no key: set $NEEDS_KEY_ZZ"))
+    assert(by["opencode-go"].desc.contains("openai+anthropic"))
+    assert(by.contains_key("command-code"))
+}
+
+test "key_status and short_url" {
+    let s = providers.custom("k", providers.Wire.OpenAi, "http://h", "K")
+    assert_eq(key_status(s, true), "key set")
+    assert_eq(key_status(s, false), "no key: set $K")
+    assert_eq(short_url("https://api.example.com/a/very/long/path/indeed/", 16), "api.example.com…")
+    assert_eq(short_url("http://h:1/v1/", 30), "h:1/v1")
+}

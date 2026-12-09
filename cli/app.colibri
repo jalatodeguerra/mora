@@ -6,6 +6,7 @@ import rand
 import str
 import term
 import agent.advisor
+import agent.ask
 import agent.compaction
 import agent.events
 import agent.hooks
@@ -34,6 +35,7 @@ import session.jsonl
 import subagent.agents
 import subagent.task_tool
 import tools.all
+import tools.ask_user
 import tools.memory as memtools
 import util.platform
 
@@ -374,6 +376,7 @@ pub fn run(front: fn(Wiring) -> int) -> int {
         tool_list,
         fn(e) { renderer.show(e) },
         parsed.flag("continue"),
+        none,
     ) {
         ok(b)  => b
         err(e) => return fail("{e}")
@@ -419,6 +422,8 @@ pub class Built {
     /// Path of the session file (empty without a session).
     pub session_path: str
     pub no_session: bool
+    /// The command line: flags still beat `config.json` when the UI applies a change live.
+    pub parsed: args.Parsed
     /// The configuration `agent` was made from; `fresh_agent` derives new agents from it.
     pub agent_cfg: loop.AgentConfig
     mcp_clients: List[mcp_client.Client]
@@ -430,6 +435,13 @@ impl Built {
     pub fn close(self) {
         mcp_tools.close_all(self.mcp_clients)
         setup.close(self.lsp_setup)
+    }
+
+    /// New compaction settings for the agent and for the agents of `/new` and `/resume`.
+    pub fn set_compaction(self, s: compaction.Settings) {
+        self.settings = s
+        self.agent_cfg.compaction = s
+        self.agent.set_compaction(s)
     }
 
     /// A new agent with the same tools and settings on `store` (`/new`, `/resume`). Subagents
@@ -445,7 +457,9 @@ impl Built {
 /// Wires everything for `cwd` (`--cwd` or the current directory): context files, skills, rules,
 /// memory, session store, compaction, LSP, MCP, subagents and the `Agent` itself. `on_event`
 /// receives the events of the agent and of its subagents. `err` carries the message to print
-/// after `mora: `.
+/// after `mora: `. `asker` is how the front end puts questions to the user: with one, the
+/// `ask_user` tool is registered (for the agent only, not for its subagents, which cannot reach
+/// the user); print mode passes `none`.
 pub fn build(
     parsed: args.Parsed,
     home: str,
@@ -455,6 +469,7 @@ pub fn build(
     tool_list: List[tool.Tool],
     on_event: fn(events.Event),
     resume: bool,
+    asker: ask.Asker?,
 ) -> Result[Built] {
     let cwd = match parsed.option("cwd") {
         some(c) => c
@@ -547,6 +562,10 @@ pub fn build(
         memory_notes,
         lsp_setup.hooks,
     )
+    // after the `task` tool took its copy of the tool list: subagents cannot ask the user
+    if let some(a) = asker {
+        tool_list.push(ask_user.AskUserTool { asker: a })
+    }
     if let some(o) = orch {
         // after the `task` tool took its copy of the tools: subagents never orchestrate
         for t in o.tools() {
@@ -584,6 +603,7 @@ pub fn build(
         session_id: session_id,
         session_path: session_path,
         no_session: parsed.flag("no-session"),
+        parsed: parsed,
         agent_cfg: agent_cfg,
         mcp_clients: mcp_clients,
         lsp_setup: lsp_setup,

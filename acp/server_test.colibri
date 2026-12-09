@@ -13,6 +13,7 @@ import acp.proto
 import acp.server
 import ai.request
 import ai.types
+import tools.ask_user
 import tools.read
 import tools.todo
 import tools.write
@@ -95,6 +96,7 @@ fn rig(
     home: str? = none,
     closed: List[str] = [],
     providers: List[str] = [],
+    with_ask: bool = false,
 ) -> Rig {
     let lines: List[str] = []
     let inbox = Channel[str]()
@@ -106,6 +108,9 @@ fn rig(
         known_provider: fn(id) => providers.is_empty() || providers.contains(id),
         build: fn(a) {
             let mine = tools.map(fn(t) => a.wrap(t))
+            if with_ask {
+                mine.push(ask_user.AskUserTool { asker: a.asker })
+            }
             let sid = a.session_id
             return server.Built {
                 tools: mine,
@@ -864,5 +869,208 @@ test "session/resume restores the context without replaying it; session/load rep
 
     req(r, 5, "session/resume", "\{\"sessionId\":\"nope\",\"cwd\":\"{work}\",\"mcpServers\":[]\}")
     assert_eq(error_code(response(r, 5)), -32002)
+    finish(r)
+}
+
+// ---- ask_user ---------------------------------------------------------------------------------
+
+fn ask_script(args: str) -> Script {
+    return Script { steps: [calls("", [call("q1", "ask_user", args)]), say("thanks")] }
+}
+
+const SINGLE = r#"{"question":"Which database?","options":[{"label":"Postgres"},{"label":"SQLite"}]}"#
+const SINGLE_OTHER = r#"{"question":"Which database?","options":["Postgres","SQLite"],"allow_other":true}"#
+const MULTI = r#"{"question":"Which?","kind":"multi","options":["a","b","c"],"allow_other":true}"#
+
+/// The text of the completed tool call update of the question.
+fn ask_result(r: Rig) -> str {
+    for u in updates(r) {
+        if jsonx.get_str(u, "status") == some("completed") {
+            return jsonx.stable_encode(u)
+        }
+    }
+    return ""
+}
+
+const VIA_PERMISSION = "\{\"_meta\":\{\"mora.askUserViaPermission\":true\}\}"
+
+test "ask_user over plain ACP: single choice is not asked as a permission without opt-in" {
+    let r = rig(ask_script(SINGLE), [], with_ask: true)
+    let sid = open(r, here())
+    prompt(r, 3, sid, "go")
+    assert_eq(stop_reason(response(r, 3)), "end_turn")
+    assert(ask_result(r).contains("Ask the user in your reply text"))
+    let asked = parsed(r).filter(fn(m) => m.get("id").is_some() && m.get("method").is_some())
+    assert(asked.is_empty())
+    finish(r)
+}
+
+test "ask_user over plain ACP: opt-in sends single choice through session/request_permission" {
+    let r = rig(ask_script(SINGLE), [], with_ask: true)
+    let sid = open(r, here(), VIA_PERMISSION)
+    prompt(r, 3, sid, "go")
+    let ask = agent_request(r, "session/request_permission")
+    let p = ask.get("params") or jsonx.empty_obj()
+    let tc = p.get("toolCall") or jsonx.empty_obj()
+    assert_eq(jsonx.get_str(tc, "title"), some("Which database?"))
+    assert_eq(jsonx.get_str(tc, "toolCallId"), some("t1:q1"))
+    let opts = jsonx.get_list(p, "options") or []
+    assert_eq(opts.len(), 2)
+    assert_eq(jsonx.get_str(opts[1], "optionId"), some("1"))
+    assert_eq(jsonx.get_str(opts[1], "name"), some("SQLite"))
+    answer(r, ask, selected("1"))
+    assert_eq(stop_reason(response(r, 3)), "end_turn")
+    assert(ask_result(r).contains("SQLite"))
+    finish(r)
+}
+
+test "ask_user over plain ACP: a cancelled permission request is a dismissal" {
+    let r = rig(ask_script(SINGLE), [], with_ask: true)
+    let sid = open(r, here(), VIA_PERMISSION)
+    prompt(r, 3, sid, "go")
+    answer(
+        r,
+        agent_request(r, "session/request_permission"),
+        "\{\"outcome\":\{\"outcome\":\"cancelled\"\}\}",
+    )
+    assert_eq(stop_reason(response(r, 3)), "end_turn")
+    assert(ask_result(r).contains("dismissed the question"))
+    finish(r)
+}
+
+test "ask_user over plain ACP: multi choice is not offered, the model is told to ask in text" {
+    let r = rig(ask_script(MULTI), [], with_ask: true)
+    let sid = open(r, here())
+    prompt(r, 3, sid, "go")
+    assert_eq(stop_reason(response(r, 3)), "end_turn")
+    assert(ask_result(r).contains("Ask the user in your reply text"))
+    let asked = parsed(r).filter(fn(m) => m.get("id").is_some() && m.get("method").is_some())
+    assert(asked.is_empty())
+    finish(r)
+}
+
+test "ask_user through ACP elicitation when the client advertises the form mode" {
+    let r = rig(ask_script(MULTI), [], with_ask: true)
+    let sid = open(r, here(), "\{\"elicitation\":\{\"form\":\{\}\}\}")
+    prompt(r, 3, sid, "go")
+    let ask = agent_request(r, "elicitation/create")
+    let p = ask.get("params") or jsonx.empty_obj()
+    assert_eq(jsonx.get_str(p, "mode"), some("form"))
+    assert_eq(jsonx.get_str(p, "message"), some("Which?"))
+    let props = (p.get("requestedSchema") or jsonx.empty_obj()).get("properties")
+        or jsonx.empty_obj()
+    let a = props.get("answer") or jsonx.empty_obj()
+    assert_eq(jsonx.get_str(a, "type"), some("array"))
+    assert_eq(
+        (jsonx.get_list(a.get("items") or jsonx.empty_obj(), "anyOf") or []).len(),
+        3,
+    )
+    assert(props.get("other").is_some())
+    answer(
+        r,
+        ask,
+        "\{\"action\":\"accept\",\"content\":\{\"answer\":[\"a\",\"c\"],\"other\":\"zed\"\}\}",
+    )
+    assert_eq(stop_reason(response(r, 3)), "end_turn")
+    assert(ask_result(r).contains("a\\nc\\nOther: zed"))
+    finish(r)
+}
+
+test "ask_user through elicitation: decline is a dismissal; text is a string field" {
+    let r = rig(ask_script(SINGLE), [], with_ask: true)
+    let sid = open(r, here(), "\{\"elicitation\":\{\"form\":\{\}\}\}")
+    prompt(r, 3, sid, "go")
+    let ask = agent_request(r, "elicitation/create")
+    let props = (
+        (ask.get("params") or jsonx.empty_obj()).get("requestedSchema") or jsonx.empty_obj()
+    ).get("properties")
+        or jsonx.empty_obj()
+    assert_eq(
+        (jsonx.get_list(props.get("answer") or jsonx.empty_obj(), "oneOf") or []).len(),
+        2,
+    )
+    answer(r, ask, "\{\"action\":\"decline\"\}")
+    let _ = response(r, 3)
+    assert(ask_result(r).contains("dismissed the question"))
+    finish(r)
+}
+
+test "elicitation carries the toolCallId of the ask_user call" {
+    let r = rig(ask_script(SINGLE), [], with_ask: true)
+    let sid = open(r, here(), "\{\"elicitation\":\{\"form\":\{\}\}\}")
+    prompt(r, 3, sid, "go")
+    let ask = agent_request(r, "elicitation/create")
+    let p = ask.get("params") or jsonx.empty_obj()
+    assert(!(jsonx.get_str(p, "toolCallId") or "").is_empty())
+    answer(r, ask, "\{\"action\":\"accept\",\"content\":\{\"answer\":\"a\"\}\}")
+    let _ = response(r, 3)
+    finish(r)
+}
+
+test "a single choice with allow_other accepted with no pick is a dismissal, not none selected" {
+    let r = rig(ask_script(SINGLE_OTHER), [], with_ask: true)
+    let sid = open(r, here(), "\{\"elicitation\":\{\"form\":\{\}\}\}")
+    prompt(r, 3, sid, "go")
+    answer(r, agent_request(r, "elicitation/create"), "\{\"action\":\"accept\",\"content\":\{\}\}")
+    let _ = response(r, 3)
+    assert(ask_result(r).contains("dismissed the question"))
+    finish(r)
+}
+
+test "ask_user through _mora/ask_user when the client opts in with _meta" {
+    let r = rig(ask_script(MULTI), [], with_ask: true)
+    let sid = open(
+        r,
+        here(),
+        "\{\"elicitation\":\{\"form\":\{\}\},\"_meta\":\{\"mora.askUser\":true\}\}",
+    )
+    prompt(r, 3, sid, "go")
+    let ask = agent_request(r, "_mora/ask_user")
+    let p = ask.get("params") or jsonx.empty_obj()
+    assert_eq(jsonx.get_str(p, "sessionId"), some(sid))
+    assert_eq(jsonx.get_str(p, "question"), some("Which?"))
+    assert_eq(jsonx.get_str(p, "kind"), some("multi"))
+    assert_eq(jsonx.get_bool(p, "allowOther"), some(true))
+    assert_eq((jsonx.get_list(p, "options") or []).len(), 3)
+    answer(r, ask, "\{\"outcome\":\"answered\",\"answer\":[\"b\",\"mine\"]\}")
+    assert_eq(stop_reason(response(r, 3)), "end_turn")
+    assert(ask_result(r).contains("b\\nOther: mine"))
+    // the extension wins over elicitation: no elicitation request was made
+    assert(
+        parsed(r)
+            .filter(fn(m) => jsonx.get_str(m, "method") == some("elicitation/create"))
+            .is_empty(),
+    )
+    finish(r)
+}
+
+test "_mora/ask_user: dismissed and answers read from clientCapabilities._meta" {
+    let r = rig(ask_script(SINGLE), [], with_ask: true)
+    req(
+        r,
+        1,
+        "initialize",
+        "\{\"protocolVersion\":1,\"_meta\":\{\"mora.askUser\":true\},\"clientCapabilities\":\{\}\}",
+    )
+    let _ = response(r, 1)
+    req(r, 2, "session/new", "\{\"cwd\":\"{here()}\",\"mcpServers\":[]\}")
+    let sid = jsonx.get_str(response(r, 2).get("result") or jsonx.empty_obj(), "sessionId") or ""
+    prompt(r, 3, sid, "go")
+    answer(r, agent_request(r, "_mora/ask_user"), "\{\"outcome\":\"dismissed\"\}")
+    let _ = response(r, 3)
+    assert(ask_result(r).contains("dismissed the question"))
+    finish(r)
+}
+
+test "session/cancel releases a pending question" {
+    let r = rig(ask_script(SINGLE), [], with_ask: true)
+    let sid = open(r, here(), VIA_PERMISSION)
+    prompt(r, 3, sid, "go")
+    let _ = agent_request(r, "session/request_permission")
+    send(
+        r,
+        "\{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":\{\"sessionId\":\"{sid}\"\}\}",
+    )
+    assert_eq(stop_reason(response(r, 3)), "cancelled")
     finish(r)
 }

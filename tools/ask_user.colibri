@@ -1,0 +1,240 @@
+/// `ask_user`: the model asks the user a question (single choice, multiple choice or free text)
+/// through the front end's `Asker`. Print mode has no asker, so the tool is not registered there.
+import json
+import agent.ask
+import agent.tool
+import util.abort
+import util.jsonx
+
+pub const MIN_OPTIONS = 2
+pub const MAX_OPTIONS = 8
+
+/// The tool; `asker` is what the front end supplies.
+pub class AskUserTool {
+    pub asker: ask.Asker
+}
+
+fn prop(kind: str, description: str) -> json.Value {
+    let o = jsonx.obj()
+    o.str("type", kind)
+    o.str("description", description)
+    return o.build()
+}
+
+/// The JSON schema of the tool's arguments.
+pub fn schema() -> json.Value {
+    let props = jsonx.obj()
+    props.val("question", prop("string", "The question, one or two sentences"))
+    let kind = jsonx.obj()
+    kind.str("type", "string")
+    kind.str(
+        "description",
+        "single (pick one option), multi (pick any number) or text (free answer). Default: single when options are given, else text",
+    )
+    kind.list("enum", [json.Value.str("single"), json.Value.str("multi"), json.Value.str("text")])
+    props.val("kind", kind.build())
+    let opt_props = jsonx.obj()
+    opt_props.val("label", prop("string", "Short option text (a few words)"))
+    opt_props.val("description", prop("string", "Optional one-line explanation"))
+    let opt = jsonx.obj()
+    opt.str("type", "object")
+    opt.val("properties", opt_props.build())
+    opt.list("required", [json.Value.str("label")])
+    let options = jsonx.obj()
+    options.str("type", "array")
+    options.str(
+        "description",
+        "For single and multi: {MIN_OPTIONS} to {MAX_OPTIONS} options with distinct labels",
+    )
+    options.val("items", opt.build())
+    props.val("options", options.build())
+    props.val(
+        "allow_other",
+        prop("boolean", "Add an `Other...` option where the user types their own answer"),
+    )
+    props.val(
+        "header",
+        prop("string", "Optional short title (a few words) shown above the question"),
+    )
+    let o = jsonx.obj()
+    o.str("type", "object")
+    o.val("properties", props.build())
+    o.list("required", [json.Value.str("question")])
+    return o.build()
+}
+
+fn bad(msg: str) -> Result[ask.Question, tool.ToolResult] {
+    return err(tool.ToolResult.error(msg))
+}
+
+/// Validates the model's arguments.
+pub fn parse_question(args: json.Value) -> Result[ask.Question, tool.ToolResult] {
+    let text = (jsonx.get_str(args, "question") or "").trim()
+    if text.is_empty() {
+        return bad("`question` is required and must not be empty.")
+    }
+    let raw = args.get("options")
+    let mut has_options = false
+    let mut items: List[json.Value] = []
+    if let some(r) = raw {
+        if !r.is_null() {
+            items = r.as_list() or {
+                return bad("`options` must be an array of {{label, description}}.")
+            }
+            has_options = !items.is_empty()
+        }
+    }
+    let mut kind = if has_options { ask.Kind.Single } else { ask.Kind.Text }
+    if let some(k) = jsonx.get_str(args, "kind") {
+        kind = ask.Kind.parse(k) or {
+            return bad("Unknown kind `{k}`: use single, multi or text.")
+        }
+    }
+    let header = (jsonx.get_str(args, "header") or "").trim()
+    let allow_other = jsonx.get_bool(args, "allow_other") or false
+    let options: List[ask.Choice] = []
+    if kind != ask.Kind.Text {
+        if items.len() < MIN_OPTIONS || items.len() > MAX_OPTIONS {
+            return bad(
+                "A {kind.name()} question needs {MIN_OPTIONS} to {MAX_OPTIONS} `options` (got {items.len()}). Use kind=text for an open question.",
+            )
+        }
+        let seen = Set[str]()
+        for (i, x) in items.iter().enumerate() {
+            let label = (
+                match x.as_str() {
+                    some(s) => some(s)
+                    none    => jsonx.get_str(x, "label")
+                }
+                    or ""
+            ).trim()
+            if label.is_empty() {
+                return bad("Option {i + 1} has no `label`.")
+            }
+            if seen.contains(label) {
+                return bad("Duplicate option label `{label}`.")
+            }
+            seen.add(label)
+            options.push(
+                ask.Choice {
+                    label: label,
+                    description: (jsonx.get_str(x, "description") or "").trim(),
+                },
+            )
+        }
+    }
+    return ok(
+        ask.Question {
+            header: header,
+            text: text,
+            kind: kind,
+            options: options,
+            allow_other: allow_other && kind != ask.Kind.Text,
+        },
+    )
+}
+
+impl tool.Tool for AskUserTool {
+    fn name(self) -> str => "ask_user"
+
+    // One question at a time.
+    fn sequential(self) -> bool => true
+
+    fn description(self) -> str {
+        return "Ask the user a question and wait for the answer. Use it sparingly, only when a decision really needs the user (an ambiguous requirement, a choice between real alternatives, missing information you cannot find yourself); otherwise decide and go on. kind=single picks one of 2-8 options, kind=multi any number of them, kind=text is a free answer. Keep the question and the option labels short; put detail in an option's description. allow_other=true lets the user type their own answer. The result is the chosen label(s) (multi: one per line) or the typed text, or a note that the user dismissed the question."
+    }
+
+    fn schema(self) -> json.Value => schema()
+
+    fn run(self, args: json.Value, ctx: tool.ToolContext) -> Result[tool.ToolResult] {
+        let q = parse_question(args) or |r| {
+            return ok(r)
+        }
+        if ctx.abort.is_aborted() {
+            return ok(tool.ToolResult.text(ask.format_answer(q, ask.Answer.Dismissed)))
+        }
+        let a = self.asker.ask(q, ctx.abort)
+        return ok(tool.ToolResult.text(ask.format_answer(q, a)))
+    }
+}
+
+// ---- tests ------------------------------------------------------------------------------------
+
+fn parse(src: str) -> Result[ask.Question, tool.ToolResult] {
+    return parse_question(json.parse(src).expect("json"))
+}
+
+fn message(src: str) -> str {
+    return match parse(src) {
+        ok(_)  => "ok"
+        err(r) => r.content
+    }
+}
+
+test "kind defaults to single with options and text without" {
+    let a = parse(
+        r#"{"question":"DB?","options":[{"label":"A"},{"label":"B","description":"d"}]}"#,
+    ).expect("valid")
+    assert_eq(a.kind, ask.Kind.Single)
+    assert_eq(a.options.len(), 2)
+    assert_eq(a.options[1].description, "d")
+    let t = parse(r#"{"question":"Name?"}"#).expect("valid")
+    assert_eq(t.kind, ask.Kind.Text)
+    assert(t.options.is_empty())
+}
+
+test "plain string options and allow_other are accepted" {
+    let q = parse(
+        r#"{"question":"x","kind":"multi","options":["a","b"],"allow_other":true,"header":" Pick "}"#,
+    ).expect("valid")
+    assert_eq(q.kind, ask.Kind.Multi)
+    assert_eq(q.options[0].label, "a")
+    assert(q.allow_other)
+    assert_eq(q.header, "Pick")
+    let t = parse(r#"{"question":"x","kind":"text","allow_other":true}"#).expect("valid")
+    assert(!t.allow_other)
+}
+
+test "bad arguments are tool errors" {
+    assert(message(r#"{}"#).contains("`question` is required"))
+    assert(message(r#"{"question":" "}"#).contains("`question` is required"))
+    assert(message(r#"{"question":"x","kind":"many"}"#).contains("Unknown kind `many`"))
+    assert(message(r#"{"question":"x","kind":"single"}"#).contains("needs 2 to 8"))
+    assert(message(r#"{"question":"x","options":[{"label":"a"}]}"#).contains("needs 2 to 8"))
+    let nine = r#"{"question":"x","options":[{"label":"1"},{"label":"2"},{"label":"3"},{"label":"4"},{"label":"5"},{"label":"6"},{"label":"7"},{"label":"8"},{"label":"9"}]}"#
+    assert(message(nine).contains("needs 2 to 8"))
+    assert(
+        message(r#"{"question":"x","options":[{"label":"a"},{"label":""}]}"#).contains("Option 2"),
+    )
+    assert(
+        message(r#"{"question":"x","options":[{"label":"a"},{"label":"a"}]}"#).contains(
+            "Duplicate",
+        ),
+    )
+    assert(message(r#"{"question":"x","options":"a,b"}"#).contains("must be an array"))
+}
+
+class Scripted {
+    answer: ask.Answer
+}
+
+impl ask.Asker for Scripted {
+    fn ask(self, q: ask.Question, cancel: abort.Abort) -> ask.Answer => self.answer
+}
+
+test "the tool returns the formatted answer" {
+    let ctx = tool.ToolContext { cwd: ".", abort: abort.Abort.new() }
+    let t = AskUserTool {
+        asker: Scripted { answer: ask.Answer.Picked(labels: ["B"], other: none) },
+    }
+    let r = t.run(json.parse(r#"{"question":"x","options":["A","B"]}"#).expect("json"), ctx)
+        .expect("ran")
+    assert_eq(r.content, "B")
+    assert(!r.is_error)
+    let d = AskUserTool { asker: Scripted { answer: ask.Answer.Dismissed } }
+    let r2 = d.run(json.parse(r#"{"question":"x"}"#).expect("json"), ctx).expect("ran")
+    assert_eq(r2.content, ask.DISMISSED_TEXT)
+    assert(!r2.is_error)
+    let e = d.run(json.parse(r#"{}"#).expect("json"), ctx).expect("ran")
+    assert(e.is_error)
+}

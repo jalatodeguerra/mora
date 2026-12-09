@@ -184,6 +184,28 @@ an unknown `/name` is sent unchanged. `mora config` lists everything that was di
 }
 ```
 
+`/provider` in the interactive UI edits this file for you: pick a provider and a model (saved as
+`default_model`), or add a custom provider with a short form (id, wire, base URL, the *name* of the
+key variable, optional model; mora never asks for or stores the key). `/provider remove <id>` deletes a
+provider of `config.json`. Other keys of the file are kept as they are; the file is rewritten atomically
+with 2-space indentation, and an invalid file is never overwritten.
+
+`/settings` is an interactive panel over the same file, grouped under Model, Agent, Compaction, Advisor,
+Interface and Info. Every row is edited in place with an inline control: toggles `[on]`, choices
+`‹ hashline ›`, numbers `‹ 16384 ›` and models `name ▸`. Up/Down select; Left/Right change the value
+(toggles flip, choices cycle, numbers step: reserve and keep-recent tokens by 1024, the context window
+through 8k, 16k, 32k, 64k, 128k, 200k, 256k, 400k and 1M; Shift/Alt+arrow or PageUp/PageDown step ten
+times as far), clamped to what is valid (the window must exceed reserve + keep). Space toggles; Enter
+cycles a choice, opens the shared model picker on the Model and Advisor model rows (also Right; Esc comes
+back to the same row), opens the `/provider` picker on Providers, and types an exact value into the
+row on the number rows and Shell (empty unsets). `r`, Delete or Backspace reset a row to its default
+(the key is removed from `config.json`). Each change is saved at once, only that key (nested ones as
+nested objects), and the row shows a `saved` mark for a moment; held-down number steps are written
+once, 0.4 s after the last one. Unset rows show the default dimmed with `default`; the selected row's
+description is shown under the rows. The model, show thinking, compaction and the token numbers apply
+at once; edit mode, routing, shell and the advisor say `(next start)`. LSP servers and the advisor prompt
+are edited in `config.json` directly. The panel scrolls with the selection on short terminals.
+
 Prompt-cache routing: providers such as OpenCode Go key their prompt cache on a session header
 (`x-opencode-session`). By default mora sends a stable id for the project, the first 32 hex digits of
 the SHA-256 of the working directory, so every run there (and every subagent, worktree children
@@ -225,12 +247,13 @@ it (nothing is printed twice).
 | Enter | send; while a run is going, queue as steering (delivered after the current tool) |
 | Alt+Enter | while running: queue a follow-up (sent when the run ends) |
 | Ctrl+J, Shift+Enter | newline (Shift+Enter needs a terminal with Kitty keys) |
-| Esc | abort the run (queued messages go back to the editor); close a menu or the Ctrl+O panel |
+| Esc | abort the run (queued messages go back to the editor); close a menu or the Ctrl+O panel; skip a question of the model (`ask_user`: Up/Down or 1-9, Enter, Space in multiple choice) |
 | Ctrl+C | clear the editor; on an empty one press twice to exit; while running: abort |
 | Ctrl+D | exit when the editor is empty |
 | Up / Down | move in the editor; on the first/last line browse prompt history (`$MORA_HOME/history.jsonl`) |
 | Alt+Up | pull queued messages back into the editor |
 | Tab | complete `/command` or `@file` |
+| Up / Down, PageUp / PageDown, Home / End | in a menu or picker: move the selection (Home / End only in pickers, they keep moving the cursor in the `/` and `@` menus); typing filters (fuzzy), Enter picks, Esc closes |
 | Ctrl+T | show/hide thinking (committed in full for later turns) |
 | Ctrl+O | toggle the last tool group expanded (panel above the input box) |
 | Ctrl+A/E, Alt+B/F, Ctrl+W, Ctrl+U/K, Alt+Backspace | editing |
@@ -238,7 +261,19 @@ it (nothing is printed twice).
 Large pastes (more than 10 lines or 1000 characters) show as `[paste #1 +42 lines]` and are
 expanded when sent.
 
-Commands (type `/` for the menu): `/model` (picker; or `/model provider/id`), `/new`,
+Menus and pickers show as many rows as fit above the input box (3 to 20 for pickers) and scroll:
+a dim `↑ 12 more  ↓ 40 more` line says how many rows are out of view. The **model picker** (`/model`,
+the Model and Advisor model rows of `/settings`) lists the models of every provider grouped under
+the provider's name; catalogs that are still loading show `loading models…` and fill in as they
+arrive, a provider that fails shows a dim error row. Type to filter, or type `provider/model` and
+press Enter when nothing matches to use an id by hand. The advisor picker has an `off` row first
+(it removes `advisor.model`).
+
+Commands (type `/` for the menu): `/model` (picker; or `/model provider/id`), `/provider` (picker of
+providers with wire, base URL and key status, then of its models; the choice is saved as `default_model`
+in `config.json`; "+ Add a custom provider…" runs a form, Esc cancels it; `/provider remove ID` for
+providers of `config.json`), `/settings` (interactive panel of the settings saved in `config.json`: Up/Down select,
+Left/Right change, Enter edits or picks, Space toggles, `r` resets, Esc closes), `/new`,
 `/resume` (sessions of this directory, newest first), `/compact [focus]`, `/todo`, `/copy` (last
 answer to the clipboard through OSC 52), `/hotkeys`, `/quit` (`/exit`). Prompt templates appear as
 `/name` and skills as `/skill:name`. `@path` completes files of the project (`.gitignore`
@@ -392,6 +427,30 @@ shows it; statuses are `pending`, `in_progress`, `done`. It returns the rendered
 `custom` session entry (`custom_type: "todo"`) so `--continue` restores it, and a `TodoUpdate(items)`
 event is emitted for UIs (`--json` prints `todo_update`, the text renderer prints the list on stderr).
 
+### ask_user tool
+
+`ask_user` lets the model ask the user a question and wait for the answer:
+`{"question", "kind"?: "single"|"multi"|"text", "options"?: [{"label", "description"?}], "allow_other"?, "header"?}`.
+`kind` defaults to `single` when options are given and `text` otherwise; `single` and `multi` need 2 to 8 options with
+distinct labels; `allow_other` adds an "Other..." row where the user types their own answer. The tool result is the
+chosen label (`single`; "Other: text" for a typed answer), the chosen labels one per line (`multi`; `(none selected)`
+for an empty selection), or the typed text. If the user skips the question, the result is "The user dismissed the
+question without answering." (not an error). Bad arguments are tool errors. The description tells the model to use it
+sparingly. The call is sequential (one question at a time).
+
+The tool needs a front end that can reach the user: it is registered in the interactive UI and in `mora acp`, **not
+in print mode** (`-p`, `--json`, piped use: the model simply cannot ask, and the tool does not appear in its tool
+list) and **not for subagents** (`task` children cannot reach the user). The front end supplies an
+`ask.Asker` (`agent/ask.colibri`: `ask(Question) -> Answer`) to `cli.app.build`.
+
+In the UI the question is a panel above the editor (header, wrapped question, options with descriptions). Single: Up/Down
+(or 1-9) and Enter. Multi: Space (or a number) toggles ☐/☑ boxes, Enter confirms. "Other..." and text questions
+use the editor (the question is its placeholder), Enter sends, Esc goes back (Other) or skips (text). Esc skips the
+question *without* aborting the run (a second Esc aborts as usual); Ctrl+C skips it and aborts. The footer says
+"waiting for your answer"; while the question is open every key goes to it (queued steering and the editor's draft wait,
+the draft comes back afterwards). The question and the answer are committed to the scrollback as `? question` /
+`› answer`.
+
 ### web_fetch tool
 
 `web_fetch {url, max_chars?, timeout?}` GETs an http(s) URL (other schemes are refused), follows up
@@ -488,7 +547,33 @@ other flags go before `acp` (`mora --model p/m --no-session acp`); logs go to st
 | `session/cancel` | aborts the stream and running tools, releases pending permission requests, the turn ends `cancelled` |
 | `session/set_mode` | `ask` (default) and `auto` (no permission requests) |
 | `session/request_permission` | sent before `write`, `edit`, `hashline_edit` and `bash` (options allow once / always, reject once / always; *always* is remembered per group, edit or execute, for the session); a reject or a cancelled outcome denies the call and the model is told. Also applies to subagents' calls |
+| `ask_user` questions | see below: `_mora/ask_user` (opt-in), ACP `elicitation/create`, or `session/request_permission` (opt-in) |
 | `fs/read_text_file`, `fs/write_text_file` | used for `read` and `write` when the client advertises them (editor buffers win over disk); on a client error mora falls back to the local file |
+
+#### Questions of the model (`ask_user`)
+
+The `ask_user` tool (see above) asks the client, by the first of these that applies:
+
+1. **`_mora/ask_user`** (mora's extension, opt-in). The client opts in with `"mora.askUser": true` in the `_meta` of the
+   `initialize` request (or of `clientCapabilities`). mora then sends the request
+   `_mora/ask_user {sessionId, question, kind: "single"|"multi"|"text", options: [{label, description}], allowOther, header}`
+   and expects `{outcome: "answered", answer: <string | [string]>}` (`single`/`text`: a string; `multi`: an array; an
+   answer that is not an option label counts as "Other" when `allowOther` is set) or `{outcome: "dismissed"}`. A JSON-RPC
+   error other than "method not found" counts as dismissed; "method not found" falls through to the next way.
+2. **ACP elicitation** (stable in the protocol, <https://agentclientprotocol.com/rfds/elicitation>). When the client
+   advertises `clientCapabilities.elicitation.form`, mora sends `elicitation/create` in `form` mode: `message` is the
+   question (prefixed by the header), `requestedSchema` has the property `answer` (`single`: a string with `oneOf`
+   `{const, title, description}`; `multi`: an array of `anyOf` items; `text`: a string) and, with `allow_other`, an
+   optional string `other` (which wins when filled). `action` other than `accept` is a dismissal.
+3. **`session/request_permission`** (single choice only, opt-in). Every option is `allow_once`, so a client that
+   auto-approves permission requests would answer for the user; mora therefore uses this way only when the client opts in
+   with `"mora.askUserViaPermission": true` in the `_meta` of `initialize` (or of `clientCapabilities`). Options have `optionId` = the index ("0", "1", ...), `name` =
+   the label, `kind` `allow_once`; the tool call update's title is the question, and its id is the id of the `ask_user`
+   tool call. A cancelled outcome is a dismissal. Multi-choice and text questions cannot be asked this way: the tool
+   result tells the model to ask in its reply text instead, as it does for single choice without the opt-in.
+   (Descriptions and "Other" are not shown.)
+
+`session/cancel` releases a pending question. Sessions that never call the tool see no new protocol traffic.
 
 Tool call ids are `t<turn>:<call id>` (unique per session, since models reuse call ids); a subagent's
 calls add the task path, `t<turn>:<task>:<call id>`, and their titles are prefixed `[agent]`; their
@@ -551,7 +636,7 @@ context overflow is detected, everything else is final.
 ```
 main.colibri            entry point
 cli/                    app.colibri (flags, wiring), config.colibri, prompt.colibri, render.colibri
-tui/                    interactive UI: app (event loop), commands (slash/menus/queue/footer), sources, transcript (events to items), markdown, editor, screen (inline renderer), ansi, text, history
+tui/                    interactive UI: app (event loop), question (the ask_user panel), commands (slash/menus/queue/footer), sources, transcript (events to items), markdown, editor, screen (inline renderer), ansi, text, history
 ai/                     provider layer (imports only util): types, request, sse, wire_openai,
                         wire_anthropic, parser (interface), providers (specs/registry/keys/wire choice),
                         errors, stream (the entry point: prepare + stream)
@@ -560,10 +645,10 @@ mcp/                    MCP client: jsonrpc (framing, SSE, result flattening), c
 subagent/               the task tool: agents (types, discovery), sessions (linked child sessions), worktree (git isolation), task_tool
 acp/                    ACP server: proto (wire format and mapping), server (sessions, permissions, client fs); cli/acp_cmd wires it
 agent/                  the loop: tool (Tool interface), hooks, store (SessionStore, MemoryStore),
-                        events, provider (ModelBackend interface), loop (Agent), compaction, todo,
+                        events, provider (ModelBackend interface), loop (Agent), compaction, todo, ask (Asker interface),
                         rules (stream rules), advisor
 memory/                 store.colibri: the memory JSONL files, search, prompt section
-tools/                  read write edit hashline bash grep find ls todo web_fetch html, support (schemas, globs), all
+tools/                  read write edit hashline bash grep find ls todo ask_user web_fetch html, support (schemas, globs), all
 resources/              frontmatter, skills, context (AGENTS.md/CLAUDE.md), templates (slash commands)
 session/                jsonl.colibri: SessionStore on JSONL files
 util/                   abort (cancellation), jsonx (deterministic JSON)

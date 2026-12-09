@@ -1,6 +1,7 @@
 /// The pure logic of the interactive UI: input parsing (`/command`, `!shell`), menus with fuzzy
 /// filtering, the queue of steering / follow-up messages and the footer. Nothing here touches the
 /// terminal or the agent, so it is all unit tested.
+import tui.ansi
 import tui.viewkit
 
 // ---- slash commands -------------------------------------------------------------------------
@@ -16,6 +17,8 @@ pub struct Command {
 pub fn builtin_commands() -> List[Command] {
     return [
         Command { name: "model", desc: "switch the model" },
+        Command { name: "provider", desc: "pick a provider and model, or add a custom provider" },
+        Command { name: "settings", desc: "view and change the settings saved in config.json" },
         Command { name: "new", desc: "start a new session" },
         Command { name: "resume", desc: "resume a session of this directory" },
         Command { name: "compact", desc: "summarize the conversation [focus]" },
@@ -121,13 +124,32 @@ pub struct MenuItem {
     /// What the row shows first.
     pub label: str
     pub desc: str = ""
+    /// Not selectable (the selection skips it): a group header, a "loading…" or error note.
+    pub skip: bool = false
+    /// A group header (drawn bold); only meaningful with `skip`.
+    pub header: bool = false
 }
 
-/// Items matching `query` (against label then value), best first, at most `cap` of them.
+/// A group header row of a picker.
+pub fn header_item(label: str) -> MenuItem {
+    return MenuItem { value: "", label: label, skip: true, header: true }
+}
+
+/// A dim, unselectable note row ("loading models…", an error).
+pub fn note_item(text: str) -> MenuItem {
+    return MenuItem { value: "", label: text, skip: true }
+}
+
+/// Items matching `query` (against label then value), best first, at most `cap` of them. With an
+/// empty query every row stays, headers and notes included; a query drops the unselectable rows.
 pub fn filter_items(items: List[MenuItem], query: str, cap: int) -> List[MenuItem] {
     let scored: List[(int, int)] = []
     let mut i = 0
     for it in items {
+        if it.skip && !query.is_empty() {
+            i += 1
+            continue
+        }
         let s = fuzzy_score(query, it.label) or fuzzy_score(query, it.value)
         if let some(v) = s {
             scored.push((v, i))
@@ -151,8 +173,25 @@ pub fn filter_items(items: List[MenuItem], query: str, cap: int) -> List[MenuIte
 pub enum MenuKind {
     Slash
     File
+    /// The model picker (`tui.picker`): all providers grouped, or one provider's models.
     Model
     Session
+    /// `/provider`: the provider list.
+    Provider
+    /// A short fixed list: the wire of a new provider, the confirmation of a removal.
+    Choice
+    /// A short fixed list for one row of `/settings`.
+    Setting
+}
+
+impl MenuKind {
+    /// Pickers filter by the editor text and replace the editor's role while open.
+    pub fn is_picker(self) -> bool {
+        return match self {
+            Slash | File => false
+            _            => true
+        }
+    }
 }
 
 /// An open menu above the editor: all items, the filter, the selection.
@@ -163,10 +202,40 @@ pub class Menu {
     pub query: str = ""
     pub shown: List[MenuItem] = []
     pub sel: int = 0
+    /// Item rows shown at once (see `fit_rows`).
+    pub rows: int = MENU_ROWS
+    /// The selection was moved by a key (a rebuilt picker then keeps it where it is).
+    pub moved: bool = false
 }
 
-/// Rows shown at once.
+/// Rows shown at once unless `fit_rows` says otherwise.
 pub const MENU_ROWS = 8
+/// Fewest and most item rows of a picker.
+pub const PICKER_MIN_ROWS = 3
+pub const PICKER_MAX_ROWS = 20
+/// Most rows a filter keeps.
+const MENU_CAP = 5000
+
+/// The window `[from, to)` of `n` rows, `rows` of them visible, around the selection `sel`.
+pub fn window(n: int, rows: int, sel: int) -> (int, int) {
+    if n <= rows {
+        return (0, n)
+    }
+    let from = (sel - rows / 2).max(0).min(n - rows)
+    return (from, from + rows)
+}
+
+/// The dim scroll hint under a window: `↑ 12 more  ↓ 40 more`, empty when everything shows.
+pub fn scroll_hint(from: int, to: int, n: int) -> str {
+    let parts: List[str] = []
+    if from > 0 {
+        parts.push("↑ {from} more")
+    }
+    if to < n {
+        parts.push("↓ {n - to} more")
+    }
+    return parts.join("  ")
+}
 
 impl Menu {
     /// A menu over `items` with nothing typed yet.
@@ -176,65 +245,169 @@ impl Menu {
         return m
     }
 
+    /// Item rows to show: `avail` rows are free for the menu (its title and scroll hint take 2, the
+    /// box of a picker 2 more),
+    /// at least `PICKER_MIN_ROWS` and at most `cap`.
+    pub fn fit_rows(self, avail: int, cap: int) {
+        // a picker's box takes two more rows (its borders)
+        let chrome = if self.kind.is_picker() { 4 } else { 2 }
+        self.rows = (avail - chrome).max(PICKER_MIN_ROWS).min(cap)
+    }
+
     /// Re-filters; the selection returns to the best match.
     pub fn set_query(self, q: str) {
         if q == self.query && !self.shown.is_empty() {
             return
         }
         self.query = q
-        self.shown = filter_items(self.all, q, 200)
-        self.sel = 0
+        self.shown = filter_items(self.all, q, MENU_CAP)
+        self.sel = self.settle(0, 1)
     }
 
     /// Whether any row matches.
     pub fn has_rows(self) -> bool => !self.shown.is_empty()
 
-    /// Moves the selection down, wrapping.
-    pub fn down(self) {
-        if !self.shown.is_empty() {
-            self.sel = (self.sel + 1) % self.shown.len()
+    /// The selectable row at or after `i` (before it when `dir` is -1), else the other way, else 0.
+    fn settle(self, i: int, dir: int) -> int {
+        let n = self.shown.len()
+        let mut k = i.max(0).min(n - 1)
+        while k >= 0 && k < n {
+            if !self.shown[k].skip {
+                return k
+            }
+            k += dir
+        }
+        k = i.max(0).min(n - 1)
+        while k >= 0 && k < n {
+            if !self.shown[k].skip {
+                return k
+            }
+            k -= dir
+        }
+        return 0
+    }
+
+    fn step(self, dir: int) {
+        let n = self.shown.len()
+        if n == 0 {
+            return
+        }
+        self.moved = true
+        let mut k = self.sel
+        for _ in 0..n {
+            k = (k + dir + n) % n
+            if !self.shown[k].skip {
+                self.sel = k
+                return
+            }
         }
     }
 
-    /// Moves the selection up, wrapping.
+    /// Moves the selection down, wrapping, over the unselectable rows.
+    pub fn down(self) {
+        self.step(1)
+    }
+
+    /// Moves the selection up, wrapping, over the unselectable rows.
     pub fn up(self) {
-        if !self.shown.is_empty() {
-            self.sel = (self.sel + self.shown.len() - 1) % self.shown.len()
+        self.step(-1)
+    }
+
+    /// PageDown / PageUp: moves by a window (`dir` 1 or -1), stopping at the ends.
+    pub fn page(self, dir: int) {
+        let n = self.shown.len()
+        if n == 0 {
+            return
         }
+        self.moved = true
+        let target = (self.sel + dir * self.rows.max(1)).max(0).min(n - 1)
+        self.sel = self.settle(target, dir)
+    }
+
+    /// Home: the first selectable row.
+    pub fn home(self) {
+        if !self.shown.is_empty() {
+            self.moved = true
+            self.sel = self.settle(0, 1)
+        }
+    }
+
+    /// End: the last selectable row.
+    pub fn end(self) {
+        if !self.shown.is_empty() {
+            self.moved = true
+            self.sel = self.settle(self.shown.len() - 1, -1)
+        }
+    }
+
+    /// Puts the selection on the row with `value`, when it is shown. `true` when found.
+    pub fn select_value(self, value: str) -> bool {
+        let mut i = 0
+        for it in self.shown {
+            if !it.skip && it.value == value {
+                self.sel = i
+                return true
+            }
+            i += 1
+        }
+        return false
     }
 
     /// The selected row.
     pub fn selected(self) -> MenuItem? {
-        if self.sel >= 0 && self.sel < self.shown.len() {
+        if self.sel >= 0 && self.sel < self.shown.len() && !self.shown[self.sel].skip {
             return some(self.shown[self.sel])
         }
         return none
     }
 
-    /// The rows, each at most `w` columns: an optional title row, a window of `MENU_ROWS` items
-    /// around the selection with a `›` mark, and a dim "no match" row when nothing matches.
+    /// The rows, each at most `w` columns: an optional title row, a window of `rows` items
+    /// around the selection with a `›` mark, a dim scroll hint when the list scrolls, and a dim
+    /// "no match" row when nothing matches.
+    ///
+    /// Pickers (not the slash and file menus) are drawn in a rounded box of border grey.
     pub fn render(self, w: int, st: viewkit.Style) -> List[str] {
+        if !self.kind.is_picker() || w < 24 {
+            return self.render_rows(w, st)
+        }
+        let bw = w.min(100)
+        let inner = bw - 4
+        let bar = viewkit.paint(st, viewkit.Tone.Border, "│")
+        let rule = "─".repeat(bw - 2)
+        let out: List[str] = [viewkit.paint(st, viewkit.Tone.Border, "╭{rule}╮")]
+        for l in self.render_rows(inner, st) {
+            out.push("{bar} {viewkit.pad_to(l, inner)} {bar}")
+        }
+        out.push(viewkit.paint(st, viewkit.Tone.Border, "╰{rule}╯"))
+        return out
+    }
+
+    fn render_rows(self, w: int, st: viewkit.Style) -> List[str] {
         let out: List[str] = []
         if !self.title.is_empty() {
-            out.push(viewkit.fit(viewkit.paint(st, viewkit.Tone.Dim, "  {self.title}"), w))
+            out.push(viewkit.fit(viewkit.paint(st, viewkit.Tone.Bold, "  {self.title}"), w))
         }
         if self.shown.is_empty() {
-            out.push(viewkit.paint(st, viewkit.Tone.Dim, "  no match"))
+            out.push(viewkit.fit(viewkit.paint(st, viewkit.Tone.Dim, "  no match"), w))
             return out
         }
         let n = self.shown.len()
-        let mut from = 0
-        if n > MENU_ROWS {
-            from = (self.sel - MENU_ROWS / 2).max(0).min(n - MENU_ROWS)
-        }
-        let to = (from + MENU_ROWS).min(n)
+        let (from, to) = window(n, self.rows, self.sel)
         let mut label_w = 0
         for i in from..to {
-            label_w = label_w.max(viewkit.width(self.shown[i].label))
+            if !self.shown[i].skip {
+                label_w = label_w.max(viewkit.width(self.shown[i].label))
+            }
         }
         label_w = label_w.min((w / 2).max(8))
         for i in from..to {
             let it = self.shown[i]
+            if it.skip {
+                let tone = if it.header { viewkit.Tone.Accent } else { viewkit.Tone.Dim }
+                let pre = if it.header { "" } else { "  " }
+                out.push(viewkit.fit(viewkit.paint(st, tone, "{pre}  {it.label}"), w))
+                continue
+            }
             let label = viewkit.pad_to(viewkit.fit(it.label, label_w), label_w)
             let desc = if it.desc.is_empty() {
                 ""
@@ -242,18 +415,15 @@ impl Menu {
                 "  {viewkit.paint(st, viewkit.Tone.Dim, it.desc.replace("\n", " "))}"
             }
             if i == self.sel {
-                out.push(
-                    viewkit.fit(
-                        "{viewkit.paint(st, viewkit.Tone.Accent, "› ")}{viewkit.paint(st, viewkit.Tone.AccentBold, label)}{desc}",
-                        w,
-                    ),
-                )
+                let line = "{viewkit.paint(st, viewkit.Tone.Accent, "▌")} {viewkit.paint(st, viewkit.Tone.Bold, label)}{desc}"
+                out.push(viewkit.band(st, ansi.Hue.Select, viewkit.fit(line, w), w))
             } else {
                 out.push(viewkit.fit("  {label}{desc}", w))
             }
         }
-        if n > MENU_ROWS {
-            out.push(viewkit.paint(st, viewkit.Tone.Dim, "  {self.sel + 1}/{n}"))
+        let hint = scroll_hint(from, to, n)
+        if !hint.is_empty() {
+            out.push(viewkit.fit(viewkit.paint(st, viewkit.Tone.Dim, "  {hint}"), w))
         }
         return out
     }
@@ -370,7 +540,8 @@ pub struct Footer {
     pub cwd: str = ""
     pub branch: str = ""
     pub model: str = ""
-    pub working: bool = false
+    /// A question of the model is open: the footer says the run waits for the user.
+    pub waiting: bool = false
     pub frame: int = 0
     /// Context tokens in use and the model's window (0: unknown).
     pub ctx_tokens: int = 0
@@ -383,6 +554,8 @@ pub struct Footer {
     pub subagents: int = 0
     /// A transient message replacing the model (Ctrl+C hint, errors).
     pub hint: str = ""
+    /// The last run ended with an error: the dot turns rose.
+    pub failed: bool = false
 }
 
 /// `cwd` with the home directory shown as `~`.
@@ -409,15 +582,46 @@ pub fn cache_percent(input: int, cache_read: int) -> int? {
     return some(cache_read * 100 / total)
 }
 
-/// The right part of the footer: `ctx 38% · 12.4k↑ 1.1k↓ · cache 97% · todo 3/7 · 2 subagents`,
-/// without the parts that have nothing to say.
-pub fn footer_right(f: Footer) -> str {
-    let parts: List[str] = []
-    if f.ctx_window > 0 && f.ctx_tokens > 0 {
-        parts.push("ctx {(f.ctx_tokens * 100 / f.ctx_window).min(999)}%")
+/// Cells of the context meter.
+pub const METER_CELLS = 10
+
+/// Filled cells of the meter for `pct` percent: none at 0, at least one above it, at most all.
+pub fn meter_filled(pct: int) -> int {
+    if pct <= 0 {
+        return 0
     }
+    return ((pct + 5) / 10).max(1).min(METER_CELLS)
+}
+
+/// `ctx ▰▰▰▱▱▱▱▱▱▱ 34%`: filled cells in the accent, empty ones in the track colour (hollow
+/// cells without colour, so that the meter still reads).
+pub fn ctx_meter(pct: int, st: viewkit.Style) -> str {
+    let n = meter_filled(pct)
+    let full = viewkit.paint(st, viewkit.Tone.Accent, "▰".repeat(n))
+    let empty = if st.color {
+        viewkit.paint(st, viewkit.Tone.Track, "▰".repeat(METER_CELLS - n))
+    } else {
+        "▱".repeat(METER_CELLS - n)
+    }
+    return "{viewkit.paint(st, viewkit.Tone.Dim, "ctx")} {full}{empty} {viewkit.paint(st, viewkit.Tone.Dim, "{pct.min(999)}%")}"
+}
+
+/// The context use in percent, or none when the window is unknown.
+pub fn ctx_percent(f: Footer) -> int? {
+    if f.ctx_window <= 0 {
+        return none
+    }
+    return some(f.ctx_tokens * 100 / f.ctx_window)
+}
+
+fn sep(st: viewkit.Style) -> str => viewkit.paint(st, viewkit.Tone.Border, "│")
+
+/// The parts of the right side that are not the meter: `↑ 12.4k  ↓ 1.1k`, `cache 97%`,
+/// `todo 3/7`, `2 subagents`, plain text.
+pub fn footer_extras(f: Footer) -> List[str] {
+    let parts: List[str] = []
     if f.tok_in > 0 || f.tok_out > 0 {
-        parts.push("{viewkit.tokens(f.tok_in)}↑ {viewkit.tokens(f.tok_out)}↓")
+        parts.push("↑ {viewkit.tokens(f.tok_in)}  ↓ {viewkit.tokens(f.tok_out)}")
     }
     if let some(p) = cache_percent(f.tok_in, f.cache_read) {
         parts.push("cache {p}%")
@@ -428,29 +632,64 @@ pub fn footer_right(f: Footer) -> str {
     if f.subagents > 0 {
         parts.push("{f.subagents} subagent{if f.subagents == 1 { "" } else { "s" }}")
     }
-    return parts.join(" · ")
+    return parts
 }
 
-/// The footer line, exactly `w` columns wide at most: left part (cwd, branch, model) cut to make
-/// room for the right part.
+/// The right part of the footer, richest first: extras and meter, the meter alone, `ctx NN%`.
+fn right_variants(f: Footer, st: viewkit.Style) -> List[str] {
+    let dim = fn(s: str) => viewkit.paint(st, viewkit.Tone.Dim, s)
+    let extras = footer_extras(f).map(dim)
+    let out: List[str] = []
+    if let some(p) = ctx_percent(f) {
+        let meter = ctx_meter(p, st)
+        let all: List[str] = extras.clone()
+        all.push(meter)
+        out.push(all.join("  {sep(st)}  "))
+        out.push(meter)
+        out.push(dim("ctx {p.min(999)}%"))
+    } else if !extras.is_empty() {
+        out.push(extras.join("  {sep(st)}  "))
+        out.push(extras[0])
+    }
+    return out
+}
+
+/// The footer line, at most `w` columns wide: `● model │ cwd │ branch` on the left (the dot is
+/// leaf green, rose after a failed run), extras and the context meter on the right. The right
+/// side loses parts before the left side is cut.
 pub fn footer_line(f: Footer, w: int, st: viewkit.Style) -> str {
-    let right = footer_right(f)
-    let left_parts: List[str] = []
-    if f.working {
-        left_parts.push("{viewkit.spinner(f.frame)} working")
+    let dim = fn(s: str) => viewkit.paint(st, viewkit.Tone.Dim, s)
+    let dot = viewkit.paint(st, if f.failed { viewkit.Tone.Err } else { viewkit.Tone.Ok }, "●")
+    let gap = "  {sep(st)}  "
+    let state = if f.waiting {
+        "{viewkit.paint(st, viewkit.Tone.Accent, viewkit.spinner(f.frame))} {dim("waiting for your answer")}"
+    } else {
+        "{dot} {dim(if f.hint.is_empty() { f.model } else { f.hint })}"
     }
-    left_parts.push(f.cwd)
-    if !f.branch.is_empty() {
-        left_parts.push(f.branch)
+    let rest: List[str] = [f.cwd, f.branch].filter(fn(p) => !p.is_empty()).map(dim)
+    let left_parts: List[str] = [state]
+    for p in rest {
+        left_parts.push(p)
     }
-    left_parts.push(if f.hint.is_empty() { f.model } else { f.hint })
-    let left = left_parts.filter(fn(p) => !p.is_empty()).join(" · ")
+    let left = left_parts.join(gap)
+    let lw = viewkit.width(left)
+    let mut right = ""
+    for r in right_variants(f, st) {
+        right = r
+        // the whole left side fits next to this variant
+        if lw + viewkit.width(r) + 2 <= w {
+            break
+        }
+    }
     let rw = viewkit.width(right)
-    let room = if rw == 0 { w } else { w - rw - 2 }
-    let left_cut = viewkit.fit(left, room.max(0))
-    let gap = (w - viewkit.width(left_cut) - rw).max(1)
-    let line = "{viewkit.paint(st, viewkit.Tone.Dim, left_cut)}{viewkit.spaces(gap)}{viewkit.paint(st, viewkit.Tone.Dim, right)}"
-    return viewkit.fit(line, w)
+    // a right side that would leave the left under 16 columns is dropped
+    if rw > 0 && w - rw - 2 < lw.min(16) {
+        right = ""
+    }
+    let rw2 = viewkit.width(right)
+    let left_cut = if rw2 == 0 { viewkit.fit(left, w) } else { viewkit.fit(left, w - rw2 - 2) }
+    let pad = (w - viewkit.width(left_cut) - rw2).max(1)
+    return viewkit.fit("{left_cut}{viewkit.spaces(pad)}{right}", w)
 }
 
 /// The key reference printed by `/hotkeys`.
@@ -459,12 +698,15 @@ pub fn hotkeys_text() -> List[str] {
         "Enter            send (while running: steer after the current tool)",
         "Alt+Enter        queue a follow-up while running",
         "Ctrl+J           newline (also Shift+Enter in terminals with Kitty keys)",
-        "Esc              abort the run (queued messages return to the editor) / close a menu",
+        "Esc              abort the run (queued messages return to the editor) / close a menu / skip a question of the model",
+        "                 (a question of the model: Up/Down or 1-9 and Enter pick, Space toggles in multiple choice)",
         "Ctrl+C           clear the editor; twice on an empty editor: exit; while running: abort",
         "Ctrl+D           exit when the editor is empty",
         "Up / Down        move in the editor; on the first/last line browse history",
         "Alt+Up           pull queued messages back into the editor",
         "Tab              complete /command or @file",
+        "/provider         pick a provider and model, add a custom one, or /provider remove ID",
+        "/settings        view and change the settings (config.json): model, providers, edit mode, compaction...",
         "Ctrl+T           show/hide thinking",
         "Ctrl+O           toggle the last tool group expanded",
         "Ctrl+A/E, Alt+B/F, Ctrl+W, Ctrl+U, Ctrl+K   editing",
@@ -583,17 +825,54 @@ test "footer: pieces, percentages and width" {
         todo_done: 3,
         todo_total: 7,
     }
-    assert_eq(footer_right(f), "ctx 38% · 3.0k↑ 1.1k↓ · cache 97% · todo 3/7")
-    let line = footer_line(f, 100, viewkit.Style { color: false })
-    assert(viewkit.width(line) <= 100)
-    assert(line.strip_ansi().contains("~/mora · main · deepseek-v4.1-flash"))
-    assert(line.strip_ansi().ends_with("todo 3/7"))
-    let narrow = footer_line(f, 40, viewkit.Style { color: false })
-    assert(viewkit.width(narrow) <= 40)
-    let busy = Footer { working: true, cwd: "/x", subagents: 2 }
-    assert(footer_line(busy, 60, viewkit.Style { color: false }).strip_ansi().contains("working"))
-    assert_eq(footer_right(busy), "2 subagents")
-    assert_eq(footer_right(Footer {}), "")
+    let nc = viewkit.Style { color: false }
+    assert_eq(footer_extras(f), ["↑ 3.0k  ↓ 1.1k", "cache 97%", "todo 3/7"])
+    let line = footer_line(f, 130, nc)
+    assert(viewkit.width(line) <= 130)
+    assert(line.strip_ansi().starts_with("● deepseek-v4.1-flash  │  ~/mora  │  main"))
+    assert(line.strip_ansi().ends_with("ctx ▰▰▰▰▱▱▱▱▱▱ 38%"))
+    assert(line.strip_ansi().contains("↑ 3.0k  ↓ 1.1k  │  cache 97%  │  todo 3/7  │  ctx"))
+    for w in [20, 30, 40, 50, 60, 80] {
+        assert(viewkit.width(footer_line(f, w, nc)) <= w)
+        assert(viewkit.width(footer_line(f, w, viewkit.Style {})) <= w)
+    }
+    // narrow: the right side shrinks to the meter, then to a percentage
+    let mid = footer_line(f, 70, nc).strip_ansi()
+    assert(mid.ends_with("ctx ▰▰▰▰▱▱▱▱▱▱ 38%"))
+    assert(!mid.contains("cache"))
+    assert(footer_line(f, 60, nc).strip_ansi().ends_with("ctx 38%"))
+    let busy = Footer { cwd: "/x", subagents: 2 }
+    assert_eq(footer_extras(busy), ["2 subagents"])
+    assert(footer_line(busy, 60, nc).strip_ansi().ends_with("2 subagents"))
+    assert_eq(footer_extras(Footer {}), [])
+}
+
+test "ctx meter: ten cells, accent for the filled ones and the track colour for the rest" {
+    assert_eq(meter_filled(0), 0)
+    assert_eq(meter_filled(4), 1)
+    assert_eq(meter_filled(34), 3)
+    assert_eq(meter_filled(100), 10)
+    assert_eq(meter_filled(250), 10)
+    let m = ctx_meter(34, viewkit.Style {})
+    assert(m.contains("\u{1b}[38;2;177;151;252m▰▰▰{viewkit.RESET}"))
+    assert(m.contains("\u{1b}[38;2;44;38;64m{"▰".repeat(7)}{viewkit.RESET}"))
+    assert_eq(m.strip_ansi(), "ctx ▰▰▰▰▰▰▰▰▰▰ 34%")
+    assert_eq(ctx_meter(34, viewkit.Style { color: false }).strip_ansi(), "ctx ▰▰▰▱▱▱▱▱▱▱ 34%")
+    assert(ctx_meter(34, viewkit.Style { tc: false }).contains("38;5;141m▰▰▰"))
+}
+
+test "footer: separators are border grey, the dot is leaf or rose after a failure" {
+    let f = Footer { cwd: "~/mora", branch: "main", model: "m", ctx_window: 1000 }
+    let l = footer_line(f, 100, viewkit.Style {})
+    assert(l.contains("\u{1b}[38;2;58;52;80m│{viewkit.RESET}"))
+    assert(l.contains("\u{1b}[38;2;94;230;160m●"))
+    let bad = footer_line(Footer { cwd: "~", model: "m", failed: true }, 100, viewkit.Style {})
+    assert(bad.contains("\u{1b}[38;2;255;143;163m●"))
+    assert(
+        footer_line(Footer { cwd: "~", model: "m" }, 40, viewkit.Style { tc: false }).contains(
+            "38;5;79m●",
+        ),
+    )
 }
 
 test "short_cwd replaces the home directory" {
@@ -603,4 +882,127 @@ test "short_cwd replaces the home directory" {
     assert_eq(short_cwd("/opt/x", ""), "/opt/x")
     assert(cache_percent(0, 0).is_none())
     assert_eq(cache_percent(100, 300), some(75))
+}
+
+fn grouped() -> Menu {
+    // header a, a1 a2 a3, header b, b1 b2 b3, note, header c
+    let rows = [
+        header_item("a"),
+        MenuItem { value: "a/1", label: "a/1" },
+        MenuItem { value: "a/2", label: "a/2" },
+        MenuItem { value: "a/3", label: "a/3" },
+        header_item("b"),
+        MenuItem { value: "b/1", label: "b/1" },
+        MenuItem { value: "b/2", label: "b/2" },
+        MenuItem { value: "b/3", label: "b/3" },
+        note_item("loading models…"),
+        header_item("c"),
+    ]
+    let m = Menu.new(MenuKind.Model, "pick", rows)
+    m.rows = 4
+    return m
+}
+
+test "picker selection starts on the first model and skips headers and notes" {
+    let m = grouped()
+    assert_eq(m.selected().expect("sel").value, "a/1")
+    m.up()
+    assert_eq(m.selected().expect("sel").value, "b/3")
+    m.down()
+    assert_eq(m.selected().expect("sel").value, "a/1")
+    m.set_query("")
+    for _ in 0..3 {
+        m.down()
+    }
+    assert_eq(m.selected().expect("sel").value, "b/1")
+}
+
+test "PageDown, PageUp, Home and End stop at the ends and never rest on a header" {
+    let m = grouped()
+    m.page(1)
+    // index 0 + 4 = 4 is the header of b: the next model
+    assert_eq(m.selected().expect("sel").value, "b/1")
+    m.page(1)
+    // 5 + 4 = 9 is a header at the end: settle backwards to the last model
+    assert_eq(m.selected().expect("sel").value, "b/3")
+    m.page(1)
+    assert_eq(m.selected().expect("sel").value, "b/3")
+    m.page(-1)
+    assert_eq(m.selected().expect("sel").value, "a/3")
+    m.page(-1)
+    assert_eq(m.selected().expect("sel").value, "a/1")
+    m.end()
+    assert_eq(m.selected().expect("sel").value, "b/3")
+    m.home()
+    assert_eq(m.selected().expect("sel").value, "a/1")
+    assert(m.moved)
+}
+
+test "a filter drops headers and notes and keeps the selection valid" {
+    let m = grouped()
+    m.end()
+    m.set_query("a/2")
+    assert_eq(m.shown.len(), 1)
+    assert_eq(m.selected().expect("sel").value, "a/2")
+    m.set_query("zzz")
+    assert(m.selected().is_none())
+    m.set_query("")
+    assert_eq(m.shown.len(), 10)
+    assert_eq(m.selected().expect("sel").value, "a/1")
+    assert(m.select_value("b/2"))
+    assert_eq(m.sel, 6)
+    // only notes: nothing to select
+    let l = Menu.new(MenuKind.Model, "t", [header_item("a"), note_item("loading models…")])
+    assert(l.selected().is_none())
+    l.down()
+    l.page(1)
+    l.end()
+    assert(l.selected().is_none())
+}
+
+test "window and scroll hint" {
+    assert_eq(window(5, 8, 3), (0, 5))
+    assert_eq(window(57, 20, 0), (0, 20))
+    assert_eq(window(57, 20, 30), (20, 40))
+    assert_eq(window(57, 20, 56), (37, 57))
+    assert_eq(scroll_hint(0, 5, 5), "")
+    assert_eq(scroll_hint(0, 20, 57), "↓ 37 more")
+    assert_eq(scroll_hint(20, 40, 57), "↑ 20 more  ↓ 17 more")
+    assert_eq(scroll_hint(37, 57, 57), "↑ 37 more")
+}
+
+test "fit_rows keeps 3..cap item rows and render shows the hint" {
+    let m = grouped()
+    m.fit_rows(100, PICKER_MAX_ROWS)
+    assert_eq(m.rows, 20)
+    m.fit_rows(1, PICKER_MAX_ROWS)
+    assert_eq(m.rows, PICKER_MIN_ROWS)
+    m.fit_rows(9, PICKER_MAX_ROWS)
+    assert_eq(m.rows, 5)
+    m.rows = 4
+    let ls = m.render(40, viewkit.Style {})
+    // box, title, 4 rows, hint, box
+    assert_eq(ls.len(), 8)
+    assert(ls[0].strip_ansi().starts_with("╭") && ls[7].strip_ansi().starts_with("╰"))
+    assert(ls[6].contains("↓ 6 more"))
+    m.end()
+    let ls2 = m.render(40, viewkit.Style {})
+    assert(ls2[ls2.len() - 2].contains("↑ "))
+}
+
+test "boxed picker lines fit at the narrowest box widths, hint and no-match rows included" {
+    let names = (0..60).to_list().map(fn(i) => "model-{i}-with-a-rather-long-label")
+    for w in [24, 25, 26, 27, 28] {
+        let m = Menu.new(MenuKind.Model, "pick", items(names))
+        for _ in 0..30 {
+            m.down()
+        }
+        for l in m.render(w, viewkit.Style {}) {
+            assert(viewkit.width(l) <= w)
+        }
+        m.set_query("zzzzzz")
+        for l in m.render(w, viewkit.Style {}) {
+            assert(viewkit.width(l) <= w)
+        }
+    }
 }

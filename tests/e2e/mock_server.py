@@ -27,6 +27,9 @@ streaming SSE, plus GET /v1/models. The model name picks a behaviour:
   advised  calls `read`; once a request carries an "Advisor:" reminder it answers "Heeded advice."
   reviewer an advisor model: guidance "Run the tests." unless it sees the final "Heeded advice." answer (then "OK")
   remember calls `memory_save`, then answers "Saved."
+  ask-single / ask-multi / ask-text / ask-other  (openai wire) call `ask_user` (single choice with
+           options Postgres/SQLite/Redis; multi choice; free text; single choice with allow_other),
+           then answer "ask said: <tool result, newlines as |>"
 
 Any model answers a compaction request (system prompt "You compress the transcript ...") with the
 text "E2E SUMMARY".
@@ -108,10 +111,14 @@ class Handler(BaseHTTPRequestHandler):
             # a key containing "slowkey" gets its catalog after 15 s (tests that quit meanwhile)
             if "slowkey" in (self.headers.get("authorization", "") + self.headers.get("x-api-key", "")):
                 time.sleep(15)
-            self.send_json(200, {"data": [
+            data = [
                 {"id": "mock-a", "context_length": 1000, "supported_endpoints": ["/chat/completions"]},
                 {"id": "mock-b", "supported_endpoints": ["/messages"]},
-            ]})
+            ]
+            # a key containing "longkey" gets a catalog long enough to scroll a picker
+            if "longkey" in (self.headers.get("authorization", "") + self.headers.get("x-api-key", "")):
+                data += [{"id": "bulk-%02d" % i, "context_length": 8000} for i in range(60)]
+            self.send_json(200, {"data": data})
         else:
             self.send_json(404, {"error": {"message": "not found"}})
 
@@ -146,6 +153,20 @@ class Handler(BaseHTTPRequestHandler):
                 self.emit_text(wire, ["Heeded advice."], usage=True)
             else:
                 self.emit_tool_call(wire)
+            return self.sse_end()
+        if model.startswith("ask-") and wire == "openai":
+            self.sse_start()
+            if tool_text is None:
+                opts = [{"label": "Postgres", "description": "relational"}, {"label": "SQLite"}, {"label": "Redis"}]
+                spec = {
+                    "ask-single": {"question": "Which database?", "header": "Storage", "options": opts},
+                    "ask-multi": {"question": "Which extras?", "kind": "multi", "options": opts},
+                    "ask-text": {"question": "What should the project be called?", "kind": "text"},
+                    "ask-other": {"question": "Which database?", "options": opts, "allow_other": True},
+                }[model]
+                self.emit_named_call("ask_user", json.dumps(spec))
+            else:
+                self.emit_text(wire, ["ask said: " + tool_text.replace("\n", "|")], usage=True)
             return self.sse_end()
         if model == "remember":
             self.sse_start()
