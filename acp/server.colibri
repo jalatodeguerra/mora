@@ -20,8 +20,14 @@ import agent.store
 import agent.structured
 import agent.tool
 import acp.proto
+import acp.sessions
 import ai.image
 import ai.types
+import resources.skills
+import resources.templates
+import tools.bash
+import util.platform
+import time
 import mcp.config as mcp_config
 import session.jsonl
 import tools.hashline
@@ -73,6 +79,10 @@ pub struct Built {
     pub orchestrator: orchestrator.Settings? = none
     /// The memory notes message (`memory.store.notes_block`), recorded first in a new session.
     pub memories: str = ""
+    /// Prompt templates and skills: offered as slash commands (`available_commands_update`) and
+    /// expanded when a prompt starts with `/name args`.
+    pub templates: List[templates.Template] = []
+    pub skills: List[skills.Skill] = []
 }
 
 /// Everything the server needs from its host.
@@ -100,6 +110,9 @@ pub struct Env {
     /// Masks secrets in tool results, errors and the session files.
     pub redactor: redact.Redactor = redact.Redactor.new()
     pub pricing: Map[str, usage.Price] = Map[str, usage.Price]()
+    /// Keep `bash` on the local machine even when the client offers terminals: the sandbox
+    /// (which confines a local process) cannot apply to a process the client starts.
+    pub local_bash: bool = false
 }
 
 /// An answer to a request the agent sent. The JSON is kept as text because a `Channel` carries
@@ -178,6 +191,12 @@ class Session {
     turn: int = 0
     /// Last use (a counter of the server), for closing the least recently used session.
     used: int = 0
+    /// Whether the advisor (`built.advisor`) is on; `session/set_config_option` toggles it.
+    advisor_on: bool = true
+    /// ACP tool call id of the running `bash` call by the model's call id.
+    bash_tid: Map[str, str] = Map[str, str]()
+    /// Client terminals embedded in a tool call (by ACP tool call id), released when the call ends.
+    terminals: Map[str, str] = Map[str, str]()
 }
 
 /// Asks the client before a file is changed or a command runs.
@@ -292,6 +311,50 @@ impl tool.Tool for ClientWriteTool {
     }
 }
 
+/// `bash` in the client's terminal (`terminal/*`): the editor shows the output live. Background
+/// jobs, a client without a working terminal and non-POSIX shells use the local tool.
+class ClientBashTool {
+    server: Server
+    sid: str
+    inner: tool.Tool
+}
+
+impl tool.Tool for ClientBashTool {
+    fn name(self) -> str => self.inner.name()
+
+    fn sequential(self) -> bool => true
+
+    fn description(self) -> str => self.inner.description()
+
+    fn schema(self) -> json.Value => self.inner.schema()
+
+    fn close(self) {
+        self.inner.close()
+    }
+
+    fn stop_background(self) -> int => self.inner.stop_background()
+
+    fn run(self, args: json.Value, ctx: tool.ToolContext) -> Result[tool.ToolResult] {
+        let command = support.arg_str(args, "command") or |r| {
+            return ok(r)
+        }
+        if jsonx.get_bool(args, "background") == some(true) {
+            return self.inner.run(args, ctx)
+        }
+        let timeout = support.arg_int(args, "timeout") or bash.DEFAULT_TIMEOUT
+        return match self.server.run_terminal(self.sid, command, timeout, ctx) {
+            some(r) => ok(r)
+            none    => self.inner.run(args, ctx)
+        }
+    }
+}
+
+/// The answer of a `terminal/wait_for_exit` running in its own coroutine.
+class TermWait {
+    done: bool = false
+    reply: Reply
+}
+
 /// The server. `source` yields the next incoming line (`none` at the end of the input), `out`
 /// writes one outgoing line.
 pub class Server {
@@ -304,6 +367,8 @@ pub class Server {
     next_id: int = 0
     client_read: bool = false
     client_write: bool = false
+    /// The client advertised `clientCapabilities.terminal`.
+    client_terminal: bool = false
     /// The client advertised `clientCapabilities.elicitation.form` (stable ACP elicitation).
     client_elicit: bool = false
     /// The client opted in to mora's `_mora/ask_user` extension (`mora.askUser` in `_meta`).
@@ -327,6 +392,9 @@ impl ask.Asker for AcpAsker {
         q,
     )
 }
+
+/// Bytes of output a client terminal keeps (the client truncates from the start).
+const TERMINAL_OUTPUT_LIMIT = 1000000
 
 /// Sessions kept open at once; opening one more closes the least recently used idle one (its
 /// language servers and MCP clients), which `session/load` can bring back from its file.
@@ -495,6 +563,7 @@ impl Server {
             "session/prompt"            => self.on_prompt(id, params)
             "session/set_mode"          => self.on_set_mode(id, params)
             "session/close"             => self.on_close(id, params)
+            "session/list"              => self.on_list(id, params)
             _ => self.reply_err(
                 id,
                 proto.METHOD_NOT_FOUND,
@@ -511,6 +580,7 @@ impl Server {
         let fs_caps = caps.get("fs") or jsonx.empty_obj()
         self.client_read = jsonx.get_bool(fs_caps, "readTextFile") or false
         self.client_write = jsonx.get_bool(fs_caps, "writeTextFile") or false
+        self.client_terminal = jsonx.get_bool(caps, "terminal") or false
         let meta = params.get("_meta") or jsonx.empty_obj()
         let caps_meta = caps.get("_meta") or jsonx.empty_obj()
         self.client_ask_ext = (jsonx.get_bool(meta, "mora.askUser") or false)
@@ -532,6 +602,7 @@ impl Server {
         let agent_caps = jsonx.obj()
         agent_caps.bool("loadSession", true)
         let session_caps = jsonx.obj()
+        session_caps.val("list", jsonx.empty_obj())
         session_caps.val("close", jsonx.empty_obj())
         session_caps.val("resume", jsonx.empty_obj())
         agent_caps.val("sessionCapabilities", session_caps.build())
@@ -627,6 +698,7 @@ impl Server {
             agent: agent,
             models: self.env.models,
             engine: self.env.engine(cwd),
+            advisor_on: built.advisor.is_some(),
         }
         s.used = self.tick()
         self.sessions[sid] = s
@@ -700,6 +772,9 @@ impl Server {
                 hashline: t.description().contains("LINE:HASH"),
             }
         }
+        if t.name() == "bash" && self.client_terminal && !self.env.local_bash {
+            return ClientBashTool { server: self, sid: sid, inner: t }
+        }
         if t.name() == "write" && self.client_write {
             return ClientWriteTool { server: self, sid: sid, inner: t }
         }
@@ -728,6 +803,88 @@ impl Server {
         r.val("modes", modes_value(s.engine.mode.name(), self.env.judge.is_some()))
         r.list("configOptions", self.config_options(s))
         self.reply_ok(id, r.build())
+        self.announce_commands(s)
+    }
+
+    /// `session/list`: the saved sessions (of `cwd` when given), newest first, in pages.
+    fn on_list(self, id: json.Value, params: json.Value) {
+        let cwd = jsonx.get_str(params, "cwd") or ""
+        if !cwd.is_empty() && !path.is_absolute(cwd) {
+            return self.reply_err(id, proto.INVALID_PARAMS, "`cwd` must be an absolute path")
+        }
+        let cursor = jsonx.get_str(params, "cursor") or ""
+        let home = self.env.home or {
+            let o = jsonx.obj()
+            o.list("sessions", [])
+            return self.reply_ok(id, o.build())
+        }
+        self.reply_ok(id, sessions.list(home, cwd, cursor))
+    }
+
+    /// The slash commands of a session: prompt templates and `skill:` commands.
+    fn commands_for(self, s: Session) -> List[proto.Command] {
+        let out: List[proto.Command] = []
+        for t in s.built.templates {
+            out.push(proto.Command { name: t.name, description: t.description, hint: "arguments" })
+        }
+        for k in s.built.skills {
+            out.push(
+                proto.Command {
+                    name: "skill:{k.name}",
+                    description: k.description,
+                    hint: "arguments",
+                },
+            )
+        }
+        return out
+    }
+
+    /// Tells the client which slash commands the session has (nothing when there are none).
+    fn announce_commands(self, s: Session) {
+        let cmds = self.commands_for(s)
+        if cmds.is_empty() {
+            return
+        }
+        self.notify(s.id, proto.available_commands_update(cmds))
+    }
+
+    /// Expands a prompt that starts with `/name args` (a template, or `/skill:name`) in its first
+    /// text block, as the TUI does; other prompts are returned as they are.
+    fn expand_command(self, s: Session, blocks: List[json.Value]) -> List[json.Value] {
+        let first = blocks.first() or return blocks
+        if (jsonx.get_str(first, "type") or "") != "text" {
+            return blocks
+        }
+        let raw = (jsonx.get_str(first, "text") or "").trim()
+        if !raw.starts_with("/") {
+            return blocks
+        }
+        let mut expanded: str? = none
+        if raw.starts_with("/skill:") {
+            let mut name = raw[7..raw.len()]
+            let mut args = ""
+            if let some((a, b)) = name.split_once(" ") {
+                name = a
+                args = b.trim()
+            }
+            for k in s.built.skills {
+                if k.name == name {
+                    let ask = if args.is_empty() { "" } else { " {args}" }
+                    expanded = some("Use the `{name}` skill (read {k.path} first).{ask}")
+                }
+            }
+        } else {
+            expanded = templates.expand_prompt(raw, s.built.templates)
+        }
+        let text = expanded or return blocks
+        let b = jsonx.obj()
+        b.str("type", "text")
+        b.str("text", text)
+        let out: List[json.Value] = [b.build()]
+        for i in 1..blocks.len() {
+            out.push(blocks[i])
+        }
+        return out
     }
 
     /// The session file of `sid` for `cwd`, if there is one.
@@ -801,6 +958,14 @@ impl Server {
         r.val("modes", modes_value(s.engine.mode.name(), self.env.judge.is_some()))
         r.list("configOptions", self.config_options(s))
         self.reply_ok(id, r.build())
+        self.announce_commands(s)
+        self.announce_usage(s)
+    }
+
+    /// The context size, as `usage_update`.
+    fn announce_usage(self, s: Session) {
+        let used = s.agent.context_tokens()
+        self.notify(s.id, proto.usage_update(used, s.agent.compaction_settings().context_window))
     }
 
     /// The session's configuration options: the model, as `provider/model`. Any model of a known
@@ -811,7 +976,36 @@ impl Server {
             values.push(m.to_str())
         }
         let current = if s.models.is_empty() { "" } else { s.models[0].to_str() }
-        return [proto.model_config_option(current, values)]
+        let out = [proto.model_config_option(current, values)]
+        let modes: List[(str, str, str)] = []
+        for m in ["default", "accept_edits", "plan", "bypass", "smart"] {
+            if m != "smart" || self.env.judge.is_some() {
+                modes.push((m, m, ""))
+            }
+        }
+        out.push(
+            proto.select_config_option(
+                "mode",
+                "Permission mode",
+                "What needs your approval (default, accept_edits, plan, bypass, smart)",
+                "mode",
+                s.engine.mode.name(),
+                modes,
+            ),
+        )
+        if s.built.advisor.is_some() {
+            out.push(
+                proto.select_config_option(
+                    "advisor",
+                    "Advisor",
+                    "A second model reviews the agent's work",
+                    "",
+                    if s.advisor_on { "on" } else { "off" },
+                    [("on", "On", ""), ("off", "Off", "")],
+                ),
+            )
+        }
+        return out
     }
 
     fn on_set_config_option(self, id: json.Value, params: json.Value) {
@@ -820,14 +1014,37 @@ impl Server {
             return self.reply_err(id, proto.RESOURCE_NOT_FOUND, "session not found: {sid}")
         }
         let config_id = jsonx.get_str(params, "configId") or ""
+        let value = jsonx.get_str(params, "value") or ""
+        if config_id == "mode" {
+            let mode = parse_mode(value) or {
+                return self.reply_err(id, proto.INVALID_PARAMS, "unknown mode `{value}`")
+            }
+            s.engine.mode = mode
+            let u = jsonx.obj()
+            u.str("sessionUpdate", "current_mode_update")
+            u.str("currentModeId", mode.name())
+            self.notify(sid, u.build())
+            let r = jsonx.obj()
+            r.list("configOptions", self.config_options(s))
+            return self.reply_ok(id, r.build())
+        }
+        if config_id == "advisor" && s.built.advisor.is_some() {
+            if value != "on" && value != "off" {
+                return self.reply_err(id, proto.INVALID_PARAMS, "`advisor` is `on` or `off`")
+            }
+            s.advisor_on = value == "on"
+            s.agent.set_advisor(if s.advisor_on { s.built.advisor } else { none })
+            let r = jsonx.obj()
+            r.list("configOptions", self.config_options(s))
+            return self.reply_ok(id, r.build())
+        }
         if config_id != "model" {
             return self.reply_err(
                 id,
                 proto.INVALID_PARAMS,
-                "unknown config option `{config_id}` (only `model`)",
+                "unknown config option `{config_id}` (model, mode or advisor)",
             )
         }
-        let value = jsonx.get_str(params, "value") or ""
         let m = match types.ModelRef.parse(value) {
             ok(x)  => x
             err(e) => return self.reply_err(id, proto.INVALID_PARAMS, e.message())
@@ -872,8 +1089,8 @@ impl Server {
                 "a prompt turn is already running in this session",
             )
         }
-        let blocks = jsonx.get_list(params, "prompt") or []
-        let text = proto.prompt_text(blocks)
+        let blocks = self.expand_command(s, jsonx.get_list(params, "prompt") or [])
+        let text = proto.prompt_text_in(blocks, s.cwd)
         let images = proto.prompt_images(blocks)
         if text.trim().is_empty() && images.is_empty() {
             return self.reply_err(id, proto.INVALID_PARAMS, "the prompt is empty")
@@ -934,6 +1151,7 @@ impl Server {
         }
         match stop {
             some(reason) => {
+                self.announce_usage(s)
                 let r = jsonx.obj()
                 r.str("stopReason", reason)
                 if let some(m) = structured_meta {
@@ -974,6 +1192,101 @@ impl Server {
         return reply
     }
 
+    /// Runs a foreground `bash` command in a client terminal and shows it in the tool call.
+    /// `none`: the client cannot (no `terminal/create`, a non-POSIX shell): run it locally.
+    pub fn run_terminal(
+        self,
+        sid: str,
+        command: str,
+        timeout: int,
+        ctx: tool.ToolContext,
+    ) -> tool.ToolResult? {
+        let s = self.sessions.get(sid) or return none
+        let sh = platform.resolve_shell()
+        if !sh.posix {
+            return none
+        }
+        if ctx.abort.is_aborted() {
+            return some(tool.ToolResult.error("[aborted]"))
+        }
+        let args: List[str] = []
+        for a in sh.args {
+            args.push(a)
+        }
+        args.push(command)
+        let cp = jsonx.obj()
+        cp.str("sessionId", sid)
+        cp.str("command", sh.program)
+        cp.list("args", args.map(fn(a) => json.Value.str(a)))
+        cp.str("cwd", proto.native_path(ctx.cwd))
+        cp.int("outputByteLimit", TERMINAL_OUTPUT_LIMIT)
+        let created = self.call_client("terminal/create", cp.build(), none)
+        if let some(msg) = client_refusal(created) {
+            return some(tool.ToolResult.error("Cannot run the command in the terminal: {msg}"))
+        }
+        let term = jsonx.get_str(created.value() or jsonx.empty_obj(), "terminalId") or return none
+        let tid = s.bash_tid.get(ctx.call_id) or "t{s.turn}:{ctx.call_id}"
+        s.terminals[tid] = term
+        self.notify(sid, proto.tool_terminal_update(tid, term))
+        let w = TermWait { reply: failed_reply("no answer") }
+        let co = go self.wait_terminal(sid, term, w)
+        let started = time.now()
+        let mut killed = false
+        let mut timed_out = false
+        while !w.done {
+            if !killed {
+                if ctx.abort.is_aborted() {
+                    self.kill_terminal(sid, term)
+                    killed = true
+                } else if time.now() - started >= float(timeout) {
+                    timed_out = true
+                    self.kill_terminal(sid, term)
+                    killed = true
+                }
+            }
+            wait(0.02)
+        }
+        let _ = co.join_result()
+        if ctx.abort.is_aborted() && !killed {
+            self.kill_terminal(sid, term)
+        }
+        let op = jsonx.obj()
+        op.str("sessionId", sid)
+        op.str("terminalId", term)
+        let out = self.call_client("terminal/output", op.build(), none)
+        let ov = out.value() or jsonx.empty_obj()
+        let output = jsonx.get_str(ov, "output") or ""
+        let mut code = jsonx.get_int(w.reply.value() or jsonx.empty_obj(), "exitCode")
+        if code.is_none() {
+            code = jsonx.get_int(ov.get("exitStatus") or jsonx.empty_obj(), "exitCode")
+        }
+        if ctx.abort.is_aborted() {
+            return some(tool.ToolResult.error("[aborted]"))
+        }
+        if timed_out {
+            let body = support.keep_tail(output, bash.MAX_OUTPUT)
+            return some(
+                tool.ToolResult.error("{body}\n[timed out after {timeout}s and was killed]"),
+            )
+        }
+        return some(bash.format_output(output, code or -1))
+    }
+
+    fn wait_terminal(self, sid: str, term: str, w: TermWait) {
+        let p = jsonx.obj()
+        p.str("sessionId", sid)
+        p.str("terminalId", term)
+        w.reply = self.call_client("terminal/wait_for_exit", p.build(), none)
+        w.done = true
+    }
+
+    fn kill_terminal(self, sid: str, term: str) {
+        let p = jsonx.obj()
+        p.str("sessionId", sid)
+        p.str("terminalId", term)
+        let _ = self.call_client("terminal/kill", p.build(), none)
+    }
+
     /// The permission policy: the session's rules and mode (`agent.permissions`) judge the call;
     /// what they send to "ask" goes to the client as `session/request_permission` (or, in `smart`
     /// mode, to the safety judge first). "Always" answers become session rules.
@@ -989,6 +1302,9 @@ impl Server {
     fn check(self, sid: str, call: types.ToolCall, hook_ask: str?) -> hooks.ToolDecision {
         let s = self.sessions.get(sid) or return hooks.ToolDecision.Allow
         let tid = self.claim_id(s, call)
+        if call.name == "bash" {
+            s.bash_tid[call.id] = tid
+        }
         if s.cancelled {
             return hooks.ToolDecision.Deny(reason: "the turn was cancelled")
         }
@@ -1174,10 +1490,27 @@ impl Server {
             ToolEnd(call, result) => {
                 let tid = self.call_tid(s, prefix, call)
                 let diff = s.diffs.get(tid)
+                let term = s.terminals.get(tid)
                 self.notify(
                     s.id,
-                    proto.tool_result_update(tid, result.content, result.is_error, diff, call.name),
+                    proto.tool_result_update(
+                        tid,
+                        result.content,
+                        result.is_error,
+                        diff,
+                        call.name,
+                        term,
+                    ),
                 )
+                if let some(t) = term {
+                    // the terminal was embedded above, so it may go now
+                    let rp = jsonx.obj()
+                    rp.str("sessionId", s.id)
+                    rp.str("terminalId", t)
+                    let _ = self.call_client("terminal/release", rp.build(), none)
+                    let _ = s.terminals.remove(tid)
+                }
+                let _ = s.bash_tid.remove(call.id)
                 let _ = s.diffs.remove(tid)
                 self.forget_alias(s, call.id, tid)
             }

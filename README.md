@@ -1197,16 +1197,19 @@ other flags go before `acp` (`mora --model p/m --no-session acp`); logs go to st
 
 | ACP | mora |
 | --- | --- |
-| `initialize` | protocol version 1; `loadSession`, `sessionCapabilities` (`resume`, `close`), `promptCapabilities` (`image`, `embeddedContext`), `mcpCapabilities.http`; no auth methods (`authenticate` is a no-op) |
+| `initialize` | protocol version 1; `loadSession`, `sessionCapabilities` (`list`, `resume`, `close`), `promptCapabilities` (`image`, `embeddedContext`; `audio` is not offered), `mcpCapabilities.http`; no auth methods (`authenticate` is a no-op) |
 | `session/new {cwd, mcpServers}` | a session in `cwd` with the built-in tools, mora's own `mcp.json` servers plus the client's (stdio and http), the `task` tool; session files as usual |
 | `session/resume` | reopens the stored session like `session/load`, but sends no replay (the client keeps its own history); the context is back for the next prompt |
-| `session/set_config_option` | `configId: "model"`, `value: "provider/model"` (any model of a known provider; `-32602` otherwise): the session's following model calls use it, without fallbacks. `session/new`, `session/load` and `session/resume` list the option in `configOptions` (category `model`, a select; the current model is always among its values) |
+| `session/list {cwd?, cursor?}` | the stored sessions, newest first: `sessionId`, `cwd`, `title` (the first user message, 100 bytes at most), `updatedAt` (ISO 8601, time of the last entry). `cwd` filters (absolute path; without it every project is listed); 20 per page, `nextCursor` is opaque and goes back as `cursor`. Sessions without a user message yet are left out; with `--no-session` the list is empty |
+| `session/set_config_option` | `configId: "model"`, `value: "provider/model"` (any model of a known provider; `-32602` otherwise): the session's following model calls use it, without fallbacks. `configId: "mode"` takes a [permission mode](#permissions) id (same as `session/set_mode`, and sends `current_mode_update`); `configId: "advisor"` (`on` / `off`) exists only when an advisor is configured and switches it for the session. mora has no thinking/effort level and no model roles yet, so there are no options for them. `session/new`, `session/load` and `session/resume` list the options in `configOptions` (selects; categories `model` and `mode`; the current model is always among the model values) |
 | `session/load` | reopens the stored session, replays it as `session/update`s (user, thought and message chunks, tool calls with their results), then continues with its context |
-| `session/prompt` | runs the agent; text, `resource_link` and embedded `resource` blocks become the prompt; streams `agent_message_chunk`, `agent_thought_chunk`, `tool_call` (kind `read`/`edit`/`execute`/`search`/`fetch`/`think`/`other`, title, `pending`), `tool_call_update` (`in_progress`, `completed`/`failed` with content; `write` and `edit` carry a `diff`) and `plan` (from the `todo` tool); stop reasons `end_turn`, `max_turn_requests` (`--max-steps`), `max_tokens`, `cancelled`; a failing model call is a JSON-RPC error |
+| `session/prompt` | runs the agent; text, `image` (base64 `data` + `mimeType`; PNG, JPEG, GIF or WebP, same size limit as `read`, at most 20 per prompt, wired to the model like TUI attachments including the vision fallback), embedded text `resource` blocks (context in the user message) and `resource_link` blocks (a `file://` link to a text file inside the session's `cwd` is read; any other link stays a reference) become the prompt; `audio` blocks are noted as omitted; a prompt whose first block is text starting with `/name args` expands the [prompt template](#context-files-and-prompt-templates) (or `/skill:name`) as the TUI does; streams `agent_message_chunk`, `agent_thought_chunk`, `tool_call` (kind `read`/`edit`/`execute`/`search`/`fetch`/`think`/`other`, title, `pending`), `tool_call_update` (`in_progress`, `completed`/`failed` with content; `write` and `edit` carry a `diff`) and `plan` (from the `todo` tool); `usage_update` after every turn (`used` = tokens in the context, `size` = the context window; no `cost`, mora does not price tokens); stop reasons `end_turn`, `max_turn_requests` (`--max-steps`), `max_tokens`, `cancelled`; a failing model call is a JSON-RPC error |
 | `session/cancel` | aborts the stream and running tools, releases pending permission requests, the turn ends `cancelled` |
 | `session/set_mode` | the [permission modes](#permissions): `default`, `accept_edits`, `plan`, `bypass` (`smart` with an advisor); `ask` = `default` and `auto` = `bypass` |
 | `session/request_permission` | sent for every call the permission rules send to "ask" (edits, commands, new domains, MCP tools; allow once / always, reject once / always; *always* adds a session rule for the suggested rule); a reject or a cancelled outcome denies the call and the model is told. Also applies to subagents' calls |
 | `ask_user` questions | see below: `_mora/ask_user` (opt-in), ACP `elicitation/create`, or `session/request_permission` (opt-in) |
+| `available_commands_update` | sent after the answer of `session/new` / `session/load` / `session/resume`: the prompt templates (`name`, their description, an `input.hint`) and the skills as `skill:<name>` (`--no-skills` leaves skills out); nothing is sent when there are none |
+| `terminal/create`, `terminal/wait_for_exit`, `terminal/output`, `terminal/kill`, `terminal/release` | used for a foreground `bash` call when the client advertises `clientCapabilities.terminal`: the terminal is embedded in the tool call (`content: [{type: "terminal", terminalId}]`, on the first update and again on the final one) so the editor shows live output, the exit code and output go to the model as usual, `timeout` and `session/cancel` kill it, and it is released after the final update. The permission rules still decide before anything runs. **The sandbox cannot confine a process the client starts**, so with the bash sandbox active (or refusing) `bash` stays local; so do `background=true` jobs (`bash_output` / `bash_kill` are local), non-POSIX shells and a client that answers `terminal/create` with "method not found" (a real refusal is reported to the model) |
 | `fs/read_text_file`, `fs/write_text_file` | used for `read` and `write` when the client advertises them (editor buffers win over disk); on a client error mora falls back to the local file |
 
 #### Questions of the model (`ask_user`)
@@ -1238,7 +1241,7 @@ Tool call ids are `t<turn>:<call id>` (unique per session, since models reuse ca
 calls add the task path, `t<turn>:<task>:<call id>`, and their titles are prefixed `[agent]`; their
 text is not streamed. Paths in titles, locations, diffs and `fs/*` requests are absolute and in the
 platform's native form (`E:\proj\a.txt` on Windows). The text of `read` results shown to the client has
-the hashline anchors (`12:a3f|`) removed; the model still gets them. Not implemented: terminals (`bash` runs locally), `session/list`, audio in prompts, slash commands, other config options than the model.
+the hashline anchors (`12:a3f|`) removed; the model still gets them. Not implemented: audio in prompts, `session/delete`, `additionalDirectories`, `plan_update` (mora sends the plain `plan` update), thinking/effort and model-role config options (mora has neither), `cost` in `usage_update`.
 
 A session gets the same setup as the CLI: memory tools and the Memories prompt section (`--no-memory`),
 the `lsp` tool and diagnostics appended to edit results (`--no-lsp`, `lsp` in `config.json`), stream rules
@@ -1246,7 +1249,6 @@ the `lsp` tool and diagnostics appended to edit results (`--no-lsp`, `lsp` in `c
 prompt, then the LSP hook, and a denial or stop from any wins. Rule and advisor events
 (`RuleTriggered`, `Advice`) are sent as `agent_thought_chunk`s (`[rule name]`, `[advisor] ...`); advisor
 failures and subagents' rule/advisor events are not sent. Subagents get the memory and `lsp` tools too.
-Not carried over: prompt templates (`/name`).
 
 Stdin is read with `io.read_line`, which suspends only the reading coroutine (Colibri #210), so cancel and
 answers arrive while a turn runs, on every platform.
@@ -1254,7 +1256,8 @@ answers arrive while a turn runs, on every platform.
 Tests: `acp/proto_test.colibri` (mapping), `acp/server_test.colibri` (the server in-process with a scripted model, a
 `Channel` as the transport) and `tests/fixtures/acp_client.py`, a real
 ACP client that spawns `mora acp` against the e2e mock provider (initialize, turns, permissions, cancel, load,
-client fs, MCP); `acp/client_test.colibri` and `tests/e2e/run.sh` both run it.
+client fs, terminals (the fake client runs the commands itself), `session/list`, commands, MCP); `acp/client_test.colibri` and
+`tests/e2e/run.sh` both run it.
 
 ## Providers
 
