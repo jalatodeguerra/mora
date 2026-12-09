@@ -3,6 +3,7 @@
 import str
 import term
 import agent.ask
+import util.text as textutil
 import tui.ansi
 import tui.viewkit
 
@@ -31,6 +32,8 @@ pub class Panel {
     pub checked: List[bool] = []
     /// The editor is in use: a text question, or the text of "Other...".
     pub typing: bool = false
+    /// The whole question is shown (key `e`), not its first `MAX_QUESTION_ROWS` lines.
+    pub expanded: bool = false
 }
 
 impl Panel {
@@ -123,6 +126,10 @@ impl Panel {
             }
             .Char(c) => {
                 let s = "{c}"
+                if s == "e" {
+                    self.expanded = !self.expanded
+                    return Step.Idle
+                }
                 if s == " " && self.is_multi() {
                     return self.choose(self.sel)
                 }
@@ -197,18 +204,36 @@ impl Panel {
             )
         }
         let lead = viewkit.paint(st, viewkit.Tone.AccentBold, "? ")
+        // what the question says is shown with its control characters escaped
+        let qtext = textutil.display_safe(self.q.text)
         let qlines = viewkit.wrap_prefixed(
-            viewkit.paint(st, viewkit.Tone.Bold, self.q.text),
+            viewkit.paint(st, viewkit.Tone.Bold, qtext),
             w,
             lead,
             "  ",
         )
+        // the room for the question, and the lines that are never cut (why a prompt asks)
+        let most = (head_room - if show_title { 1 } else { 0 }).max(1)
+        let mut cap = if self.expanded { most } else { q_cap }
+        if self.q.pinned > 0 && has_options {
+            let head = qtext.split("\n")[0..self.q.pinned.min(qtext.split("\n").len())].join("\n")
+            let pinned_rows = viewkit.wrap_prefixed(
+                viewkit.paint(st, viewkit.Tone.Bold, head),
+                w,
+                lead,
+                "  ",
+            )
+                .len()
+            cap = cap.max((pinned_rows + 1).min(most))
+        }
         for (i, l) in qlines.enumerate() {
-            if i >= q_cap {
+            if i >= cap {
                 break
             }
-            if i == q_cap - 1 && qlines.len() > q_cap {
-                out.push(viewkit.fit("{l.strip_ansi()}…", w))
+            if i == cap - 1 && qlines.len() > cap {
+                let more = qlines.len() - (cap - 1)
+                let key = if self.expanded { "" } else { " (e shows all)" }
+                out.push(viewkit.fit("… {more} more lines{key}", w))
             } else {
                 out.push(l)
             }
@@ -232,8 +257,12 @@ impl Panel {
         }
         let to = (from + avail).min(n)
         for i in from..to {
-            let label = if self.is_other(i) { self.other_text() } else { self.q.options[i].label }
-            let desc = if self.is_other(i) { "" } else { self.q.options[i].description }
+            let label = textutil.display_safe(
+                if self.is_other(i) { self.other_text() } else { self.q.options[i].label },
+            )
+            let desc = textutil.display_safe(
+                if self.is_other(i) { "" } else { self.q.options[i].description },
+            )
             let box = if self.is_multi() {
                 if self.checked[i] { "☑ " } else { "☐ " }
             } else {

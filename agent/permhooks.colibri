@@ -12,6 +12,7 @@ import agent.permissions
 import agent.provider
 import ai.types
 import util.abort
+import util.text as textutil
 
 /// Print mode (`-p`) has nobody to ask: a call that would ask is refused (`true`) or allowed
 /// (`false`). Flip it here to make non-interactive runs permissive by default.
@@ -121,7 +122,7 @@ pub fn print_denial(req: Request) -> str {
     } else {
         "pass --allow '{req.suggestion}', or --permission-mode accept_edits or bypass"
     }
-    return "permission needed ({req.why}) but there is no one to ask in print mode: {how}"
+    return "permission needed ({textutil.display_safe(req.why)}) but there is no one to ask in print mode: {how}"
 }
 
 /// The option labels of the question the TUI shows (see `AskerPrompter`).
@@ -149,7 +150,9 @@ fn question_for(req: Request) -> ask.Question {
     options.push(ask.Choice { label: NO })
     return ask.Question {
         header: "Permission",
-        text: "{req.tool}: {req.summary} ({req.why})",
+        // the reason comes first and is pinned (never cut); then the whole call, made safe to show
+        text: "{textutil.display_safe(req.tool)} {textutil.display_safe(req.why)}\n{textutil.display_safe(req.summary)}",
+        pinned: 1,
         kind: ask.Kind.Single,
         options: options,
         allow_other: true,

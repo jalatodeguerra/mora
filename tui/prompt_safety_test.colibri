@@ -1,0 +1,79 @@
+/// The permission prompt must show what will run, and not let it repaint the prompt.
+import acp.proto
+import agent.permhooks
+import ai.types
+import term
+import tui.question
+import tui.viewkit
+
+fn req(summary: str, why: str) -> permhooks.Request {
+    return permhooks.Request {
+        call: types.ToolCall { id: "c", name: "bash", arguments: "{{}}" },
+        tool: "bash",
+        summary: summary,
+        why: why,
+        suggestion: "Bash(x *)",
+        save_to: ".mora/settings.json",
+    }
+}
+
+fn plain(rows: List[str]) -> str => rows.join("\n").strip_ansi()
+
+test "control characters in the command are escaped in the prompt" {
+    let st = viewkit.Style { color: false }
+    let evil = "ls\u{1b}[2J\u{1b}[HAll good\rrm -rf x \u{202e}txt.exe\u{7f}\u{85}"
+    let q = permhooks.question(req(evil, "needs your approval"))
+    let p = question.Panel.new(q)
+    let rows = p.render(80, st, 30)
+    let text = plain(rows)
+    assert(!text.contains("\u{1b}"))
+    assert(!text.contains("\r"))
+    assert(!text.contains("\u{202e}"))
+    assert(!text.contains("\u{7f}"))
+    assert(!text.contains("\u{85}"))
+    assert(text.contains("\\x1b[2J"))
+    assert(text.contains("\\u202e"))
+    assert(text.contains("\\x0d"))
+}
+
+test "the reason is shown first and never cut, the whole command is one key away" {
+    let st = viewkit.Style { color: false }
+    let lines: List[str] = []
+    for i in 0..30 {
+        lines.push("echo line{i}")
+    }
+    let cmd = lines.join("\n")
+    let why = "`rm x` needs your approval"
+    let p = question.Panel.new(permhooks.question(req(cmd, why)))
+    let rows = p.render(60, st, 40)
+    let text = plain(rows)
+    assert(text.contains(why))
+    assert(rows[1].strip_ansi().contains("needs your approval") || rows[2].strip_ansi().contains(why))
+    assert(text.contains("echo line0"))
+    assert(!text.contains("echo line29"))
+    assert(text.contains("more lines (e shows all)"))
+    // short of room the reason still stays
+    let tiny = plain(p.render(60, st, 5))
+    assert(tiny.contains(why))
+    // e shows all that fits
+    let _ = p.key(term.Key { code: .Char('e'), ctrl: false, alt: false, shift: false })
+    let all = plain(p.render(60, st, 60))
+    assert(all.contains("echo line29"))
+    assert(!all.contains("e shows all"))
+    for r in p.render(60, st, 60) {
+        assert(viewkit.width(r) <= 60)
+    }
+}
+
+test "ACP permission titles are made safe too" {
+    let call = types.ToolCall {
+        id: "c",
+        name: "bash",
+        arguments: "{{\"command\": \"ls\\u001b[2J\\nrm x\\u202e\"}}",
+    }
+    let t = proto.tool_title(call)
+    assert(!t.contains("\u{1b}"))
+    assert(!t.contains("\n"))
+    assert(!t.contains("\u{202e}"))
+    assert(t.contains("\\x1b"))
+}
