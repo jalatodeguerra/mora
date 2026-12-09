@@ -1,0 +1,523 @@
+import agent.permissions
+import ai.types
+
+fn settings(windows: bool = false) -> permissions.Settings {
+    if windows {
+        return permissions.Settings {
+            cwd: "C:\\Work\\proj",
+            root: "C:\\Work\\proj",
+            home: "C:\\Users\\Me",
+            mora_home: "C:\\Users\\Me\\.mora",
+            additional: [],
+            windows: true,
+        }
+    }
+    return permissions.Settings {
+        cwd: "/w/proj",
+        root: "/w/proj",
+        home: "/home/me",
+        mora_home: "/home/me/.mora",
+        additional: ["/data/extra"],
+    }
+}
+
+fn rule(kind: permissions.Kind, text: str) -> permissions.Rule {
+    return permissions.parse_rule(text, kind, "test").expect("rule parses")
+}
+
+fn engine(
+    mode: permissions.Mode,
+    allow: List[str],
+    ask: List[str],
+    deny: List[str],
+) -> permissions.Engine {
+    let rules: List[permissions.Rule] = []
+    for t in allow {
+        rules.push(rule(permissions.Kind.Allow, t))
+    }
+    for t in ask {
+        rules.push(rule(permissions.Kind.Ask, t))
+    }
+    for t in deny {
+        rules.push(rule(permissions.Kind.Deny, t))
+    }
+    return permissions.Engine.new(settings(), mode, rules)
+}
+
+fn call(name: str, args: str) -> types.ToolCall {
+    return types.ToolCall { id: "c", name: name, arguments: args }
+}
+
+fn bash(cmd: str) -> types.ToolCall {
+    return call("bash", "{{\"command\": {json_str(cmd)}}}")
+}
+
+fn json_str(s: str) -> str {
+    return "\"{s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n")}\""
+}
+
+fn path_call(name: str, p: str) -> types.ToolCall {
+    return call(name, "{{\"path\": {json_str(p)}}}")
+}
+
+fn kind_of(v: permissions.Verdict) -> str {
+    return match v {
+        Allow     => "allow"
+        Ask(_, _) => "ask"
+        Deny(_)   => "deny"
+    }
+}
+
+fn reason_of(v: permissions.Verdict) -> str {
+    return match v {
+        Allow        => ""
+        Ask(why, _)  => why
+        Deny(reason) => reason
+    }
+}
+
+fn suggestion_of(v: permissions.Verdict) -> str {
+    return match v {
+        Ask(_, s) => s
+        _         => ""
+    }
+}
+
+fn decide(e: permissions.Engine, c: types.ToolCall) -> str => kind_of(e.decide(c))
+
+test "rules parse as Tool and Tool(specifier)" {
+    let r = rule(permissions.Kind.Allow, "Bash(npm run test:*)")
+    assert_eq(r.tool, "Bash")
+    assert_eq(r.spec, some("npm run test:*"))
+    let bare = rule(permissions.Kind.Deny, "WebFetch")
+    assert_eq(bare.spec, none)
+    assert_eq(rule(permissions.Kind.Allow, "bash(*)").spec, none)
+    assert_eq(rule(permissions.Kind.Allow, "bash").tool, "Bash")
+    assert_eq(rule(permissions.Kind.Allow, "web_fetch(domain:x.com)").tool, "WebFetch")
+    assert_eq(rule(permissions.Kind.Allow, "Bash(echo (a))").spec, some("echo (a)"))
+    assert(permissions.parse_rule("", permissions.Kind.Allow, "t").is_err())
+    assert(permissions.parse_rule("Bash(x", permissions.Kind.Allow, "t").is_err())
+    assert(permissions.parse_rule("(x)", permissions.Kind.Allow, "t").is_err())
+    assert(permissions.parse_rule("mcp__a__b(x)", permissions.Kind.Allow, "t").is_err())
+    assert_eq(rule(permissions.Kind.Allow, "mcp__a__*").tool, "mcp__a__*")
+}
+
+test "modes parse with their aliases and cycle like Shift+Tab" {
+    assert_eq(permissions.Mode.parse("acceptEdits").expect("m").name(), "accept_edits")
+    assert_eq(permissions.Mode.parse("read-only").expect("m").name(), "plan")
+    assert_eq(permissions.Mode.parse("bypassPermissions").expect("m").name(), "bypass")
+    assert_eq(permissions.Mode.parse("Smart").expect("m").name(), "smart")
+    assert(permissions.Mode.parse("auto").is_none())
+    let m = permissions.Mode.Default
+    assert_eq(m.cycle().name(), "accept_edits")
+    assert_eq(m.cycle().cycle().name(), "plan")
+    assert_eq(m.cycle().cycle().cycle().name(), "default")
+    assert_eq(permissions.Mode.Bypass.cycle().name(), "default")
+}
+
+test "default mode: reads allowed, edits and commands ask" {
+    let e = engine(permissions.Mode.Default, [], [], [])
+    assert_eq(decide(e, path_call("read", "src/a.rs")), "allow")
+    assert_eq(decide(e, call("grep", r#"{"pattern": "x"}"#)), "allow")
+    assert_eq(decide(e, call("ls", r#"{}"#)), "allow")
+    assert_eq(decide(e, call("todo", r#"{}"#)), "allow")
+    assert_eq(decide(e, call("web_search", r#"{"query": "x"}"#)), "allow")
+    assert_eq(decide(e, path_call("write", "src/a.rs")), "ask")
+    assert_eq(decide(e, path_call("edit", "src/a.rs")), "ask")
+    assert_eq(decide(e, path_call("hashline_edit", "src/a.rs")), "ask")
+    assert_eq(decide(e, bash("npm install")), "ask")
+    assert_eq(decide(e, bash("ls -la && git status")), "allow")
+    assert_eq(decide(e, call("web_fetch", r#"{"url": "https://x.com/a"}"#)), "ask")
+    assert_eq(decide(e, call("mcp__srv__tool", r#"{}"#)), "ask")
+    assert_eq(decide(e, call("some_future_tool", r#"{}"#)), "ask")
+    assert_eq(decide(e, call("task", r#"{"prompt": "x"}"#)), "allow")
+}
+
+test "allow, ask and deny: deny beats ask beats allow" {
+    let e = engine(
+        permissions.Mode.Default,
+        ["Bash(npm *)", "Edit(/src/**)"],
+        ["Bash(npm publish *)"],
+        ["Bash(npm run danger *)", "Edit(/src/secret/**)"],
+    )
+    assert_eq(decide(e, bash("npm test")), "allow")
+    assert_eq(decide(e, bash("npm publish --tag x")), "ask")
+    assert_eq(decide(e, bash("npm run danger now")), "deny")
+    assert_eq(decide(e, path_call("edit", "src/a.rs")), "allow")
+    assert_eq(decide(e, path_call("write", "/w/proj/src/secret/k.txt")), "deny")
+    assert_eq(decide(e, path_call("write", "docs/a.md")), "ask")
+    // an ask rule beats an allow rule even in accept_edits
+    e.mode = permissions.Mode.AcceptEdits
+    assert_eq(decide(e, bash("npm publish")), "ask")
+    assert_eq(decide(e, path_call("write", "docs/a.md")), "allow")
+}
+
+test "deny wins in every mode, and so does the hard blocklist" {
+    for m in [
+        permissions.Mode.Default,
+        permissions.Mode.AcceptEdits,
+        permissions.Mode.Plan,
+        permissions.Mode.Bypass,
+        permissions.Mode.Smart,
+    ] {
+        let e = engine(m, ["Bash"], [], ["Bash(git push *)", "Read(.env)"])
+        assert_eq(decide(e, bash("git push origin main")), "deny")
+        assert_eq(decide(e, path_call("read", ".env")), "deny")
+        assert_eq(decide(e, bash("rm -rf /")), "deny")
+        assert_eq(decide(e, bash("echo ok && shutdown -h now")), "deny")
+        assert(reason_of(e.decide(bash("rm -rf ~"))).contains("blocked in every mode"))
+    }
+}
+
+test "bash: compound commands need every part allowed, any part denied denies" {
+    let e = engine(
+        permissions.Mode.Default,
+        ["Bash(npm test)", "Bash(npm run build *)"],
+        [],
+        ["Bash(rm *)"],
+    )
+    assert_eq(decide(e, bash("npm test")), "allow")
+    assert_eq(decide(e, bash("npm test && npm run build --prod")), "allow")
+    assert_eq(decide(e, bash("npm test && npm install")), "ask")
+    assert_eq(decide(e, bash("npm test; rm -r build")), "deny")
+    assert_eq(decide(e, bash("npm test | tee out.log")), "ask")
+    assert_eq(decide(e, bash("npm test\nnpm test")), "allow")
+    assert_eq(decide(e, bash("npm test &&")), "ask")
+    assert_eq(decide(e, bash("npm test || echo failed")), "allow")
+    assert_eq(decide(e, bash("echo 'a && b'")), "allow")
+    let v = e.decide(bash("npm test && npm install left-pad"))
+    assert_eq(suggestion_of(v), "Bash(npm install *)")
+}
+
+test "bash: substitutions and subshells are never auto-allowed" {
+    let e = engine(permissions.Mode.Default, ["Bash(echo *)", "Bash(ls *)"], [], ["Bash(rm *)"])
+    assert_eq(decide(e, bash("echo hello")), "allow")
+    assert_eq(decide(e, bash("echo $(whoami)")), "ask")
+    assert_eq(decide(e, bash("echo `whoami`")), "ask")
+    assert_eq(decide(e, bash("ls <(cat x)")), "ask")
+    assert_eq(decide(e, bash("(echo a)")), "ask")
+    assert_eq(decide(e, bash("echo \"$(date)\"")), "ask")
+    assert_eq(decide(e, bash("echo '$(date)'")), "allow")
+    // a deny rule sees through the substitution
+    assert_eq(decide(e, bash("echo $(rm -rf x)")), "deny")
+    // a bare allow rule is the user saying anything goes
+    let all = engine(permissions.Mode.Default, ["Bash"], [], [])
+    assert_eq(decide(all, bash("echo $(whoami)")), "allow")
+}
+
+test "bash: wrappers and environment do not hide a command from rules" {
+    let e = engine(permissions.Mode.Default, ["Bash(npm test *)"], [], ["Bash(git push *)"])
+    assert_eq(decide(e, bash("timeout 30 npm test")), "allow")
+    assert_eq(decide(e, bash("NODE_ENV=test npm test --x")), "allow")
+    assert_eq(decide(e, bash("SECRET=1 npm test")), "ask")
+    assert_eq(decide(e, bash("FOO=bar git push origin x")), "deny")
+    assert_eq(decide(e, bash("nice git push")), "deny")
+}
+
+test "bash: read-only commands are reads" {
+    let e = engine(permissions.Mode.Default, [], [], [])
+    for c in [
+        "ls",
+        "cat a.txt | head",
+        "grep -rn x . | wc -l",
+        "find . -name '*.rs'",
+        "git diff",
+        "git log --oneline",
+        "git show HEAD",
+        "pwd",
+        "echo hi",
+        "which node",
+        "git status",
+    ] {
+        assert_eq(decide(e, bash(c)), "allow")
+    }
+    for c in [
+        "find . -delete",
+        "find . -exec rm {{}} ;",
+        "git push",
+        "git commit -m x",
+        "sed -i s/a/b/ f",
+    ] {
+        assert_eq(decide(e, bash(c)), "ask")
+    }
+}
+
+test "bash: output redirection is a write to a path" {
+    let e = engine(permissions.Mode.Default, ["Bash(echo *)"], [], [])
+    assert_eq(decide(e, bash("echo hi > out.txt")), "ask")
+    assert_eq(decide(e, bash("echo hi > /dev/null")), "allow")
+    assert_eq(decide(e, bash("echo hi 2>&1")), "allow")
+    assert_eq(decide(e, bash("echo hi > .env")), "ask")
+    assert_eq(decide(e, bash("echo hi > /tmp/x")), "ask")
+    e.mode = permissions.Mode.AcceptEdits
+    assert_eq(decide(e, bash("echo hi > out.txt")), "allow")
+    assert_eq(decide(e, bash("echo hi >> .git/config")), "ask")
+    assert_eq(decide(e, bash("echo hi | tee notes/a.txt")), "ask")
+    let d = engine(permissions.Mode.Default, ["Bash(echo *)"], [], ["Edit(/secret/**)"])
+    assert_eq(decide(d, bash("echo x > secret/a")), "deny")
+    // Read denies reach the paths of read-only commands
+    let r = engine(permissions.Mode.Default, [], [], ["Read(.env)"])
+    assert_eq(decide(r, bash("cat .env")), "deny")
+    assert_eq(decide(r, bash("cat a.txt")), "allow")
+}
+
+test "bash: accept_edits allows file commands inside the workspace only" {
+    let e = engine(permissions.Mode.AcceptEdits, [], [], [])
+    assert_eq(decide(e, bash("mkdir -p src/new")), "allow")
+    assert_eq(decide(e, bash("mv a.txt b.txt && touch c")), "allow")
+    assert_eq(decide(e, bash("mv a.txt /tmp/b")), "ask")
+    assert_eq(decide(e, bash("cp a .env")), "ask")
+    assert_eq(decide(e, bash("npm install")), "ask")
+}
+
+test "edits: accept_edits allows the workspace except protected paths" {
+    let e = engine(permissions.Mode.AcceptEdits, [], [], [])
+    assert_eq(decide(e, path_call("write", "src/a.rs")), "allow")
+    assert_eq(decide(e, path_call("edit", "/w/proj/deep/er/a.rs")), "allow")
+    assert_eq(decide(e, path_call("write", "/data/extra/f.txt")), "allow")
+    assert_eq(decide(e, path_call("write", "/tmp/f.txt")), "ask")
+    assert_eq(decide(e, path_call("write", "../other/f.txt")), "ask")
+    for p in [
+        ".git/config",
+        "sub/.git/hooks/pre-commit",
+        ".mora/hooks.json",
+        ".mora/settings.json",
+        ".claude/settings.json",
+        ".claude/settings.local.json",
+        ".mcp.json",
+        ".env",
+        "app/.env.local",
+        "/home/me/.ssh/authorized_keys",
+        "/home/me/.aws/credentials",
+        "/home/me/.mora/config.json",
+        "/home/me/.mora/trust.json",
+        "/home/me/.mora/hooks.json",
+        "/home/me/.mora/auth.json",
+    ] {
+        assert_eq(decide(e, path_call("write", p)), "ask")
+    }
+    assert_eq(decide(e, path_call("write", ".gitignore")), "allow")
+    assert_eq(decide(e, path_call("write", ".claude/commands/x.md")), "allow")
+    assert_eq(decide(e, path_call("write", "docs/.envelope.md")), "ask")
+}
+
+test "protected paths ask even when an allow rule covers them" {
+    let e = engine(permissions.Mode.Default, ["Edit", "Write(.env)", "Edit(/.git/**)"], [], [])
+    assert_eq(decide(e, path_call("write", "src/a.rs")), "allow")
+    assert_eq(decide(e, path_call("write", ".env")), "ask")
+    assert_eq(decide(e, path_call("edit", ".git/config")), "ask")
+    assert(reason_of(e.decide(path_call("edit", ".git/config"))).contains("protected"))
+    // outside the workspace an explicit bare Edit rule still allows
+    assert_eq(decide(e, path_call("write", "/tmp/x")), "allow")
+    // bypass allows protected paths, deny rules still win
+    e.mode = permissions.Mode.Bypass
+    assert_eq(decide(e, path_call("write", ".env")), "allow")
+    let d = engine(permissions.Mode.Bypass, [], [], ["Write(.env)"])
+    assert_eq(decide(d, path_call("write", ".env")), "deny")
+}
+
+test "Edit rules cover edit, hashline_edit, write and lsp rename; Write only write" {
+    let e = engine(permissions.Mode.Default, ["Edit(/a/**)", "Write(/b/**)"], [], [])
+    assert_eq(decide(e, path_call("edit", "a/x")), "allow")
+    assert_eq(decide(e, path_call("hashline_edit", "a/x")), "allow")
+    assert_eq(decide(e, path_call("write", "a/x")), "allow")
+    assert_eq(decide(e, call("lsp", r#"{"op": "rename", "path": "a/x"}"#)), "allow")
+    assert_eq(decide(e, path_call("write", "b/x")), "allow")
+    assert_eq(decide(e, path_call("edit", "b/x")), "ask")
+    assert_eq(decide(e, call("lsp", r#"{"op": "hover", "path": "a/x"}"#)), "allow")
+}
+
+test "Read rules cover read, grep, find and ls paths" {
+    let e = engine(
+        permissions.Mode.Default,
+        [],
+        ["Read(/private/**)"],
+        ["Read(//etc/**)", "Grep(*.key)"],
+    )
+    assert_eq(decide(e, path_call("read", "/etc/passwd")), "deny")
+    assert_eq(decide(e, path_call("ls", "/etc")), "deny")
+    assert_eq(decide(e, path_call("find", "private")), "ask")
+    assert_eq(decide(e, path_call("grep", "private/x")), "ask")
+    assert_eq(decide(e, path_call("grep", "a/server.key")), "deny")
+    assert_eq(decide(e, path_call("read", "a/server.key")), "allow")
+    assert_eq(decide(e, path_call("read", "src/a")), "allow")
+}
+
+test "path globs: anchors, depth and gitignore forms" {
+    let e = engine(
+        permissions.Mode.Default,
+        ["Edit(/src/**/*.rs)", "Edit(docs/*.md)", "Edit(~/notes/**)", "Edit(//opt/x/**)"],
+        [],
+        [],
+    )
+    assert_eq(decide(e, path_call("write", "src/a/b.rs")), "allow")
+    assert_eq(decide(e, path_call("write", "src/a/b.py")), "ask")
+    assert_eq(decide(e, path_call("write", "docs/a.md")), "allow")
+    assert_eq(decide(e, path_call("write", "docs/sub/a.md")), "ask")
+    assert_eq(decide(e, path_call("write", "/home/me/notes/today.md")), "allow")
+    assert_eq(decide(e, path_call("write", "~/notes/today.md")), "allow")
+    assert_eq(decide(e, path_call("write", "/opt/x/y")), "allow")
+    assert_eq(decide(e, path_call("write", "/opt/z")), "ask")
+}
+
+test "Windows paths: backslashes, drive letters and case" {
+    let rules = [
+        rule(permissions.Kind.Allow, "Edit(/Src/**)"),
+        rule(permissions.Kind.Deny, "Read(**\\SECRET.txt)"),
+    ]
+    let e = permissions.Engine.new(settings(true), permissions.Mode.Default, rules)
+    assert_eq(decide(e, path_call("write", "C:\\WORK\\proj\\src\\main.rs")), "allow")
+    assert_eq(decide(e, path_call("write", "src\\Lib\\a.rs")), "allow")
+    assert_eq(decide(e, path_call("write", "c:/work/PROJ/docs/a.md")), "ask")
+    assert_eq(decide(e, path_call("read", "C:\\Work\\proj\\x\\Secret.TXT")), "deny")
+    assert_eq(decide(e, path_call("write", "D:\\elsewhere\\a")), "ask")
+    assert_eq(decide(e, path_call("write", "C:\\Work\\proj\\.GIT\\config")), "ask")
+    assert_eq(decide(e, path_call("write", "C:\\Users\\ME\\.SSH\\id")), "ask")
+    e.mode = permissions.Mode.AcceptEdits
+    assert_eq(decide(e, path_call("write", "C:\\Work\\proj\\any\\thing.txt")), "allow")
+    assert_eq(decide(e, path_call("write", "C:\\Work\\proj\\.Env")), "ask")
+}
+
+test "WebFetch: domains, subdomains and wildcards" {
+    let e = engine(
+        permissions.Mode.Default,
+        ["WebFetch(domain:example.com)", "WebFetch(domain:*.docs.rs)"],
+        [],
+        ["WebFetch(domain:evil.*)"],
+    )
+    let f = fn(u: str) => decide(e, call("web_fetch", "{{\"url\": \"{u}\"}}"))
+    assert_eq(f("https://example.com/a?b=1"), "allow")
+    assert_eq(f("https://EXAMPLE.com:8443/a"), "allow")
+    assert_eq(f("https://api.example.com/a"), "ask")
+    assert_eq(f("https://x.docs.rs/a"), "allow")
+    assert_eq(f("https://a.b.docs.rs/a"), "allow")
+    assert_eq(f("https://docs.rs/a"), "ask")
+    assert_eq(f("https://evil.com/"), "deny")
+    assert_eq(f("https://evil.example.org/"), "ask")
+    assert_eq(f("https://user:pw@example.com@evil.org/"), "deny")
+    let v = e.decide(call("web_fetch", r#"{"url": "https://new.org/x"}"#))
+    assert_eq(suggestion_of(v), "WebFetch(domain:new.org)")
+    let any = engine(permissions.Mode.Default, ["WebFetch"], [], [])
+    assert_eq(decide(any, call("web_fetch", r#"{"url": "https://a.b/"}"#)), "allow")
+    assert_eq(permissions.domain_of("http://[::1]:80/x"), "[::1]")
+    assert_eq(permissions.domain_of("https://a.com./x"), "a.com")
+}
+
+test "MCP rules: tool, server and wildcards" {
+    let e = engine(
+        permissions.Mode.Default,
+        ["mcp__github__*", "mcp__fs", "mcp__db__query", "mcp__web__get_*"],
+        [],
+        ["mcp__github__delete_repo", "mcp__bad"],
+    )
+    assert_eq(decide(e, call("mcp__github__list_issues", r#"{}"#)), "allow")
+    assert_eq(decide(e, call("mcp__github__delete_repo", r#"{}"#)), "deny")
+    assert_eq(decide(e, call("mcp__fs__read_file", r#"{}"#)), "allow")
+    assert_eq(decide(e, call("mcp__db__query", r#"{}"#)), "allow")
+    assert_eq(decide(e, call("mcp__db__drop", r#"{}"#)), "ask")
+    assert_eq(decide(e, call("mcp__web__get_page", r#"{}"#)), "allow")
+    assert_eq(decide(e, call("mcp__web__post", r#"{}"#)), "ask")
+    assert_eq(decide(e, call("mcp__bad__anything", r#"{}"#)), "deny")
+    // allow rules do not take an unanchored glob
+    let loose = engine(permissions.Mode.Default, ["mcp__*", "*"], [], ["mcp__evil__*"])
+    assert_eq(decide(loose, call("mcp__x__y", r#"{}"#)), "ask")
+    assert_eq(decide(loose, call("mcp__evil__y", r#"{}"#)), "deny")
+    let all_denied = engine(permissions.Mode.Bypass, [], [], ["mcp__*"])
+    assert_eq(decide(all_denied, call("mcp__x__y", r#"{}"#)), "deny")
+}
+
+test "plan mode: only reads and read-only commands" {
+    let e = engine(permissions.Mode.Plan, ["Bash", "Edit"], [], [])
+    assert_eq(decide(e, path_call("read", "a")), "allow")
+    assert_eq(decide(e, call("grep", r#"{"pattern": "x"}"#)), "allow")
+    assert_eq(decide(e, bash("git status && ls")), "allow")
+    assert_eq(decide(e, call("todo", r#"{}"#)), "allow")
+    assert_eq(decide(e, call("task", r#"{"prompt": "x"}"#)), "allow")
+    for c in [
+        path_call("write", "a"),
+        path_call("edit", "a"),
+        bash("npm test"),
+        bash("echo x > f"),
+        bash("echo $(ls)"),
+        call("mcp__a__b", r#"{}"#),
+        call("memory_save", r#"{}"#),
+        call("web_fetch", r#"{"url": "https://a.b"}"#),
+        call("lsp", r#"{"op": "rename", "path": "a"}"#),
+    ] {
+        assert_eq(decide(e, c), "deny")
+    }
+    assert(reason_of(e.decide(bash("npm test"))).starts_with("read-only mode"))
+    assert(reason_of(e.decide(path_call("write", "a"))).starts_with("read-only mode"))
+    // an allow rule for a domain lets the planner fetch
+    let f = engine(permissions.Mode.Plan, ["WebFetch(domain:docs.rs)"], [], [])
+    assert_eq(decide(f, call("web_fetch", r#"{"url": "https://docs.rs/x"}"#)), "allow")
+}
+
+test "bypass allows everything but deny rules and the blocklist" {
+    let e = engine(permissions.Mode.Bypass, [], ["Bash(npm *)"], ["Bash(curl *)"])
+    assert_eq(decide(e, bash("npm publish")), "allow")
+    assert_eq(decide(e, bash("curl http://x")), "deny")
+    assert_eq(decide(e, bash("rm -rf /")), "deny")
+    assert_eq(decide(e, path_call("write", "/etc/x")), "allow")
+    assert_eq(decide(e, path_call("write", ".git/config")), "allow")
+    assert_eq(decide(e, call("mcp__a__b", r#"{}"#)), "allow")
+    assert_eq(decide(e, call("web_fetch", r#"{"url": "https://a.b"}"#)), "allow")
+}
+
+test "smart mode decides like default (the judge runs in the hooks)" {
+    let e = engine(permissions.Mode.Smart, ["Bash(ls *)"], [], [])
+    assert_eq(decide(e, bash("npm test")), "ask")
+    assert_eq(decide(e, bash("ls -la")), "allow")
+}
+
+test "tool name rules: other tools, params and tool-name globs in deny rules" {
+    let e = engine(permissions.Mode.Default, [], [], ["Task(model:opus)", "memory_*", "Task(evil)"])
+    assert_eq(decide(e, call("task", r#"{"prompt": "x", "model": "opus"}"#)), "deny")
+    assert_eq(decide(e, call("task", r#"{"prompt": "x", "model": "haiku"}"#)), "allow")
+    assert_eq(decide(e, call("task", r#"{"prompt": "x", "agent": "evil"}"#)), "deny")
+    assert_eq(decide(e, call("memory_save", r#"{}"#)), "deny")
+    assert_eq(decide(e, call("memory_search", r#"{}"#)), "deny")
+    let all = engine(permissions.Mode.Default, [], [], ["WebSearch"])
+    assert_eq(decide(all, call("web_search", r#"{"query": "x"}"#)), "deny")
+}
+
+test "suggested rules for the don't-ask-again option" {
+    let e = engine(permissions.Mode.Default, [], [], [])
+    assert_eq(suggestion_of(e.decide(bash("cargo build --release"))), "Bash(cargo build *)")
+    assert_eq(suggestion_of(e.decide(path_call("write", "src/deep/a.rs"))), "Edit(/src/deep/**)")
+    assert_eq(suggestion_of(e.decide(path_call("write", "README.md"))), "Edit(/README.md)")
+    assert_eq(
+        suggestion_of(e.decide(path_call("write", "/data/extra/a/b.txt"))),
+        "Edit(//data/extra/a/**)",
+    )
+    assert_eq(suggestion_of(e.decide(call("mcp__a__b", r#"{}"#))), "mcp__a__b")
+}
+
+test "session rules can be added and removed" {
+    let e = engine(permissions.Mode.Default, [], [], [])
+    assert_eq(decide(e, bash("make all")), "ask")
+    e.add_rule(
+        permissions.parse_rule("Bash(make *)", permissions.Kind.Allow, "session").expect("r"),
+    )
+    e.add_rule(
+        permissions.parse_rule("Bash(make *)", permissions.Kind.Allow, "session").expect("r"),
+    )
+    assert_eq(e.rules.len(), 1)
+    assert_eq(decide(e, bash("make all")), "allow")
+    e.remove_rule(0)
+    assert_eq(decide(e, bash("make all")), "ask")
+}
+
+test "summaries for the prompt" {
+    let e = engine(permissions.Mode.Default, [], [], [])
+    assert_eq(e.summary(bash("npm test")), "npm test")
+    assert_eq(
+        e.summary(call("write", r#"{"path": "a.txt", "content": "x\ny\nz"}"#)),
+        "write a.txt (3 lines)",
+    )
+    assert_eq(
+        e.summary(call("edit", r#"{"path": "a.txt", "old_string": "x", "new_string": "a\nb"}"#)),
+        "edit a.txt (-1 +2 lines)",
+    )
+    assert_eq(e.summary(call("web_fetch", r#"{"url": "https://a.b/c"}"#)), "https://a.b/c")
+}

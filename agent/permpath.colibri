@@ -1,0 +1,318 @@
+/// Paths and gitignore-style path patterns for permission rules (`agent.permissions`).
+///
+/// Everything is compared in one POSIX-like form: `/` separators, `.` and `..` resolved, no
+/// trailing slash, and on Windows (`windows: true`) `C:\Users\a` becomes `/c/users/a` in lower
+/// case (the file system is case-insensitive there). The platform is a parameter so the Windows
+/// behaviour is unit-tested everywhere.
+import regex
+
+/// Where relative things anchor: the working directory, the project root, the user's home.
+pub struct Anchors {
+    pub cwd: str
+    pub root: str
+    pub home: str
+    pub windows: bool = false
+}
+
+/// `p` in the comparison form (see the module comment). Relative paths stay relative (with `.` and
+/// `..` resolved as far as possible).
+pub fn norm(p: str, windows: bool) -> str {
+    let mut s = p
+    if windows {
+        s = s.replace("\\", "/")
+    }
+    let mut prefix = ""
+    if windows
+        && s.len() >= 2
+        && s[1..2] == ":"
+        && s[0..1].is_ascii()
+        && s[0..1].to_upper() != s[0..1].to_lower() {
+        prefix = "/{s[0..1].to_lower()}"
+        s = s[2..s.len()]
+        if !s.starts_with("/") {
+            s = "/{s}"
+        }
+    }
+    let absolute = s.starts_with("/")
+    let out: List[str] = []
+    for part in s.split("/") {
+        if part.is_empty() || part == "." {
+            continue
+        }
+        if part == ".." {
+            if !out.is_empty() && out[out.len() - 1] != ".." {
+                out.pop()
+                continue
+            }
+            if absolute {
+                continue
+            }
+        }
+        out.push(part)
+    }
+    let mut joined = out.join("/")
+    if windows {
+        joined = joined.to_lower()
+        prefix = prefix.to_lower()
+    }
+    if !prefix.is_empty() {
+        return if joined.is_empty() { prefix } else { "{prefix}/{joined}" }
+    }
+    if absolute {
+        return "/{joined}"
+    }
+    return if joined.is_empty() { "." } else { joined }
+}
+
+/// Whether `p` is absolute in the form `norm` produces (or a Windows drive path before it).
+pub fn is_abs(p: str, windows: bool) -> bool {
+    if p.starts_with("/") {
+        return true
+    }
+    if windows {
+        if p.starts_with("\\") {
+            return true
+        }
+        if p.len() >= 3 && p[1..2] == ":" && (p[2..3] == "/" || p[2..3] == "\\") {
+            return true
+        }
+    }
+    return false
+}
+
+/// The absolute comparison form of `p` as a tool would resolve it: `~` and `~/` mean the home,
+/// relative paths join `cwd`.
+pub fn resolve(a: Anchors, p: str) -> str {
+    let mut q = p
+    if q == "~" || q.starts_with("~/") || (a.windows && q.starts_with("~\\")) {
+        q = "{a.home}{q[1..q.len()]}"
+    }
+    if is_abs(q, a.windows) {
+        return norm(q, a.windows)
+    }
+    return norm("{norm(a.cwd, a.windows)}/{q}", a.windows)
+}
+
+/// Whether `p` is `dir` or below it (both in comparison form).
+pub fn under(p: str, dir: str) -> bool {
+    if dir == "/" {
+        return p.starts_with("/")
+    }
+    return p == dir || p.starts_with("{dir}/")
+}
+
+/// The last segment of `p`.
+pub fn base(p: str) -> str {
+    return match p.rsplit_once("/") {
+        some(pair) => pair.1
+        none       => p
+    }
+}
+
+/// A glob as an anchored regex source: `*` stays inside one segment, `**` crosses segments (`**/`
+/// also matches nothing), `?` is one character, `[abc]` a class, anything else is literal. A
+/// pattern also matches everything below a directory it matches (gitignore).
+pub fn glob_regex(glob: str) -> str {
+    let sb = StrBuilder()
+    sb.push("^")
+    // `dir/**` is the directory and everything below it
+    let g = if glob.ends_with("/**") { glob[0..glob.len() - 3] } else { glob }
+    let chars = g.chars().to_list()
+    let mut i = 0
+    while i < chars.len() {
+        let c = chars[i]
+        if c == '*' {
+            if i + 1 < chars.len() && chars[i + 1] == '*' {
+                i += 1
+                if i + 1 < chars.len() && chars[i + 1] == '/' {
+                    i += 1
+                    sb.push("(?:.*/)?")
+                } else {
+                    sb.push(".*")
+                }
+            } else {
+                sb.push("[^/]*")
+            }
+        } else if c == '?' {
+            sb.push("[^/]")
+        } else if c == '[' {
+            let mut j = i + 1
+            while j < chars.len() && chars[j] != ']' {
+                j += 1
+            }
+            if j < chars.len() && j > i + 1 {
+                sb.push("[")
+                let mut k = i + 1
+                if chars[k] == '!' {
+                    sb.push("^")
+                    k += 1
+                }
+                while k < j {
+                    if chars[k] == '\\' || chars[k] == '[' {
+                        sb.push("\\")
+                    }
+                    sb.push_char(chars[k])
+                    k += 1
+                }
+                sb.push("]")
+                i = j
+            } else {
+                sb.push(regex.escape("["))
+            }
+        } else {
+            sb.push(regex.escape(c.to_str()))
+        }
+        i += 1
+    }
+    sb.push("(?:/.*)?$")
+    return sb.to_str()
+}
+
+/// `glob` matched against `p` (both in comparison form).
+pub fn glob_match(glob: str, p: str) -> bool {
+    let re = regex.compile(glob_regex(glob)) or return false
+    return re.is_match(p)
+}
+
+/// The absolute glob (comparison form) a rule specifier stands for, following Claude Code:
+/// `//x` is `/x`, `~/x` is below the home, `/x` below the project root, `./x` and `x` relative to
+/// the working directory. A bare file name (no `/`) matches at any depth, as in gitignore; a
+/// `dir/**` pattern also matches at any depth in a deny or ask rule (`restrictive`), not in an
+/// allow rule.
+pub fn pattern_glob(a: Anchors, spec: str, restrictive: bool) -> str {
+    let mut s = spec.trim()
+    if a.windows {
+        s = s.replace("\\", "/")
+    }
+    if s.starts_with("//") {
+        return norm_glob(s[1..s.len()], a.windows)
+    }
+    if s == "~" || s.starts_with("~/") {
+        return norm_glob("{a.home}{s[1..s.len()]}", a.windows)
+    }
+    if s.starts_with("/") {
+        return norm_glob("{norm(a.root, a.windows)}{s}", a.windows)
+    }
+    let mut rel = s
+    let mut dotted = false
+    while rel.starts_with("./") {
+        rel = rel[2..rel.len()]
+        dotted = true
+    }
+    let any_depth = !dotted
+        && (!rel.contains("/") || (restrictive && single_dir_prefix(rel)) || rel.starts_with("**/"))
+    if any_depth {
+        let body = if rel.starts_with("**/") { rel[3..rel.len()] } else { rel }
+        return "{norm(a.cwd, a.windows)}/**/{fold(body, a.windows)}".replace("//", "/")
+    }
+    return norm_glob("{norm(a.cwd, a.windows)}/{rel}", a.windows)
+}
+
+fn fold(t: str, windows: bool) -> str => if windows { t.to_lower() } else { t }
+
+/// `dir/**` with exactly one plain directory before the `/**`.
+fn single_dir_prefix(rel: str) -> bool {
+    if !rel.ends_with("/**") {
+        return false
+    }
+    let head = rel[0..rel.len() - 3]
+    return !head.is_empty() && !head.contains("/")
+}
+
+/// Cleans `.`/`..` out of a glob without touching its wildcards.
+fn norm_glob(g: str, windows: bool) -> str {
+    let mut s = g
+    if windows {
+        s = s.replace("\\", "/")
+        if s.len() >= 2 && s[1..2] == ":" {
+            s = norm(s, true)
+            return s
+        }
+        s = s.to_lower()
+    }
+    let out: List[str] = []
+    for part in s.split("/") {
+        if part.is_empty() || part == "." {
+            continue
+        }
+        if part == ".." && !out.is_empty() {
+            out.pop()
+            continue
+        }
+        out.push(part)
+    }
+    return "/{out.join("/")}"
+}
+
+test "norm resolves dots and, on Windows, drives and case" {
+    assert_eq(norm("/a/b/../c/./d/", false), "/a/c/d")
+    assert_eq(norm("a/../../b", false), "../b")
+    assert_eq(norm("/..", false), "/")
+    assert_eq(norm("C:\\Users\\Me\\Proj", true), "/c/users/me/proj")
+    assert_eq(norm("c:/Users/../X", true), "/c/x")
+    assert_eq(norm("D:\\", true), "/d")
+    assert_eq(norm("/Home/A", false), "/Home/A")
+}
+
+test "resolve joins the working directory and expands the home" {
+    let a = Anchors { cwd: "/w/p", root: "/w", home: "/h" }
+    assert_eq(resolve(a, "src/a.rs"), "/w/p/src/a.rs")
+    assert_eq(resolve(a, "../x"), "/w/x")
+    assert_eq(resolve(a, "~/.ssh/id"), "/h/.ssh/id")
+    assert_eq(resolve(a, "/etc/hosts"), "/etc/hosts")
+    let win = Anchors { cwd: "C:\\Work\\P", root: "C:\\Work", home: "C:\\Users\\Me", windows: true }
+    assert_eq(resolve(win, "Src\\A.rs"), "/c/work/p/src/a.rs")
+    assert_eq(resolve(win, "~\\.ssh\\id"), "/c/users/me/.ssh/id")
+    assert_eq(resolve(win, "D:\\x\\Y"), "/d/x/y")
+}
+
+test "under compares whole segments" {
+    assert(under("/a/b", "/a"))
+    assert(under("/a", "/a"))
+    assert(!under("/ab", "/a"))
+    assert(under("/x", "/"))
+}
+
+test "glob: star stays in a segment, double star crosses, a directory covers its files" {
+    assert(glob_match("/w/src/*.rs", "/w/src/a.rs"))
+    assert(!glob_match("/w/src/*.rs", "/w/src/sub/a.rs"))
+    assert(glob_match("/w/src/**/*.rs", "/w/src/a.rs"))
+    assert(glob_match("/w/src/**/*.rs", "/w/src/x/y/a.rs"))
+    assert(glob_match("/w/src/**", "/w/src/x/y"))
+    assert(glob_match("/w/src", "/w/src/x/y"))
+    assert(!glob_match("/w/src", "/w/srcs/x"))
+    assert(glob_match("/w/a?c", "/w/abc"))
+    assert(glob_match("/w/[ab].txt", "/w/b.txt"))
+    assert(!glob_match("/w/[!ab].txt", "/w/b.txt"))
+    assert(glob_match("/w/a.b", "/w/a.b"))
+    assert(!glob_match("/w/a.b", "/w/aXb"))
+}
+
+test "pattern anchors follow Claude Code" {
+    let a = Anchors { cwd: "/w/p", root: "/w", home: "/h" }
+    assert_eq(pattern_glob(a, "//etc/**", false), "/etc/**")
+    assert_eq(pattern_glob(a, "~/docs/*.pdf", false), "/h/docs/*.pdf")
+    assert_eq(pattern_glob(a, "/src/**", false), "/w/src/**")
+    assert_eq(pattern_glob(a, "./src/a.rs", false), "/w/p/src/a.rs")
+    assert_eq(pattern_glob(a, "src/a.rs", false), "/w/p/src/a.rs")
+    // a bare name matches at any depth
+    assert(glob_match(pattern_glob(a, ".env", false), "/w/p/sub/.env"))
+    assert(glob_match(pattern_glob(a, "*.env", false), "/w/p/.env"))
+    assert(!glob_match(pattern_glob(a, ".env", false), "/w/.env"))
+    // `dir/**`: allow rules anchor, deny and ask rules match any depth
+    assert(glob_match(pattern_glob(a, "src/**", false), "/w/p/src/a"))
+    assert(!glob_match(pattern_glob(a, "src/**", false), "/w/p/vendor/src/a"))
+    assert(glob_match(pattern_glob(a, "src/**", true), "/w/p/vendor/src/a"))
+    assert(!glob_match(pattern_glob(a, "src/x/**", true), "/w/p/vendor/src/x/a"))
+    assert(glob_match(pattern_glob(a, "**/src/**", false), "/w/p/vendor/src/a"))
+}
+
+test "Windows patterns and paths are case-insensitive and accept backslashes" {
+    let a = Anchors { cwd: "C:\\Work\\P", root: "C:\\Work", home: "C:\\Users\\Me", windows: true }
+    let g = pattern_glob(a, "Src\\**\\*.RS", false)
+    assert(glob_match(g, resolve(a, "src\\x\\a.rs")))
+    assert(glob_match(pattern_glob(a, "//c/**/.env", false), resolve(a, "C:\\Any\\Where\\.ENV")))
+    assert(
+        glob_match(pattern_glob(a, "~/.ssh/**", false), resolve(a, "C:\\Users\\ME\\.SSH\\id_rsa")),
+    )
+}
