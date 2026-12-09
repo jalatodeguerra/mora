@@ -87,8 +87,15 @@ impl Rec {
     fn push(self, e: Entry) {
         self.entries.push(e)
         if self.entries.len() > ENTRY_CAP {
-            // keep the task text, drop the oldest after it
-            self.entries.remove(1)
+            // keep the task text, drop the oldest finished entry after it (a tool call that is
+            // still running keeps its row, so its end finds it)
+            for i in 1..self.entries.len() {
+                let e = self.entries[i]
+                if !(e.kind == "tool" && e.status == 0) {
+                    self.entries.remove(i)
+                    break
+                }
+            }
         }
     }
 
@@ -129,6 +136,8 @@ pub class Hub {
     pub steer_key: str = ""
     /// A one-line note under the rows (`not running`, `kill sent`).
     pub msg: str = ""
+    /// The row `k` was pressed on once: `k` again (or `y`) kills it, any other key forgets it.
+    pub kill_key: str = ""
     next_seq: int = 0
     /// Detail scroll: first shown line, or follow the end.
     top: int = 0
@@ -160,6 +169,7 @@ impl Hub {
 
     pub fn close(self) {
         self.open = false
+        self.kill_key = ""
         self.steer_key = ""
         self.mode = Mode.List
         self.msg = ""
@@ -359,6 +369,8 @@ impl Hub {
             return Step.Idle
         }
         self.msg = ""
+        let asked = self.kill_key
+        self.kill_key = ""
         match k.code {
             .Esc => {
                 if self.mode == Mode.Detail {
@@ -368,8 +380,8 @@ impl Hub {
                 return Step.Close
             }
             .Char(c) => {
-                if c == 'k' {
-                    return self.ask_kill()
+                if c == 'k' || (c == 'y' && !asked.is_empty()) {
+                    return self.ask_kill(asked)
                 }
                 if c == 's' {
                     return self.ask_steer()
@@ -404,13 +416,33 @@ impl Hub {
         return Step.Idle
     }
 
-    fn ask_kill(self) -> Step {
+    /// The first `k` on a row asks to confirm; `k` or `y` on the same row (`asked`) kills it.
+    fn ask_kill(self, asked: str) -> Step {
         let r = self.target() or return Step.Idle
         if !r.running() {
             self.msg = "{r.key} is not running"
             return Step.Idle
         }
+        if asked != r.key {
+            self.kill_key = r.key
+            self.msg = "kill {r.key}? press k again (or y) to confirm, any other key cancels"
+            return Step.Idle
+        }
         return Step.Kill(key: r.key)
+    }
+
+    /// Marks the running rows whose handle is gone from `ctl` without an end event (the child
+    /// was cancelled with its parent, or the call was dropped) as cancelled. An end event that
+    /// arrives later still sets the true result.
+    pub fn sync(self, ctl: registry.Controls, now: float) {
+        for r in self.recs {
+            if r.running() && ctl.get(registry.id_of(r.key)).is_none() {
+                r.flush()
+                r.state = State.Cancelled
+                r.ended = now
+                r.push(Entry { kind: "note", text: "ended without a result" })
+            }
+        }
     }
 
     fn ask_steer(self) -> Step {
@@ -449,7 +481,7 @@ impl Hub {
                     self.mark_steered(key, text)
                     return "steering {key}"
                 }
-                return "{key} already ended"
+                return "too late: {registry.id_of(key)} already finished"
             }
             _ => return ""
         }

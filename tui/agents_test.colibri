@@ -53,7 +53,10 @@ fn controls(log: List[str]) -> registry.Controls {
                     prompt: "do {desc}",
                 },
                 fn() { log.push("kill {id}") },
-                fn(t: str) { log.push("steer {id}: {t}") },
+                fn(t: str) -> bool {
+                    log.push("steer {id}: {t}")
+                    return true
+                },
             ),
         )
     }
@@ -128,6 +131,11 @@ test "the transcript buffer is capped and keeps the task text" {
     for i in 0..(agents.ENTRY_CAP + 50) {
         let c = call("c{i}", "bash", r#"{"command":"true"}"#)
         h.feed(sub("t1", events.Event.ToolStart(call: c)), 1.0, none)
+        h.feed(
+            sub("t1", events.Event.ToolEnd(call: c, result: tool.ToolResult.text("ok"))),
+            1.0,
+            none,
+        )
     }
     let r = h.find("t1").expect("t1")
     assert_eq(r.entries.len(), agents.ENTRY_CAP)
@@ -175,13 +183,18 @@ test "kill and steer reach the child of the selected row" {
     let sent = h.submit_steer("  use the cache  ")
     assert_eq(h.act(sent, ctl), "steering t2")
     // k kills the selected row
+    let first = h.key(ch('k'))
+    assert_eq(h.act(first, ctl), "")
+    assert(h.msg.contains("press k again"))
+    assert_eq(h.kill_key, "t2")
     let kill = h.key(ch('k'))
     assert_eq(h.act(kill, ctl), "killing t2")
     assert_eq(log, ["steer t2: use the cache", "kill t2"])
     // from the transcript view the keys act on that child
     let _ = h.key(key(term.KeyCode.Up))
     let _ = h.key(key(term.KeyCode.Enter))
-    let k3 = h.key(ch('k'))
+    let _ = h.key(ch('k'))
+    let k3 = h.key(ch('y'))
     assert_eq(h.act(k3, ctl), "killing t1")
     // empty steering sends nothing
     let _ = h.key(ch('s'))
@@ -191,6 +204,70 @@ test "kill and steer reach the child of the selected row" {
             _    => false
         },
     )
+}
+
+test "a steering line for a child that is past its last steering check says too late" {
+    let c = registry.Controls.new()
+    c.add(
+        registry.Handle.new(
+            registry.Info { id: "t1", agent: "general", description: "d", model: "p/m" },
+            fn() {},
+            fn(t: str) -> bool => false,
+        ),
+    )
+    let h = agents.Hub.new()
+    start("t1", 1.0, h, some(c))
+    assert_eq(h.act(agents.Step.Send(key: "t1", text: "hurry"), c), "too late: t1 already finished")
+    assert(!h.find("t1").expect("t1").entries.any(fn(e) => e.kind == "steer"))
+}
+
+test "k asks first: another key cancels the confirmation, y on a fresh row does nothing" {
+    let log: List[str] = []
+    let ctl = controls(log)
+    let h = agents.Hub.new()
+    start("t1", 1.0, h, some(ctl))
+    start("t2", 1.0, h, some(ctl))
+    h.show()
+    let _ = h.key(ch('k'))
+    let _ = h.key(key(term.KeyCode.Down))
+    assert_eq(h.kill_key, "")
+    // the confirmation was for t1; a k now is a first k on t2
+    assert_eq(h.act(h.key(ch('k')), ctl), "")
+    assert_eq(h.kill_key, "t2")
+    assert_eq(h.act(h.key(ch('y')), ctl), "killing t2")
+    let h2 = agents.Hub.new()
+    start("t1", 1.0, h2, some(ctl))
+    h2.show()
+    assert_eq(h2.act(h2.key(ch('y')), ctl), "")
+    assert_eq(log, ["kill t2"])
+}
+
+test "a row whose handle vanished without an end event reads cancelled; a late end still wins" {
+    let ctl = controls([])
+    let h = agents.Hub.new()
+    start("t1", 1.0, h, some(ctl))
+    start("t2", 1.0, h, some(ctl))
+    ctl.remove("t2")
+    h.sync(ctl, 5.0)
+    assert(h.find("t1").expect("t1").running())
+    assert(h.find("t2").expect("t2").state == agents.State.Cancelled)
+    assert_eq(h.find("t2").expect("t2").ended, 5.0)
+    end("t2", types.StopReason.Stop, 6.0, h, some(ctl))
+    assert(h.find("t2").expect("t2").state == agents.State.Done)
+}
+
+test "the entry cap drops the oldest finished entry, never a running tool call" {
+    let h = agents.Hub.new()
+    start("t1", 1.0, h, none)
+    let r = h.find("t1").expect("t1")
+    r.entries.push(agents.Entry { kind: "tool", text: "bash a", id: "c0", status: 0 })
+    for i in 0..agents.ENTRY_CAP + 5 {
+        r.push(agents.Entry { kind: "text", text: "line {i}" })
+    }
+    assert_eq(r.entries.len(), agents.ENTRY_CAP)
+    assert(r.entries.any(fn(e) => e.id == "c0" && e.status == 0))
+    assert(!r.entries.any(fn(e) => e.text == "line 0"))
+    assert(r.entries.any(fn(e) => e.text == "line {agents.ENTRY_CAP + 4}"))
 }
 
 test "keys: Enter opens the transcript, Esc goes back, then closes" {

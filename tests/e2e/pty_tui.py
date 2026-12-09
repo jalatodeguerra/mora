@@ -1263,7 +1263,7 @@ for how in ("ctrl+z", "kill -TSTP"):
 import shutil
 import tempfile
 
-for how in ("accept", "dismiss"):
+for how in ("accept", "dismiss", "nosave"):
     lhome = tempfile.mkdtemp(prefix="mora-learn-")
     with open(lhome + "/config.json", "w") as f:
         f.write('{"memory": {"reflect": "suggest"}}')
@@ -1282,14 +1282,30 @@ for how in ("accept", "dismiss"):
           "E2E learned fact" in shown and "e2e-skill" in shown, shown[-600:])
     check("reflect %s: nothing is written before approval" % how,
           not os.path.exists(proj + "/.mora/memory.jsonl"))
-    t.send("\r" if how == "accept" else "\x1b")
+    if how == "dismiss":
+        t.send("\x1b")
+    else:
+        # the skill row starts unchecked: select it on purpose (Down, Space), then Enter
+        t.send("\x1b[B")
+        t.send(" ")
+        t.pump(0.3)
+        t.send("\r")
+        check("reflect %s: a selected skill asks where to save it, with the skill text" % how,
+              t.wait_for("Save the skill"), t.buf.decode(errors="replace")[-600:])
+        shown = t.buf.decode(errors="replace")
+        check("reflect %s: Do not save is offered last" % how, "Do not save" in shown)
+        # Enter takes the highlighted default (Do not save); 1 is an explicit choice of Global
+        t.send("1" if how == "accept" else "\r")
     code = t.finish()
     check("reflect %s: mora exits cleanly" % how, code == 0, str(code))
     mem_file = proj + "/.mora/memory.jsonl"
     skill = lhome + "/skills/e2e-skill/SKILL.md"
     if how == "accept":
         check("reflect accept: the note is saved", os.path.exists(mem_file) and "E2E learned fact" in open(mem_file).read())
-        check("reflect accept: the skill is saved", os.path.exists(skill))
+        check("reflect accept: the skill is saved only after the explicit choice", os.path.exists(skill))
+    elif how == "nosave":
+        check("reflect nosave: the note is saved, the skill is not (the default is Do not save)",
+              os.path.exists(mem_file) and not os.path.exists(skill))
     else:
         check("reflect dismiss: nothing is saved", not os.path.exists(mem_file) and not os.path.exists(skill))
     shutil.rmtree(lhome, ignore_errors=True)
@@ -1326,7 +1342,9 @@ check("/agents: Enter shows the read-only transcript with the task and the steer
 t.send("\x1b")
 t.pump(0.3)
 t.send("k")
-check("/agents: k kills the child", wait_plain(t, "killing t1", 10), tail(t))
+check("/agents: k asks to confirm first", wait_plain(t, "press k again", 10), tail(t))
+t.send("k")
+check("/agents: k again kills the child", wait_plain(t, "killing t1", 10), tail(t))
 check("/agents: the row turns cancelled", wait_plain(t, "cancelled", 10), tail(t))
 t.pump(0.4)
 txt = "\n".join(screen_of(t).rows)

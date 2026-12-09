@@ -6,6 +6,7 @@ import agent.provider
 import agent.reflect
 import ai.types
 import memory.store as memstore
+import resources.trust as trust
 import util.abort
 import util.redact
 
@@ -40,8 +41,10 @@ pub fn describe(p: reflect.Proposal) -> List[str] {
     return out
 }
 
-/// Reflection after a run without a UI. `auto` applies the memory changes and keeps a skill
-/// draft under `<home>/skills/_drafts`; `suggest` (nobody to ask) only lists the proposals.
+/// Reflection after a run without a UI. `auto` (print mode's own opt-in, `memory.reflect_print`)
+/// applies only new notes for this project, and only in a trusted project; every other proposal
+/// (global notes, updates, forgets) is dropped with a note on stderr, and a skill is kept as a
+/// draft under `<home>/skills/_drafts`. `suggest` (nobody to ask) only lists the proposals.
 /// Returns the lines to show on stderr. Records the model call in the session's usage ledger.
 pub fn headless(env: Env, mode: str, agent: loop.Agent) -> List[str] {
     let msgs = agent.messages()
@@ -63,8 +66,18 @@ pub fn headless(env: Env, mode: str, agent: loop.Agent) -> List[str] {
         return lines
     }
     if mode == reflect.AUTO {
-        for l in reflect.apply_memories(mp, out.proposal.memory_items()) {
+        let trusted = trust.project_trusted(env.home, env.cwd)
+        let (safe, rest) = reflect.split_auto(out.proposal.memory_items(), trusted)
+        for l in reflect.apply_memories(mp, safe) {
             lines.push("mora: memory: {l}")
+        }
+        if !rest.is_empty() {
+            lines.push(
+                "mora: not applied automatically ({if trusted { "only new project notes are" } else { "this project is not trusted, so nothing is" }} applied in print mode):",
+            )
+            for i in rest {
+                lines.push("  {i.label()}")
+            }
         }
         if let some(sk) = out.proposal.skill() {
             match reflect.write_skill(reflect.drafts_dir(env.home), sk) {
@@ -74,7 +87,7 @@ pub fn headless(env: Env, mode: str, agent: loop.Agent) -> List[str] {
         }
         return lines
     }
-    lines.push("mora: memory suggestions (set memory.reflect to \"auto\" to apply them):")
+    lines.push("mora: memory suggestions (not applied; use the TUI's /reflect to review them):")
     for l in describe(out.proposal) {
         lines.push("  {l}")
     }

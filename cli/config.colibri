@@ -13,7 +13,7 @@
 ///   "review": {"model": "opencode-go/glm-5.4"},
 ///   "vision": {"model": "openrouter/google/gemini-2.5-flash", "models": {"opencode-go/glm-5.1": false}},
 ///   "tui": {"show_thinking": false},
-///   "memory": {"reflect": "suggest", "max_chars": 4000},
+///   "memory": {"reflect": "suggest", "reflect_print": "off", "max_chars": 2000},
 ///   "sandbox": {"enabled": false, "network": false, "allow_write": [], "deny_read": []},
 ///   "env": {"scrub": true, "allow": ["AWS_REGION", "MY_PREFIX_*"]},
 ///   "web_fetch": {"allow_private": false},
@@ -109,7 +109,9 @@ pub struct Config {
     /// `memory.reflect`: `off`, `suggest` or `auto` (see `memory.reflect`); none: the front end's
     /// default (suggest in the TUI, off elsewhere).
     pub memory_reflect: str? = none
-    /// `memory.max_chars`: characters of saved notes injected per scope (default 4000).
+    /// `memory.max_chars`: characters of saved notes injected per scope (default 2000).
+    /// `memory.reflect_print`: the mode in print mode (`auto` only works here).
+    pub memory_reflect_print: str? = none
     pub memory_max_chars: int? = none
 }
 
@@ -198,6 +200,14 @@ pub fn parse(text: str) -> Result[Config] {
             return err("`memory.reflect` must be \"off\", \"suggest\" or \"auto\", not \"{r}\"")
         }
     }
+    let reflect_print = jsonx.get_str(mem_sec, "reflect_print")
+    if let some(r) = reflect_print {
+        if r != "off" && r != "suggest" && r != "auto" {
+            return err(
+                "`memory.reflect_print` must be \"off\", \"suggest\" or \"auto\", not \"{r}\"",
+            )
+        }
+    }
     let max_chars = jsonx.get_int(mem_sec, "max_chars")
     if let some(n) = max_chars {
         if n < 200 {
@@ -257,6 +267,7 @@ pub fn parse(text: str) -> Result[Config] {
             notify: notify,
             pricing: pricing,
             memory_reflect: reflect,
+            memory_reflect_print: reflect_print,
             memory_max_chars: max_chars,
         },
     )
@@ -695,6 +706,10 @@ test "the memory section: reflect mode and max_chars" {
     let d = parse("{{}}").expect("parses")
     assert(d.memory_reflect.is_none() && d.memory_max_chars.is_none())
     assert(parse(r#"{"memory":{"reflect":"sometimes"}}"#).is_err())
+    let rp = parse(r#"{"memory":{"reflect_print":"auto"}}"#).expect("parses")
+    assert_eq(rp.memory_reflect_print, some("auto"))
+    assert(d.memory_reflect_print.is_none())
+    assert(parse(r#"{"memory":{"reflect_print":"yes"}}"#).is_err())
     assert(parse(r#"{"memory":{"max_chars":5}}"#).is_err())
     assert(parse(r#"{"memory":"yes"}"#).is_err())
 }

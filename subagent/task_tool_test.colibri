@@ -706,6 +706,23 @@ test "the registry lists a running child; kill cancels only it and the task resu
     assert(c.ids().is_empty())
 }
 
+test "a kill that came too late for the child to stop leaves its result alone" {
+    let b = Brain {
+        answer: fn(req, ab) {
+            wait(0.3)
+            return types.AssistantMessage { text: "finished anyway" }
+        },
+    }
+    let tt = task_tool.TaskTool.new(config(b, []))
+    let c = tt.controls()
+    let h = go tt.run(args("one", []), ctx())
+    wait(0.1)
+    assert(c.kill("t1"))
+    let r = h.join().expect("one")
+    assert(!r.content.starts_with("cancelled by the user"), r.content)
+    assert(r.content.contains("finished anyway") || r.is_error)
+}
+
 test "steering a running child reaches its next model call" {
     let seen: List[str] = []
     let b = Brain {

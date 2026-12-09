@@ -147,6 +147,8 @@ pub class Agent {
     /// Session entry id of each message of `history` (the compaction entry's id for the summary).
     history_ids: List[str] = []
     steering: List[str] = []
+    /// Set when the run has ended: a steering message queued now is not seen by this run.
+    steer_closed: bool = false
     /// Images attached to the prompt of the run being started (`run_with_images`).
     prompt_images: List[types.Image] = []
     current: abort.Abort = abort.Abort.new()
@@ -388,8 +390,11 @@ impl Agent {
 
     /// Queues a user message that is injected before the next model call, even while a run is
     /// in progress.
-    pub fn steer(self, text: str) {
+    /// `false` when the run has already ended (the message stays queued for the next run but
+    /// nothing in this run will see it).
+    pub fn steer(self, text: str) -> bool {
         self.steering.push(text)
+        return !self.steer_closed
     }
 
     /// Removes and returns the steering messages not yet injected (the interactive UI gives them
@@ -414,6 +419,7 @@ impl Agent {
     /// `abort()` is called. Store failures end the run with `Error`.
     pub fn run(self, prompt: str) -> events.Outcome {
         self.current = abort.Abort.new()
+        self.steer_closed = false
         self.child_usage = types.Usage {}
         self.vision_usage = types.Usage {}
         self.bind_hooks()
@@ -703,6 +709,7 @@ impl Agent {
     }
 
     fn finish(self, st: RunState, stop: types.StopReason, reason: str?) -> events.Outcome {
+        self.steer_closed = true
         return events.Outcome {
             text: st.text,
             stop: stop,

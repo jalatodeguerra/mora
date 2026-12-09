@@ -375,9 +375,15 @@ an isolated child, its worktree path; parallel `task` calls all show, and the ro
 PageUp/PageDown, Home/End select; **Enter** opens the read-only transcript of the child (its task, text,
 tool calls with their results and your steering lines; kept from its events in a buffer of the last 400
 entries, not read from its session file), scrolled with the same keys and following the end until you scroll
-up; **`k`** kills only that child (its `task` call returns "cancelled by the user" and the parent goes on);
+up; **`k`** kills only that child after a confirmation (press `k` again, or `y`; any other key cancels), and
+its `task` call returns "cancelled by the user" and the parent goes on, but only when the child really ended
+aborted (a child that finished before the kill took effect keeps its own result);
 **`s`** steers it with a one-line message that reaches the child before its next model call, like steering
-the parent; Esc goes back, then closes. The list starts empty again after `/new` and `/resume`.
+the parent (a child that is already past its last steering check answers "too late: tN already finished");
+Esc goes back, then closes. A row whose child disappeared without an end event reads `cancelled`. The list
+starts empty again after `/new` and `/resume`. A question of the model or the memory review panel hides the
+panel while it is open, and the review does not open while the panel is (it waits and opens when the panel
+closes).
 
 `NO_COLOR` is respected. On Windows (Windows Terminal or any console with virtual-terminal input)
 Shift+Enter is usually not distinguishable from Enter: use **Ctrl+J** for a newline.
@@ -576,12 +582,19 @@ JSONL lines (`id`, `ts`, `scope`, `content`, `tags`, `pinned`, `used`) in `<proj
 (scope `project`, the default) and `$MORA_HOME/memory.jsonl` (scope `global`). The system prompt gets only
 a static `# Memories` hint that `memory_search` exists; the notes themselves are a `<system-reminder>`
 message built once at session start (so the system prompt and the tool list stay cache-stable). Per scope,
-at most `memory.max_chars` characters (default 4000) are injected: pinned notes first, then the most
-recently used or updated; the rest is counted ("N older memories not shown (use memory_search)").
-`memory_search` stamps the notes it returns with `used`, so what is useful stays in the block.
-`memory_save` does not pile up near-duplicates: when the text equals an existing note of the same scope
-(ignoring case and punctuation) or one contains the other, that note is updated instead (the longer
-text wins, tags are merged). `--no-memory` removes the tools, the hint and the notes. Subagents get the
+at most `memory.max_chars` characters (default 2000, about 500 tokens per scope, so up to about 1000 tokens
+with both scopes, added to every session's first message; raise it if you keep many notes, or lower it) are
+injected: pinned notes first, then the most recently used or updated; the rest is counted ("N older
+memories not shown (use memory_search)"). `memory_search` is read-only: it stamps the notes it returns as
+used in `$MORA_HOME/memory-used.json` (keyed by project path and note id, written best-effort), not in the
+notes file, so what is useful stays in the block. `memory_save` does not pile up near-duplicates: when the
+text equals an existing note of the same scope (ignoring case and punctuation), or one contains the other
+on word boundaries, is at least 80% as long and neither has a negation word (not, never, no, avoid,
+don't, ...) that the other lacks, that note is updated instead (the longer text wins, tags are merged);
+so "run npm test" and "do not run npm test" stay two notes. Rewrites of a notes file (update, forget,
+dedupe, append) take a lock file next to it (`memory.jsonl.lock`, stale after 10 s), re-read the file inside
+the lock and replace it through a temporary file, so two sessions do not lose each other's notes.
+`--no-memory` removes the tools, the hint and the notes. Subagents get the
 tools and the hint too.
 
 ### Learning loop
@@ -600,25 +613,44 @@ written. The call is a user message, so no system prompt changes, and its tokens
 ledger (`mora usage`, `/usage`). It never runs in subagents, and not for trivial runs (fewer than two
 user turns and no tool calls) or when nothing changed since the session's last reflection.
 
-`config.json`: `"memory": {"reflect": "off" | "suggest" | "auto", "max_chars": 4000}`.
+`config.json`: `"memory": {"reflect": "off" | "suggest" | "auto", "reflect_print": "off" | "suggest" | "auto", "max_chars": 2000}`.
 
 | `memory.reflect` | what happens |
 | --- | --- |
 | `suggest` (default in the TUI) | a review panel lists the proposals, all selected. Up/Down and Space toggle, Enter applies the selected ones, Esc dismisses. A skill asks where to go: `~/.mora/skills/<name>/SKILL.md`, or (in a trusted project) `.mora/skills/<name>/SKILL.md` |
-| `auto` | memory changes are applied at once (a notice lists them). A skill still needs approval: the panel in the TUI; in print mode it is saved as a draft under `~/.mora/skills/_drafts/<name>/SKILL.md` (move it up one level to use it; there is no `/skills drafts` command) |
+| `auto` | only a **new note for this project** is applied at once (a notice lists it), and only in a **trusted** project (`mora trust`). Everything else (global notes, updates, forgets, a skill) goes to the review panel, because the conversation can hold text an attacker wrote (a tool result, a web page); in an untrusted project nothing is applied automatically |
 | `off` (default in print mode and ACP) | nothing |
+
+The review panel starts memory changes checked and **skills unchecked**. Selecting a skill and pressing
+Enter opens a second step that shows the skill's text (a one-key expand with `e`, PageUp/PageDown scroll)
+and asks where to save it: `~/.mora/skills/<name>/SKILL.md`, or in a trusted project `.mora/skills/<name>/SKILL.md`.
+"Do not save" is the highlighted default, also in an untrusted project; nothing is saved without an
+explicit choice. When a skill of the same name already exists in any directory mora loads skills from, the
+question names it (the same name would shadow it or be shadowed) and the options say so. Proposals about a
+conversation that was replaced by `/new` or `/resume` are dropped, and a reflection that finishes during a
+run waits until the run is over.
 
 In the TUI the reflection starts when you have been idle for 45 seconds after a run, on `/exit` (mora
 asks before leaving; Esc skips it) and on `/reflect` (also with `memory.reflect` off, and for a short
-session). Print mode reflects after the run only when `memory.reflect` is set explicitly: `auto` applies
-the changes, `suggest` has nobody to ask and only prints the proposals on stderr. ACP does not reflect.
+session). Print mode reflects after the run only when `memory.reflect` is set explicitly, and then only
+prints the proposals on stderr (`auto` counts as `suggest` there). Applying in print mode needs the separate
+opt-in `memory.reflect_print: "auto"`, with the same limits as above (new project notes in a trusted
+project; the rest is listed on stderr as not applied, a skill is kept as a draft under
+`~/.mora/skills/_drafts/<name>/SKILL.md`, which mora does not load). `memory.reflect_print` also accepts
+`off` and `suggest`. ACP does not reflect. The conversation summary sent to the model keeps your messages
+plain and puts the assistant's text and failed tool output in fenced blocks marked as untrusted data, with
+`<` that could close a prompt tag neutralized; the prompt tells the model never to save instructions that
+come from tool output or files.
 An accepted note shows up in new sessions (the notes of the running session do not change).
 
 **Session search.** `session_search {query, all?, limit?}` searches the user messages and assistant
 answers (not tool output) of past sessions of this project, or of every project with `all`: every word
 must occur (case-insensitive), ranked by how often the words occur and then by recency, returning
 session id, date, title and snippets. It is read-only (available in plan mode and to the orchestrator's
-planner). `mora sessions search <words> [--all] [--json]` prints the same, and in the TUI `/resume
+planner). `all: true` asks for approval (allow it with `session_search(all:true)`; denied in print mode
+like any other ask), since it reads the conversations of every project. ACP sessions do not have the tool
+(bots share a working directory). `mora sessions search <words> [--all] [--json]` prints the same (masked
+by the redactor like everything the model sees), and in the TUI `/resume
 <words>` opens the session picker with only the sessions that mention them (best first).
 
 ### Lifecycle hooks
@@ -1407,7 +1439,7 @@ context overflow is detected, everything else is final.
 ```
 main.colibri            entry point
 cli/                    app.colibri (flags, wiring), notify.colibri (`notify` program), secrets.colibri (known secrets for redaction), attach.colibri (image attachments), config.colibri, permcfg.colibri (permission settings), prompt.colibri, render.colibri
-tui/                    interactive UI: app (event loop), question (the ask_user panel), agents (the /agents panel), commands (slash/menus/queue/footer), sources, transcript (events to items), markdown, editor, screen (inline renderer), ansi, text, history
+tui/                    interactive UI: app (event loop), question (the ask_user panel), route (which panel owns keys and screen), agents (the /agents panel), commands (slash/menus/queue/footer), sources, transcript (events to items), markdown, editor, screen (inline renderer), ansi, text, history
 ai/                     provider layer (imports only util): types, request, sse, wire_openai,
                         wire_anthropic, image (image files), parser (interface), providers (specs/registry/keys/wire choice),
                         errors, usage (pricing, per-turn usage entries, `mora usage` totals), stream (the entry point: prepare + stream)

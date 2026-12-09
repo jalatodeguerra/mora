@@ -24,14 +24,14 @@ pub struct Info {
 pub class Handle {
     pub info: Info
     kill: fn()
-    steer: fn(str)
+    steer: fn(str) -> bool
     /// Set by `Controls.kill` before the child is aborted (so the tool can tell a kill from an
     /// abort of the whole run).
     pub killed: bool = false
 }
 
 impl Handle {
-    pub fn new(info: Info, kill: fn(), steer: fn(str)) -> Handle {
+    pub fn new(info: Info, kill: fn(), steer: fn(str) -> bool) -> Handle {
         return Handle { info: info, kill: kill, steer: steer }
     }
 }
@@ -65,11 +65,11 @@ impl Controls {
         return true
     }
 
-    /// Steers child `id`. `false` when it is not running.
+    /// Steers child `id`. `false` when it is not running, or when it has already passed its last
+    /// steering check (the message would never be read: "too late").
     pub fn steer(self, id: str, text: str) -> bool {
         let h = self.handles.get(id) or return false
-        (h.steer)(text)
-        return true
+        return (h.steer)(text)
     }
 }
 
@@ -87,7 +87,10 @@ test "kill and steer reach only the named child" {
             Handle.new(
                 Info { id: id, agent: "general", description: "d", model: "p/m" },
                 fn() { log.push("kill {id}") },
-                fn(t: str) { log.push("steer {id} {t}") },
+                fn(t: str) -> bool {
+                    log.push("steer {id} {t}")
+                    return true
+                },
             ),
         )
     }

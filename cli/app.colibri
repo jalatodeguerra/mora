@@ -327,6 +327,7 @@ fn usage_command(home: str, cfg: config.Config, since: str?, as_json: bool) -> i
 /// with `--all`) whose messages contain every word.
 fn sessions_command(
     home: str,
+    redactor: redact.Redactor,
     cwd: str,
     positional: List[str],
     all: bool,
@@ -337,10 +338,12 @@ fn sessions_command(
     }
     let query = positional[2..positional.len()].join(" ")
     let hits = session_search.search(home, cwd, query, all, 20)
+    // what was said in old sessions may include secrets: the output is masked like what the
+    // model sees
     if as_json {
-        io.write("{session_search.to_json(hits)}\n")
+        io.write("{redactor.apply(session_search.to_json(hits))}\n")
     } else {
-        io.write(session_search.render(hits, all))
+        io.write(redactor.apply(session_search.render(hits, all)))
         io.write("\n")
     }
     return 0
@@ -444,7 +447,14 @@ pub fn run(front: fn(Wiring) -> int) -> int {
     }
     if is_subcommand(positional, parsed.option("prompt"), "sessions", 99) {
         let dir = parsed.option("cwd") or (os.cwd() or ".")
-        return sessions_command(home, dir, positional, parsed.flag("all"), parsed.flag("json"))
+        return sessions_command(
+            home,
+            secrets.redactor(reg, home),
+            dir,
+            positional,
+            parsed.flag("all"),
+            parsed.flag("json"),
+        )
     }
     let edit_mode = parsed.option("edit-mode")
         or (os.env("MORA_EDIT_MODE") or (cfg.edit_mode or "hashline"))
@@ -651,8 +661,9 @@ pub fn run(front: fn(Wiring) -> int) -> int {
         outcome,
         int((time.now() - started) * 1000.0),
     )
-    // the learning loop is off in print mode unless `memory.reflect` is set
-    let reflect_mode = reflect.effective_mode(cfg.memory_reflect, false)
+    // the learning loop is off in print mode unless `memory.reflect` is set; it only applies
+    // changes with the separate opt-in `memory.reflect_print: "auto"`
+    let reflect_mode = reflect.print_mode(cfg.memory_reflect, cfg.memory_reflect_print)
     if reflect_mode != reflect.OFF
         && !parsed.flag("no-memory")
         && outcome.stop == types.StopReason.Stop {

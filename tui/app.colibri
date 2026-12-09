@@ -27,6 +27,7 @@ import cli.config
 import cli.learn
 import cli.notify
 import memory.store as memstore
+import resources.skills as skilldirs
 import resources.templates
 import resources.trust
 import subagent.review
@@ -43,6 +44,7 @@ import str
 import tui.picker
 import tui.provider
 import tui.question
+import tui.route
 import tui.screen
 import tui.settings
 import tui.sources
@@ -262,6 +264,8 @@ class Ui {
     exiting: bool = false
     /// Proposed changes waiting for the user to be free, and the review panel showing them.
     pending_review: List[reflect.Item] = []
+    /// A reflection that finished while a run was going: handled when the run is over.
+    deferred_reflection: reflect.Proposal? = none
     review: question.Panel? = none
     review_items: List[reflect.Item] = []
     /// The skill whose location is being asked (the second step of the review).
@@ -688,7 +692,8 @@ impl Ui {
             ph = "Review the proposed changes above"
             hint = ""
         }
-        if self.hub.open && self.asking.is_none() && !self.hub.steer_key.is_empty() {
+        if route.hub_visible(self.asking.is_some(), self.review.is_some(), self.hub.open)
+            && !self.hub.steer_key.is_empty() {
             ph = "message for {self.hub.steer_key}"
             hint = ""
         }
@@ -747,7 +752,10 @@ impl Ui {
                 lines.push(l)
             }
         }
-        if self.hub.open && self.asking.is_none() {
+        if route.hub_visible(self.asking.is_some(), self.review.is_some(), self.hub.open) {
+            if let some(c) = self.b.controls() {
+                self.hub.sync(c, now)
+            }
             let room = self.h - lines.len() - below.len() - view.lines.len() - 1
             for l in self.hub.render(self.w, room, self.st, self.frame, now) {
                 lines.push(l)
@@ -824,6 +832,9 @@ impl Ui {
                     self.reflect_due = time.now() + REFLECT_IDLE
                 }
                 self.on_key(k)
+                // what was in the way of the review (a menu, a form, the /agents panel) may
+                // have closed with this key
+                self.retry_review()
             }
             Paste(t) => {
                 // dropping an image file into the terminal pastes its path
@@ -966,6 +977,9 @@ impl Ui {
         let items = transcript.apply(self.live, ev, now)
         self.commit_items(items)
         self.hub.feed(ev, now, self.b.controls())
+        if let some(c) = self.b.controls() {
+            self.hub.sync(c, now)
+        }
         match ev {
             SteeringInjected(texts) => {
                 for s in self.q.delivered(texts.len()) {
@@ -1038,6 +1052,13 @@ impl Ui {
         if self.quit || self.running || !self.busy.is_empty() {
             return
         }
+        if let some(p) = self.deferred_reflection {
+            self.deferred_reflection = none
+            self.handle_proposal(p)
+            if self.quit {
+                return
+            }
+        }
         if !self.pending_review.is_empty() && self.q.follow.is_empty() {
             self.open_review()
             if self.review.is_some() {
@@ -1062,17 +1083,20 @@ impl Ui {
                 return
             }
         }
-        if self.asking.is_some() {
-            self.on_question_key(k)
-            return
-        }
-        if self.review.is_some() {
-            self.on_review_key(k)
-            return
-        }
-        if self.hub.open {
-            self.on_agents_key(k)
-            return
+        match route.key_target(self.asking.is_some(), self.review.is_some(), self.hub.open) {
+            Question => {
+                self.on_question_key(k)
+                return
+            }
+            Review => {
+                self.on_review_key(k)
+                return
+            }
+            Hub => {
+                self.on_agents_key(k)
+                return
+            }
+            Editor => {}
         }
         if self.on_menu_key(k) {
             return
@@ -2653,6 +2677,7 @@ impl Ui {
             && self.busy.is_empty()
             && self.asking.is_none()
             && self.review.is_none()
+            && !self.hub.open
             && self.menu.is_none()
             && !self.settings_open
             && self.ed.is_empty()
@@ -2688,16 +2713,26 @@ impl Ui {
             return
         }
         let p = proposal or reflect.Proposal {}
+        if self.running || !self.busy.is_empty() {
+            // never apply or open anything in the middle of a run: wait for `after_idle`
+            self.deferred_reflection = some(p)
+            return
+        }
+        self.handle_proposal(p)
+    }
+
+    /// Applies what `auto` mode may apply by itself (only new notes for this project, and only
+    /// in a trusted project: the conversation can hold text a tool or a web page wrote) and
+    /// queues the rest for the review panel.
+    fn handle_proposal(self, p: reflect.Proposal) {
         let mut items = p.items
         if !p.is_empty() && self.reflect_run_mode == reflect.AUTO {
-            // memories are applied without asking; a skill still needs approval
-            for l in reflect.apply_memories(
-                memstore.paths(self.b.home, self.b.cwd),
-                p.memory_items(),
-            ) {
+            let trusted = trust.project_trusted(self.b.home, self.b.cwd)
+            let (safe, rest) = reflect.split_auto(p.memory_items(), trusted)
+            for l in reflect.apply_memories(memstore.paths(self.b.home, self.b.cwd), safe) {
                 self.notice(transcript.Level.Dim, "memory: {l}")
             }
-            items = []
+            items = rest
             if let some(sk) = p.skill() {
                 items.push(sk)
             }
@@ -2715,24 +2750,47 @@ impl Ui {
         self.open_review()
     }
 
+    /// What is in the way of the review panel now.
+    fn review_busy(self) -> route.Busy {
+        return route.Busy {
+            running: self.running,
+            job: !self.busy.is_empty(),
+            asking: self.asking.is_some(),
+            review: self.review.is_some(),
+            hub: self.hub.open,
+            menu: self.menu.is_some(),
+            settings: self.settings_open,
+            entry: self.entry.is_some(),
+            form: self.form.is_some(),
+        }
+    }
+
+    /// Opens the review when it is waiting and what was in the way (a menu, a form, the
+    /// `/agents` panel) has closed.
+    fn retry_review(self) {
+        if route.review_may_open(self.review_busy(), !self.pending_review.is_empty()) {
+            self.open_review()
+        }
+    }
+
     /// Shows the proposed changes as a checklist (everything selected) when nothing else has
     /// the screen; otherwise they wait for `after_idle`.
     fn open_review(self) {
-        let free = !self.running
-            && self.busy.is_empty()
-            && self.asking.is_none()
-            && self.review.is_none()
-            && self.menu.is_none()
-            && !self.settings_open
-            && self.entry.is_none()
-            && self.form.is_none()
-        if self.pending_review.is_empty() || !free {
+        if !route.review_may_open(self.review_busy(), !self.pending_review.is_empty()) {
             return
         }
         let items = self.pending_review
         self.pending_review = []
         self.review_items = items
-        let panel = question.review_panel(items.map(fn(i) => i.label()), items.map(fn(i) => i.why))
+        // a skill is instructions that every later session follows: it starts unchecked and its
+        // text is one key away
+        let skill = items.filter(fn(i) => i.kind == "skill").first()
+        let panel = question.review_panel(
+            items.map(fn(i) => i.label()),
+            items.map(fn(i) => i.why),
+            items.map(fn(i) => i.kind == "skill"),
+            if let some(sk) = skill { sk.body } else { "" },
+        )
         self.review_draft = self.ed.text()
         self.ed.clear()
         self.menu = none
@@ -2780,46 +2838,32 @@ impl Ui {
             if i.kind != "skill" {
                 continue
             }
-            if !trust.project_trusted(self.b.home, self.b.cwd) {
-                self.save_skill(i, reflect.user_skills_dir(self.b.home))
-                break
-            }
-            self.review_skill = some(i)
-            self.review = some(
-                question.Panel.new(
-                    ask.Question {
-                        header: "skill",
-                        text: "Where should the skill `{i.name}` be saved?",
-                        kind: ask.Kind.Single,
-                        options: [
-                            ask.Choice {
-                                label: "Global (~/.mora/skills)",
-                                description: "for every project",
-                            },
-                            ask.Choice {
-                                label: "This project (.mora/skills)",
-                                description: "shared with the project",
-                            },
-                            ask.Choice { label: "Do not save" },
-                        ],
-                    },
-                ),
+            // saving a skill is always a separate, explicit choice, whether or not the project
+            // is trusted; "Do not save" is highlighted
+            let dirs = skilldirs.skill_dirs(self.b.home, platform.user_home(), self.b.cwd)
+            let q = reflect.skill_question(
+                i,
+                reflect.existing_skills(dirs, i.name),
+                trust.project_trusted(self.b.home, self.b.cwd),
             )
+            let panel = question.Panel.new(q)
+            panel.sel = q.options.len() - 1
+            panel.detail = i.body
+            self.review_skill = some(i)
+            self.review = some(panel)
             return
         }
         self.end_review()
     }
 
     fn finish_skill_location(self, sk: reflect.Item, a: ask.Answer) {
-        let labels = match a {
-            Picked(l, _) => l
-            _            => []
-        }
-        let pick = labels.first() or ""
-        if pick.starts_with("Global") {
+        let pick = reflect.skill_pick(a)
+        if pick == reflect.SAVE_GLOBAL {
             self.save_skill(sk, reflect.user_skills_dir(self.b.home))
-        } else if pick.starts_with("This project") {
+        } else if pick == reflect.SAVE_PROJECT {
             self.save_skill(sk, reflect.project_skills_dir(self.b.cwd))
+        } else {
+            self.notice(transcript.Level.Dim, "skill `{sk.name}` not saved")
         }
         self.end_review()
     }
@@ -3472,7 +3516,10 @@ impl Ui {
         self.live.show_thinking = keep
         self.last_answer = ""
         self.reflected_len = 0
-        self.reflect_due = 0.0
+        self.cancel_reflection()
+        // proposals about the conversation that is gone must not show up in the new one
+        self.pending_review = []
+        self.deferred_reflection = none
         self.tok_in = 0
         self.tok_out = 0
         self.cache_read = 0
