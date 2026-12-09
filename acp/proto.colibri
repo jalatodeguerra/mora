@@ -870,9 +870,38 @@ pub fn prompt_images(blocks: List[json.Value]) -> List[types.Image] {
 /// Largest file a `resource_link` is read from.
 pub const MAX_LINK_BYTES = 200000
 
+/// The first symbolic link among the components of `full` below `root` (both normalized), or
+/// none. Colibri has no `realpath`, so the way is walked as `agent.permissions` does it.
+fn symlink_below(root: str, full: str) -> str? {
+    if platform.is_windows() {
+        return none
+    }
+    let rest = full[root.len()..full.len()]
+    let mut cur = if root.ends_with("/") { root[0..root.len() - 1] } else { root }
+    for seg in rest.split("/") {
+        if seg.is_empty() {
+            continue
+        }
+        cur = "{cur}/{seg}"
+        let st = fs.stat(cur) or break
+        if st.kind == "symlink" {
+            return some(cur)
+        }
+    }
+    return none
+}
+
 /// The text of the file a `resource_link` names, when it is a `file://` URI (or a plain path)
-/// inside `cwd` and a readable text file of reasonable size.
-pub fn link_text(uri: str, cwd: str) -> str? {
+/// inside `cwd` and a readable text file of reasonable size. Nothing is read when the file is
+/// larger than `MAX_LINK_BYTES`, when a component of the path below `cwd` is a symbolic link,
+/// or when `allow` (the permission engine's read check) refuses the path; the text goes through
+/// `redact`.
+pub fn link_text(
+    uri: str,
+    cwd: str,
+    allow: fn(str) -> bool = fn(p) => true,
+    redact: fn(str) -> str = fn(t) => t,
+) -> str? {
     if cwd.is_empty() || !(uri.starts_with("file://") || path.is_absolute(uri)) {
         return none
     }
@@ -885,18 +914,30 @@ pub fn link_text(uri: str, cwd: str) -> str? {
     if !f.starts_with(r) || !fs.is_file(full) {
         return none
     }
+    if symlink_below(root, full).is_some() || !allow(full) {
+        return none
+    }
+    let st = fs.stat(full).ok() or return none
+    if st.size > MAX_LINK_BYTES {
+        return none
+    }
     let text = fs.read(full).ok() or return none
     if text.len() > MAX_LINK_BYTES {
         return none
     }
-    return some(text)
+    return some(redact(text))
 }
 
 /// Text of a prompt: text blocks as they are, embedded text resources as attachments, links to
 /// files inside `cwd` read as attachments (any other link stays a reference). Valid images are
 /// returned by `prompt_images` and add no text; images that cannot be used and audio are noted
 /// as omitted.
-pub fn prompt_text_in(blocks: List[json.Value], cwd: str) -> str {
+pub fn prompt_text_in(
+    blocks: List[json.Value],
+    cwd: str,
+    allow: fn(str) -> bool = fn(p) => true,
+    redact: fn(str) -> str = fn(t) => t,
+) -> str {
     let parts: List[str] = []
     let mut images = 0
     for b in blocks {
@@ -906,7 +947,7 @@ pub fn prompt_text_in(blocks: List[json.Value], cwd: str) -> str {
         } else if kind == "resource_link" {
             let uri = jsonx.get_str(b, "uri") or ""
             let name = jsonx.get_str(b, "name") or uri
-            if let some(t) = link_text(uri, cwd) {
+            if let some(t) = link_text(uri, cwd, allow, redact) {
                 parts.push("<attachment uri=\"{uri}\">\n{t}\n</attachment>")
             } else {
                 parts.push("[Attached: {name}]({uri})")
@@ -915,7 +956,7 @@ pub fn prompt_text_in(blocks: List[json.Value], cwd: str) -> str {
             let r = b.get("resource") or jsonx.empty_obj()
             let uri = jsonx.get_str(r, "uri") or ""
             if let some(t) = jsonx.get_str(r, "text") {
-                parts.push("<attachment uri=\"{uri}\">\n{t}\n</attachment>")
+                parts.push("<attachment uri=\"{uri}\">\n{redact(t)}\n</attachment>")
             } else {
                 parts.push("[Attached binary resource: {uri}]")
             }

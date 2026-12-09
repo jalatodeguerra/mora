@@ -1,6 +1,7 @@
 import memory.store as memstore
 import base64
 import json
+import fs
 import regex
 import agent.advisor
 import agent.orchestrator
@@ -470,4 +471,24 @@ test "terminal content is embedded by id" {
     let dc = jsonx.get_list(done, "content") or []
     assert_eq(jsonx.get_str(dc[0], "type"), some("terminal"))
     assert_eq(jsonx.get_str((dc[1].get("content") or jsonx.empty_obj()), "text"), some("out"))
+}
+
+test "resource_link: size limit, symlinks, the read check and the redactor" {
+    let dir = fs.make_temp_dir("mora-link-").expect("tmp")
+    defer fs.remove_tree(dir)
+    fs.write("{dir}/a.txt", "hello hunter2hunter2").expect("w")
+    fs.write("{dir}/big.txt", "x".repeat(proto.MAX_LINK_BYTES + 1)).expect("w")
+    fs.write("{dir}/.env", "A=1").expect("w")
+    fs.create_dir("{dir}/real").expect("d")
+    fs.write("{dir}/real/f.txt", "inside").expect("w")
+    fs.symlink("{dir}/real", "{dir}/viaLink").expect("symlink")
+    fs.symlink("{dir}/a.txt", "{dir}/ln.txt").expect("symlink")
+    let mask = fn(t: str) => t.replace("hunter2hunter2", "[REDACTED]")
+    assert_eq(proto.link_text("{dir}/a.txt", dir, fn(p) => true, mask), some("hello [REDACTED]"))
+    assert_eq(proto.link_text("{dir}/real/f.txt", dir), some("inside"))
+    assert_eq(proto.link_text("{dir}/big.txt", dir), none)
+    assert_eq(proto.link_text("{dir}/viaLink/f.txt", dir), none)
+    assert_eq(proto.link_text("{dir}/ln.txt", dir), none)
+    assert_eq(proto.link_text("{dir}/a.txt", dir, fn(p) => false), none)
+    assert_eq(proto.link_text("{dir}/../etc/passwd", dir), none)
 }

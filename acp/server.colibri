@@ -1105,6 +1105,21 @@ impl Server {
         self.reply_ok(id, jsonx.empty_obj())
     }
 
+    /// Whether a file attached as a `resource_link` may be put in the prompt: the session's
+    /// permission engine allows a read of it without asking and it is not a protected file
+    /// (`.env`, mora's auth store, ...).
+    fn link_readable(self, s: Session, full: str) -> bool {
+        let call = types.ToolCall {
+            id: "attach",
+            name: "read",
+            arguments: "\{\"path\": {json.Value.str(full).to_json() or "\"\""}\}",
+        }
+        return match s.engine.decide(call) {
+            Allow => s.engine.protected(s.engine.resolve(full)).is_none()
+            _     => false
+        }
+    }
+
     fn on_prompt(self, id: json.Value, params: json.Value) {
         let sid = jsonx.get_str(params, "sessionId") or ""
         let s = self.sessions.get(sid) or {
@@ -1118,7 +1133,12 @@ impl Server {
             )
         }
         let blocks = self.expand_command(s, jsonx.get_list(params, "prompt") or [])
-        let text = proto.prompt_text_in(blocks, s.cwd)
+        let text = proto.prompt_text_in(
+            blocks,
+            s.cwd,
+            fn(p) => self.link_readable(s, p),
+            fn(t) => self.env.redactor.apply(t),
+        )
         let images = proto.prompt_images(blocks)
         if text.trim().is_empty() && images.is_empty() {
             return self.reply_err(id, proto.INVALID_PARAMS, "the prompt is empty")
