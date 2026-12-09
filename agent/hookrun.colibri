@@ -1,0 +1,278 @@
+/// Running one command hook and reading what it said (Claude Code semantics): exit 0 is fine and
+/// its stdout may be a JSON object; exit 2 blocks with stderr as the reason; any other exit code
+/// is a non-blocking error.
+import json
+import process
+import agent.hookcfg
+import util.abort
+import util.jsonx
+import util.platform
+import util.proc
+
+/// What a hook process did.
+pub struct Ran {
+    pub status: int
+    pub stdout: str
+    pub stderr: str
+    pub timed_out: bool
+    /// The program could not be started or waited for.
+    pub error: str? = none
+}
+
+/// What the hooks of one event decided, merged over its handlers.
+pub class Verdict {
+    /// Why the action is blocked (exit 2, `decision: "block"`, `permissionDecision: "deny"`).
+    pub block: str? = none
+    /// A hook asked for confirmation (`permissionDecision: "ask"`).
+    pub ask: bool = false
+    /// `updatedInput`, as JSON text.
+    pub updated: str? = none
+    /// `additionalContext` texts (and the stdout of UserPromptSubmit / SessionStart hooks).
+    pub context: List[str] = []
+    /// `continue: false`: why the run should stop.
+    pub stop_reason: str? = none
+    /// Non-blocking problems, for the user.
+    pub notes: List[str] = []
+}
+
+impl Verdict {
+    /// A verdict that decided nothing.
+    pub fn new() -> Verdict => Verdict {}
+
+    /// Merges `o` in: the first block and stop reason win, the last `updatedInput` wins, contexts
+    /// and notes add up.
+    pub fn absorb(self, o: Verdict) {
+        if self.block.is_none() {
+            self.block = o.block
+        }
+        if o.ask {
+            self.ask = true
+        }
+        if o.updated.is_some() {
+            self.updated = o.updated
+        }
+        if self.stop_reason.is_none() {
+            self.stop_reason = o.stop_reason
+        }
+        for c in o.context {
+            self.context.push(c)
+        }
+        for n in o.notes {
+            self.notes.push(n)
+        }
+    }
+}
+
+/// Kills `child` after `secs` seconds, noting it in `expired`.
+fn expire(child: process.Child, secs: float, expired: List[bool]) {
+    wait(secs)
+    expired[0] = true
+    proc.kill_tree(child)
+}
+
+/// Runs `h.command` in the shell of the `bash` tool, in `cwd`, with `input` on its standard
+/// input and `CLAUDE_PROJECT_DIR` / `MORA_PROJECT_DIR` set to `project_dir`. It is killed (with
+/// its process group) after `h.timeout` seconds and when `ab` fires.
+pub fn run(
+    h: hookcfg.Handler,
+    input: str,
+    cwd: str,
+    project_dir: str,
+    ab: abort.Abort,
+) -> Ran {
+    let mut opts = process.options()
+    opts.cwd = some(cwd)
+    opts.group = true
+    opts.input = some(input)
+    let env = Map[str, str]()
+    env["CLAUDE_PROJECT_DIR"] = project_dir
+    env["MORA_PROJECT_DIR"] = project_dir
+    opts.env = env
+    let sh = platform.resolve_shell()
+    let argv: List[str] = []
+    for a in sh.args {
+        argv.push(a)
+    }
+    argv.push(h.command)
+    let child = match process.spawn_with(sh.program, argv, opts) {
+        ok(c) => c
+        err(e) => return Ran {
+            status: -1,
+            stdout: "",
+            stderr: "",
+            timed_out: false,
+            error: some("cannot start `{h.command}`: {e.message()}"),
+        }
+    }
+    let token = ab.on_abort(fn() {
+        proc.kill_tree(child)
+    })
+    defer ab.remove(token)
+    defer {
+        proc.kill_tree(child)
+    }
+    let expired = [false]
+    let timer = go expire(child, h.timeout, expired)
+    let joined = child.join()
+    timer.cancel()
+    let out = match joined {
+        ok(o) => o
+        err(e) => return Ran {
+            status: -1,
+            stdout: "",
+            stderr: "",
+            timed_out: expired[0],
+            error: some("`{h.command}` failed: {e.message()}"),
+        }
+    }
+    return Ran {
+        status: out.status,
+        stdout: out.stdout,
+        stderr: out.stderr,
+        timed_out: expired[0],
+    }
+}
+
+fn text_of(s: str, fallback: str) -> str {
+    let t = s.trim()
+    return if t.is_empty() { fallback } else { t }
+}
+
+/// What the hook of `event` decided, from how its process ended.
+pub fn interpret(event: str, h: hookcfg.Handler, r: Ran) -> Verdict {
+    let v = Verdict.new()
+    if let some(e) = r.error {
+        v.notes.push(e)
+        return v
+    }
+    if r.timed_out {
+        v.notes.push("`{h.command}` timed out after {int(h.timeout)}s and was killed")
+        return v
+    }
+    if r.status == 2 {
+        v.block = some(text_of(r.stderr, "blocked by hook `{h.command}`"))
+        return v
+    }
+    if r.status != 0 {
+        v.notes.push(
+            "`{h.command}` exited with {r.status}: {text_of(r.stderr, "(no error output)")}",
+        )
+        return v
+    }
+    let out = r.stdout.trim()
+    if out.is_empty() {
+        return v
+    }
+    let parsed = if out.starts_with("{{") { json.parse(out).ok() } else { none }
+    let obj = parsed or {
+        if event == "UserPromptSubmit" || event == "SessionStart" {
+            v.context.push(out)
+        }
+        return v
+    }
+    if jsonx.get_bool(obj, "continue") == some(false) {
+        v.stop_reason = some(jsonx.get_str(obj, "stopReason") or "stopped by hook")
+    }
+    if jsonx.get_str(obj, "decision") == some("block") {
+        v.block = some(text_of(jsonx.get_str(obj, "reason") or "", "blocked by hook"))
+    }
+    if let some(m) = jsonx.get_str(obj, "systemMessage") {
+        v.notes.push(m)
+    }
+    if let some(s) = jsonx.get_str(obj, "additionalContext") {
+        v.context.push(s)
+    }
+    if let some(sp) = obj.get("hookSpecificOutput") {
+        let reason = jsonx.get_str(sp, "permissionDecisionReason") or ""
+        match jsonx.get_str(sp, "permissionDecision") {
+            some("deny") => v.block = some(text_of(reason, "denied by hook"))
+            some("ask") => {
+                v.ask = true
+                if !reason.is_empty() {
+                    v.notes.push(reason)
+                }
+            }
+            _ => {}
+        }
+        if let some(u) = sp.get("updatedInput") {
+            v.updated = u.to_json().ok()
+        }
+        if let some(s) = jsonx.get_str(sp, "additionalContext") {
+            v.context.push(s)
+        }
+    }
+    return v
+}
+
+fn handler(cmd: str) -> hookcfg.Handler {
+    return hookcfg.Handler { command: cmd, timeout: 5.0, source: "t" }
+}
+
+fn exec(cmd: str, input: str) -> Ran {
+    return run(handler(cmd), input, ".", "/proj", abort.Abort.new())
+}
+
+test "run: stdin, env, exit code and stderr" {
+    let r = exec("cat; echo \"$CLAUDE_PROJECT_DIR $MORA_PROJECT_DIR\"; echo bad >&2; exit 3", "in")
+    assert_eq(r.status, 3)
+    assert_eq(r.stdout, "in/proj /proj\n")
+    assert_eq(r.stderr, "bad\n")
+    assert(!r.timed_out)
+}
+
+test "run: a slow hook is killed at its timeout" {
+    let h = hookcfg.Handler { command: "sleep 30", timeout: 0.2, source: "t" }
+    let r = run(h, "", ".", "/p", abort.Abort.new())
+    assert(r.timed_out)
+    let v = interpret("PreToolUse", h, r)
+    assert(v.block.is_none())
+    assert(v.notes[0].contains("timed out"))
+}
+
+test "interpret: exit codes" {
+    let h = handler("x")
+    let ok0 = interpret("Stop", h, Ran { status: 0, stdout: "", stderr: "", timed_out: false })
+    assert(ok0.block.is_none() && ok0.notes.is_empty())
+    let two = interpret(
+        "Stop",
+        h,
+        Ran { status: 2, stdout: "{{}}", stderr: "no\n", timed_out: false },
+    )
+    assert_eq(two.block, some("no"))
+    let one = interpret("Stop", h, Ran { status: 1, stdout: "", stderr: "oops", timed_out: false })
+    assert(one.block.is_none())
+    assert(one.notes[0].contains("oops"))
+}
+
+test "interpret: JSON output" {
+    let h = handler("x")
+    let src = "{{\"hookSpecificOutput\": {{\"permissionDecision\": \"deny\", \"permissionDecisionReason\": \"nope\", \"updatedInput\": {{\"command\": \"ls\"}}, \"additionalContext\": \"ctx\"}}, \"continue\": false, \"stopReason\": \"halt\"}}"
+    let v = interpret("PreToolUse", h, Ran { status: 0, stdout: src, stderr: "", timed_out: false })
+    assert_eq(v.block, some("nope"))
+    assert_eq(v.updated, some("{{\"command\":\"ls\"}}"))
+    assert_eq(v.context, ["ctx"])
+    assert_eq(v.stop_reason, some("halt"))
+    let b = interpret(
+        "Stop",
+        h,
+        Ran {
+            status: 0,
+            stdout: "{{\"decision\": \"block\", \"reason\": \"more\"}}",
+            stderr: "",
+            timed_out: false,
+        },
+    )
+    assert_eq(b.block, some("more"))
+    let plain = interpret(
+        "UserPromptSubmit",
+        h,
+        Ran { status: 0, stdout: "extra\n", stderr: "", timed_out: false },
+    )
+    assert_eq(plain.context, ["extra"])
+    let ign = interpret(
+        "PreToolUse",
+        h,
+        Ran { status: 0, stdout: "extra\n", stderr: "", timed_out: false },
+    )
+    assert(ign.context.is_empty())
+}

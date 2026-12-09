@@ -1,0 +1,319 @@
+import fs
+import json
+import agent.compaction
+import agent.loop
+import agent.rewind
+import agent.store
+import agent.testkit
+import ai.types
+import session.jsonl
+import tools.write
+import util.jsonx
+
+fn put(st: store.SessionStore, parent: str?, text: str) -> str {
+    return st.append(store.Entry { id: "", parent_id: parent, message: types.Message.user(text) })
+        .expect("append")
+}
+
+fn ans(st: store.SessionStore, parent: str?, text: str) -> str {
+    let m = types.Message.Assistant(msg: types.AssistantMessage { text: text })
+    return st.append(store.Entry { id: "", parent_id: parent, message: m }).expect("append")
+}
+
+fn marker(st: store.SessionStore, parent: str?, leaf: str?) -> str {
+    return st.append(
+        store.Entry {
+            id: "",
+            parent_id: parent,
+            kind: store.KIND_CUSTOM,
+            data: store.leaf_data(leaf),
+        },
+    )
+        .expect("append")
+}
+
+fn texts(entries: List[store.Entry]) -> List[str] {
+    return entries.filter(fn(e) => e.kind == store.KIND_MESSAGE).map(
+        fn(e) => match e.message {
+            User(t, _)                => t
+            Assistant(m)              => m.text
+            ToolResult(_, _, c, _, _) => c
+        },
+    )
+}
+
+test "without a leaf marker the file is one linear branch" {
+    let st = store.MemoryStore.new()
+    let a = put(st, none, "a")
+    let b = ans(st, some(a), "b")
+    let _ = put(st, some(b), "c")
+    let all = st.load().expect("load")
+    assert_eq(texts(store.active_branch(all)), ["a", "b", "c"])
+    assert_eq(store.active_leaf(all), some(all[2].id))
+}
+
+test "a marker moves the leaf; new entries start a branch and the old one is left out" {
+    let st = store.MemoryStore.new()
+    let a = put(st, none, "a")
+    let b = ans(st, some(a), "b")
+    let c = put(st, some(b), "c")
+    let _ = ans(st, some(c), "d")
+    let m = marker(st, some(b), some(b))
+    assert_eq(texts(store.active_branch(st.load().expect("load"))), ["a", "b"])
+    let e = put(st, some(b), "e")
+    let all = st.load().expect("load")
+    assert_eq(texts(store.active_branch(all)), ["a", "b", "e"])
+    assert_eq(store.active_leaf(all), some(e))
+    assert(m != e)
+    // rewinding to before the first entry
+    let _ = marker(st, some(e), none)
+    assert_eq(store.active_branch(st.load().expect("load")).len(), 0)
+    let f = put(st, none, "f")
+    let again = store.active_branch(st.load().expect("load"))
+    assert_eq(texts(again), ["f"])
+    assert_eq(again[0].id, f)
+}
+
+test "compaction, todos and rules resolve along the active branch only" {
+    let st = store.MemoryStore.new()
+    let u1 = put(st, none, "q1")
+    let a1 = ans(st, some(u1), "a1")
+    let u2 = put(st, some(a1), "q2")
+    let a2 = ans(st, some(u2), "a2")
+    let c = st.append(
+        store.Entry {
+            id: "",
+            parent_id: some(a2),
+            kind: store.KIND_COMPACTION,
+            data: json.parse(
+                r#"{"summary":"SUM","first_kept_entry_id":"{u2}","tokens_before":9}"#.replace(
+                    "{u2}",
+                    u2,
+                ),
+            )
+                .expect("json"),
+        },
+    )
+        .expect("append")
+    let t = st.append(
+        store.Entry {
+            id: "",
+            parent_id: some(c),
+            kind: store.KIND_CUSTOM,
+            data: json.parse(r#"{"custom_type":"todo","value":[{"id":"1","content":"x"}]}"#)
+                .expect("json"),
+        },
+    )
+        .expect("append")
+    let _ = put(st, some(t), "q3")
+    let on_main = compaction.rebuild(store.active_branch(st.load().expect("load")))
+    assert(on_main.compacted)
+    assert(compaction.is_summary(on_main.messages[0]))
+    assert(on_main.todos.is_some())
+    // go back to after the first answer: the compaction and the todo list are on the abandoned branch
+    let _ = marker(st, some(a1), some(a1))
+    let _ = put(st, some(a1), "other")
+    let on_side = compaction.rebuild(store.active_branch(st.load().expect("load")))
+    assert(!on_side.compacted)
+    assert(on_side.todos.is_none())
+    assert_eq(on_side.messages.len(), 3)
+    assert_eq(on_side.messages[2], types.Message.user("other"))
+}
+
+test "the active branch survives a reload from the file, and old files still load" {
+    let home = fs.make_temp_dir("mora-home-").expect("tmp")
+    defer fs.remove_tree(home)
+    let s = jsonl.JsonlStore.create(home, "/w").expect("create")
+    let a = put(s, none, "a")
+    let b = ans(s, some(a), "b")
+    let c = put(s, some(b), "c")
+    let _ = ans(s, some(c), "d")
+    let _ = marker(s, some(b), some(b))
+    let e = put(s, some(b), "e")
+    let _ = ans(s, some(e), "f")
+    let reopened = jsonl.JsonlStore.open_file(s.path).expect("open")
+    let entries = reopened.load().expect("load")
+    assert_eq(texts(store.active_branch(entries)), ["a", "b", "e", "f"])
+    // the other branch is still in the file
+    assert_eq(texts(entries), ["a", "b", "c", "d", "e", "f"])
+}
+
+test "fork copies the active branch into a new file that names its parent" {
+    let home = fs.make_temp_dir("mora-home-").expect("tmp")
+    defer fs.remove_tree(home)
+    let s = jsonl.JsonlStore.create(home, "/w").expect("create")
+    let a = put(s, none, "a")
+    let b = ans(s, some(a), "b")
+    let c = put(s, some(b), "c")
+    let _ = ans(s, some(c), "d")
+    let _ = marker(s, some(b), some(b))
+    let e = put(s, some(b), "e")
+    let f = s.fork().expect("fork")
+    assert(f.id != s.id)
+    assert(f.path != s.path)
+    let header = json.parse(fs.read(f.path).expect("read").lines()[0]).expect("header")
+    assert_eq(jsonx.get_str(header, "parent_session"), some(s.id))
+    assert_eq(jsonx.get_str(header, "parent_entry"), some(e))
+    assert_eq(texts(f.load().expect("load")), ["a", "b", "e"])
+    // the original is untouched
+    assert_eq(texts(s.load().expect("load")).len(), 5)
+}
+
+fn write_call(id: str, p: str, content: str) -> types.ToolCall {
+    let args = jsonx.obj()
+    args.str("path", p)
+    args.str("content", content)
+    return testkit.call(id, "write", args.to_json())
+}
+
+/// A session with a checkpoint directory, two turns that write files, and the scripted model.
+class Fixture {
+    root: str
+    st: store.MemoryStore
+    backend: testkit.Scripted
+    agent: loop.Agent
+}
+
+fn fixture(extra: List[testkit.Step]) -> Fixture {
+    let root = fs.make_temp_dir("mora-undo-").expect("tmp")
+    let st = store.MemoryStore.with_checkpoints("{root}/cp")
+    let steps = [
+        testkit.Step.Reply(msg: testkit.call_msg([write_call("1", "{root}/a.txt", "v1")])),
+        testkit.Step.Reply(msg: testkit.reply("made a")),
+        testkit.Step.Reply(
+            msg: testkit.call_msg(
+                [write_call("2", "{root}/a.txt", "v2"), write_call("3", "{root}/b.txt", "bee")],
+            ),
+        ),
+        testkit.Step.Reply(msg: testkit.reply("changed a, made b")),
+    ]
+    steps.extend(extra)
+    let backend = testkit.Scripted { steps: steps }
+    let agent = testkit.make_agent(backend, st, [write.WriteTool {}])
+    return Fixture { root: root, st: st, backend: backend, agent: agent }
+}
+
+test "undo restores files, moves the leaf and returns the message" {
+    let f = fixture([])
+    defer fs.remove_tree(f.root)
+    let _ = f.agent.run("make a")
+    let _ = f.agent.run("change a, add b")
+    assert_eq(fs.read("{f.root}/a.txt").expect("read"), "v2")
+    assert(fs.exists("{f.root}/b.txt"))
+    let turns = f.agent.turns().expect("turns")
+    assert_eq(turns.len(), 2)
+    assert_eq(turns[0].text, "change a, add b")
+    let r = f.agent.undo().expect("undo")
+    assert_eq(r.text, "change a, add b")
+    assert_eq(r.restored.len(), 1)
+    assert_eq(r.removed.len(), 1)
+    assert_eq(r.conflicts.len(), 0)
+    assert(r.message().contains("bash are not tracked"))
+    assert_eq(fs.read("{f.root}/a.txt").expect("read"), "v1")
+    assert(!fs.exists("{f.root}/b.txt"))
+    // the conversation is back to after the first answer
+    assert_eq(f.agent.messages().len(), 4)
+    // the next message starts a new branch off that entry
+    let _ = f.agent.run("something else")
+    let entries = f.st.load().expect("load")
+    let branch = store.active_branch(entries)
+    assert_eq(texts(branch)[4], "something else")
+    assert_eq(texts(branch).len(), 6)
+    assert(entries.len() > branch.len())
+    let fresh = testkit.make_agent(f.backend, f.st, [write.WriteTool {}])
+    assert_eq(fresh.resume().expect("resume"), 6)
+    assert_eq(fresh.turns().expect("turns").len(), 2)
+    // undo again, then once more: the first message, with nothing left to undo after that
+    let _ = fresh.undo().expect("undo")
+    let last = fresh.undo().expect("undo")
+    assert_eq(last.text, "make a")
+    assert(!fs.exists("{f.root}/a.txt"))
+    assert_eq(fresh.messages().len(), 0)
+    assert(fresh.undo().is_err())
+}
+
+test "a file edited by someone else is skipped and reported, the conversation still rewinds" {
+    let f = fixture([])
+    defer fs.remove_tree(f.root)
+    let _ = f.agent.run("make a")
+    let _ = f.agent.run("change a, add b")
+    fs.write("{f.root}/a.txt", "by hand").expect("write")
+    let r = f.agent.undo().expect("undo")
+    assert_eq(r.conflicts, ["{f.root}/a.txt"])
+    assert_eq(fs.read("{f.root}/a.txt").expect("read"), "by hand")
+    assert(!fs.exists("{f.root}/b.txt"))
+    assert(r.message().contains("edited by someone else"))
+    assert_eq(f.agent.messages().len(), 4)
+}
+
+test "rewind modes: conversation only leaves the files, code only leaves the conversation" {
+    let f = fixture([])
+    defer fs.remove_tree(f.root)
+    let _ = f.agent.run("make a")
+    let _ = f.agent.run("change a, add b")
+    let first = f.agent.turns().expect("turns")[1]
+    assert_eq(first.text, "make a")
+    let code = f.agent.rewind(first.id, rewind.Mode.Code).expect("rewind")
+    assert_eq(code.restored.len() + code.removed.len(), 2)
+    assert(!fs.exists("{f.root}/a.txt"))
+    assert_eq(f.agent.messages().len(), 9)
+    let conv = f.agent.rewind(first.id, rewind.Mode.Conversation).expect("rewind")
+    assert_eq(conv.restored.len(), 0)
+    assert_eq(f.agent.messages().len(), 0)
+    assert(f.agent.rewind("nope", rewind.Mode.Both).is_err())
+}
+
+test "retry undoes and sends the same message again" {
+    let f = fixture([])
+    defer fs.remove_tree(f.root)
+    let _ = f.agent.run("make a")
+    // after the undo the file is gone and the same write is scripted again
+    let out = f.agent.retry().expect("retry")
+    assert_eq(out.text, "changed a, made b")
+    let reqs = f.backend.requests
+    let last = reqs[reqs.len() - 1].messages
+    let sent = last.filter(fn(m) => m == types.Message.user("make a"))
+    assert_eq(sent.len(), 1)
+    assert_eq(f.agent.turns().expect("turns").len(), 1)
+}
+
+test "undo and retry keep the images of the message" {
+    let f = fixture([])
+    defer fs.remove_tree(f.root)
+    let im = types.Image { media_type: "image/png", data: "QUJD", name: "shot.png" }
+    let _ = f.agent.run_with_images("make a", [im])
+    let r = f.agent.undo().expect("undo")
+    assert_eq(r.text, "make a")
+    assert_eq(r.images, [im])
+    let _ = f.agent.run_with_images("make a", [im])
+    let out = f.agent.retry().expect("retry")
+    assert_eq(out.stop, types.StopReason.Stop)
+    assert_eq(f.agent.messages()[0], types.Message.user_with("make a", [im]))
+}
+
+test "a forked session continues on its own; the parent keeps its branch" {
+    let home = fs.make_temp_dir("mora-home-").expect("tmp")
+    let root = fs.make_temp_dir("mora-fork-").expect("tmp")
+    defer fs.remove_tree(home)
+    defer fs.remove_tree(root)
+    let s = jsonl.JsonlStore.create(home, root).expect("create")
+    let backend = testkit.Scripted {
+        steps: [
+            testkit.Step.Reply(msg: testkit.call_msg([write_call("1", "{root}/a.txt", "v1")])),
+            testkit.Step.Reply(msg: testkit.reply("one")),
+            testkit.Step.Reply(msg: testkit.reply("two")),
+        ],
+    }
+    let a = testkit.make_agent(backend, s, [write.WriteTool {}])
+    let _ = a.run("first")
+    let child = s.fork().expect("fork")
+    let b = testkit.make_agent(backend, child, [write.WriteTool {}])
+    assert_eq(b.resume().expect("resume"), 4)
+    let _ = b.run("second")
+    assert_eq(texts(child.load().expect("load")).len(), 6)
+    assert_eq(texts(s.load().expect("load")).len(), 4)
+    // the checkpoints came along: undoing "first" in the fork removes the file again
+    let r = b.rewind(b.turns().expect("turns")[1].id, rewind.Mode.Both).expect("rewind")
+    assert_eq(r.removed.len(), 1)
+    assert(!fs.exists("{root}/a.txt"))
+}

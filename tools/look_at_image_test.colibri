@@ -1,0 +1,43 @@
+import fs
+import json
+import ai.image
+import ai.types
+import agent.testkit
+import agent.tool
+import agent.vision
+import tools.look_at_image as look_at_image
+import util.abort
+
+test "look_at_image asks the vision model the question about the file" {
+    let dir = fs.make_temp_dir("mora-vis-").expect("tmp")
+    defer fs.remove_tree(dir)
+    fs.write_bytes("{dir}/s.png", image.tiny_png()).expect("w")
+    let v = testkit.Scripted { steps: [testkit.Step.Reply(msg: testkit.reply("The error says X"))] }
+    let t = look_at_image.LookAtImageTool {
+        backend: v,
+        settings: vision.Settings { model: some(testkit.model("p/vis")) },
+    }
+    assert(!t.sequential())
+    let used: List[types.Usage] = []
+    let ctx = tool.ToolContext {
+        cwd: dir,
+        abort: abort.Abort.new(),
+        add_usage: fn(u) { used.push(u) },
+    }
+    let args = json.parse(r#"{"path":"s.png","question":"what is the error?"}"#).expect("json")
+    let r = t.run(args, ctx).expect("runs")
+    assert(!r.is_error)
+    assert_eq(r.content, "The error says X")
+    if let User(text, images) = v.requests[0].messages[0] {
+        assert_eq(text, "what is the error?")
+        assert_eq(images.len(), 1)
+    } else {
+        assert(false)
+    }
+    assert_eq(used.len(), 1)
+    let missing = t.run(json.parse(r#"{"path":"nope.png","question":"q"}"#).expect("json"), ctx)
+        .expect("runs")
+    assert(missing.is_error)
+    let bad = t.run(json.parse(r#"{"path":"s.png"}"#).expect("json"), ctx).expect("runs")
+    assert(bad.is_error)
+}

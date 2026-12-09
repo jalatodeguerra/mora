@@ -8,6 +8,8 @@ import util.abort
 pub struct ToolResult {
     pub content: str
     pub is_error: bool = false
+    /// Images the model should see with the text (a `read` of a PNG, an MCP screenshot).
+    pub images: List[types.Image] = []
 }
 
 impl ToolResult {
@@ -16,6 +18,11 @@ impl ToolResult {
 
     /// A failed result; the model sees the message and can correct itself.
     pub fn error(content: str) -> ToolResult => ToolResult { content: content, is_error: true }
+
+    /// A successful result with images.
+    pub fn with_images(content: str, images: List[types.Image]) -> ToolResult {
+        return ToolResult { content: content, images: images }
+    }
 }
 
 /// Where and on whose behalf a tool runs.
@@ -35,6 +42,12 @@ pub class ToolContext {
     /// A tool that ran model calls on the agent's behalf (a subagent) reports the tokens here so
     /// they are part of the run's usage.
     pub add_usage: fn(types.Usage) = fn(u) {}
+    /// A long-running tool reports output as it arrives (a chunk of text); the agent turns it
+    /// into `ToolProgress` events. Call it at most about ten times a second.
+    pub on_progress: fn(str) = fn(s) {}
+    /// Called with the absolute path of a file just before a tool creates, changes or deletes
+    /// it, so the agent can checkpoint it (`agent.checkpoint`). A no-op outside an agent.
+    pub before_write: fn(str) = fn(p) {}
 }
 
 /// A capability the model can call. `run` returns `err` only for failures the tool cannot
@@ -60,4 +73,12 @@ pub interface Tool {
     /// returns, such as `task` committing a worktree: when several calls run concurrently, the
     /// agent gives it a few seconds after an abort before cancelling its coroutine.
     fn cleans_up_on_abort(self) -> bool => false
+
+    /// Releases what the tool holds (background processes) when the session ends. Called by the
+    /// front ends on the tools of a finished agent; must be safe to call more than once.
+    fn close(self) {}
+
+    /// Stops what the tool runs in the background for the conversation that is being left
+    /// (`/new`, `/resume`) and returns how many things it stopped; the tool stays usable.
+    fn stop_background(self) -> int => 0
 }

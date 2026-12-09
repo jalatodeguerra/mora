@@ -10,11 +10,14 @@ import time
 import agent.ask
 import agent.events
 import agent.loop
+import agent.rewind
 import agent.store
 import agent.tool
+import ai.image
 import ai.providers
 import ai.types
 import cli.app as cli_app
+import cli.attach
 import cli.config
 import resources.templates
 import session.jsonl
@@ -131,6 +134,8 @@ class Ui {
     /// The Ctrl+O panel (the last tool group expanded) is open in the live area.
     expanded: bool = false
     last_answer: str = ""
+    /// Images of the message being submitted, taken from the editor before it is cleared.
+    next_images: List[types.Image] = []
     /// Tokens of finished runs and of the run in progress.
     tok_in: int = 0
     tok_out: int = 0
@@ -190,6 +195,8 @@ class Ui {
     compact_events: bool = false
     pending: List[str] = []
     session_path: str = ""
+    /// `/rewind`: the message picked, while the mode is being asked.
+    rewind_id: str = ""
     /// The committed items of this session (the last `HISTORY_CAP`), kept so that a resize can
     /// re-render them at the new width. Assistant items are stored whole (`skip: 0`).
     history: List[transcript.Item] = []
@@ -212,7 +219,7 @@ const RESIZE_SETTLE = 0.15
 fn read_terminal(ch: Channel[Msg]) {
     while true {
         match term.read_event() {
-            ok(e) => ch.send(Msg.Term(ev: e))
+            ok(e) => ch.send(Msg.Term(ev: e.clone()))
             err(_) => {
                 ch.send(Msg.Eof)
                 return
@@ -221,8 +228,8 @@ fn read_terminal(ch: Channel[Msg]) {
     }
 }
 
-fn run_agent(agent: loop.Agent, prompt: str, ch: Channel[Msg]) {
-    let o = agent.run(prompt)
+fn run_agent(agent: loop.Agent, prompt: str, images: List[types.Image], ch: Channel[Msg]) {
+    let o = agent.run_with_images(prompt, images)
     ch.send(Msg.Done(outcome: o))
 }
 
@@ -619,7 +626,12 @@ impl Ui {
         match ev {
             Key(k) => self.on_key(k)
             Paste(t) => {
-                self.ed.paste(t)
+                // dropping an image file into the terminal pastes its path
+                if let some(p) = attach.pasted_image_path(self.b.cwd, t) {
+                    self.attach_file(p)
+                } else {
+                    self.ed.paste(t)
+                }
                 self.hist.reset()
                 self.update_menu()
             }
@@ -632,6 +644,7 @@ impl Ui {
                 let _ = go settle_after(self.resize_seq, self.ch.clone())
             }
             Focus(_) => {}
+            _        => {}
         }
     }
 
@@ -858,6 +871,7 @@ impl Ui {
         if self.running || !self.busy.is_empty() {
             self.commit_items(transcript.stop_now(self.live, time.now()))
         }
+        self.agent.end("exit")
         self.draw()
     }
 
@@ -1046,7 +1060,17 @@ impl Ui {
                 let before = self.ed.cursor_prefix()
                 // replace the token by `@path `: delete it, then insert
                 self.ed.delete_back(token.graphemes().len())
-                self.ed.insert("@{it.value} ")
+                // an image file becomes an `[image #N name]` marker instead of text
+                let loaded = if image.has_image_extension(it.value) {
+                    attach.load(self.b.cwd, it.value).ok()
+                } else {
+                    none
+                }
+                if let some(im) = loaded {
+                    self.ed.attach_image(im)
+                } else {
+                    self.ed.insert("@{it.value} ")
+                }
                 let _ = before
                 self.update_menu()
             }
@@ -1076,6 +1100,25 @@ impl Ui {
                 self.menu = none
                 self.ed.clear()
                 self.resume_session(it.value)
+            }
+            Rewind => {
+                let it = sel or return
+                self.ed.clear()
+                self.rewind_id = it.value
+                self.menu = some(
+                    commands.Menu.new(
+                        commands.MenuKind.RewindMode,
+                        "put back (Esc cancels)",
+                        sources.mode_items(),
+                    ),
+                )
+            }
+            RewindMode => {
+                let it = sel or return
+                self.menu = none
+                self.ed.clear()
+                let mode = rewind.Mode.parse(it.value) or return
+                self.rewind_to(self.rewind_id, mode, false)
             }
             Provider => {
                 let it = sel or return
@@ -1172,6 +1215,30 @@ impl Ui {
 
     // ---- submit and commands ----
 
+    /// Puts the image file `p` in the editor as an `[image #N name]` marker; a failure is a hint.
+    fn attach_file(self, p: str) {
+        match attach.load(self.b.cwd, p) {
+            ok(im) => self.ed.attach_image(im)
+            err(e) => self.set_hint("{e.message()}", 4.0)
+        }
+    }
+
+    /// The images of the message in the editor: the attached ones, then `@path` mentions of image
+    /// files. `none` (with a hint) when an `@path` image cannot be read.
+    fn collect_images(self, text: str) -> List[types.Image]? {
+        let imgs = self.ed.images()
+        for p in attach.at_image_paths(text) {
+            match attach.load(self.b.cwd, p) {
+                ok(im) => imgs.push(im)
+                err(e) => {
+                    self.set_hint("@{p}: {e.message()}", 4.0)
+                    return none
+                }
+            }
+        }
+        return some(imgs)
+    }
+
     fn submit(self, alt: bool) {
         let text = self.ed.submit_text()
         self.menu = none
@@ -1183,6 +1250,8 @@ impl Ui {
             self.form_submit(text)
             return
         }
+        let imgs = self.collect_images(text) or return
+        self.next_images = imgs
         match commands.parse_input(text) {
             Empty => {}
             Shell(cmd, send) => {
@@ -1202,11 +1271,18 @@ impl Ui {
             }
             Text(t) => self.send_text(t, t, alt)
         }
+        self.next_images = []
     }
 
     /// Sends `shown` (what the transcript prints) as the prompt `prompt` to the agent, or queues
     /// it when a run is going.
     fn send_text(self, shown: str, prompt: str, alt: bool) {
+        let images = self.next_images
+        self.next_images = []
+        if !images.is_empty() && (self.running || !self.busy.is_empty()) {
+            self.set_hint("images can only be sent when mora is idle (Esc aborts the run)", 3.0)
+            return
+        }
         self.hist.add(shown)
         self.ed.clear()
         if self.running {
@@ -1222,15 +1298,15 @@ impl Ui {
             self.q.add_follow(prompt)
             return
         }
-        self.start_run(shown, prompt)
+        self.start_run(shown, prompt, images)
     }
 
-    fn start_run(self, shown: str, prompt: str) {
+    fn start_run(self, shown: str, prompt: str, images: List[types.Image] = []) {
         self.aborting = false
         self.commit_items(transcript.push_user(self.live, shown, time.now()))
         self.running = true
         self.live.running = true
-        let _ = go run_agent(self.agent, prompt, self.ch)
+        let _ = go run_agent(self.agent, prompt, images, self.ch)
     }
 
     fn need_idle(self, what: str) -> bool {
@@ -1279,6 +1355,26 @@ impl Ui {
             "resume" => {
                 if self.need_idle("/resume") {
                     self.open_session_menu()
+                }
+            }
+            "undo" => {
+                if self.need_idle("/undo") {
+                    self.undo_last(false)
+                }
+            }
+            "retry" => {
+                if self.need_idle("/retry") {
+                    self.undo_last(true)
+                }
+            }
+            "rewind" => {
+                if self.need_idle("/rewind") {
+                    self.open_rewind_menu()
+                }
+            }
+            "fork" => {
+                if self.need_idle("/fork") {
+                    self.fork_session()
                 }
             }
             "compact" => {
@@ -2079,8 +2175,8 @@ impl Ui {
     }
 
     /// A new agent for `/new` and `/resume` that keeps the model chosen with `/model`.
-    fn fresh_agent(self, st: store.SessionStore, sid: str) -> loop.Agent {
-        let a = self.b.fresh_agent(st, sid)
+    fn fresh_agent(self, st: store.SessionStore, sid: str, path: str = "") -> loop.Agent {
+        let a = self.b.fresh_agent(st, sid, path)
         if let some(ref) = self.model_ref {
             a.set_models([ref])
         }
@@ -2092,6 +2188,14 @@ impl Ui {
     fn drop_shell_output(self) {
         if !self.agent.take_steering().is_empty() {
             self.notice(transcript.Level.Dim, "shell output not sent (new session)")
+        }
+    }
+
+    /// The background commands belong to the conversation being left: stop them, and say so.
+    fn stop_jobs(self) {
+        let n = self.b.stop_background()
+        if n > 0 {
+            self.notice(transcript.Level.Dim, "stopped {n} background command(s)")
         }
     }
 
@@ -2114,7 +2218,10 @@ impl Ui {
             }
         }
         self.drop_shell_output()
-        self.agent = self.fresh_agent(st, sid)
+        self.agent.end("clear")
+        self.stop_jobs()
+        self.agent = self.fresh_agent(st, sid, path)
+        self.agent.set_start_source("clear")
         self.session_path = path
         self.reset_conversation()
         self.fresh_screen()
@@ -2166,7 +2273,7 @@ impl Ui {
                 return
             }
         }
-        let a = self.fresh_agent(js, js.id)
+        let a = self.fresh_agent(js, js.id, js.path)
         let n = match a.resume() {
             ok(n) => n
             err(e) => {
@@ -2175,6 +2282,7 @@ impl Ui {
             }
         }
         self.drop_shell_output()
+        self.stop_jobs()
         self.agent = a
         self.session_path = js.path
         self.reset_conversation()
@@ -2183,14 +2291,132 @@ impl Ui {
         self.notice(transcript.Level.Dim, "resumed a session of {n} messages")
     }
 
+    /// `/undo` and `/retry`: back to before the last message, its text into the editor (`/retry`
+    /// sends it again).
+    fn undo_last(self, send: bool) {
+        let ts = match self.agent.turns() {
+            ok(t) => t
+            err(e) => {
+                self.notice(transcript.Level.Error, "{e}")
+                return
+            }
+        }
+        let last = ts.first() or {
+            self.notice(transcript.Level.Dim, "nothing to undo")
+            return
+        }
+        self.rewind_to(last.id, rewind.Mode.Both, send)
+    }
+
+    /// `/rewind`: the picker of the branch's user messages, newest first.
+    fn open_rewind_menu(self) {
+        let ts = match self.agent.turns() {
+            ok(t) => t
+            err(e) => {
+                self.notice(transcript.Level.Error, "{e}")
+                return
+            }
+        }
+        if ts.is_empty() {
+            self.notice(transcript.Level.Dim, "nothing to rewind to")
+            return
+        }
+        self.ed.clear()
+        self.menu = some(
+            commands.Menu.new(
+                commands.MenuKind.Rewind,
+                "rewind to a message (type to filter)",
+                sources.rewind_items(ts),
+            ),
+        )
+    }
+
+    /// Rewinds to the user message `id`; with `send` the message goes out again, otherwise it
+    /// lands in the editor (when the conversation moved back).
+    fn rewind_to(self, id: str, mode: rewind.Mode, send: bool) {
+        let r = match self.agent.rewind(id, mode) {
+            ok(r) => r
+            err(e) => {
+                self.notice(transcript.Level.Error, "{e}")
+                return
+            }
+        }
+        if mode.conversation() {
+            self.drop_shell_output()
+            self.reset_conversation()
+            self.fresh_screen()
+            self.live.todos = self.agent.todos.items.clone()
+            self.replay(self.agent.messages(), 12)
+        }
+        let level = if r.conflicts.is_empty() {
+            transcript.Level.Dim
+        } else {
+            transcript.Level.Warn
+        }
+        self.notice(level, r.message())
+        if mode.conversation() {
+            if send {
+                self.start_run(r.text, r.text, r.images)
+            } else {
+                self.ed.set_text(r.text)
+                for im in r.images {
+                    self.ed.attach_image(im)
+                }
+            }
+        }
+    }
+
+    /// `/fork`: copies the branch into a new session file and continues there.
+    fn fork_session(self) {
+        if self.b.no_session || self.session_path.is_empty() {
+            self.notice(transcript.Level.Warn, "no session file to fork (--no-session)")
+            return
+        }
+        let parent = match jsonl.JsonlStore.open_file(self.session_path) {
+            ok(s) => s
+            err(e) => {
+                self.notice(transcript.Level.Warn, "nothing to fork yet: {e}")
+                return
+            }
+        }
+        let child = match parent.fork() {
+            ok(s) => s
+            err(e) => {
+                self.notice(transcript.Level.Error, "cannot fork: {e}")
+                return
+            }
+        }
+        let a = self.fresh_agent(child, child.id)
+        let n = match a.resume() {
+            ok(n) => n
+            err(e) => {
+                self.notice(transcript.Level.Error, "cannot load the fork: {e}")
+                return
+            }
+        }
+        self.drop_shell_output()
+        self.agent = a
+        self.session_path = child.path
+        self.reset_conversation()
+        self.fresh_screen()
+        self.live.todos = a.todos.items.clone()
+        self.replay(a.messages(), 12)
+        self.notice(
+            transcript.Level.Dim,
+            "forked into a new session of {n} messages ({child.path})",
+        )
+    }
+
     /// Prints the last `max` user and assistant messages of a resumed conversation.
     fn replay(self, msgs: List[types.Message], max: int) {
         let items: List[transcript.Item] = []
         for m in msgs {
             match m {
-                User(t) => {
+                User(t, imgs) => {
                     if !t.trim().starts_with("<system-reminder>") {
-                        items.push(transcript.Item.User(text: t))
+                        let labels = imgs.map(fn(im) => im.label())
+                        let shown = if labels.is_empty() { t } else { "{t}\n{labels.join(" ")}" }
+                        items.push(transcript.Item.User(text: shown))
                     }
                 }
                 Assistant(a) => {

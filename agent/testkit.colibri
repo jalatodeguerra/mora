@@ -13,6 +13,7 @@ import agent.provider
 import agent.rules
 import agent.store
 import agent.tool
+import agent.vision
 import util.abort
 import util.jsonx
 
@@ -163,6 +164,8 @@ pub fn make_agent(
     orch: orchestrator.Settings? = none,
     max_steps: int? = none,
     memories: str = "",
+    vis: vision.Settings = vision.Settings {},
+    model_id: str = "p/m",
 ) -> loop.Agent {
     if let some(o) = orch {
         for t in o.tools() {
@@ -172,7 +175,7 @@ pub fn make_agent(
     return loop.Agent.new(
         loop.AgentConfig {
             system: "sys",
-            models: [model("p/m")],
+            models: [model(model_id)],
             backend: backend,
             store: st,
             tools: tools,
@@ -185,6 +188,7 @@ pub fn make_agent(
             orchestrator: orch,
             max_steps: max_steps,
             memories: memories,
+            vision: vis,
         },
     )
 }
@@ -200,6 +204,7 @@ pub fn event_names(evs: List[events.Event]) -> List[str] {
             ToolCallStart(_, _) => "callstart"
             ToolStart(c)        => "+{c.id}"
             ToolEnd(c, _)       => "-{c.id}"
+            ToolProgress(id, _) => "~{id}"
             TurnEnd(_, _)       => "turnend"
             Retry(_, _, _, _)   => "retry"
             CompactionStart(r)  => "cstart:{r}"
@@ -212,6 +217,7 @@ pub fn event_names(evs: List[events.Event]) -> List[str] {
             RuleTriggered(n)    => "rule:{n}"
             Advice(_)           => "advice"
             AdvisorError(_)     => "advisor_error"
+            Warning(_)          => "warning"
             Phase(p, r, _)      => "phase:{p}:{r}"
             SteeringInjected(t) => "steer{t.len()}"
             AgentEnd(_)         => "end"
@@ -224,7 +230,7 @@ pub fn event_names(evs: List[events.Event]) -> List[str] {
 pub fn tool_results(a: loop.Agent) -> List[str] {
     let out: List[str] = []
     for m in a.messages() {
-        if let ToolResult(_, _, c, _) = m {
+        if let ToolResult(_, _, c, _, _) = m {
             out.push(c)
         }
     }

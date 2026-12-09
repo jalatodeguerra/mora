@@ -1,0 +1,230 @@
+import httpd
+import json
+import agent.tool
+import tools.web_search
+import util.abort
+
+const BRAVE = r#"{"type":"search","web":{"results":[
+ {"title":"Colibri <strong>lang</strong>","url":"https://colibri.dev/","description":"A <strong>small</strong> language &amp; runtime."},
+ {"title":"No description","url":"https://example.com/x"},
+ {"title":"no url"}]}}"#
+
+const EXA = r#"{"requestId":"r","results":[
+ {"title":"Exa one","url":"https://exa.one/","text":"Body text of one"},
+ {"title":"Exa two","url":"https://exa.two/","highlights":["first","second"],"text":"ignored"},
+ {"url":"https://exa.three/","summary":"just a summary"}]}"#
+
+const DDG = r#"<html><body><div class="results">
+<div class="result results_links"><h2 class="result__title"><a rel="nofollow" class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.com%2Fa%3Fx%3D1%26y%3D2&amp;rut=abc">Example <b>A</b></a></h2>
+<a class="result__snippet" href="//duckduckgo.com/l/?uddg=x">The <b>first</b> snippet &amp; more</a></div>
+<div class="result"><h2><a class="result__a" href="https://direct.test/b">Direct B</a></h2></div>
+<div class="result result--ad"><a class="result__a" href="https://duckduckgo.com/y.js?ad_domain=x">An ad</a></div>
+<div class="result"><a class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fc.test%2F">C</a><td class="result__snippet">C snippet</td></div>
+</div></body></html>"#
+
+test "brave response: title, url, snippet; entries without a url are dropped" {
+    let hits = web_search.parse_brave(BRAVE).expect("parses")
+    assert_eq(hits.len(), 2)
+    assert_eq(hits[0].title, "Colibri lang")
+    assert_eq(hits[0].url, "https://colibri.dev/")
+    assert_eq(hits[0].snippet, "A small language & runtime.")
+    assert_eq(hits[1].snippet, "")
+    assert(web_search.parse_brave("\{ nope").is_err())
+    assert_eq(web_search.parse_brave("\{\}").expect("empty").len(), 0)
+}
+
+test "exa response: text, highlights and summary become the snippet" {
+    let hits = web_search.parse_exa(EXA).expect("parses")
+    assert_eq(hits.len(), 3)
+    assert_eq(hits[0].snippet, "Body text of one")
+    assert_eq(hits[1].snippet, "first ... second")
+    assert_eq(hits[2].title, "https://exa.three/")
+    assert_eq(hits[2].snippet, "just a summary")
+}
+
+test "duckduckgo html: uddg redirects are decoded, ads and missing snippets handled" {
+    let hits = web_search.parse_ddg(DDG)
+    assert_eq(hits.len(), 3)
+    assert_eq(hits[0].title, "Example A")
+    assert_eq(hits[0].url, "https://example.com/a?x=1&y=2")
+    assert_eq(hits[0].snippet, "The first snippet & more")
+    assert_eq(hits[1].url, "https://direct.test/b")
+    assert_eq(hits[1].snippet, "")
+    assert_eq(hits[2].url, "https://c.test/")
+    assert_eq(hits[2].snippet, "C snippet")
+}
+
+test "ddg_target" {
+    assert_eq(
+        web_search.ddg_target("//duckduckgo.com/l/?uddg=https%3A%2F%2Fa.test%2F&amp;rut=1"),
+        some("https://a.test/"),
+    )
+    assert_eq(web_search.ddg_target("/relative"), none)
+    assert_eq(web_search.ddg_target("https://duckduckgo.com/y.js?ad=1"), none)
+}
+
+test "auto picks brave, then exa, then duckduckgo; named providers need their key" {
+    assert_eq(web_search.pick_backend("auto", some("b"), some("e")).expect("p"), "brave")
+    assert_eq(web_search.pick_backend("auto", none, some("e")).expect("p"), "exa")
+    assert_eq(web_search.pick_backend("auto", some(" "), none).expect("p"), "duckduckgo")
+    assert_eq(web_search.pick_backend("duckduckgo", some("b"), none).expect("p"), "duckduckgo")
+    assert_eq(web_search.pick_backend("exa", some("b"), some("e")).expect("p"), "exa")
+    assert(web_search.pick_backend("brave", none, some("e")).is_err())
+    assert(web_search.pick_backend("exa", some("b"), none).is_err())
+    assert(web_search.pick_backend("bing", none, none).is_err())
+}
+
+test "limit defaults to 8 and is clamped to 1..20" {
+    assert_eq(web_search.clamp_limit(none), 8)
+    assert_eq(web_search.clamp_limit(some(0)), 1)
+    assert_eq(web_search.clamp_limit(some(5)), 5)
+    assert_eq(web_search.clamp_limit(some(99)), 20)
+}
+
+test "the result list is numbered" {
+    let out = web_search.format_hits(
+        "q",
+        "exa",
+        [
+            web_search.Hit { title: "A", url: "https://a/", snippet: "sa" },
+            web_search.Hit { title: "B", url: "https://b/" },
+        ],
+    )
+    assert_eq(
+        out,
+        "Search results for `q` (exa):\n\n1. A\n   https://a/\n   sa\n\n2. B\n   https://b/\n",
+    )
+    assert(web_search.format_hits("q", "exa", []).starts_with("No results"))
+}
+
+test "config: enabled and provider" {
+    let on = json.parse(r#"{"enabled":true,"provider":"Exa"}"#).expect("json")
+    assert_eq(web_search.parse_settings(some(on)).expect("ok"), (true, "exa"))
+    assert_eq(web_search.parse_settings(none).expect("ok"), (true, "auto"))
+    let off = json.parse(r#"{"enabled":false}"#).expect("json")
+    assert_eq(web_search.parse_settings(some(off)).expect("ok"), (false, "auto"))
+    assert(
+        web_search.parse_settings(some(json.parse(r#"{"provider":"bing"}"#).expect("j"))).is_err(),
+    )
+    let base: List[tool.Tool] = [web_search.WebSearchTool {}]
+    assert_eq(web_search.configure(base, some(off)).len(), 0)
+    assert_eq(web_search.configure(base, none).len(), 1)
+}
+
+fn guard(server: httpd.Server, seconds: float) {
+    wait(seconds)
+    server.stop(0.0)
+}
+
+fn client(server: httpd.Server, body: fn(str)) {
+    defer server.stop(0.0)
+    body("http://{server.addr()}")
+}
+
+/// Runs `body(base_url)` against a local mock of the three backends and stops it afterwards.
+fn with_server(body: fn(str)) {
+    let router = httpd.Router()
+    router.get(
+        "/brave",
+        fn(req) {
+            if (req.header("x-subscription-token") or "") != "bk" {
+                return ok(httpd.text(401, "bad token"))
+            }
+            if (req.query_value("count") or "") != "3" || (req.query_value("q") or "") != "a b&c" {
+                return ok(httpd.text(400, "bad query"))
+            }
+            return ok(httpd.bytes(200, BRAVE.to_bytes(), "application/json"))
+        },
+    )
+    router.post(
+        "/exa",
+        fn(req) {
+            if (req.header("x-api-key") or "") != "ek" {
+                return ok(httpd.text(401, "bad key"))
+            }
+            let b = json.parse(req.text()?).expect("body")
+            if (b.get("query") or json.Value.str("")).as_str() != some("rust")
+                || b.get("numResults").is_none() {
+                return ok(httpd.text(400, "bad body"))
+            }
+            return ok(httpd.bytes(200, EXA.to_bytes(), "application/json"))
+        },
+    )
+    router.get("/ddg", fn(req) => ok(httpd.html(200, DDG)))
+    router.get("/busy", fn(req) => ok(httpd.text(202, "captcha")))
+    router.get(
+        "/slow",
+        fn(req) {
+            wait(10.0)
+            return ok(httpd.text(200, "late"))
+        },
+    )
+    let server = httpd.listen("127.0.0.1:0").expect("listen")
+    let group = CoGroup()
+    group.go(guard(server, 60.0))
+    group.go(client(server, body))
+    server.serve(router.handler()).expect("serve")
+    group.cancel()
+}
+
+fn call_tool(t: web_search.WebSearchTool, args: str, ab: abort.Abort) -> tool.ToolResult {
+    let ctx = tool.ToolContext { cwd: ".", abort: ab }
+    return t.run(json.parse(args).expect("json"), ctx).expect("runs")
+}
+
+test "the tool searches each backend against a local mock" {
+    with_server(
+        fn(base) {
+            let brave = web_search.WebSearchTool {
+                brave_key: some("bk"),
+                brave_url: "{base}/brave",
+            }
+            let r = call_tool(brave, r#"{"query":"a b&c","limit":3}"#, abort.Abort.new())
+            assert(!r.is_error)
+            assert(r.content.contains("(brave)"))
+            assert(r.content.contains("1. Colibri lang\n   https://colibri.dev/"))
+            let exa = web_search.WebSearchTool { exa_key: some("ek"), exa_url: "{base}/exa" }
+            let e = call_tool(exa, r#"{"query":"rust"}"#, abort.Abort.new())
+            assert(!e.is_error)
+            assert(e.content.contains("(exa)"))
+            assert(e.content.contains("2. Exa two"))
+            let ddg = web_search.WebSearchTool {
+                provider: "duckduckgo",
+                ddg_url: "{base}/ddg",
+            }
+            let d = call_tool(ddg, r#"{"query":"x","limit":2}"#, abort.Abort.new())
+            assert(!d.is_error)
+            assert(d.content.contains("https://example.com/a?x=1&y=2"))
+            assert(!d.content.contains("c.test"))
+        },
+    )
+}
+
+test "the tool reports bad keys, captchas, missing arguments and timeouts" {
+    with_server(
+        fn(base) {
+            let bad = web_search.WebSearchTool {
+                brave_key: some("nope"),
+                brave_url: "{base}/brave",
+            }
+            let r = call_tool(bad, r#"{"query":"q"}"#, abort.Abort.new())
+            assert(r.is_error)
+            assert(r.content.contains("HTTP 401"))
+            let busy = web_search.WebSearchTool { provider: "duckduckgo", ddg_url: "{base}/busy" }
+            let b = call_tool(busy, r#"{"query":"q"}"#, abort.Abort.new())
+            assert(b.is_error)
+            assert(b.content.contains("rate limiting"))
+            assert(call_tool(busy, "\{\}", abort.Abort.new()).is_error)
+            assert(call_tool(busy, r#"{"query":"  "}"#, abort.Abort.new()).is_error)
+        },
+    )
+}
+
+test "an aborted run returns at once" {
+    let ab = abort.Abort.new()
+    ab.abort()
+    let t = web_search.WebSearchTool { provider: "duckduckgo", ddg_url: "http://127.0.0.1:1/" }
+    let r = call_tool(t, r#"{"query":"q"}"#, ab)
+    assert(r.is_error)
+    assert_eq(r.content, "[aborted]")
+}

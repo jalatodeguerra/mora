@@ -2,13 +2,18 @@
 import io
 import json
 import agent.advisor
+import agent.vision
+import tools.look_at_image
 import agent.orchestrator
 import agent.compaction
+import agent.cmdhooks
 import agent.hooks
+import resources.trust
 import agent.rules
 import agent.provider
 import agent.tool
 import acp.server
+import tools.web_search
 import ai.providers
 import ai.types
 import cli.prompt
@@ -42,9 +47,12 @@ pub struct Options {
     pub no_lsp: bool
     pub no_memory: bool
     pub no_rules: bool
+    pub no_hooks: bool
     /// The `lsp` section of config.json.
     pub lsp: json.Value?
+    pub web_search: json.Value?
     pub advisor: advisor.Settings?
+    pub vision: vision.Settings
     /// Orchestrator mode; every session gets its own state.
     pub orchestrator: orchestrator.Settings?
 }
@@ -68,7 +76,7 @@ fn stdin_source() -> fn() -> str? {
 fn build_session(o: Options, a: server.BuildArgs) -> server.Built {
     let warnings: List[str] = []
     let base = match all.tools_for(o.edit_mode) {
-        ok(t)  => t
+        ok(t)  => web_search.configure(t, o.web_search)
         err(_) => []
     }
     let tool_list: List[tool.Tool] = base.map(fn(t) => a.wrap(t))
@@ -89,6 +97,20 @@ fn build_session(o: Options, a: server.BuildArgs) -> server.Built {
             setup.install(tool_list, none, a.cwd, true, hooks.NoHooks {}).expect("disabled lsp")
         }
     }
+    let cmd_hooks = cmdhooks.install(
+        o.home,
+        a.cwd,
+        !o.no_hooks,
+        trust.project_trusted(o.home, a.cwd),
+        fn(m) {
+            if o.verbose {
+                io.eprintln(m)
+            }
+        },
+    )
+    for w in cmd_hooks.warnings {
+        warnings.push("hooks: {w}")
+    }
     let found_rules: List[rules.Rule] = if o.no_rules {
         []
     } else {
@@ -101,7 +123,7 @@ fn build_session(o: Options, a: server.BuildArgs) -> server.Built {
     let clients: List[mcp_client.Client] = []
     let mut servers: List[mcp_config.ServerConfig] = []
     if !o.no_mcp {
-        let loaded = mcp_config.load(o.home, a.cwd)
+        let loaded = mcp_config.load_trusted(o.home, a.cwd, fn(n) { io.eprintln(n) })
         for w in loaded.warnings {
             warnings.push(w)
         }
@@ -122,6 +144,14 @@ fn build_session(o: Options, a: server.BuildArgs) -> server.Built {
         for c in conn.clients {
             clients.push(c)
         }
+    }
+    if o.vision.model.is_some() {
+        tool_list.push(
+            look_at_image.LookAtImageTool {
+                backend: provider.RegistryBackend { registry: o.registry },
+                settings: o.vision,
+            },
+        )
     }
     let files = prompt.load_context_files(o.home, a.cwd)
     let found_skills: List[skills.Skill] = if o.no_skills {
@@ -150,12 +180,15 @@ fn build_session(o: Options, a: server.BuildArgs) -> server.Built {
                     ) => "{prompt.build_with(ts, a.cwd, files, found_skills)}{memory_section}",
                     agents: found.agents,
                     on_event: a.forward,
-                    hooks: hooks.Chain { items: [a.hooks, lsp_setup.hooks] },
+                    make_hooks: fn() => some(
+                        hooks.Chain { items: [cmd_hooks.child_hooks(), a.hooks, lsp_setup.hooks] },
+                    ),
                     home: if o.no_session { none } else { some(o.home) },
                     max_depth: o.subagent_depth,
                     max_steps: o.max_steps,
                     compaction: o.settings,
                     memories: memory_notes,
+                    vision: o.vision,
                 },
             ),
         )
@@ -171,13 +204,17 @@ fn build_session(o: Options, a: server.BuildArgs) -> server.Built {
         tools: tool_list,
         system: "{prompt.build_with(tool_list, a.cwd, files, found_skills)}{memory_section}",
         close: fn() {
+            for t in tool_list {
+                t.close()
+            }
             mcp_tools.close_all(clients)
             setup.close(lsp_setup)
         },
         warnings: warnings,
-        hooks: lsp_setup.hooks,
+        hooks: hooks.Chain { items: [cmd_hooks.hooks, lsp_setup.hooks] },
         rules: found_rules,
         advisor: o.advisor,
+        vision: o.vision,
         orchestrator: orch,
         memories: memory_notes,
     }

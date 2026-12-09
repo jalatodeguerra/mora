@@ -41,7 +41,7 @@ def call_tool(name, args):
         return {"isError": True, "content": [{"type": "text", "text": "something broke"}]}
     if name == "image":
         return {"content": [{"type": "text", "text": "here"},
-                            {"type": "image", "data": "AAAA", "mimeType": "image/png"}]}
+                            {"type": "image", "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4//8/AAX+Av6nNYGEAAAAAElFTkSuQmCC", "mimeType": "image/png"}]}
     if name == "needs_ping":
         return None
     if name == "slow":

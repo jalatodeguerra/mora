@@ -2,6 +2,7 @@ import fs
 import json
 import time
 import agent.events
+import agent.hooks
 import agent.loop
 import agent.orchestrator
 import agent.provider
@@ -77,7 +78,7 @@ fn has_tool(req: request.Request, name: str) -> bool => req.tools.any(fn(t) => t
 fn last_user(req: request.Request) -> str {
     let mut out = ""
     for m in req.messages {
-        if let User(text) = m {
+        if let User(text, _) = m {
             out = text
         }
     }
@@ -92,7 +93,7 @@ fn last_user(req: request.Request) -> str {
 /// The text of the first user message.
 fn first_user(req: request.Request) -> str {
     for m in req.messages {
-        if let User(text) = m {
+        if let User(text, _) = m {
             return text
         }
     }
@@ -186,7 +187,7 @@ test "the model delegates, the child runs with fresh context" {
     // the parent got the child's text and a usage note
     let mut result = ""
     for m in b.requests[2].messages {
-        if let ToolResult(_, _, c, _) = m {
+        if let ToolResult(_, _, c, _, _) = m {
             result = c
         }
     }
@@ -424,7 +425,7 @@ test "two task calls in one parent turn run in parallel through the agent loop" 
     // results come back in call order
     let results: List[str] = []
     for m in b.requests[b.requests.len() - 1].messages {
-        if let ToolResult(_, _, c, _) = m {
+        if let ToolResult(_, _, c, _, _) = m {
             results.push(c)
         }
     }
@@ -475,7 +476,7 @@ test "in orchestrator mode subagents run on the executor models and cannot hand 
             if req.system != "parent" {
                 return say("child done")
             }
-            if let ToolResult(_, name, _, _) = last {
+            if let ToolResult(_, name, _, _, _) = last {
                 if name == "task" {
                     return say("exec done")
                 }
@@ -508,4 +509,36 @@ test "in orchestrator mode subagents run on the executor models and cannot hand 
     assert_eq(child[0].model.to_str(), "p/exec")
     assert(!tool_names(child[0]).contains("handoff"))
     assert(!tool_names(child[0]).contains("ask_planner"))
+}
+
+/// Records which hook instance each child agent was given.
+class Tagged {
+    tag: int
+    binds: List[int]
+}
+
+impl hooks.Hooks for Tagged {
+    fn bind(self, session: hooks.Session) {
+        self.binds.push(self.tag)
+    }
+}
+
+test "every subagent gets its own hooks instance" {
+    let b = Brain { answer: fn(req, ab) => say("ok") }
+    let made: List[Tagged] = []
+    let mut cfg = config(b, [])
+    cfg.make_hooks = fn() {
+        let t = Tagged { tag: made.len(), binds: [] }
+        made.push(t)
+        return some(t)
+    }
+    let tt = task_tool.TaskTool.new(cfg)
+    let h1 = go tt.run(args("one"), ctx())
+    let h2 = go tt.run(args("two"), ctx())
+    let _ = h1.join().expect("one")
+    let _ = h2.join().expect("two")
+    assert_eq(made.len(), 2)
+    assert(made[0].binds.all(fn(t) => t == 0))
+    assert(made[1].binds.all(fn(t) => t == 1))
+    assert(!made[0].binds.is_empty() && !made[1].binds.is_empty())
 }

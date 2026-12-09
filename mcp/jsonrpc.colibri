@@ -1,6 +1,9 @@
 /// JSON-RPC 2.0 framing for MCP, tool-result flattening and Server-Sent-Events parsing.
 /// Pure functions: no I/O, so everything here is unit-tested without a server.
+import base64
 import json
+import ai.image
+import ai.types
 import util.jsonx
 
 /// A JSON-RPC error object.
@@ -158,9 +161,43 @@ fn block_text(b: json.Value) -> str? {
     }
 }
 
+/// An `image` content block as a real image: the data must decode and be a PNG, JPEG, GIF or WebP
+/// within the size limits (the media type comes from the bytes, not the block); else `none`.
+fn block_image(b: json.Value) -> types.Image? {
+    if (jsonx.get_str(b, "type") or "") != "image" {
+        return none
+    }
+    let data = jsonx.get_str(b, "data") or return none
+    if data.is_empty() || (data.len() / 4) * 3 > image.MAX_BYTES + 3 {
+        return none
+    }
+    let bytes = base64.decode(data) or return none
+    return image.from_bytes(bytes, "").ok()
+}
+
+/// Like `tool_result`, but supported image blocks come back as images (and as an `[image N, type]`
+/// line in the text) instead of an omitted-bytes placeholder.
+pub fn tool_result_images(result: json.Value) -> (str, bool, List[types.Image]) {
+    let images: List[types.Image] = []
+    let parts: List[str] = []
+    for b in jsonx.get_list(result, "content") or [] {
+        if let some(im) = block_image(b) {
+            images.push(im)
+            parts.push("[image {images.len()}: {im.media_type}]")
+        } else if let some(t) = block_text(b) {
+            parts.push(t)
+        }
+    }
+    if images.is_empty() {
+        let (t, e) = tool_result(result)
+        return (t, e, [])
+    }
+    return (parts.join("\n"), jsonx.get_bool(result, "isError") or false, images)
+}
+
 /// Flattens a `tools/call` result into `(text, is_error)`. Text blocks are joined by newlines,
-/// images and audio become one-line placeholders (mora has no image input yet), and a result with
-/// no content falls back to `structuredContent`.
+/// images and audio become one-line placeholders (`tool_result_images` keeps the images), and a
+/// result with no content falls back to `structuredContent`.
 pub fn tool_result(result: json.Value) -> (str, bool) {
     let is_error = jsonx.get_bool(result, "isError") or false
     let parts: List[str] = []
@@ -294,6 +331,27 @@ test "messages are classified" {
     assert(s.is_server_request())
     assert(parse_message("[1]").is_err())
     assert(parse_message("nope").is_err())
+}
+
+test "tool_result_images keeps supported images and drops unsupported ones to placeholders" {
+    let png = base64.encode(image.tiny_png())
+    let v = json.parse(
+        "{{\"content\":[{{\"type\":\"text\",\"text\":\"a\"}},{{\"type\":\"image\",\"data\":\"{png}\",\"mimeType\":\"image/jpeg\"}},{{\"type\":\"image\",\"data\":\"AAAA\",\"mimeType\":\"image/png\"}},{{\"type\":\"image\",\"data\":\"AAAA\",\"mimeType\":\"image/bmp\"}}]}}",
+    )
+        .expect("json")
+    let (t, bad, imgs) = tool_result_images(v)
+    // the media type is the one the bytes have; undecodable or non-image data stays a placeholder
+    assert_eq(
+        t,
+        "a\n[image 1: image/png]\n[image/png image, 4 bytes of base64 omitted]\n[image/bmp image, 4 bytes of base64 omitted]",
+    )
+    assert(!bad)
+    assert_eq(imgs, [types.Image { media_type: "image/png", data: png }])
+    let (t2, _, none_imgs) = tool_result_images(
+        json.parse(r#"{"content":[{"type":"text","text":"x"}]}"#).expect("json"),
+    )
+    assert_eq(t2, "x")
+    assert(none_imgs.is_empty())
 }
 
 test "tool results flatten text, images and errors" {

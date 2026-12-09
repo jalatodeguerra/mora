@@ -1,5 +1,6 @@
 /// The ACP server driven in-process: a scripted model, real file tools, and the test acting as
 /// the client through the server's line interface.
+import base64
 import fs
 import json
 import os
@@ -11,6 +12,7 @@ import agent.rules
 import agent.tool
 import acp.proto
 import acp.server
+import ai.image
 import ai.request
 import ai.types
 import tools.ask_user
@@ -30,6 +32,8 @@ class Script {
     /// The model of every request, and the number of messages it carried.
     models_seen: List[str] = []
     sizes_seen: List[int] = []
+    /// Images of the user messages of the latest request.
+    images_seen: List[types.Image] = []
 }
 
 impl provider.ModelBackend for Script {
@@ -41,6 +45,14 @@ impl provider.ModelBackend for Script {
     ) -> Result[types.AssistantMessage] {
         self.models_seen.push(req.model.to_str())
         self.sizes_seen.push(req.messages.len())
+        self.images_seen = []
+        for m in req.messages {
+            if let User(_, imgs) = m {
+                for im in imgs {
+                    self.images_seen.push(im)
+                }
+            }
+        }
         if self.hang {
             on_event(types.StreamEvent.TextDelta(text: "partial "))
             while !ab.is_aborted() {
@@ -97,6 +109,7 @@ fn rig(
     closed: List[str] = [],
     providers: List[str] = [],
     with_ask: bool = false,
+    wrapped: List[tool.Tool] = [],
 ) -> Rig {
     let lines: List[str] = []
     let inbox = Channel[str]()
@@ -108,6 +121,9 @@ fn rig(
         known_provider: fn(id) => providers.is_empty() || providers.contains(id),
         build: fn(a) {
             let mine = tools.map(fn(t) => a.wrap(t))
+            for t in mine {
+                wrapped.push(t)
+            }
             if with_ask {
                 mine.push(ask_user.AskUserTool { asker: a.asker })
             }
@@ -240,6 +256,10 @@ test "initialize negotiates the version and advertises the capabilities" {
         jsonx.get_bool(caps.get("promptCapabilities") or jsonx.empty_obj(), "embeddedContext"),
         some(true),
     )
+    assert_eq(
+        jsonx.get_bool(caps.get("promptCapabilities") or jsonx.empty_obj(), "image"),
+        some(true),
+    )
     assert_eq(jsonx.get_str(res.get("agentInfo") or jsonx.empty_obj(), "name"), some("mora"))
     req(r, 2, "authenticate", "\{\"methodId\":\"none\"\}")
     assert(response(r, 2).get("error").is_none())
@@ -251,6 +271,26 @@ test "initialize negotiates the version and advertises the capabilities" {
     send(r, "this is not json")
     let bad = await_line(r, "parse error", fn(m) => (m.get("id") or json.Value.int(0)).is_null())
     assert_eq(jsonx.get_int(bad.get("error") or jsonx.empty_obj(), "code"), some(-32700))
+    finish(r)
+}
+
+test "an image block of session/prompt reaches the model as an image" {
+    let dir = fs.make_temp_dir("mora-acp-i-").expect("tmp")
+    defer fs.remove_tree(dir)
+    let script = Script { steps: [say("a pixel")] }
+    let r = rig(script, [])
+    let sid = open(r, dir)
+    let data = base64.encode(image.tiny_png())
+    req(
+        r,
+        3,
+        "session/prompt",
+        "\{\"sessionId\":\"{sid}\",\"prompt\":[\{\"type\":\"text\",\"text\":\"what is it\"\},\{\"type\":\"image\",\"data\":\"{data}\",\"mimeType\":\"image/png\"\}]\}",
+    )
+    assert_eq(stop_reason(response(r, 3)), "end_turn")
+    assert_eq(script.images_seen.len(), 1)
+    assert_eq(script.images_seen[0].media_type, "image/png")
+    assert_eq(script.images_seen[0].data, data)
     finish(r)
 }
 
@@ -1072,5 +1112,54 @@ test "session/cancel releases a pending question" {
         "\{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":\{\"sessionId\":\"{sid}\"\}\}",
     )
     assert_eq(stop_reason(response(r, 3)), "cancelled")
+    finish(r)
+}
+
+/// Records SessionEnd.
+class EndProbe {
+    ended: List[str]
+}
+
+impl hooks.Hooks for EndProbe {
+    fn on_session_end(self, reason: str) {
+        self.ended.push(reason)
+    }
+}
+
+test "shutdown ends the sessions for the hooks" {
+    let probe = EndProbe { ended: [] }
+    let r = rig(Script { steps: [] }, [], extra: probe)
+    let _ = open(r, here())
+    finish(r)
+    assert_eq(probe.ended, ["exit"])
+}
+
+test "client write checkpoints the file first; client read leaves images to the local tool" {
+    let dir = fs.make_temp_dir("mora-acp-h-").expect("tmp")
+    defer fs.remove_tree(dir)
+    fs.write_bytes("{dir}/pic.png", image.tiny_png()).expect("png")
+    let wrapped: List[tool.Tool] = []
+    let r = rig(Script { steps: [] }, [read.ReadTool {}, write.WriteTool {}], wrapped: wrapped)
+    let _ = open(r, dir, "\{\"fs\":\{\"readTextFile\":true,\"writeTextFile\":true\}\}")
+    let seen: List[str] = []
+    let ctx = tool.ToolContext {
+        cwd: dir,
+        abort: abort.Abort.new(),
+        before_write: fn(p) { seen.push(p) },
+    }
+    // an image is read locally: no request goes to the client
+    let rd = wrapped[0]
+        .run(json.parse("\{\"path\":\"pic.png\"\}").expect("json"), ctx)
+        .expect("read")
+    assert_eq(rd.images.len(), 1)
+    let h = go wrapped[1].run(
+        json.parse("\{\"path\":\"doc.txt\",\"content\":\"new\"\}").expect("json"),
+        ctx,
+    )
+    let wr = agent_request(r, "fs/write_text_file")
+    assert_eq(seen, ["{dir}/doc.txt"])
+    answer(r, wr, "\{\}")
+    let res = h.join().expect("join")
+    assert(!res.is_error)
     finish(r)
 }

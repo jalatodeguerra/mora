@@ -151,6 +151,7 @@ pub fn build_rows(raw: json.Value, env: Env) -> List[Row] {
     let adv = nested_str(raw, "advisor", "model")
     let planner = nested_str(raw, "orchestrator", "planner")
     let executor = nested_str(raw, "orchestrator", "executor")
+    let vis = nested_str(raw, "vision", "model")
     let mut orch_on = toggle_row(
         "orchestrator.enabled",
         "Orchestrator",
@@ -274,6 +275,16 @@ pub fn build_rows(raw: json.Value, env: Env) -> List[Row] {
             next: true,
             kind: Kind.Advisor,
             stored: executor or "",
+        },
+        Row {
+            key: "vision.model",
+            name: "Vision model",
+            value: vis or "off",
+            unset: vis.is_none(),
+            desc: "describes images for models that cannot see them, or off",
+            next: true,
+            kind: Kind.Advisor,
+            stored: vis or "",
         },
         toggle_row(
             "tui.show_thinking",
@@ -532,6 +543,9 @@ pub fn off_desc(key: str) -> str {
     if key.starts_with("orchestrator.") {
         return "use Model"
     }
+    if key.starts_with("vision.") {
+        return "no vision model"
+    }
     return "no advisor"
 }
 
@@ -551,6 +565,9 @@ pub fn section(r: Row) -> str {
     }
     if r.key.starts_with("orchestrator.") {
         return "Orchestrator"
+    }
+    if r.key.starts_with("vision.") {
+        return "Vision"
     }
     if r.key.starts_with("tui.") {
         return "Interface"
@@ -874,6 +891,15 @@ pub fn change_for(
                 },
             )
         }
+        "vision.model" => {
+            if t.is_empty() || t == "off" {
+                return ok(
+                    Change { path: ["vision", "model"], val: none, shown: "off", next: true },
+                )
+            }
+            let ref = check_model_ref(t, ids)?
+            return ok(set_str(["vision", "model"], ref.to_str(), true))
+        }
         "advisor.model" => {
             if t.is_empty() || t == "off" {
                 return ok(
@@ -961,8 +987,8 @@ test "rows show defaults dim and stored values, and mark the next-start ones" {
 test "selection skips the info rows and wraps" {
     let rows = build_rows(json.parse("{{}}").expect("p"), env())
     assert_eq(step(rows, 0, 1), 1)
-    assert_eq(step(rows, 0, -1), 14)
-    assert_eq(step(rows, 14, 1), 0)
+    assert_eq(step(rows, 0, -1), 15)
+    assert_eq(step(rows, 15, 1), 0)
 }
 
 test "number editor takes positive whole numbers, empty unsets, reserve stays below the window" {
@@ -1013,6 +1039,12 @@ test "change_for validates each editor and builds nested paths" {
     assert_eq(change_for("shell", " /bin/zsh ", 1000, 100, 100, ids).expect("ok").shown, "/bin/zsh")
     assert(change_for("advisor.model", "off", 1000, 100, 100, ids).expect("ok").val.is_none())
     assert(change_for("advisor.model", "nomodel", 1000, 100, 100, ids).is_err())
+    assert(change_for("vision.model", "off", 1000, 100, 100, ids).expect("ok").val.is_none())
+    assert(change_for("vision.model", "nomodel", 1000, 100, 100, ids).is_err())
+    assert_eq(
+        change_for("vision.model", "local/qwen", 1000, 100, 100, ids).expect("ok").path,
+        ["vision", "model"],
+    )
     assert(change_for("advisor.model", "ghost/x", 1000, 100, 100, ids).is_err())
     assert_eq(
         change_for("advisor.model", "local/qwen", 1000, 100, 100, ids).expect("ok").val,
@@ -1159,7 +1191,7 @@ test "rows sit under section headers in the documented order" {
     }
     assert_eq(
         secs,
-        ["Model", "Agent", "Compaction", "Advisor", "Orchestrator", "Interface", "Info"],
+        ["Model", "Agent", "Compaction", "Advisor", "Orchestrator", "Vision", "Interface", "Info"],
     )
 }
 
@@ -1167,7 +1199,7 @@ test "the panel never exceeds the rows it is given and scrolls with the selectio
     let rows = rows_of("{{}}")
     let st = viewkit.Style { color: false }
     for max in [0, 1, 2, 3, 4, 5, 8, 30] {
-        for sel in [0, 5, 11, 14] {
+        for sel in [0, 5, 11, 15] {
             for w in [1, 2, 5, 10, 19, 20, 29, 30, 40, 60, 120] {
                 let out = render(rows, sel, w, max, st, View { saved_key: "shell" })
                 assert(out.len() <= max)
@@ -1177,18 +1209,18 @@ test "the panel never exceeds the rows it is given and scrolls with the selectio
             }
         }
     }
-    let one = render(rows, 14, 80, 1, st, View {})
+    let one = render(rows, 15, 80, 1, st, View {})
     assert_eq(one.len(), 1)
     assert(one[0].contains("Show thinking"))
-    let small = render(rows, 14, 80, 7, st, View {})
+    let small = render(rows, 15, 80, 7, st, View {})
     assert_eq(small.len(), 7)
     assert(small[small.len() - 1].contains("Esc close"))
     assert(small[small.len() - 2].contains("start with the thinking expanded"))
     assert(small.join("\n").contains("Show thinking"))
-    // everything fits: title, 7 headers, 20 rows, description and hint
+    // everything fits: title, 8 headers, 21 rows, description and hint
     let all = render(rows, 0, 80, 40, st, View {})
     // plus the top and bottom border of the box
-    assert_eq(all.len(), rows.len() + 7 + 3 + 2)
+    assert_eq(all.len(), rows.len() + 8 + 3 + 2)
     assert(all[0].starts_with("╭"))
     assert(all[all.len() - 1].starts_with("╰"))
     assert(all[2].starts_with("│ MODEL ─"))
@@ -1251,6 +1283,16 @@ test "orchestrator rows: a toggle and two model pickers with off, saved under or
     assert(t.next)
     assert_eq(off_desc("orchestrator.planner"), "use Model")
     assert_eq(off_desc("advisor.model"), "no advisor")
+    assert_eq(off_desc("vision.model"), "no vision model")
+}
+
+test "the vision model row opens the model picker with an off row" {
+    let rows = rows_of(r#"{"vision":{"model":"a/b"}}"#)
+    assert(row_of(rows, "vision.model").kind == Kind.Advisor)
+    assert_eq(row_of(rows, "vision.model").value, "a/b")
+    assert_eq(shown_value(row_of(rows_of("{{}}"), "vision.model")), "default (off)")
+    assert(is_act(react(row_of(rows, "vision.model"), Input.Enter, lim()), "advisor"))
+    assert_eq(section(row_of(rows, "vision.model")), "Vision")
 }
 
 test "the boxed panel: border, accent section caps, the path at the right, the selected band" {

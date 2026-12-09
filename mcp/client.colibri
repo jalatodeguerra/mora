@@ -7,6 +7,7 @@
 import http
 import json
 import process
+import ai.types
 import mcp.config
 import mcp.jsonrpc
 import util.abort
@@ -154,11 +155,29 @@ impl Client {
         arguments: json.Value,
         ab: abort.Abort? = none,
     ) -> Result[(str, bool)] {
+        return ok(jsonrpc.tool_result(self.call_raw(tool_name, arguments, ab)?))
+    }
+
+    /// Like `call_tool`, and the images of the result (supported types only) as well.
+    pub fn call_tool_images(
+        self,
+        tool_name: str,
+        arguments: json.Value,
+        ab: abort.Abort? = none,
+    ) -> Result[(str, bool, List[types.Image])] {
+        return ok(jsonrpc.tool_result_images(self.call_raw(tool_name, arguments, ab)?))
+    }
+
+    fn call_raw(
+        self,
+        tool_name: str,
+        arguments: json.Value,
+        ab: abort.Abort?,
+    ) -> Result[json.Value] {
         let p = jsonx.obj()
         p.str("name", tool_name)
         p.val("arguments", arguments)
-        let res = self.request("tools/call", p.build(), self.cfg.call_timeout, ab)?
-        return ok(jsonrpc.tool_result(res))
+        return self.request("tools/call", p.build(), self.cfg.call_timeout, ab)
     }
 
     /// Sends a request and waits for its response (`result`), up to `timeout` seconds.

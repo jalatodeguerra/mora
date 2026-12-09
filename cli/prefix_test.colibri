@@ -77,7 +77,7 @@ fn bodies(s: Setup, session: str) -> (str, str) {
     let req = request.Request {
         model: types.ModelRef.parse("opencode-go/deepseek-v4.1-flash").expect("model"),
         system: s.system,
-        messages: [types.Message.User(text: "hello")],
+        messages: [types.Message.User(text: "hello", images: [])],
         tools: defs(s.tools),
         session_id: session,
         cache_control: true,
@@ -150,8 +150,8 @@ test "prefix: a new memory note changes the messages only, never the tools or th
     assert(a.notes != b.notes)
     assert(b.notes.contains("A new fact.") && !a.notes.contains("A new fact."))
     assert(b.notes.starts_with(memstore.NOTES_PREFIX))
-    assert(memstore.is_notes(types.Message.User(text: b.notes)))
-    assert(proto.is_internal_user(types.Message.User(text: b.notes)))
+    assert(memstore.is_notes(types.Message.User(text: b.notes, images: [])))
+    assert(proto.is_internal_user(types.Message.User(text: b.notes, images: [])))
     // tools and system serialize identically; the bodies first differ inside the notes message
     for wire in ["openai", "anthropic"] {
         let before = body_msgs(a, wire)
@@ -181,7 +181,13 @@ fn request_of(s: Setup, messages: List[types.Message]) -> request.Request {
 
 /// The body of a session start: the notes message, then the user's prompt.
 fn body_msgs(s: Setup, wire: str) -> str {
-    let req = request_of(s, [types.Message.User(text: s.notes), types.Message.User(text: "hello")])
+    let req = request_of(
+        s,
+        [
+            types.Message.User(text: s.notes, images: []),
+            types.Message.User(text: "hello", images: []),
+        ],
+    )
     return if wire == "openai" {
         wire_openai.build_request(req)
     } else {
@@ -194,7 +200,7 @@ fn body_with(system: str, ts: List[tool.Tool], wire: str, user: str = "hello") -
     let req = request.Request {
         model: types.ModelRef.parse("opencode-go/deepseek-v4.1-flash").expect("model"),
         system: system,
-        messages: [types.Message.User(text: user)],
+        messages: [types.Message.User(text: user, images: [])],
         tools: defs(ts),
         session_id: "s",
         cache_control: true,

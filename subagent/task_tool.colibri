@@ -12,6 +12,7 @@ import agent.hooks
 import agent.loop
 import agent.provider
 import agent.tool
+import agent.vision
 import ai.types
 import subagent.agents
 import subagent.sessions
@@ -35,6 +36,9 @@ pub struct TaskConfig {
     /// Forwarded child events (wrapped in `Event.Subagent`) go here.
     pub on_event: fn(events.Event) = fn(e) {}
     pub hooks: hooks.Hooks = hooks.NoHooks {}
+    /// When it returns hooks, each child agent gets its own instance (`hooks` is the fallback
+    /// shared by all children).
+    pub make_hooks: fn() -> hooks.Hooks? = fn() => none
     /// Where child session files go (`none`: memory only).
     pub home: str? = none
     /// How many levels of subagents may exist: 1 means children cannot delegate again.
@@ -47,6 +51,8 @@ pub struct TaskConfig {
     pub compaction: compaction.Settings = compaction.Settings {}
     /// The parent's memory notes message; it opens every child's conversation, as the parent's.
     pub memories: str = ""
+    /// The parent's vision settings, given to every child.
+    pub vision: vision.Settings = vision.Settings {}
 }
 
 /// The tool. `depth` is the nesting level of the agent that owns this instance (0 at the top).
@@ -165,6 +171,13 @@ impl tool.Tool for TaskTool {
 
     fn cleans_up_on_abort(self) -> bool => true
 
+    /// Ends what the children's tools hold (their background commands).
+    fn close(self) {
+        for t in self.cfg.tools {
+            t.close()
+        }
+    }
+
     fn description(self) -> str {
         return "Delegate a self-contained task to a fresh subagent with its own context and tools, and get back its final report. Use it for research or multi-step work whose details you do not need in your own context; give it everything it needs in `prompt` (it cannot see this conversation). Several task calls in one turn run concurrently. Agent types:\n{self.catalog()}"
     }
@@ -258,7 +271,7 @@ impl tool.Tool for TaskTool {
                 backend: self.cfg.backend,
                 store: st,
                 tools: tools,
-                hooks: self.cfg.hooks,
+                hooks: (self.cfg.make_hooks)() or self.cfg.hooks,
                 max_steps: some(self.cfg.max_steps),
                 on_event: forward,
                 cwd: child_cwd,
@@ -274,6 +287,10 @@ impl tool.Tool for TaskTool {
                 retry_base_delay: self.cfg.retry_base_delay,
                 compaction: self.cfg.compaction,
                 memories: self.cfg.memories,
+                vision: self.cfg.vision,
+                // its file changes belong to the parent's turn (not in an isolated worktree)
+                checkpoints: false,
+                before_write: if child_cwd == ctx.cwd { ctx.before_write } else { fn(p) {} },
             },
         )
         let token = ctx.abort.on_abort(fn() { child.abort() })

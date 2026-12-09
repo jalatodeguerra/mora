@@ -17,6 +17,7 @@ import agent.provider
 import agent.store
 import agent.tool
 import acp.proto
+import ai.image
 import ai.types
 import mcp.config as mcp_config
 import session.jsonl
@@ -27,6 +28,7 @@ import util.abort
 import util.jsonx
 import agent.compaction
 import agent.advisor
+import agent.vision
 import agent.orchestrator
 import agent.rules
 
@@ -58,6 +60,8 @@ pub struct Built {
     /// Stream rules and the advisor, as in the CLI.
     pub rules: List[rules.Rule] = []
     pub advisor: advisor.Settings? = none
+    /// The vision model and image capability overrides.
+    pub vision: vision.Settings = vision.Settings {}
     /// Orchestrator mode (its tools are already in `tools`).
     pub orchestrator: orchestrator.Settings? = none
     /// The memory notes message (`memory.store.notes_block`), recorded first in a new session.
@@ -191,6 +195,10 @@ impl tool.Tool for ClientReadTool {
             return ok(r)
         }
         let full = support.resolve(ctx.cwd, p)
+        // the client reads text buffers; images (and files that only claim to be) are mora's
+        if image.has_image_extension(full) {
+            return self.inner.run(args, ctx)
+        }
         let params = jsonx.obj()
         params.str("sessionId", self.sid)
         params.str("path", proto.native_path(full))
@@ -244,9 +252,12 @@ impl tool.Tool for ClientWriteTool {
         let content = support.arg_str(args, "content") or |r| {
             return ok(r)
         }
+        let full = support.resolve(ctx.cwd, p)
+        // the client writes the file, so the checkpoint is taken here, as the local tool would
+        ctx.before_write(full)
         let params = jsonx.obj()
         params.str("sessionId", self.sid)
-        params.str("path", proto.native_path(support.resolve(ctx.cwd, p)))
+        params.str("path", proto.native_path(full))
         params.str("content", content)
         let reply = self.server.call_client("fs/write_text_file", params.build(), none)
         if reply.success() {
@@ -378,6 +389,7 @@ impl Server {
         }
         for sid in self.sessions.keys() {
             if let some(s) = self.sessions.get(sid) {
+                s.agent.end("exit")
                 let close = s.built.close
                 close()
             }
@@ -471,7 +483,7 @@ impl Server {
             }
         }
         let prompt = jsonx.obj()
-        prompt.bool("image", false)
+        prompt.bool("image", true)
         prompt.bool("audio", false)
         prompt.bool("embeddedContext", true)
         let mcp = jsonx.obj()
@@ -544,7 +556,7 @@ impl Server {
         for w in built.warnings {
             self.log("warning: {w}")
         }
-        let chain = hooks.Chain { items: [hk, built.hooks] }
+        let chain = hooks.Chain { items: [built.hooks, hk] }
         let agent = loop.Agent.new(
             loop.AgentConfig {
                 system: built.system,
@@ -555,6 +567,7 @@ impl Server {
                 hooks: chain,
                 rules: built.rules,
                 advisor: built.advisor,
+                vision: built.vision,
                 orchestrator: built.orchestrator,
                 memories: built.memories,
                 max_steps: some(self.env.max_steps),
@@ -587,6 +600,7 @@ impl Server {
     /// id is forgotten. Its file stays, so `session/load` can open it again.
     fn close_session(self, s: Session) {
         let _ = self.sessions.remove(s.id)
+        s.agent.end("other")
         let close = s.built.close
         close()
     }
@@ -815,15 +829,17 @@ impl Server {
                 "a prompt turn is already running in this session",
             )
         }
-        let text = proto.prompt_text(jsonx.get_list(params, "prompt") or [])
-        if text.trim().is_empty() {
+        let blocks = jsonx.get_list(params, "prompt") or []
+        let text = proto.prompt_text(blocks)
+        let images = proto.prompt_images(blocks)
+        if text.trim().is_empty() && images.is_empty() {
             return self.reply_err(id, proto.INVALID_PARAMS, "the prompt is empty")
         }
         s.running = true
         s.cancelled = false
         s.turn += 1
         s.used = self.tick()
-        let outcome = s.agent.run(text)
+        let outcome = s.agent.run_with_images(text, images)
         s.running = false
         // After `session/cancel` the answer is always `cancelled` (what the client asked for),
         // whatever way the run ended.
@@ -1014,6 +1030,12 @@ impl Server {
                 let _ = s.diffs.remove(tid)
                 self.forget_alias(s, call.id, tid)
             }
+            ToolProgress(call_id, text) => {
+                if prefix.is_empty() {
+                    let tid = "t{s.turn}:{call_id}"
+                    self.notify(s.id, proto.tool_progress_update(tid, text))
+                }
+            }
             TodoUpdate(items) => {
                 if prefix.is_empty() {
                     self.notify(s.id, proto.plan_update(items))
@@ -1036,6 +1058,11 @@ impl Server {
                 }
             }
             AdvisorError(_) => {}
+            Warning(text) => {
+                if prefix.is_empty() {
+                    self.notify(s.id, proto.text_chunk("agent_thought_chunk", "[warning] {text}\n"))
+                }
+            }
             Phase(phase, reason, model) => {
                 if prefix.is_empty() {
                     self.notify(
