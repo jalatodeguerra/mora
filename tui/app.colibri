@@ -137,6 +137,8 @@ class Ui {
     run_cache: int = 0
     ctx_tokens: int = 0
     ctx_window: int = 0
+    /// The last run ended with an error (the footer dot turns rose).
+    last_failed: bool = false
     model_name: str = ""
     /// Model picked with `/model`; `/new` and `/resume` build their agent with it.
     model_ref: types.ModelRef? = none
@@ -413,6 +415,7 @@ impl Ui {
             todo_total: n,
             subagents: self.live.subs.len(),
             hint: self.hint,
+            failed: self.last_failed,
         }
     }
 
@@ -468,12 +471,10 @@ impl Ui {
                 below.push(l)
             }
         }
-        let border = if self.running || !self.busy.is_empty() {
-            ansi.WARN_SGR
-        } else {
-            ansi.GREY_SGR
-        }
-        let mut ph = "Message mora"
+        let working = self.running || !self.busy.is_empty()
+        let border = self.theme.code(if working { ansi.Hue.Border } else { ansi.Hue.Berry })
+        let mut hint = if working { "⏎ steer · alt+⏎ queue" } else { "⏎ send · ⇧⏎ newline" }
+        let mut ph = "Ask mora to build, fix or explain…"
         if let some(p) = self.asking {
             // rows left for the panel: the editor box (at least 3) and the footer stay
             let room = self.h - lines.len() - below.len() - 4
@@ -481,9 +482,11 @@ impl Ui {
                 below.push(l)
             }
             ph = if p.typing { p.placeholder() } else { "Answer the question above" }
+            hint = ""
         }
         if let some(f) = self.form {
             ph = f.placeholder()
+            hint = ""
             if self.menu.is_none() {
                 below.push(
                     viewkit.fit(viewkit.paint(self.st, viewkit.Tone.Dim, "  {f.header()}"), self.w),
@@ -492,6 +495,7 @@ impl Ui {
         }
         if self.set_input {
             ph = "value, or empty"
+            hint = ""
             for r in self.set_rows {
                 if r.key == self.set_key {
                     below.push(
@@ -507,7 +511,7 @@ impl Ui {
                 }
             }
         }
-        let view = self.ed.render(self.w, self.theme, border, placeholder: ph)
+        let view = self.ed.render(self.w, self.theme, border, placeholder: ph, hint: hint)
         let panel = self.expanded_panel(lines.len() + below.len() + view.lines.len() + 1)
         for l in panel {
             lines.push(l)
@@ -636,6 +640,7 @@ impl Ui {
                 self.refresh_ctx()
             }
             AgentEnd(o) => {
+                self.last_failed = o.stop == types.StopReason.Error
                 self.tok_in += o.usage.input
                 self.tok_out += o.usage.output
                 self.cache_read += o.usage.cache_read
