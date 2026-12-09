@@ -1350,6 +1350,30 @@ test "_meta.outputSchema holds the answer to a schema: retry, then the value in 
     finish(r)
 }
 
+test "_meta.outputSchema: a cancel during the first attempt means no retry call" {
+    let script = Script { steps: [], hang: true, finish_anyway: true }
+    let r = rig(script, [])
+    let sid = open(r, here())
+    req(
+        r,
+        3,
+        "session/prompt",
+        "\{\"sessionId\":\"{sid}\",\"prompt\":[\{\"type\":\"text\",\"text\":\"count\"\}],\"_meta\":\{\"outputSchema\":\{\"type\":\"object\",\"required\":[\"n\"]\}\}\}",
+    )
+    let _ = await_line(
+        r,
+        "partial text",
+        fn(m) => jsonx.get_str(m, "method") == some("session/update"),
+    )
+    send(
+        r,
+        "\{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":\{\"sessionId\":\"{sid}\"\}\}",
+    )
+    assert_eq(stop_reason(response(r, 3)), "cancelled")
+    assert_eq(script.sizes_seen.len(), 1)
+    finish(r)
+}
+
 // ---- session/list, content blocks, commands, usage, config options, terminals -----------------
 
 fn caps_of(r: Rig) -> json.Value {
