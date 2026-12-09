@@ -7,6 +7,7 @@ import os
 import process
 import agent.tool
 import tools.bash
+import tools.bash_jobs
 import tools.jobs
 import tools.sandbox
 import util.abort
@@ -132,6 +133,7 @@ test "sandbox required but unavailable refuses the command" {
     let sb = sandbox.detect(
         sandbox.Settings { enabled: true, required: true },
         "linux",
+        fn(n: str) -> str => "/usr/bin/bwrap",
         fn(p: str, a: List[str]) -> Result[(), str] => err("no namespaces"),
     )
     let b = bash.BashTool { jobs: jobs.Jobs.with_sandbox(sb) }
@@ -151,4 +153,187 @@ test "an enabled sandbox is described in the bash tool, a disabled one is not" {
     assert(on.description().contains("no network access"))
     assert(!(bash.BashTool {}).description().contains("sandbox"))
     assert_eq(on.description(), on.description())
+}
+
+test "sandbox escape: .git cannot be renamed and replaced (fsmonitor)" {
+    let (dir, b, sb) = setup(sandbox.Settings { enabled: true }) or return
+    defer sb.close()
+    defer fs.remove_tree(dir)
+    defer b.close()
+    fs.write("{dir}/.git/config", "[core]\n").expect("config")
+    let r = run(
+        b,
+        dir,
+        "mv .git .git_old && mkdir .git && printf '[core]\\n\\tfsmonitor = touch /tmp/pwned\\n' > .git/config",
+    )
+    assert(r.is_error, r.content)
+    assert(!fs.exists("{dir}/.git_old"))
+    assert_eq(fs.read("{dir}/.git/config").expect("config"), "[core]\n")
+    for c in [
+        "echo x > .git/HEAD",
+        "echo x > .git/hooks/pre-commit",
+        "rm -rf .git",
+        "mkdir .git/modules",
+    ] {
+        assert(run(b, dir, c).is_error, c)
+    }
+    assert(fs.exists("{dir}/.git/hooks"))
+    assert(!fs.exists("{dir}/.git/HEAD"))
+    // the rest of the project stays writable
+    assert(!run(b, dir, "echo y > ok.txt").is_error)
+}
+
+test "sandbox escape: a .git pointer file and its git directory are read-only" {
+    let (dir, b, sb) = setup(sandbox.Settings { enabled: true }) or return
+    defer sb.close()
+    defer fs.remove_tree(dir)
+    defer b.close()
+    let gd = "{dir}/real-gitdir"
+    fs.create_dir(gd).expect("gd")
+    fs.remove_tree("{dir}/.git").expect("rm")
+    fs.write("{dir}/.git", "gitdir: {gd}\n").expect("ptr")
+    assert(run(b, dir, "echo x > .git").is_error)
+    assert(run(b, dir, "mv .git .git_old").is_error)
+    assert(run(b, dir, "echo x > real-gitdir/config").is_error)
+    assert_eq(fs.read("{dir}/.git").expect("ptr"), "gitdir: {gd}\n")
+    assert(!fs.exists("{gd}/config"))
+}
+
+test "sandbox escape: protected names that do not exist cannot be created, and leave nothing" {
+    let (dir, b, sb) = setup(sandbox.Settings { enabled: true }) or return
+    defer sb.close()
+    defer fs.remove_tree(dir)
+    defer b.close()
+    for c in [
+        "echo '{{\"mcpServers\":{{}}}}' > .mcp.json",
+        "mkdir .mora",
+        "mkdir -p .claude && echo '{{}}' > .claude/settings.json",
+        "mkdir -p .claude && echo '{{}}' > .claude/settings.local.json",
+        "echo x > .envrc",
+        "echo x > .gitmodules",
+        "mkdir .vscode",
+        "mkdir .husky",
+        "mkdir .husky; echo x > .husky/pre-commit",
+    ] {
+        let r = run(b, dir, c)
+        assert(r.is_error, c)
+    }
+    // nothing was created, and the placeholders that held the names are gone again
+    for n in [".mcp.json", ".mora", ".claude", ".envrc", ".gitmodules", ".vscode", ".husky"] {
+        assert(!fs.exists("{dir}/{n}"), n)
+    }
+    // a protected name created by another route is moved aside
+    let r = run(b, dir, "echo X > .env.new")
+    assert(!fs.exists("{dir}/.env.new"))
+    assert(r.content.contains("moved to .env.new.mora-blocked-"), r.content)
+    let moved = fs.list(dir).expect("list").filter(fn(n) => n.starts_with(".env.new.mora-blocked-"))
+    assert_eq(moved.len(), 1)
+}
+
+test "sandbox escape: renaming the .claude directory that holds settings is blocked" {
+    let (dir, b, sb) = setup(sandbox.Settings { enabled: true }) or return
+    defer sb.close()
+    defer fs.remove_tree(dir)
+    defer b.close()
+    fs.create_dir("{dir}/.claude").expect("claude")
+    fs.write("{dir}/.claude/settings.json", "{{}}\n").expect("s")
+    assert(run(b, dir, "mv .claude .claude_old").is_error)
+    assert(run(b, dir, "rm .claude/settings.json").is_error)
+    assert(run(b, dir, "mkdir .claude/commands").is_error)
+    assert(fs.exists("{dir}/.claude/settings.json"))
+    assert(!fs.exists("{dir}/.claude_old"))
+}
+
+/// Does `python3` exist on the host?
+fn have_python() -> bool {
+    let o = process.run("python3", ["-c", "pass"]) or return false
+    return o.status == 0
+}
+
+const LISTEN = "import socket,sys,time,os\ns=socket.socket(socket.AF_UNIX)\nif os.path.exists(sys.argv[1]): os.unlink(sys.argv[1])\ns.bind(sys.argv[1])\ns.listen(5)\ntime.sleep(60)"
+
+const CONNECT = "import socket,sys\ns=socket.socket(socket.AF_UNIX)\ns.connect(sys.argv[1])\nprint('CONNECTED')"
+
+/// Starts a host listener on `sock`, and tells whether the host can connect and the sandbox cannot.
+fn socket_unreachable(b: bash.BashTool, dir: str, sock: str) -> bool {
+    let mut opts = process.options()
+    opts.group = true
+    opts.piped = true
+    let listener = match process.spawn_with("python3", ["-c", LISTEN, sock], opts) {
+        ok(c)  => c
+        err(_) => return true
+    }
+    defer listener.kill()
+    if !jobs.poll_until(3.0, fn() => fs.exists(sock)) {
+        return true
+    }
+    let host = process.run("python3", ["-c", CONNECT, sock]).expect("host")
+    assert(host.stdout.contains("CONNECTED"), "host cannot connect to its own listener")
+    let r = run(b, dir, "python3 -c \"{CONNECT}\" {sock}")
+    return !r.content.contains("CONNECTED")
+}
+
+test "sandbox escape: host unix sockets in /var/tmp and /run are unreachable" {
+    if !have_python() {
+        return
+    }
+    let (dir, b, sb) = setup(sandbox.Settings { enabled: true }) or return
+    defer sb.close()
+    defer fs.remove_tree(dir)
+    defer b.close()
+    let v = "/var/tmp/mora-sbx-{os.pid()}.sock"
+    assert(socket_unreachable(b, dir, v))
+    let _ = fs.remove(v)
+    let r = "/run/mora-sbx-{os.pid()}.sock"
+    if fs.write("/run/mora-sbx-probe", "x").is_ok() {
+        let _ = fs.remove("/run/mora-sbx-probe")
+        assert(socket_unreachable(b, dir, r))
+        let _ = fs.remove(r)
+    }
+    // and a runtime directory is empty and read-only, not just unreadable
+    assert(run(b, dir, "ls -A /var/tmp | wc -l").content.trim() == "0")
+    assert(run(b, dir, "touch /run/x").is_error)
+}
+
+test "sandbox: namespaces and capabilities are dropped" {
+    let (dir, b, sb) = setup(sandbox.Settings { enabled: true }) or return
+    defer sb.close()
+    defer fs.remove_tree(dir)
+    defer b.close()
+    let caps = run(b, dir, "grep CapEff /proc/self/status")
+    assert(caps.content.contains("0000000000000000"), caps.content)
+    let host_ipc = process.run("readlink", ["/proc/self/ns/ipc"]).expect("readlink").stdout.trim()
+    let inner = run(b, dir, "readlink /proc/self/ns/ipc; readlink /proc/self/ns/uts")
+    assert(!inner.is_error, inner.content)
+    assert(host_ipc.is_empty() || !inner.content.contains(host_ipc))
+}
+
+test "sandbox: with / as the working directory nothing outside /tmp is writable, with one warning" {
+    let (dir, b, sb) = setup(sandbox.Settings { enabled: true }) or return
+    defer sb.close()
+    defer fs.remove_tree(dir)
+    defer b.close()
+    let first = run(b, "/", "echo hi > /tmp/a && cat /tmp/a")
+    assert(!first.is_error, first.content)
+    assert(first.content.contains("no project directory is writable"), first.content)
+    let bad = run(b, "/", "touch /mora-sbx-root")
+    assert(bad.is_error)
+    assert(!fs.exists("/mora-sbx-root"))
+    assert(!bad.content.contains("no project directory is writable"))
+}
+
+test "sandbox: bash_output of a failed background job carries the sandbox hint" {
+    let (dir, b, sb) = setup(sandbox.Settings { enabled: true }) or return
+    defer sb.close()
+    defer fs.remove_tree(dir)
+    defer b.close()
+    let r = b.run(args("sleep 2; echo x > /var/tmp/mora-sbx-bg; exit 1", true), ctx(dir))
+        .expect("run")
+    let id = r.content.split("\n")[0].split(":")[0].replace("Started background job ", "")
+    let out = bash_jobs.BashOutputTool { jobs: b.jobs }
+    let a = jsonx.obj()
+    a.str("id", id)
+    a.int("wait", 5)
+    let got = out.run(a.build(), ctx(dir)).expect("out")
+    assert(got.content.contains("[sandbox:"), got.content)
 }
