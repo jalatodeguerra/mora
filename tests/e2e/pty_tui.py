@@ -193,7 +193,7 @@ tail = t.buf[-200:]
 check("cursor is shown again on exit", b"\x1b[?25h" in t.buf[-400:], repr(tail))
 check("terminal modes restored (paste mode off)", b"\x1b[?2004l" in t.buf)
 vt = screen_of(t)
-check("the printed details stay in the final output once", vt.text().count("1 tool") == 1, str(vt.text().count("1 tool")))
+check("the tool line stays in the final output once", vt.text().count("◆ read hello.txt") == 1, str(vt.text().count("◆ read hello.txt")))
 
 # --- scenario 2: slash command, Esc/Ctrl+C handling ----------------------------------------
 pid, fd = start(["--model", "mock/default", "--no-session"])
