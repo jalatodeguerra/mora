@@ -491,6 +491,7 @@ echo "== structured output (--output-schema)"
 cat > "$WORK/schema.json" <<'JSON'
 {"type": "object", "properties": {"answer": {"type": "integer"}}, "required": ["answer"], "additionalProperties": false}
 JSON
+mkdir -p "$WORK" && : > "$WORK/requests.jsonl"
 OUT="$(mora -p "what is the answer" --model mock/schema-retry --no-session --output-schema "$WORK/schema.json" 2>"$WORK/err_s1")"
 [ "$OUT" = '{"answer":42}' ] && ok "--output-schema prints only the validated JSON (after one retry)" || bad "output-schema stdout: $OUT / $(cat "$WORK/err_s1")"
 [ "$(req_query 'len(posts)')" = "2" ] && contains "$(req_query 'json.dumps(posts[-2]["body"]["messages"][-1]["content"])')" "Required output format" && ok "the schema went into the user turn" || bad "schema instruction"
