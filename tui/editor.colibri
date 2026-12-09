@@ -167,6 +167,15 @@ impl Editor {
         self.insert(s)
     }
 
+    /// Switches the masked (secret) mode; the kill buffer is dropped either way, so a secret
+    /// can never be yanked back after the mode changed.
+    pub fn set_masked(self, on: bool) {
+        if self.masked != on {
+            self.killed = ""
+        }
+        self.masked = on
+    }
+
     /// Empties the buffer.
     pub fn clear(self) {
         self.set_text("")
@@ -284,7 +293,9 @@ impl Editor {
     fn splice(self, a: int, b: int) {
         let line = self.lines[self.row]
         let removed = line[a..b]
-        self.killed = self.line_str(removed, true)
+        if !self.masked {
+            self.killed = self.line_str(removed, true)
+        }
         let kept = line[0..a]
         kept.extend(line[b..])
         self.lines[self.row] = kept

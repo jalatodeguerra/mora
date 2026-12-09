@@ -489,3 +489,25 @@ test "a masked editor draws a dot per character and keeps the text" {
     ed.masked = false
     assert(ed.render(20, ansi.Theme.plain(), ansi.GREY_SGR).lines[1].contains("sk-secret"))
 }
+
+test "a masked editor never fills the kill buffer, and drops it when the mode changes" {
+    let ed = mk("sk-secret")
+    ed.set_masked(true)
+    ed.handle_key(ctrl('u'))
+    assert_eq(ed.text(), "")
+    ed.set_masked(false)
+    ed.handle_key(ctrl('y'))
+    assert_eq(ed.text(), "")
+    // a kill made before the masked mode is gone too
+    let e2 = mk("plain text")
+    e2.handle_key(ctrl('u'))
+    e2.set_masked(true)
+    e2.set_masked(false)
+    e2.handle_key(ctrl('y'))
+    assert_eq(e2.text(), "")
+    // the normal mode still yanks
+    let e3 = mk("abc")
+    e3.handle_key(ctrl('u'))
+    e3.handle_key(ctrl('y'))
+    assert_eq(e3.text(), "abc")
+}

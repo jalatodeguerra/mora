@@ -65,6 +65,8 @@ pub enum Msg {
         error: str?,
         added: bool,
     )
+    /// The test of the key just saved for provider `id` (request number `seq`) ended.
+    KeyChecked(id: str, seq: int, probe: providers.KeyProbe)
     /// A `/compact` finished (`error` set when it failed).
     CompactDone(error: str?)
     /// A `!cmd` finished.
@@ -171,10 +173,12 @@ class Ui {
     entry: provider.Entry? = none
     /// Provider whose action menu is open.
     action_id: str = ""
-    /// Provider whose catalog is being fetched to check the key just saved, and the HTTP status
-    /// of a rejection that fetch survived by dropping the key.
-    key_check: str = ""
-    key_rejected: str? = none
+    /// Number of the latest test of a saved key (a result with another number is stale), and
+    /// what the editor held before a key or URL entry started (given back when it ends).
+    key_seq: int = 0
+    entry_draft: str = ""
+    /// Queued prompts given back while a key entry was open; they join the draft afterwards.
+    back_queue: str = ""
     /// Provider a pending `/provider remove` confirmation is about.
     confirm_id: str = ""
     /// The question of the model on screen, where its answer goes, and what the editor held
@@ -224,6 +228,14 @@ const HISTORY_CAP = 300
 const RESIZE_SETTLE = 0.15
 
 // ---- background jobs --------------------------------------------------------------------------
+
+/// Whether the environment variable `name` is set to something.
+fn env_is_set(name: str) -> bool {
+    if let some(v) = os.env(name) {
+        return !v.trim().is_empty()
+    }
+    return false
+}
 
 fn read_terminal(ch: Channel[Msg]) {
     while true {
@@ -307,6 +319,11 @@ fn load_provider_models(reg: providers.Registry, id: str, added: bool, ch: Chann
             ),
         )
     }
+}
+
+/// Tests the key just saved for `id`: only that key, against the model list.
+fn key_check_job(spec: providers.ProviderSpec, key: str, seq: int, ch: Channel[Msg]) {
+    ch.send(Msg.KeyChecked(id: spec.id, seq: seq, probe: providers.probe_key(spec, key)))
 }
 
 fn files_job(cwd: str, ch: Channel[Msg]) {
@@ -518,7 +535,7 @@ impl Ui {
             ph = if p.typing { p.placeholder() } else { "Answer the question above" }
             hint = ""
         }
-        self.ed.masked = self.secret_input()
+        self.ed.set_masked(self.secret_input())
         if let some(f) = self.form {
             ph = f.placeholder()
             hint = ""
@@ -632,6 +649,7 @@ impl Ui {
             ProviderModels(id, items, windows, error, added) => {
                 self.on_provider_models(id, items, windows, error, added)
             }
+            KeyChecked(id, seq, probe) => self.on_key_checked(id, seq, probe)
             CompactDone(error) => {
                 self.busy = ""
                 if let some(e) = error {
@@ -873,6 +891,16 @@ impl Ui {
     /// Puts `text` in front of what is in the editor.
     fn give_back(self, text: str) {
         if text.is_empty() {
+            return
+        }
+        if self.ed.masked || self.entry.is_some() || self.form.is_some() {
+            // never into a field that is a secret (or an input of the provider menu): the
+            // prompts go back to the editor when that entry ends
+            self.back_queue = if self.back_queue.is_empty() {
+                text
+            } else {
+                "{self.back_queue}\n\n{text}"
+            }
             return
         }
         let cur = self.ed.text()
@@ -1961,9 +1989,6 @@ impl Ui {
             self.windows[k] = v
         }
         self.cat_loading.remove(id)
-        if self.key_check == id {
-            self.report_key_check(id, items, error)
-        }
         let one = if let some(spec) = self.pick { spec.scope == id } else { false }
         if let some(e) = error {
             self.cat_err[id] = e
@@ -2031,6 +2056,11 @@ impl Ui {
     /// Whether what is typed is a secret (an API key): drawn as dots, kept out of the history
     /// and of the slash and file menus.
     fn secret_input(self) -> bool {
+        if self.asking.is_some() {
+            // the answer to a question of the model is typed in the clear; the key being
+            // typed is set aside and comes back (masked) once the question is answered
+            return false
+        }
         if let some(en) = self.entry {
             if en.kind == provider.EntryKind.ApiKey {
                 return true
@@ -2085,12 +2115,13 @@ impl Ui {
     fn open_actions(self, id: str) {
         let spec = self.b.registry.get(id) or return
         let source = self.b.registry.key_source(spec)
+        let saved = keystore.get(keystore.path_in(self.b.home), id).is_some()
         self.action_id = id
         self.menu = some(
             commands.Menu.new(
                 commands.MenuKind.Choice,
                 provider.actions_title(spec, source),
-                provider.actions(spec, source, self.is_custom(id)),
+                provider.actions(spec, source, self.is_custom(id), saved),
             ),
         )
     }
@@ -2112,14 +2143,31 @@ impl Ui {
     fn start_entry(self, kind: provider.EntryKind, id: str) {
         self.entry = some(provider.Entry { kind: kind, id: id })
         self.menu = none
+        self.entry_draft = self.ed.text()
         self.ed.clear()
+        self.ed.set_masked(kind == provider.EntryKind.ApiKey)
+    }
+
+    /// Ends a key or URL entry: the buffer is emptied (and unmasked, its kill buffer dropped)
+    /// and the draft of the composer comes back.
+    fn end_entry(self) {
+        self.entry = none
+        self.ed.clear()
+        self.ed.set_masked(false)
+        self.ed.set_text(self.entry_draft)
+        self.entry_draft = ""
+        self.give_back_pending()
+    }
+
+    fn give_back_pending(self) {
+        let t = self.back_queue
+        self.back_queue = ""
+        self.give_back(t)
     }
 
     fn cancel_entry(self) {
         let en = self.entry or return
-        self.entry = none
-        self.ed.clear()
-        self.ed.masked = false
+        self.end_entry()
         self.notice(
             transcript.Level.Dim,
             if en.kind == provider.EntryKind.ApiKey {
@@ -2146,17 +2194,15 @@ impl Ui {
         self.cat_err.remove(id)
     }
 
-    /// Saves the typed key in mora's key store, then fetches the provider's catalog to see
-    /// whether the key works (the answer arrives as `ProviderModels`). The key is never shown.
+    /// Saves the typed key in mora's key store, then tests that key alone against the provider's
+    /// model list (the answer arrives as `KeyChecked`). The key is never shown.
     fn save_key(self, id: str, text: str) {
         let key = text.trim()
         if let some(e) = provider.check_key(key) {
             self.notice(transcript.Level.Error, e)
             return
         }
-        self.entry = none
-        self.ed.clear()
-        self.ed.masked = false
+        self.end_entry()
         let path = keystore.path_in(self.b.home)
         match keystore.set(path, id, key) {
             ok(_) => {}
@@ -2166,37 +2212,31 @@ impl Ui {
             }
         }
         self.refresh_provider(id)
+        self.key_seq += 1
+        let seq = self.key_seq
         if let some(name) = self.env_in_use(id) {
-            self.notice(
-                transcript.Level.Warn,
-                "${name} is set and still takes precedence over the saved key",
-            )
+            // the variable wins: the saved key is not the one in use, so testing the catalog
+            // (with the variable's key) would say nothing about it
+            let none_probe = providers.KeyProbe { status: 0, models: 0, public: false, error: "" }
+            let (_, text) = provider.key_check_message(id, none_probe, some(name))
+            self.notice(transcript.Level.Warn, text)
+            return
         }
-        self.key_check = id
-        self.key_rejected = none
-        self.cat_loading.add(id)
-        let _ = go load_provider_models(self.b.registry, id, false, self.ch)
+        let spec = self.b.registry.get(id) or return
+        let _ = go key_check_job(spec, key, seq, self.ch)
     }
 
-    /// The catalog fetch after a saved key ended: say whether the key works.
-    fn report_key_check(self, id: str, items: List[commands.MenuItem], error: str?) {
-        let rejected = self.key_rejected
-        self.key_check = ""
-        self.key_rejected = none
-        let n = items.filter(fn(i) => !i.skip).len()
-        let (good, text) = provider.key_check_message(id, n, error, rejected)
+    /// The test of a saved key ended: say what it found (stale results are dropped).
+    fn on_key_checked(self, id: str, seq: int, probe: providers.KeyProbe) {
+        if seq != self.key_seq {
+            return
+        }
+        let (good, text) = provider.key_check_message(id, probe, none)
         self.notice(if good { transcript.Level.Dim } else { transcript.Level.Warn }, text)
     }
 
-    /// A warning of a background job; the "key rejected, retrying without it" one of the check
-    /// that follows a saved key is folded into the result of that check.
+    /// A warning of a background job.
     fn on_warn(self, text: str) {
-        if !self.key_check.is_empty() && text.contains("`{self.key_check}`") {
-            if let some(st) = provider.warned_rejection(text) {
-                self.key_rejected = some(st)
-                return
-            }
-        }
         self.notice(transcript.Level.Warn, text)
     }
 
@@ -2231,8 +2271,7 @@ impl Ui {
             self.notice(transcript.Level.Error, e)
             return
         }
-        self.entry = none
-        self.ed.clear()
+        self.end_entry()
         match config.read_raw(self.b.home) {
             ok(raw) => {
                 if !config.provider_ids(raw).contains(id) {
@@ -2244,6 +2283,10 @@ impl Ui {
                 self.notice(transcript.Level.Error, "{e}")
                 return
             }
+        }
+        let mut old_url = ""
+        if let some(sp) = self.b.registry.get(id) {
+            old_url = if sp.openai_base.is_empty() { sp.anthropic_base } else { sp.openai_base }
         }
         match config.update(
             self.b.home,
@@ -2273,31 +2316,40 @@ impl Ui {
             transcript.Level.Dim,
             "base URL of {id} is {url} (saved in {self.b.home}/config.json)",
         )
+        if keystore.get(keystore.path_in(self.b.home), id).is_some() {
+            for w in provider.key_url_warnings(id, old_url, url) {
+                self.notice(transcript.Level.Warn, w)
+            }
+        }
     }
 
     /// After a failed run: when the error is about the API key, say where to set it.
     fn hint_key_error(self, reason: str?) {
         let r = reason or return
-        let cur = self.model_ref or self.b.models[0]
-        if let some(h) = provider.key_error_hint(r, cur.provider) {
+        if let some(h) = provider.key_error_hint(r) {
             self.notice(transcript.Level.Dim, h)
         }
     }
 
     fn start_form(self) {
         self.form = some(provider.Form.new())
+        self.entry_draft = self.ed.text()
         self.ed.clear()
     }
 
     fn cancel_form(self) {
         self.form = none
         self.ed.clear()
+        self.ed.set_masked(false)
+        self.ed.set_text(self.entry_draft)
+        self.entry_draft = ""
+        self.give_back_pending()
         self.notice(transcript.Level.Dim, "add provider: cancelled")
     }
 
     fn form_submit(self, text: str) {
         let f = self.form or return
-        if let some(e) = f.accept(text, self.b.registry.ids()) {
+        if let some(e) = f.accept(text, self.b.registry.ids(), env_is_set) {
             self.notice(transcript.Level.Error, e)
             return
         }
@@ -2337,6 +2389,10 @@ impl Ui {
     /// (the catalog fetch doubles as the check that the server answers).
     fn finish_form(self, f: provider.Form) {
         self.form = none
+        self.ed.set_masked(false)
+        self.ed.set_text(self.entry_draft)
+        self.entry_draft = ""
+        self.give_back_pending()
         let spec = f.spec()
         let wire = f.wire.to_str()
         match config.update(
@@ -2389,7 +2445,7 @@ impl Ui {
         }
         if self.form.is_some() {
             let f = self.form or return
-            if let some(e) = f.accept(value, []) {
+            if let some(e) = f.accept(value, [], env_is_set) {
                 self.notice(transcript.Level.Error, e)
                 return
             }
@@ -2486,6 +2542,20 @@ impl Ui {
         }
         self.clear_catalogs()
         self.notice(transcript.Level.Dim, "removed provider {id} from {self.b.home}/config.json")
+        if builtin.is_empty() {
+            // the saved key belongs to the provider: it goes with it
+            let kp = keystore.path_in(self.b.home)
+            match keystore.remove(kp, id) {
+                ok(true) => {
+                    self.notice(transcript.Level.Dim, "removed the saved key of {id} from {kp}")
+                }
+                ok(false) => {}
+                err(e) => self.notice(
+                    transcript.Level.Warn,
+                    "the saved key of {id} was not removed from {kp}: {e}",
+                )
+            }
+        }
         if !builtin.is_empty() {
             self.notice(transcript.Level.Dim, "`{id}` is the built-in provider again")
         }

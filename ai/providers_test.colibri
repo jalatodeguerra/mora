@@ -304,3 +304,36 @@ test "a registry with a key store uses it, and refresh_key forgets the cached ke
     assert(keystore.remove(store, "kv-unset-zz").is_ok())
     assert_eq(reg.keys_for(spec), [])
 }
+
+test "probe_key tests only the given key and notices a public catalog" {
+    let spec = providers.opencode_go()
+    let seen: List[str] = []
+    let get = fn(url: str, h: Map[str, str]) -> Result[providers.Reply] {
+        seen.push(h.get("authorization") or "-")
+        let a = h.get("authorization") or ""
+        if a == "Bearer good" || a == "Bearer old" {
+            return ok(providers.Reply { status: 200, body: r#"{"data":[{"id":"m"}]}"# })
+        }
+        if a == "" {
+            return ok(providers.Reply { status: 401, body: "no" })
+        }
+        return ok(providers.Reply { status: 403, body: "no" })
+    }
+    let good = providers.probe_key_with(spec, "good", get)
+    assert(good.verified())
+    assert_eq(good.models, 1)
+    assert_eq(seen, ["Bearer good", "-"])
+    let bad = providers.probe_key_with(spec, "bad", get)
+    assert(bad.rejected())
+    assert(!bad.verified())
+    let public = providers.probe_key_with(
+        spec,
+        "whatever",
+        fn(url, h) => ok(providers.Reply { status: 200, body: r#"{"data":[{"id":"m"}]}"# }),
+    )
+    assert(public.public)
+    assert(!public.verified())
+    let down = providers.probe_key_with(spec, "k", fn(url, h) => err("connection refused"))
+    assert(!down.error.is_empty())
+    assert(!down.verified())
+}

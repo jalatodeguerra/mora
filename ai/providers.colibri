@@ -567,6 +567,60 @@ pub fn fetch_models_with(
     return parse_models(r.body)
 }
 
+/// What a test of one key against the model catalog found.
+pub struct KeyProbe {
+    /// HTTP status of the request with the key (0: no reply).
+    pub status: int
+    /// Models listed by the request with the key.
+    pub models: int
+    /// The catalog also answered without any key: it proves nothing about the key.
+    pub public: bool
+    /// Why the check could not run or failed (not an HTTP rejection); empty when it ran.
+    pub error: str
+}
+
+impl KeyProbe {
+    /// The key was refused (401/403).
+    pub fn rejected(self) -> bool => self.status == 401 || self.status == 403
+
+    /// The catalog accepted the key and refuses requests without one: the key is valid.
+    pub fn verified(self) -> bool {
+        return self.error.is_empty() && self.status >= 200 && self.status < 300 && !self.public
+    }
+}
+
+/// Tests ONLY `key` (never another candidate, never the saved ones) against the catalog of
+/// `spec`: one request with the key, and, when that works, one without, to see whether the
+/// catalog is public (then a 200 says nothing about the key). `get` is the transport.
+pub fn probe_key_with(
+    spec: ProviderSpec,
+    key: str,
+    get: fn(str, Map[str, str]) -> Result[Reply],
+) -> KeyProbe {
+    if spec.models_url.is_empty() {
+        return KeyProbe { status: 0, models: 0, public: false, error: "it has no model list URL" }
+    }
+    let r = get(spec.models_url, catalog_headers(spec, some(key))) or |e| {
+        return KeyProbe { status: 0, models: 0, public: false, error: "{e}" }
+    }
+    if r.status == 401 || r.status == 403 {
+        return KeyProbe { status: r.status, models: 0, public: false, error: "" }
+    }
+    if r.status < 200 || r.status >= 300 {
+        let e = errors.from_http(r.status, r.body)
+        return KeyProbe { status: r.status, models: 0, public: false, error: "{e}" }
+    }
+    let n = (parse_models(r.body) or []).len()
+    let mut public = false
+    if let ok(r2) = get(spec.models_url, catalog_headers(spec, none)) {
+        public = r2.status >= 200 && r2.status < 300
+    }
+    return KeyProbe { status: r.status, models: n, public: public, error: "" }
+}
+
+/// `probe_key_with` over the network.
+pub fn probe_key(spec: ProviderSpec, key: str) -> KeyProbe => probe_key_with(spec, key, http_get)
+
 /// The set of known providers, with a per-provider catalog cache.
 pub class Registry {
     specs: Map[str, ProviderSpec]
