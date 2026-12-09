@@ -38,7 +38,7 @@ $ colibri build . -o mora && ./mora -p "..."                      # one executab
 | `--json` | print agent events as JSONL on stdout |
 | `-v, --verbose` | show thinking, token usage and the session path on stderr |
 | `--cwd DIR` | working directory for tools (default: current) |
-| `--image FILE` | attach an image (PNG, JPEG, GIF, WebP; max 5 MB) to the prompt; repeatable (see Images) |
+| `--image FILE` | attach an image (PNG, JPEG, GIF, WebP; max 3.75 MB) to the prompt; repeatable (see Images) |
 | `--edit-mode hashline\|replace` | file editing style (default `hashline`, see below; also `$MORA_EDIT_MODE`, `edit_mode` in `config.json`) |
 | `--no-skills` | do not discover or list skills |
 | `--list-resources` | list discovered context files, skills and prompt templates, then exit (same as `mora config`) |
@@ -327,8 +327,11 @@ Shift+Enter is usually not distinguishable from Enter: use **Ctrl+J** for a newl
 
 ### Images
 
-Models can see images: PNG, JPEG, GIF and WebP, detected by their magic bytes, at most 5 MiB per file
-(a bigger file or another format is a clear error). An image is stored base64-encoded in the message
+Models can see images: PNG, JPEG, GIF and WebP, detected by their magic bytes, at most 3.75 MiB per file (5 MB as base64, what Bedrock-backed gateways accept) and 8000 px on a side
+(a bigger file, an over-wide image or another format is a clear error; the size is read from the header).
+At most 20 images go into one request (the newest; older ones become an `[image omitted: ...]` text),
+and a model that rejects images gets placeholders (or descriptions from the vision model) and the
+request is retried once instead of the session failing for good. An image is stored base64-encoded in the message
 (`images` list with `media_type`, `data`, `name` in the session JSONL), so sessions stay self-contained
 and old session files without it still load. Ways in:
 
@@ -688,7 +691,7 @@ priority first, `~/.mora/mcp.json`, `./.cursor/mcp.json`, `./.mcp.json` (Claude 
 `${VAR}` / `${VAR:-default}` are expanded from the environment, `"disabled": true` skips an entry,
 `timeout` is seconds per tool call (default 120). Every server's tools become mora tools named
 `mcp__<server>__<tool>` with the server's `inputSchema`; text results are returned as text, images and
-audio become a one-line placeholder; PNG, JPEG, GIF and WebP images (up to 5 MB) are passed to the model as real images
+audio become a one-line placeholder; PNG, JPEG, GIF and WebP images (up to 3.75 MB) are passed to the model as real images
 (see Images); `isError` results are error results.
 **Trust.** Project files are repo-supplied and start programs, so they only load for a trusted project;
 `~/.mora/mcp.json` (user level) always loads. See [Project trust](#project-trust). All servers are connected at startup in parallel; one that fails to start or answer is skipped with a

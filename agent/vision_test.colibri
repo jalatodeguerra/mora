@@ -67,10 +67,11 @@ test "capability: config override, then rejection, catalog, heuristic, unknown" 
     assert(d.accepts(testkit.model("p/mystery")))
 }
 
-test "capability: a rejection counts only with a vision model configured" {
+test "capability: a rejection counts with or without a vision model" {
     let none_cfg = vision.Describer.new(testkit.Scripted { steps: [] }, vision.Settings {})
+    assert(none_cfg.reject(testkit.model("p/mystery")))
     assert(!none_cfg.reject(testkit.model("p/mystery")))
-    assert(none_cfg.accepts(testkit.model("p/mystery")))
+    assert(!none_cfg.accepts(testkit.model("p/mystery")))
     let d = vision.Describer.new(
         testkit.Scripted { steps: [] },
         vision.Settings { model: some(testkit.model("p/vis")) },
@@ -256,12 +257,61 @@ test "an image error from an unknown model converts the images and retries once"
     assert_eq(v.requests.len(), 1)
 }
 
-test "an image error without a vision model stays an error" {
-    let (backend, m, _) = routes([testkit.Step.Fail(error: image_rejection())], [])
+test "an image error without a vision model strips the images to a placeholder and retries" {
+    let (backend, m, _) = routes(
+        [
+            testkit.Step.Fail(error: image_rejection()),
+            testkit.Step.Reply(msg: testkit.reply("fine")),
+            testkit.Step.Reply(msg: testkit.reply("next")),
+        ],
+        [],
+    )
     let a = testkit.make_agent(backend, store.MemoryStore.new(), [])
     let out = a.run_with_images("what?", [png("c.png")])
-    assert_eq(out.stop, types.StopReason.Error)
-    assert_eq(m.requests.len(), 1)
+    assert_eq(out.stop, types.StopReason.Stop)
+    assert_eq(out.text, "fine")
+    assert_eq(m.requests.len(), 2)
+    assert(user_text(m.requests[1].messages[0]).contains("[image: c.png]"))
+    // the session goes on instead of failing for good
+    let out2 = a.run("more")
+    assert_eq(out2.text, "next")
+    assert(user_text(m.requests[2].messages[0]).contains("[image: c.png]"))
+}
+
+test "a deepseek model without a vision model gets placeholders at once" {
+    let r = Map[str, testkit.Scripted]()
+    let m = testkit.Scripted { steps: [testkit.Step.Reply(msg: testkit.reply("ok"))] }
+    r["deepseek-chat"] = m
+    let a = testkit.make_agent(
+        testkit.ByModel { routes: r },
+        store.MemoryStore.new(),
+        [],
+        model_id: "p/deepseek-chat",
+    )
+    a.run_with_images("look", [png("c.png")])
+    assert(user_text(m.requests[0].messages[0]).contains("[image: c.png]"))
+}
+
+test "limit_images keeps the newest images and turns older ones into placeholders" {
+    let msgs: List[types.Message] = []
+    for i in 0..25 {
+        msgs.push(types.Message.user_with("m{i}", [png("i{i}.png")]))
+    }
+    let out = vision.limit_images(msgs, vision.MAX_IMAGES)
+    assert_eq(out.len(), 25)
+    assert_eq(vision.count_images(out), 20)
+    if let User(t, images) = out[0] {
+        assert(images.is_empty())
+        assert(t.contains("[image omitted: i0.png]"))
+    }
+    if let User(_, images) = out[5] {
+        assert_eq(images.len(), 1)
+    }
+    if let User(t, images) = out[4] {
+        assert(images.is_empty())
+        assert(t.contains("i4.png"))
+    }
+    assert_eq(vision.limit_images(msgs[0..3], 20).len(), 3)
 }
 
 test "a failed description becomes a note and is not cached" {

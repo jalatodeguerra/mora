@@ -4,9 +4,85 @@ import fs
 import path
 import ai.types
 
-/// Largest image file accepted (5 MiB). Providers reject bigger ones, and the base64 text is stored
-/// in every message of the session.
-pub const MAX_BYTES = 5242880
+/// Largest image file accepted: 3.75 MiB, so that its base64 text is at most 5 MiB. Providers (and
+/// Bedrock-backed gateways) reject bigger base64 payloads, and the text is stored in every message
+/// of the session.
+pub const MAX_BYTES = 3932160
+
+/// Largest side of an image in pixels; Anthropic rejects images over 8000 px on a side.
+pub const MAX_SIDE = 8000
+
+fn be32(d: Bytes, i: int) -> int {
+    return (int(d[i]) << 24) | (int(d[i + 1]) << 16) | (int(d[i + 2]) << 8) | int(d[i + 3])
+}
+
+fn be16(d: Bytes, i: int) -> int => (int(d[i]) << 8) | int(d[i + 1])
+
+fn le16(d: Bytes, i: int) -> int => int(d[i]) | (int(d[i + 1]) << 8)
+
+fn le24(d: Bytes, i: int) -> int => int(d[i]) | (int(d[i + 1]) << 8) | (int(d[i + 2]) << 16)
+
+/// Width and height of `data` (as detected by `media_type`) read from the header; `none` when the
+/// header is truncated or unusual.
+pub fn dimensions(data: Bytes, media_type: str) -> (int, int)? {
+    if media_type == "image/png" {
+        if data.len() >= 24 {
+            return some((be32(data, 16), be32(data, 20)))
+        }
+        return none
+    }
+    if media_type == "image/gif" {
+        if data.len() >= 10 {
+            return some((le16(data, 6), le16(data, 8)))
+        }
+        return none
+    }
+    if media_type == "image/webp" {
+        if data.len() >= 30 {
+            let fourcc = data[12..16]
+            if fourcc == "VP8X".to_bytes() {
+                return some((le24(data, 24) + 1, le24(data, 27) + 1))
+            }
+            if fourcc == "VP8L".to_bytes() && data[20] == 47 {
+                let b = le24(data, 21) | (int(data[24]) << 24)
+                return some(((b & 16383) + 1, ((b >> 14) & 16383) + 1))
+            }
+            if fourcc == "VP8 ".to_bytes() {
+                return some((le16(data, 26) & 16383, le16(data, 28) & 16383))
+            }
+        }
+        return none
+    }
+    if media_type == "image/jpeg" {
+        let mut i = 2
+        while i + 9 < data.len() {
+            if data[i] != 255 {
+                i += 1
+                continue
+            }
+            let m = int(data[i + 1])
+            if m == 255 {
+                i += 1
+                continue
+            }
+            if m == 216 || m == 1 || (m >= 208 && m <= 215) {
+                i += 2
+                continue
+            }
+            let len = be16(data, i + 2)
+            // SOFn markers (not DHT, JPG, DAC) carry the size
+            if m >= 192 && m <= 207 && m != 196 && m != 200 && m != 204 {
+                return some((be16(data, i + 7), be16(data, i + 5)))
+            }
+            if len < 2 {
+                return none
+            }
+            i += 2 + len
+        }
+        return none
+    }
+    return none
+}
 
 /// The media type of `data` judged by its first bytes: PNG, JPEG, GIF or WebP; `none` for anything
 /// else (including text files with an image extension).
@@ -33,15 +109,24 @@ pub fn has_image_extension(p: str) -> bool {
     return ext == "png" || ext == "jpg" || ext == "jpeg" || ext == "gif" || ext == "webp"
 }
 
+fn limit_text() -> str => "3.75 MB (5 MB as base64)"
+
 /// Builds an image from file bytes: checks the size limit and the magic bytes.
 pub fn from_bytes(data: Bytes, name: str) -> Result[types.Image] {
     if data.len() > MAX_BYTES {
         return err(
-            "image `{name}` is {(data.len() + 1048575) / 1048576} MB; the limit is {MAX_BYTES / 1048576} MB",
+            "image `{name}` is {(data.len() + 1048575) / 1048576} MB; the limit is {limit_text()}",
         )
     }
     let mt = detect(data) or {
         return err("`{name}` is not a PNG, JPEG, GIF or WebP image")
+    }
+    if let some((w, h)) = dimensions(data, mt) {
+        if w > MAX_SIDE || h > MAX_SIDE {
+            return err(
+                "image `{name}` is {w}x{h} px; providers reject images over {MAX_SIDE} px on a side, resize it first",
+            )
+        }
     }
     return ok(types.Image { media_type: mt, data: base64.encode(data), name: name })
 }
@@ -54,7 +139,7 @@ pub fn load(full: str) -> Result[types.Image] {
     }
     if st.size > MAX_BYTES {
         return err(
-            "image `{name}` is {(st.size + 1048575) / 1048576} MB; the limit is {MAX_BYTES / 1048576} MB",
+            "image `{name}` is {(st.size + 1048575) / 1048576} MB; the limit is {limit_text()}",
         )
     }
     let data = fs.read_bytes(full) or |e| {
@@ -104,5 +189,47 @@ test "from_bytes encodes, names and limits" {
         big.push(0)
     }
     let e = from_bytes(big.to_bytes(), "big.png").err().expect("too big")
-    assert(e.message().contains("limit is 5 MB"))
+    assert(e.message().contains("limit is 3.75 MB"))
+}
+
+test "dimensions from headers" {
+    assert_eq(dimensions(tiny_png(), "image/png"), some((1, 1)))
+    assert_eq(dimensions("GIF89a\u{10}\u{0}\u{20}\u{0}".to_bytes(), "image/gif"), some((16, 32)))
+    // JPEG: SOI, APP0 (length 4), SOF0 height 0x0102 width 0x0304
+    let jpg = Bytes(
+        [
+            255, 216, 255, 224, 0, 4, 0, 0, 255, 192, 0, 17, 8, 1, 2, 3, 4, 3, 1, 34, 0, 2, 17, 1,
+            3, 17, 1,
+        ],
+    )
+    assert_eq(dimensions(jpg, "image/jpeg"), some((772, 258)))
+    // WebP VP8X: width-1 = 99 (0x63), height-1 = 199 (0xC7)
+    let webp = Bytes(
+        [
+            82, 73, 70, 70, 0, 0, 0, 0, 87, 69, 66, 80, 86, 80, 56, 88, 10, 0, 0, 0, 0, 0, 0, 0, 99,
+            0, 0, 199, 0, 0,
+        ],
+    )
+    assert_eq(dimensions(webp, "image/webp"), some((100, 200)))
+    assert_eq(dimensions(Bytes([1, 2]), "image/png"), none)
+}
+
+test "from_bytes rejects images over 8000 px" {
+    // a PNG header claiming 9000x10
+    let b = BytesBuilder()
+    b.push_bytes(tiny_png())
+    let d = b.to_bytes()
+    let patched = BytesBuilder()
+    for i in 0..d.len() {
+        if i == 18 {
+            patched.push(35)
+        } else if i == 19 {
+            patched.push(40)
+        } else {
+            patched.push(d[i])
+        }
+    }
+    let e = from_bytes(patched.to_bytes(), "wide.png").err().expect("too wide")
+    assert(e.message().contains("9000x1"))
+    assert(from_bytes(tiny_png(), "ok.png").is_ok())
 }
