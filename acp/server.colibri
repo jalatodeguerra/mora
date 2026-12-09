@@ -25,7 +25,10 @@ import ai.image
 import ai.types
 import resources.skills
 import resources.templates
+import os
 import tools.bash
+import tools.jobs
+import util.envscrub
 import util.platform
 import time
 import mcp.config as mcp_config
@@ -113,6 +116,9 @@ pub struct Env {
     /// Keep `bash` on the local machine even when the client offers terminals: the sandbox
     /// (which confines a local process) cannot apply to a process the client starts.
     pub local_bash: bool = false
+    /// Which variables the commands do not inherit (see `util.envscrub`); applied to the
+    /// command a client terminal runs as far as mora knows the names.
+    pub env_policy: envscrub.Policy = envscrub.Policy {}
 }
 
 /// An answer to a request the agent sent. The JSON is kept as text because a `Channel` carries
@@ -347,6 +353,24 @@ impl tool.Tool for ClientBashTool {
             none    => self.inner.run(args, ctx)
         }
     }
+}
+
+/// What the client terminal starts for `program args`: the same hardening a local command gets
+/// (`env -u SECRET ... GIT_CONFIG_COUNT=... program args`, see `tools.jobs.git_env` and
+/// `util.envscrub`) and the git settings again as the `env` of `terminal/create`. The client's
+/// own environment may differ from mora's, so scrubbing the names mora sees is best effort.
+fn terminal_command(
+    program: str,
+    args: List[str],
+    policy: envscrub.Policy,
+) -> (str, List[str], Map[str, str]) {
+    let vars = jobs.git_env(fn(n) => os.env(n))
+    if platform.is_windows() {
+        return (program, args, vars)
+    }
+    let names = envscrub.current(policy, vars.keys())
+    let (p, a) = envscrub.wrap(program, args, names, vars)
+    return (p, a, vars)
 }
 
 /// The answer of a `terminal/wait_for_exit` running in its own coroutine.
@@ -1214,10 +1238,19 @@ impl Server {
             args.push(a)
         }
         args.push(command)
+        let (program, targs, vars) = terminal_command(sh.program, args, self.env.env_policy)
         let cp = jsonx.obj()
         cp.str("sessionId", sid)
-        cp.str("command", sh.program)
-        cp.list("args", args.map(fn(a) => json.Value.str(a)))
+        cp.str("command", program)
+        cp.list("args", targs.map(fn(a) => json.Value.str(a)))
+        let envs: List[json.Value] = []
+        for k in vars.keys().sorted() {
+            let e = jsonx.obj()
+            e.str("name", k)
+            e.str("value", vars[k])
+            envs.push(e.build())
+        }
+        cp.list("env", envs)
         cp.str("cwd", proto.native_path(ctx.cwd))
         cp.int("outputByteLimit", TERMINAL_OUTPUT_LIMIT)
         let created = self.call_client("terminal/create", cp.build(), none)

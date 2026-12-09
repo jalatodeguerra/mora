@@ -14,6 +14,7 @@
 /// mora's own process keeps its environment (it needs the provider keys); the variables are
 /// removed from the child: on Unix with `env -u NAME ... program`, on Windows by setting them to
 /// the empty string (there is no per-program removal in `process`).
+import fs
 import json
 import os
 import util.platform
@@ -194,15 +195,35 @@ pub fn apply_names(
     names: List[str],
     windows: bool,
 ) -> (str, List[str]) {
-    if names.is_empty() {
-        return (program, args)
-    }
     if windows {
         for n in names {
             env[n] = ""
         }
         return (program, args)
     }
+    return wrap(program, args, names, Map[str, str]())
+}
+
+/// The absolute path of `env` (`/usr/bin/env`, else `/bin/env`): a `PATH` the project controls
+/// cannot substitute another program for it.
+pub fn env_program() -> str {
+    for p in ["/usr/bin/env", "/bin/env"] {
+        if fs.exists(p) {
+            return p
+        }
+    }
+    return "env"
+}
+
+/// `env -u NAME ... -- KEY=VALUE ... program args`: runs `program` without the variables in
+/// `names` and with `set` added. Names `env` cannot take (a leading `-`, an `=`) are skipped.
+/// Returns `program` and `args` unchanged when there is nothing to remove or set.
+pub fn wrap(
+    program: str,
+    args: List[str],
+    names: List[str],
+    set: Map[str, str],
+) -> (str, List[str]) {
     let out: List[str] = []
     for n in names {
         // `env` reads a leading `-` as an option, `=` as an assignment: such names cannot be
@@ -213,15 +234,19 @@ pub fn apply_names(
         out.push("-u")
         out.push(n)
     }
-    if out.is_empty() {
+    let keys = set.keys().sorted()
+    if out.is_empty() && keys.is_empty() {
         return (program, args)
     }
     out.push("--")
+    for k in keys {
+        out.push("{k}={set[k]}")
+    }
     out.push(program)
     for a in args {
         out.push(a)
     }
-    return ("env", out)
+    return (env_program(), out)
 }
 
 test "secret names: patterns, known families, exact names, case" {
@@ -289,7 +314,7 @@ test "scrub: false disables, and the config section is parsed" {
 test "apply_names wraps with env -u on Unix and blanks on Windows" {
     let env = Map[str, str]()
     let (prog, args) = apply_names("sh", ["-c", "echo"], env, ["A_TOKEN", "B_KEY"], false)
-    assert_eq(prog, "env")
+    assert(prog.ends_with("/env"))
     assert_eq(args, ["-u", "A_TOKEN", "-u", "B_KEY", "--", "sh", "-c", "echo"])
     assert(env.is_empty())
     let (p2, a2) = apply_names("sh", ["-c"], env, ["A_TOKEN"], true)
@@ -298,4 +323,13 @@ test "apply_names wraps with env -u on Unix and blanks on Windows" {
     assert_eq(env["A_TOKEN"], "")
     let (p3, _) = apply_names("sh", [], Map[str, str](), [], false)
     assert_eq(p3, "sh")
+    let set = Map[str, str]()
+    set["GIT_CONFIG_COUNT"] = "1"
+    set["GIT_CONFIG_KEY_0"] = "a.b"
+    let (p4, a4) = wrap("sh", ["-c", "x y"], ["K_TOKEN"], set)
+    assert(p4.starts_with("/"))
+    assert_eq(
+        a4,
+        ["-u", "K_TOKEN", "--", "GIT_CONFIG_COUNT=1", "GIT_CONFIG_KEY_0=a.b", "sh", "-c", "x y"],
+    )
 }

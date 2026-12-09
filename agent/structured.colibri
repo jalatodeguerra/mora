@@ -17,6 +17,9 @@ import util.jsonx
 /// Errors listed at most; the rest are summarized.
 const MAX_ERRORS = 20
 
+/// How deep `check` may nest (schema keywords and data together) before it gives up.
+const MAX_DEPTH = 64
+
 fn kind_name(v: json.Value) -> str {
     return match v.kind() {
         "int"    => "integer"
@@ -65,6 +68,18 @@ struct Ctx {
     errors: List[str]
 }
 
+fn resolve_one(c: Ctx, r: str) -> Option[json.Value] {
+    let mut node = c.root
+    for part in r[1..r.len()].split("/") {
+        if part.is_empty() {
+            continue
+        }
+        let key = part.replace("~1", "/").replace("~0", "~")
+        node = node.get(key) or return none
+    }
+    return some(node)
+}
+
 fn resolve(c: Ctx, s: json.Value) -> json.Value {
     let mut cur = s
     let mut hops = 0
@@ -87,11 +102,11 @@ fn resolve(c: Ctx, s: json.Value) -> json.Value {
     return cur
 }
 
-fn count_ok(c: Ctx, branches: List[json.Value], v: json.Value, at: str) -> int {
+fn count_ok(c: Ctx, branches: List[json.Value], v: json.Value, at: str, depth: int) -> int {
     let mut n = 0
     for b in branches {
         let sub = Ctx { root: c.root, errors: [] }
-        check(sub, b, v, at)
+        check(sub, b, v, at, depth + 1)
         if sub.errors.is_empty() {
             n += 1
         }
@@ -99,7 +114,11 @@ fn count_ok(c: Ctx, branches: List[json.Value], v: json.Value, at: str) -> int {
     return n
 }
 
-fn check(c: Ctx, schema_in: json.Value, v: json.Value, at: str) {
+fn check(c: Ctx, schema_in: json.Value, v: json.Value, at: str, depth: int) {
+    if depth > MAX_DEPTH {
+        c.errors.push("{at}: schema too deep or recursive")
+        return
+    }
     let s = resolve(c, schema_in)
     if s.kind() == "bool" {
         if s.as_bool() == some(false) {
@@ -137,19 +156,19 @@ fn check(c: Ctx, schema_in: json.Value, v: json.Value, at: str) {
     }
     if let some(all) = s.get("allOf") {
         for b in all.as_list() or [] {
-            check(c, b, v, at)
+            check(c, b, v, at, depth + 1)
         }
     }
     if let some(any) = s.get("anyOf") {
         let list = any.as_list() or []
-        if !list.is_empty() && count_ok(c, list, v, at) == 0 {
+        if !list.is_empty() && count_ok(c, list, v, at, depth) == 0 {
             c.errors.push("{name}: matches none of the allowed alternatives (anyOf)")
         }
     }
     if let some(one) = s.get("oneOf") {
         let list = one.as_list() or []
         if !list.is_empty() {
-            let n = count_ok(c, list, v, at)
+            let n = count_ok(c, list, v, at, depth)
             if n == 0 {
                 c.errors.push("{name}: matches none of the allowed alternatives (oneOf)")
             } else if n > 1 {
@@ -198,7 +217,7 @@ fn check(c: Ctx, schema_in: json.Value, v: json.Value, at: str) {
         }
         if let some(item_schema) = s.get("items") {
             for i in 0..items.len() {
-                check(c, item_schema, items[i], "{at}[{i}]")
+                check(c, item_schema, items[i], "{at}[{i}]", depth + 1)
             }
         }
     }
@@ -216,14 +235,14 @@ fn check(c: Ctx, schema_in: json.Value, v: json.Value, at: str) {
             let sub = if let some(p) = props { p.get(key) } else { none }
             let path = "{at}.{key}"
             if let some(ps) = sub {
-                check(c, ps, child, path)
+                check(c, ps, child, path, depth + 1)
             } else if let some(ap) = s.get("additionalProperties") {
                 if ap.kind() == "bool" {
                     if ap.as_bool() == some(false) {
                         c.errors.push("{name}: unexpected property `{key}`")
                     }
                 } else {
-                    check(c, ap, child, path)
+                    check(c, ap, child, path, depth + 1)
                 }
             }
         }
@@ -234,7 +253,7 @@ fn check(c: Ctx, schema_in: json.Value, v: json.Value, at: str) {
 /// `$.findings[1].priority`; the root is `$`.
 pub fn validate(schema: json.Value, value: json.Value) -> List[str] {
     let c = Ctx { root: schema, errors: [] }
-    check(c, schema, value, "$")
+    check(c, schema, value, "$", 0)
     if c.errors.len() > MAX_ERRORS {
         let extra = c.errors.len() - MAX_ERRORS
         let out = c.errors[0..MAX_ERRORS]
@@ -250,7 +269,65 @@ pub fn parse_schema(text: str) -> Result[json.Value] {
     if v.kind() != "map" {
         return err("a JSON Schema must be a JSON object")
     }
+    let c = Ctx { root: v, errors: [] }
+    if let some(bad) = find_cycle(c, v, []) {
+        return err("the schema has a $ref cycle that consumes no input ({bad})")
+    }
     return ok(v)
+}
+
+/// A `$ref` followed (through `allOf`/`anyOf`/`oneOf` too, which look at the same value) back
+/// to itself without descending into a property or item can never finish: names the ref.
+fn find_cycle(c: Ctx, node: json.Value, stack: List[str]) -> Option[str] {
+    if node.kind() == "list" {
+        for x in node.as_list() or [] {
+            if let some(r) = find_cycle(c, x, []) {
+                return some(r)
+            }
+        }
+        return none
+    }
+    if node.kind() != "map" {
+        return none
+    }
+    if let some(r) = no_input_cycle(c, node, stack) {
+        return some(r)
+    }
+    for key in node.keys() {
+        let child = node.get(key) or continue
+        if let some(r) = find_cycle(c, child, []) {
+            return some(r)
+        }
+    }
+    return none
+}
+
+/// The part of `find_cycle` that follows only edges consuming no input.
+fn no_input_cycle(c: Ctx, node: json.Value, stack: List[str]) -> Option[str] {
+    if node.kind() != "map" {
+        return none
+    }
+    if let some(r) = jsonx.get_str(node, "$ref") {
+        if r.starts_with("#") {
+            if stack.contains(r) {
+                return some(r)
+            }
+            let target = resolve_one(c, r) or return none
+            let next = stack.clone()
+            next.push(r)
+            if let some(bad) = no_input_cycle(c, target, next) {
+                return some(bad)
+            }
+        }
+    }
+    for kw in ["allOf", "anyOf", "oneOf"] {
+        for b in jsonx.get_list(node, kw) or [] {
+            if let some(bad) = no_input_cycle(c, b, stack) {
+                return some(bad)
+            }
+        }
+    }
+    return none
 }
 
 /// Parses the JSON value out of a model's answer: the whole text, a fenced block (the first
@@ -371,6 +448,25 @@ pub fn drive(
 fn sch(text: str) -> json.Value => json.parse(text).expect("schema")
 
 fn errs(schema: str, value: str) -> List[str] => validate(sch(schema), sch(value))
+
+test "a self-referencing schema is rejected at parse and bounded at check" {
+    let cyc = r##"{"$defs":{"a":{"allOf":[{"$ref":"#/$defs/a"}]}},"$ref":"#/$defs/a"}"##
+    assert(parse_schema(cyc).is_err())
+    let any = r##"{"$defs":{"a":{"anyOf":[{"$ref":"#/$defs/a"},{"type":"string"}]}},"$ref":"#/$defs/a"}"##
+    assert(parse_schema(any).is_err())
+    let direct = r##"{"$defs":{"a":{"$ref":"#/$defs/b"},"b":{"$ref":"#/$defs/a"}},"properties":{"x":{"$ref":"#/$defs/a"}}}"##
+    assert(parse_schema(direct).is_err())
+    // validate alone (schema not vetted by parse_schema) still terminates
+    let e = errs(cyc, "1")
+    assert(e.len() > 0)
+    assert(e[0].contains("too deep or recursive"))
+    let e2 = errs(any, "1")
+    assert(e2.len() > 0)
+    // a recursive schema that consumes input is fine
+    let tree = r##"{"$defs":{"n":{"type":"object","properties":{"kids":{"type":"array","items":{"$ref":"#/$defs/n"}}}}},"$ref":"#/$defs/n"}"##
+    assert(parse_schema(tree).is_ok())
+    assert(errs(tree, r#"{"kids":[{"kids":[]}]}"#).is_empty())
+}
 
 test "type: single, array of types, integer accepts whole floats" {
     assert(errs(r#"{"type":"string"}"#, r#""x""#).is_empty())
