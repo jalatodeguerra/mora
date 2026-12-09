@@ -950,7 +950,8 @@ impl Server {
             Deny(reason) => return hooks.ToolDecision.Deny(reason: reason)
             Allow        => {}
             Ask(why, suggestion) => {
-                let decision = self.resolve_ask(s, tid, call, why, suggestion)
+                let ask_judge = hook_ask.is_none() && permissions.judgeable(why)
+                let decision = self.resolve_ask(s, tid, call, why, suggestion, ask_judge)
                 if let some(d) = decision {
                     return d
                 }
@@ -968,17 +969,24 @@ impl Server {
         call: types.ToolCall,
         why: str,
         suggestion: str,
+        ask_judge: bool,
     ) -> hooks.ToolDecision? {
-        if s.engine.mode.name() == "smart" {
+        // only a plain "needs approval" ask may go to the judge (never a protected path, a path
+        // outside the workspace, a rule that asks or a hook's ask); the judge stops when the turn
+        // is cancelled
+        if s.engine.mode.name() == "smart" && ask_judge {
             if let some(j) = self.env.judge {
+                let full = s.engine.detail(call)
                 let req = permhooks.Request {
                     call: call,
                     tool: call.name,
                     summary: s.engine.summary(call),
                     why: why,
                     suggestion: suggestion,
+                    detail: full.0,
+                    detail_complete: full.1,
                 }
-                if let ok(v) = j.judge(req, abort.Abort.new()) {
+                if let ok(v) = j.judge(req, s.agent.abort_handle()) {
                     match v {
                         Allow(_) => return none
                         Deny(w) => return some(

@@ -28,6 +28,10 @@ pub struct Request {
     pub why: str
     /// The rule "don't ask again" adds (`Bash(npm test *)`), or empty when none is safe to offer.
     pub suggestion: str
+    /// The whole call for the safety judge (the command, the full content or edit), and whether
+    /// it is complete (not cut at the cap).
+    pub detail: str = ""
+    pub detail_complete: bool = true
     /// Whether "always" can be saved, and where (`.mora/settings.json`, `config.json`).
     pub save_to: str = ""
 }
@@ -80,13 +84,20 @@ impl Judge for AdvisorJudge {
                 inner.abort()
             }
         }()
+        if !req.detail_complete {
+            // part of the call was cut: no decision on a call that was not seen whole
+            finished[0] = true
+            cancel.remove(token)
+            watchdog.join()
+            return ok(advisor.Judgement.Unsure)
+        }
         let r = advisor.judge(
             self.backend,
             self.settings,
             inner,
             self.session_id,
             req.tool,
-            req.summary,
+            if req.detail.is_empty() { req.summary } else { req.detail },
             req.why,
         )
         finished[0] = true
@@ -239,18 +250,30 @@ impl PermissionHooks {
     }
 
     /// What to do with a call that must be confirmed because of `why`.
-    fn resolve(self, call: types.ToolCall, why: str, suggestion: str) -> hooks.ToolDecision {
+    ///
+    /// `ask_judge` is false for what only a person may decide: protected files, paths outside
+    /// the workspace, a rule that asks, a hook that asked (see `permissions.judgeable`).
+    fn resolve(
+        self,
+        call: types.ToolCall,
+        why: str,
+        suggestion: str,
+        ask_judge: bool,
+    ) -> hooks.ToolDecision {
+        let full = self.engine.detail(call)
         let req = Request {
             call: call,
             tool: call.name,
             summary: self.engine.summary(call),
             why: why,
             suggestion: suggestion,
+            detail: full.0,
+            detail_complete: full.1,
             save_to: self.save_to,
         }
         let cancel = self.session.abort
         let mut judged_error = ""
-        if self.engine.mode.name() == "smart" {
+        if self.engine.mode.name() == "smart" && ask_judge {
             if let some(j) = self.judge {
                 match j.judge(req, cancel) {
                     ok(v) => match v {
@@ -316,7 +339,13 @@ impl PermissionHooks {
                 self.engine.add_rule(r)
                 if save {
                     match self.persist(r) {
-                        ok(where_) => self.notify("[permissions] saved {r.raw} to {where_}")
+                        ok(where_) => self.notify(
+                            if where_.starts_with("this session") {
+                                "[permissions] {r.raw}: kept for {where_}"
+                            } else {
+                                "[permissions] saved {r.raw} to {where_}"
+                            },
+                        )
                         err(e) => self.notify(
                             "mora: warning: cannot save the rule: {e.message()}",
                         )
@@ -344,7 +373,7 @@ impl hooks.Hooks for PermissionHooks {
         return match self.engine.decide(call) {
             Allow         => hooks.ToolDecision.Allow
             Deny(reason)  => hooks.ToolDecision.Deny(reason: reason)
-            Ask(why, sug) => self.resolve(call, why, sug)
+            Ask(why, sug) => self.resolve(call, why, sug, permissions.judgeable(why))
         }
     }
 
@@ -356,7 +385,7 @@ impl hooks.Hooks for PermissionHooks {
         let v = self.engine.decide(call)
         return match v {
             Deny(r) => hooks.ToolDecision.Deny(reason: r)
-            _       => self.resolve(call, reason, suggestion_of(v))
+            _       => self.resolve(call, reason, suggestion_of(v), false)
         }
     }
 }

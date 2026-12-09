@@ -127,6 +127,17 @@ impl Rule {
     pub fn describe(self) -> str => "{self.raw} ({self.source})"
 }
 
+/// The most characters of a call a reviewer is given; a longer call is never decided on.
+pub const DETAIL_CAP = 12000
+
+/// What the `why` of a plain "needs approval" ask ends with: the asks the mode's default produces
+/// (nothing in the call is protected, outside the workspace or covered by a rule). Only those may
+/// go to the safety judge; every other ask is for a person.
+pub const NEEDS_APPROVAL = "needs your approval"
+
+/// Whether an ask with this `why` may be put to the safety judge (`smart` mode).
+pub fn judgeable(why: str) -> bool => why.ends_with(NEEDS_APPROVAL)
+
 /// The verdict on one call.
 pub enum Verdict {
     Allow
@@ -524,7 +535,7 @@ impl Engine {
         if bypass || self.first_rule(Kind.Allow, c, fn(r, s) => c.spec_matches(s)).is_some() {
             return Verdict.Allow
         }
-        return Verdict.Ask(why: "`{call.name}` needs your approval", suggestion: call.name)
+        return Verdict.Ask(why: "`{call.name}` {NEEDS_APPROVAL}", suggestion: call.name)
     }
 
     fn decide_read(self, call: types.ToolCall, c: Call) -> Verdict {
@@ -595,7 +606,7 @@ impl Engine {
             return Verdict.Allow
         }
         return Verdict.Ask(
-            why: "fetching {host} needs your approval",
+            why: "fetching {host} {NEEDS_APPROVAL}",
             suggestion: "WebFetch(domain:{host})",
         )
     }
@@ -641,7 +652,7 @@ impl Engine {
         if self.mode.name() == "accept_edits" {
             return Verdict.Allow
         }
-        return Verdict.Ask(why: "{what} needs your approval", suggestion: suggestion)
+        return Verdict.Ask(why: "{what} {NEEDS_APPROVAL}", suggestion: suggestion)
     }
 
     fn decide_write(self, call: types.ToolCall, c: Call) -> Verdict {
@@ -878,7 +889,7 @@ impl Engine {
             }
             let rule_text = permbash.suggest(part)
             return Verdict.Ask(
-                why: "`{part.text}` needs your approval",
+                why: "`{part.text}` {NEEDS_APPROVAL}",
                 suggestion: if rule_text.is_empty() { "" } else { "Bash({rule_text})" },
             )
         }
@@ -1002,6 +1013,37 @@ impl Engine {
             }
         }
         return !paths.is_empty()
+    }
+
+    /// Everything a reviewer needs to judge the call: the command, or the path with the whole
+    /// content or edit, or the arguments. The flag is false when it is longer than `DETAIL_CAP`
+    /// characters (then it is cut and a reviewer must not decide on it).
+    pub fn detail(self, call: types.ToolCall) -> (str, bool) {
+        let args = json.parse(
+            if call.arguments.trim().is_empty() { "{{}}" } else { call.arguments },
+        )
+            .ok()
+            or jsonx.empty_obj()
+        let c = Call.of(call.name, args)
+        let mut text = ""
+        match c.cat {
+            Bash => text = c.command or ""
+            Write => {
+                if call.name == "write" {
+                    text = "write {c.path or ""}\n{jsonx.get_str(args, "content") or ""}"
+                } else if call.name == "edit" {
+                    text = "edit {c.path or ""}\n--- old\n{jsonx.get_str(args, "old_string") or ""}\n--- new\n{jsonx.get_str(args, "new_string") or ""}"
+                } else {
+                    text = "{call.name} {call.arguments}"
+                }
+            }
+            Fetch => text = c.url or ""
+            _     => text = call.arguments
+        }
+        if text.len() > DETAIL_CAP {
+            return (text[0..DETAIL_CAP], false)
+        }
+        return (text, true)
     }
 
     /// A one-line description of the call for a prompt: the command, the path with a size note,

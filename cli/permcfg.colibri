@@ -25,6 +25,9 @@ import resources.trust
 import util.jsonx
 import util.platform
 
+/// Where an "always" rule goes in a project that is not trusted: nowhere, it ends with the session.
+pub const SESSION_ONLY = "this session only (the project is not trusted)"
+
 /// The project files with a `permissions` key, relative to the project root.
 pub const PROJECT_FILES = [".mora/settings.json", ".claude/settings.json"]
 
@@ -197,6 +200,10 @@ pub class Built {
     /// Where "always" saves a rule (a path), and how it is shown.
     pub target: str
     pub shown: str
+    /// The project is trusted: only then may "always" write a rule to its settings. For an
+    /// untrusted project the rule lasts for the session (it is never written to `config.json`,
+    /// which every project reads).
+    pub trusted: bool
 }
 
 /// Reads every source (`home`/config.json, the project's settings when trusted, `argv`'s
@@ -238,7 +245,8 @@ pub fn build_engine(home: str, cwd: str, argv: List[str], mode_flag: str?) -> Re
             warnings: loaded.warnings,
             notice: notice,
             target: save_target(home, root, trusted),
-            shown: if trusted { ".mora/settings.json" } else { "{home}/config.json" },
+            shown: if trusted { ".mora/settings.json" } else { SESSION_ONLY },
+            trusted: trusted,
         },
     )
 }
@@ -266,7 +274,11 @@ pub fn install(
 ) -> Result[Installed] {
     let b = build_engine(home, cwd, argv, mode_flag)?
     let target = b.target
+    let trusted = b.trusted
     let persist = fn(r: permissions.Rule) -> Result[str] {
+        if !trusted {
+            return ok(SESSION_ONLY)
+        }
         save_rule(target, permissions.Kind.Allow, r.raw)?
         return ok(target)
     }

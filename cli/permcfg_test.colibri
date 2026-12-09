@@ -129,3 +129,23 @@ test "save_rule adds once, keeps the rest of the file and refuses an invalid one
     assert(permcfg.save_rule(file, permissions.Kind.Allow, "Bash(x)").is_err())
     assert_eq(fs.read(file).expect("read"), "{{ not json")
 }
+
+test "install: Yes, always in an untrusted project is a session rule and writes nothing" {
+    let (base, home, proj) = sandbox()
+    defer fs.remove_tree(base)
+    let notes: List[str] = []
+    let inst = permcfg.install(home, proj, [], none, none, none, fn(m) { notes.push(m) })
+        .expect("installed")
+    assert_eq(inst.hooks.save_to, permcfg.SESSION_ONLY)
+    let r = permissions.parse_rule("Bash(make *)", permissions.Kind.Allow, "session").expect("rule")
+    assert_eq((inst.hooks.persist)(r).expect("kept"), permcfg.SESSION_ONLY)
+    assert(!fs.exists("{home}/config.json"))
+    assert(!fs.exists("{proj}/.mora/settings.json"))
+    // trusted: written to the project's file
+    trust.set(home, trust.project_root(proj), true).expect("trusted")
+    let t = permcfg.install(home, proj, [], none, none, none, fn(m) {}).expect("installed")
+    let saved = (t.hooks.persist)(r).expect("saved")
+    assert(saved.ends_with(".mora/settings.json"))
+    assert(fs.is_file("{trust.project_root(proj)}/.mora/settings.json"))
+    assert(!fs.exists("{home}/config.json"))
+}
