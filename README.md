@@ -723,6 +723,8 @@ repository that starts programs: the project MCP files and the project hook file
 ```console
 $ mora trust [DIR]            # trust the project of DIR (default: the current directory)
 $ mora trust --remove [DIR]   # forget the decision (back to unknown)
+# `trust` is the subcommand only as the first word, with at most one directory and no -p;
+# `mora trust the new plan` and `mora -p "..." trust x` are prompts
 $ mora -p "..." --trust-project   # trust this project (remembered) and run
 $ MORA_TRUST_ALL=1 mora -p "..."  # CI: trust every project
 ```

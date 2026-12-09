@@ -297,7 +297,7 @@ pub fn run(front: fn(Wiring) -> int) -> int {
     }
 
     let positional = parsed.positionals()
-    if positional.first() == some("trust") && positional.len() <= 2 {
+    if is_subcommand(positional, parsed.option("prompt"), "trust", 2) {
         let dir = positional.get(1) or (parsed.option("cwd") or (os.cwd() or "."))
         return match trust.command(home, dir, parsed.flag("remove")) {
             ok(msg) => {
@@ -319,7 +319,7 @@ pub fn run(front: fn(Wiring) -> int) -> int {
         ok(t)  => web_search.configure(t, cfg.web_search)
         err(e) => return fail("{e}")
     }
-    if (positional.first() == some("config") && parsed.option("prompt") == none)
+    if is_subcommand(positional, parsed.option("prompt"), "config", 99)
         || parsed.flag("list-resources") {
         let dir = match parsed.option("cwd") {
             some(c) => c
@@ -328,12 +328,12 @@ pub fn run(front: fn(Wiring) -> int) -> int {
         io.write(listing.render(home, dir, edit_mode))
         return 0
     }
-    if positional.first() == some("models") {
+    if is_subcommand(positional, parsed.option("prompt"), "models", 99) {
         let name = positional.get(1) or models[0].provider
         return list_models(reg, name, parsed.flag("all"), parsed.flag("verbose"))
     }
 
-    if positional.first() == some("acp") {
+    if is_subcommand(positional, parsed.option("prompt"), "acp", 99) {
         let advisor_cfg = match advisor_settings(parsed, cfg) {
             ok(a)  => a
             err(e) => return fail("{e}")
@@ -526,6 +526,13 @@ impl Built {
         c.transcript_path = transcript_path
         return loop.Agent.new(c)
     }
+}
+
+/// Whether the command line is the subcommand `name`: it is the first positional word, no `-p`
+/// prompt was given (then the words belong to the prompt, as in `mora -p ... trust foo`), and it
+/// has at most `max_words` positionals (`mora trust the new plan` is a prompt, not `trust`).
+pub fn is_subcommand(positional: List[str], prompt: str?, name: str, max_words: int) -> bool {
+    return positional.first() == some(name) && prompt.is_none() && positional.len() <= max_words
 }
 
 /// Wires everything for `cwd` (`--cwd` or the current directory): context files, skills, rules,
@@ -1142,4 +1149,15 @@ test "orchestrator compaction uses the smaller of the planner and executor windo
     let o2 = p.parse(["mora", "--planner", "x/small", "--executor", "a/big"]).expect("parses")
     let s2 = orchestrator_settings(o2, cfg, main).expect("ok")
     assert_eq(window_model(cfg, main, s2).to_str(), "x/small")
+}
+
+test "subcommands are recognised only as the first word, without -p" {
+    assert(is_subcommand(["trust", "dir"], none, "trust", 2))
+    assert(is_subcommand(["trust"], none, "trust", 2))
+    assert(!is_subcommand(["trust", "a", "b"], none, "trust", 2))
+    assert(!is_subcommand(["trust", "dir"], some("explain this"), "trust", 2))
+    assert(!is_subcommand(["fix", "trust"], none, "trust", 2))
+    assert(is_subcommand(["models", "openai", "x"], none, "models", 99))
+    assert(!is_subcommand(["models"], some("p"), "models", 99))
+    assert(!is_subcommand([], none, "acp", 99))
 }
