@@ -1,0 +1,391 @@
+/// The Python kernel behind the `python` tool: one long-lived `python3 -u -I` child running the
+/// driver of `tools.pydriver`, talking one JSON object per line over its standard input and output.
+///
+/// A cell is sent as a `run` frame; the kernel answers with a `done` frame, and may send `call`
+/// frames first (the `mora` module of the cell wants a tool run): `Kernel.execute` hands each to
+/// `ToolContext.call_tool`, which runs it through the agent's whole tool pipeline, and sends the
+/// result back as a `reply`.
+import json
+import os
+import process
+import time
+import agent.tool
+import tools.jobs
+import tools.pydriver
+import tools.sandbox
+import util.envscrub
+import util.jsonx
+import util.proc
+import util.text as textutil
+
+/// Seconds the kernel gets to say `ready` after it was started.
+const START_WAIT = 20.0
+
+/// Seconds a cell gets to end after the interrupt before the kernel is killed.
+pub const INTERRUPT_GRACE = 3.0
+
+/// Most bytes of one frame mora reads from the kernel.
+const LINE_LIMIT = 67108864
+
+/// How a cell ended.
+pub enum Status {
+    /// The cell ran to its end (an exception in it is `error`, not a status).
+    Finished
+    /// The timeout fired and the interrupt ended the cell; the state is kept.
+    TimedOut
+    /// The run was aborted and the interrupt ended the cell.
+    Aborted
+    /// The kernel did not react to the interrupt (or died) and is gone: its state is lost.
+    Lost
+}
+
+/// What a cell produced.
+pub struct Cell {
+    pub status: Status
+    /// What it printed (stdout and stderr, in order; also from programs it ran).
+    pub out: str = ""
+    /// The `repr` of its last expression, if that was not `None`.
+    pub value: str? = none
+    /// The traceback of an exception that ended it.
+    pub error: str? = none
+    /// Bytes of output dropped by the driver's own cap (the oldest).
+    pub cut: int = 0
+    /// Why the kernel is gone (`Lost`): what it printed on standard error, or how it ended.
+    pub detail: str = ""
+}
+
+/// The interpreter named by `configured`, else `python3`, else `python` (on Windows `python`
+/// first); `none` when none of them is a Python 3.8 or newer.
+pub fn find_interpreter(configured: str) -> str? {
+    let candidates: List[str] = []
+    if !configured.trim().is_empty() {
+        candidates.push(configured.trim())
+    } else if os.platform() == "windows" {
+        candidates.push("python")
+        candidates.push("python3")
+    } else {
+        candidates.push("python3")
+        candidates.push("python")
+    }
+    for c in candidates {
+        if works(c) {
+            return some(c)
+        }
+    }
+    return none
+}
+
+/// Whether `program` runs and is Python 3.8+.
+fn works(program: str) -> bool {
+    let probe = "import sys; print(int(sys.version_info >= (3, 8)))"
+    let r = process.run(program, ["-I", "-c", probe])
+    return match r {
+        ok(o)  => o.status == 0 && o.stdout.trim() == "1"
+        err(_) => false
+    }
+}
+
+/// The argument list of the kernel process: isolated mode (no environment variables, no user
+/// site, no working directory on the path), UTF-8, unbuffered, the driver as the program text
+/// (so there is no file to place inside a sandbox).
+pub fn kernel_args() -> List[str] => ["-u", "-I", "-X", "utf8", "-c", pydriver.SOURCE]
+
+/// A Python process that keeps its state between cells. Create with `Kernel.new`; it starts on
+/// the first `execute` and again (empty) after `stop` or when it was lost.
+pub class Kernel {
+    pub interpreter: str
+    pub sb: sandbox.Sandbox = sandbox.disabled()
+    child: process.Child? = none
+    stdin: process.Stdin? = none
+    frames: Channel[str] = Channel[str]()
+    group: CoGroup = CoGroup()
+    lease: sandbox.Lease = sandbox.Lease {}
+    err_tail: str = ""
+    /// The number of the last cell sent.
+    cell: int = 0
+    /// How many times the process was started.
+    pub starts: int = 0
+}
+
+fn tail_of(s: str, max: int) -> str => textutil.tail_bytes(s, max)
+
+impl Kernel {
+    pub fn new(interpreter: str, sb: sandbox.Sandbox) -> Kernel {
+        return Kernel { interpreter: interpreter, sb: sb }
+    }
+
+    /// Whether the process is running.
+    pub fn running(self) -> bool {
+        let c = self.child or return false
+        let st = c.try_wait() or return false
+        return st.is_none()
+    }
+
+    /// Starts the process in `cwd` and waits for its first frame.
+    pub fn start(self, cwd: str) -> Result[(), str] {
+        self.stop()
+        let mut opts = process.options()
+        opts.cwd = some(cwd)
+        opts.group = true
+        opts.piped = true
+        let argv = kernel_args()
+        // under bubblewrap the interpreter runs inside it, with the same policy as bash
+        let launch = self.sb.wrap(cwd, self.interpreter, argv)
+        for (k, v) in jobs.git_env(fn(n) => os.env(n)) {
+            opts.env[k] = v
+        }
+        opts.env["MPLBACKEND"] = "Agg"
+        for (k, v) in launch.env {
+            opts.env[k] = v
+        }
+        let (program, spawn_args) = envscrub.apply(
+            launch.program,
+            launch.args,
+            opts.env,
+            self.sb.env,
+        )
+        let child = match process.spawn_with(program, spawn_args, opts) {
+            ok(c) => c
+            err(e) => {
+                let _ = self.sb.release(launch.lease)
+                return err("Cannot start Python (`{self.interpreter}`): {e.message()}")
+            }
+        }
+        let out = match child.stdout() {
+            ok(s) => s
+            err(e) => {
+                proc.kill_tree(child)
+                let _ = self.sb.release(launch.lease)
+                return err("Cannot read Python's output: {e.message()}")
+            }
+        }
+        let errs = match child.stderr() {
+            ok(s) => s
+            err(e) => {
+                proc.kill_tree(child)
+                let _ = self.sb.release(launch.lease)
+                return err("Cannot read Python's output: {e.message()}")
+            }
+        }
+        out.set_line_limit(LINE_LIMIT)
+        let inp = match child.stdin() {
+            ok(s) => s
+            err(e) => {
+                proc.kill_tree(child)
+                let _ = self.sb.release(launch.lease)
+                return err("Cannot write to Python: {e.message()}")
+            }
+        }
+        self.child = some(child)
+        self.stdin = some(inp)
+        self.lease = launch.lease
+        self.err_tail = ""
+        self.frames = Channel[str]()
+        self.group = CoGroup()
+        self.starts += 1
+        self.group.go(pump_frames(out, self.frames))
+        self.group.go(self.drain_errors(errs))
+        let first = self.next_frame(START_WAIT, none)
+        let ready = match first {
+            some(m) => jsonx.get_str(m, "t") == some("ready")
+            none    => false
+        }
+        if !ready {
+            // let the error reader catch up with what the dying process printed
+            wait(0.2)
+            let why = self.err_tail.trim()
+            self.stop()
+            return err(
+                "Python did not start{if why.is_empty() { "" } else { ": {why}" }}",
+            )
+        }
+        return ok(())
+    }
+
+    fn drain_errors(self, s: process.Stream) {
+        while true {
+            match s.read(4096) {
+                ok(b) => {
+                    if b.is_empty() {
+                        break
+                    }
+                    self.err_tail = tail_of("{self.err_tail}{b.to_str_lossy()}", 2000)
+                }
+                err(_) => break
+            }
+        }
+    }
+
+    /// The next frame from the kernel within `secs`, or none (timeout, or the kernel ended, in
+    /// which case `ended` is set).
+    fn next_frame(self, secs: float, ended: List[bool]?) -> json.Value? {
+        let got = task.select([self.frames], timeout: secs)
+        let line = match got {
+            some((_, some(l))) => l
+            some((_, none)) => {
+                if let some(e) = ended {
+                    e[0] = true
+                }
+                return none
+            }
+            none => return none
+        }
+        if line.is_empty() {
+            if let some(e) = ended {
+                e[0] = true
+            }
+            return none
+        }
+        return json.parse(line).ok()
+    }
+
+    fn send(self, frame: json.Value) -> bool {
+        let s = self.stdin or return false
+        let line = frame.to_json() or return false
+        return s.write_line(line).is_ok()
+    }
+
+    /// Ends the process (and everything it started) and forgets its state. Safe to call twice.
+    pub fn stop(self) {
+        if let some(c) = self.child {
+            self.child = none
+            proc.kill_tree(c)
+            let _ = proc.wait_exit(c, 1.0)
+        }
+        if let some(s) = self.stdin {
+            s.close()
+            self.stdin = none
+        }
+        self.group.cancel()
+        let _ = self.sb.release(self.lease)
+        self.lease = sandbox.Lease {}
+    }
+
+    /// Runs `code` as one cell in `cwd`, starting the kernel first when it is not running. After
+    /// `timeout` seconds (not counting the time spent in bridged tool calls, which may wait for
+    /// the user) or an abort of `ctx` the cell is interrupted; a kernel that does not end it
+    /// within `INTERRUPT_GRACE` seconds is killed. Output while the cell runs and a line per
+    /// bridged call go to `ctx.on_progress`.
+    pub fn execute(
+        self,
+        code: str,
+        timeout: float,
+        cwd: str,
+        ctx: tool.ToolContext,
+        on_call: fn(str, json.Value),
+    ) -> Result[Cell, str] {
+        if !self.running() {
+            self.start(cwd)?
+        }
+        self.cell += 1
+        let id = self.cell
+        let req = jsonx.obj()
+        req.str("t", "run")
+        req.int("id", id)
+        req.str("code", code)
+        if !self.send(req.build()) {
+            self.stop()
+            return err("Cannot send the cell to Python (it exited); run again to restart it")
+        }
+        let mut deadline = time.now() + timeout
+        let mut interrupted = 0.0
+        let mut why = Status.Finished
+        let ended = [false]
+        while true {
+            if ctx.abort.is_aborted() && interrupted == 0.0 {
+                why = Status.Aborted
+                interrupted = self.interrupt(id)
+            }
+            let now = time.now()
+            if interrupted == 0.0 && now >= deadline {
+                why = Status.TimedOut
+                interrupted = self.interrupt(id)
+            }
+            if interrupted > 0.0 && now - interrupted >= INTERRUPT_GRACE {
+                let detail = self.err_tail.trim()
+                self.stop()
+                return ok(Cell { status: Status.Lost, detail: detail })
+            }
+            let m = match self.next_frame(0.05, some(ended)) {
+                some(m) => m
+                none => {
+                    if ended[0] {
+                        wait(0.3)
+                        let detail = self.err_tail.trim()
+                        let code_note = match self.child {
+                            some(c) => match c.try_wait() {
+                                ok(some(o)) => "exit status {o.status}"
+                                _           => "it ended"
+                            }
+                            none => "it ended"
+                        }
+                        self.stop()
+                        return ok(
+                            Cell {
+                                status: Status.Lost,
+                                detail: if detail.is_empty() { code_note } else { detail },
+                            },
+                        )
+                    }
+                    continue
+                }
+            }
+            let t = jsonx.get_str(m, "t") or ""
+            if t == "call" {
+                let began = time.now()
+                let k = jsonx.get_int(m, "id") or 0
+                let name = jsonx.get_str(m, "name") or ""
+                let args = m.get("args") or jsonx.empty_obj()
+                on_call(name, args)
+                let r = ctx.call_tool(name, args)
+                let reply = jsonx.obj()
+                reply.str("t", "reply")
+                reply.int("id", k)
+                reply.bool("ok", !r.is_error)
+                reply.str("text", r.content)
+                if !self.send(reply.build()) {
+                    self.stop()
+                    return ok(Cell { status: Status.Lost, detail: "Python exited" })
+                }
+                deadline += time.now() - began
+                continue
+            }
+            if t == "done" && (jsonx.get_int(m, "id") or 0) == id {
+                return ok(
+                    Cell {
+                        status: why,
+                        out: jsonx.get_str(m, "out") or "",
+                        value: jsonx.get_str(m, "value"),
+                        error: jsonx.get_str(m, "error"),
+                        cut: jsonx.get_int(m, "cut") or 0,
+                    },
+                )
+            }
+        }
+    }
+
+    /// Asks the kernel to interrupt cell `id`; the time of the request.
+    fn interrupt(self, id: int) -> float {
+        let f = jsonx.obj()
+        f.str("t", "interrupt")
+        f.int("id", id)
+        let _ = self.send(f.build())
+        return time.now()
+    }
+}
+
+/// Reads lines from the kernel's output into `ch`; an empty line marks the end of the stream
+/// (the channel is closed after it).
+fn pump_frames(s: process.Stream, ch: Channel[str]) {
+    while true {
+        let line = match s.read_line() {
+            ok(some(l)) => l
+            _           => break
+        }
+        if !line.trim().is_empty() {
+            ch.send(line)
+        }
+    }
+    ch.send("")
+    ch.close()
+}

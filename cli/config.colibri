@@ -16,6 +16,7 @@
 ///   "memory": {"reflect": "suggest", "reflect_print": "off", "max_chars": 2000},
 ///   "sandbox": {"enabled": false, "network": false, "allow_write": [], "deny_read": []},
 ///   "env": {"scrub": true, "allow": ["AWS_REGION", "MY_PREFIX_*"]},
+///   "python": {"enabled": true, "interpreter": "python3", "timeout_s": 60},
 ///   "web_fetch": {"allow_private": false},
 ///   "notify": ["/usr/local/bin/ping-me", "--flag"],
 ///   "pricing": {"p/model": {"input": 3.0, "output": 15.0, "cache_read": 0.3, "cache_write": 3.75}},
@@ -36,6 +37,7 @@ import time
 import agent.compaction
 import agent.roles
 import ai.providers
+import tools.pytool
 import tools.sandbox
 import ai.usage
 import tools.web_search
@@ -100,6 +102,8 @@ pub struct Config {
     pub sandbox: json.Value? = none
     /// `{"scrub": true, "allow": [...]}` (see `util.envscrub`).
     pub env: json.Value? = none
+    /// `{"enabled": true, "interpreter": "python3", "timeout_s": 60}` (see `tools.pytool`).
+    pub python: json.Value? = none
     /// `web_fetch.allow_private`: let `web_fetch` reach loopback, private and metadata addresses.
     pub web_fetch_allow_private: bool = false
     /// `notify`: the program and arguments run at the end of every turn (see `cli.notify`).
@@ -164,6 +168,7 @@ pub fn parse(text: str) -> Result[Config] {
     web_search.parse_settings(v.get("web_search"))?
     sandbox.parse_settings(v.get("sandbox"), false, false)?
     envscrub.parse(v.get("env"))?
+    pytool.parse_settings(v.get("python"))?
     let fetch = v.get("web_fetch") or jsonx.empty_obj()
     if fetch.kind() != "map" {
         return err("`web_fetch` must be an object")
@@ -263,6 +268,7 @@ pub fn parse(text: str) -> Result[Config] {
             web_search: v.get("web_search"),
             sandbox: v.get("sandbox"),
             env: v.get("env"),
+            python: v.get("python"),
             web_fetch_allow_private: jsonx.get_bool(fetch, "allow_private") or false,
             notify: notify,
             pricing: pricing,
