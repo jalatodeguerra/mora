@@ -11,6 +11,7 @@ import agent.hooks
 import agent.permissions
 import agent.provider
 import ai.types
+import time
 import util.abort
 import util.text as textutil
 
@@ -217,6 +218,8 @@ pub class PermissionHooks {
     /// Reports a decision or a problem (stderr, the transcript).
     pub notify: fn(str)
     session: hooks.Session
+    /// Seconds spent waiting for the prompter so far.
+    waited_total: float = 0.0
 }
 
 impl PermissionHooks {
@@ -268,7 +271,7 @@ impl PermissionHooks {
             call: call,
             tool: call.name,
             summary: self.engine.summary(call),
-            why: why,
+            why: "{hooks.from_cell(call.id)}{why}",
             suggestion: suggestion,
             detail: full.0,
             detail_complete: full.1,
@@ -315,7 +318,10 @@ impl PermissionHooks {
         if cancel.is_aborted() {
             return hooks.ToolDecision.Deny(reason: "the turn was cancelled")
         }
-        return match p.ask(req, cancel) {
+        let began = time.now()
+        let choice = p.ask(req, cancel)
+        self.waited_total += time.now() - began
+        return match choice {
             Once => hooks.ToolDecision.Allow
             Session => {
                 self.remember(suggestion, false)
@@ -371,6 +377,8 @@ impl hooks.Hooks for PermissionHooks {
     fn bind(self, session: hooks.Session) {
         self.session = session
     }
+
+    fn waited(self) -> float => self.waited_total
 
     fn before_tool(self, call: types.ToolCall) -> hooks.ToolDecision {
         return match self.engine.decide(call) {

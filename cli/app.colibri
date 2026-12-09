@@ -62,6 +62,7 @@ import tools.memory as memtools
 import cli.learn
 import session.search as session_search
 import tools.session_search as session_tool
+import tools.pytool
 import tools.sandbox
 import tools.web_fetch
 import tools.web_search
@@ -142,6 +143,7 @@ pub fn make_parser() -> args.Parser {
         "no-lsp",
         help: "Do not start language servers (no lsp tool, no diagnostics after edits)",
     )
+    p.flag("no-python", help: "Do not offer the python tool (persistent Python session)")
     p.int_option(
         "subagent-depth",
         default: 1,
@@ -480,6 +482,11 @@ pub fn run(front: fn(Wiring) -> int) -> int {
         )
         err(e) => return fail("{e}")
     }
+    let py_settings = pytool.parse_settings(cfg.python) or pytool.Settings {}
+    let py_note = pytool.install(tool_list, py_settings, parsed.flag("no-python"), sb)
+    if !py_note.is_empty() {
+        io.eprintln("mora: warning: {py_note}")
+    }
     if is_subcommand(positional, parsed.option("prompt"), "config", 99)
         || parsed.flag("list-resources") {
         let dir = match parsed.option("cwd") {
@@ -542,6 +549,8 @@ pub fn run(front: fn(Wiring) -> int) -> int {
                 redactor: redactor,
                 pricing: cfg.pricing,
                 memory_max_chars: cfg.memory_max_chars or memstore.DEFAULT_MAX_CHARS,
+                python: py_settings,
+                no_python: parsed.flag("no-python"),
             },
         )
     }

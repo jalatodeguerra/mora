@@ -754,6 +754,25 @@ test "subagent tool calls are announced with prefixed ids; their text is not str
     finish(r)
 }
 
+test "calls made from a python cell are announced as their own tool calls, titled python:" {
+    let r = rig(Script { steps: [] }, [])
+    let sid = open(r, here())
+    let c = call("k1::py1", "grep", r#"{"pattern":"TODO"}"#)
+    r.srv.on_event(sid, events.Event.ToolStart(call: c))
+    r.srv.on_event(
+        sid,
+        events.Event.ToolEnd(call: c, result: tool.ToolResult.text("3 matches")),
+    )
+    let us = updates(r)
+    assert_eq(us.len(), 2)
+    assert_eq(jsonx.get_str(us[0], "toolCallId"), some("t0:k1::py1"))
+    assert_eq(jsonx.get_str(us[0], "title"), some("python: Search for TODO"))
+    assert_eq(jsonx.get_str(us[0], "kind"), some("search"))
+    assert_eq(jsonx.get_str(us[1], "toolCallId"), some("t0:k1::py1"))
+    assert_eq(jsonx.get_str(us[1], "status"), some("completed"))
+    finish(r)
+}
+
 test "session/new validates the cwd; unknown sessions are resource errors" {
     let r = rig(Script { steps: [] }, [])
     req(r, 1, "session/new", "\{\"cwd\":\"relative/dir\",\"mcpServers\":[]\}")

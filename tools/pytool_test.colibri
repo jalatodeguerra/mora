@@ -1,0 +1,1002 @@
+/// Tests of the `python` tool: the kernel protocol, interrupts, the `mora` bridge and the
+/// permission pipeline. They need a Python 3 and are skipped (they pass without checking
+/// anything) when there is none.
+import fs
+import json
+import os
+import time
+import agent.advisor
+import agent.events
+import agent.hooks
+import agent.loop
+import agent.permhooks
+import agent.permissions
+import agent.store
+import agent.testkit
+import agent.tool
+import ai.types
+import tools.pykernel
+import tools.pytool
+import tools.read
+import tools.sandbox
+import tools.bash
+import tools.jobs
+import tools.write
+import util.abort
+import util.jsonx
+
+fn interpreter() -> str? => pykernel.find_interpreter("")
+
+fn scratch() -> str => fs.make_temp_dir("mora-py-").expect("tmp dir")
+
+fn ctx(cwd: str) -> tool.ToolContext {
+    return tool.ToolContext { cwd: cwd, abort: abort.Abort.new() }
+}
+
+fn args(code: str, timeout: int = 0, reset: bool = false) -> json.Value {
+    let o = jsonx.obj()
+    o.str("code", code)
+    if timeout > 0 {
+        o.int("timeout_s", timeout)
+    }
+    if reset {
+        o.bool("reset", true)
+    }
+    return o.build()
+}
+
+fn make(py: str, sb: sandbox.Sandbox = sandbox.disabled()) -> pytool.PythonTool {
+    return pytool.PythonTool.new(py, 60, sb)
+}
+
+fn cell2(t: pytool.PythonTool, c: tool.ToolContext, code: str) -> tool.ToolResult {
+    return t.run(args(code), c).expect("run")
+}
+
+fn cell(t: pytool.PythonTool, dir: str, code: str) -> tool.ToolResult {
+    return t.run(args(code), ctx(dir)).expect("run")
+}
+
+test "state persists across cells, the last expression is shown, stdout and stderr are captured" {
+    let py = interpreter() or return
+    let dir = scratch()
+    defer fs.remove_tree(dir)
+    let t = make(py)
+    defer t.close()
+    assert_eq(cell(t, dir, "x = 41\nprint('hi')\nx + 1").content, "hi\n42")
+    // variables, imports and functions stay
+    assert_eq(cell(t, dir, "import math\ndef f(n): return n * 2\n").content, "(no output)")
+    assert_eq(cell(t, dir, "f(x) + int(math.sqrt(16))").content, "86")
+    // a statement that is not an expression shows nothing but its output
+    assert_eq(
+        cell(t, dir, "import sys\nprint('out'); print('err', file=sys.stderr)").content,
+        "out\nerr",
+    )
+    // programs started by the cell write into the same capture, in order
+    let r = cell(t, dir, "import os\nprint('a', flush=True)\nos.system('echo b')\nprint('c')")
+    assert_eq(r.content, "a\nb\nc")
+    // None is not shown; the cell starts in the project directory
+    assert_eq(cell(t, dir, "None").content, "(no output)")
+    assert_eq(
+        cell(
+            t,
+            dir,
+            "open('made.txt', 'w').write('z')\nimport os\nos.path.exists('made.txt')",
+        ).content,
+        "True",
+    )
+    assert(fs.exists("{dir}/made.txt"))
+    assert_eq(t.kernel_of().starts, 1)
+}
+
+test "an exception shows its traceback without the driver's frames, and the session survives" {
+    let py = interpreter() or return
+    let dir = scratch()
+    defer fs.remove_tree(dir)
+    let t = make(py)
+    defer t.close()
+    let _ = cell(t, dir, "keep = 7")
+    let r = cell(t, dir, "def boom():\n    return 1 / 0\nprint('before')\nboom()")
+    assert(r.is_error)
+    assert(r.content.starts_with("before\nTraceback (most recent call last):"), r.content)
+    assert(r.content.contains("File \"<cell 2>\", line 4, in <module>"), r.content)
+    assert(r.content.contains("in boom"), r.content)
+    assert(r.content.contains("ZeroDivisionError: division by zero"), r.content)
+    assert(!r.content.contains("<string>"), r.content)
+    let syn = cell(t, dir, "def (")
+    assert(syn.is_error)
+    assert(syn.content.contains("SyntaxError"), syn.content)
+    assert_eq(cell(t, dir, "keep").content, "7")
+    // exit() in a cell is an error, not the end of the kernel
+    let ex = cell(t, dir, "raise SystemExit(3)")
+    assert(ex.is_error)
+    assert_eq(cell(t, dir, "keep + 1").content, "8")
+}
+
+test "output over the cap keeps the tail with a note" {
+    let py = interpreter() or return
+    let dir = scratch()
+    defer fs.remove_tree(dir)
+    let t = make(py)
+    defer t.close()
+    let r = cell(t, dir, "for i in range(20000):\n    print('line', i)")
+    assert(!r.is_error)
+    assert(r.content.starts_with("[output truncated: showing the last"), r.content)
+    assert(r.content.ends_with("line 19999"), r.content)
+    assert(r.content.len() < pytool.MAX_OUTPUT + 200)
+    // more than the driver's own cap: the oldest bytes are dropped there
+    let big = cell(t, dir, "print('x' * 1000)\nprint('y' * 300000)\nprint('end')")
+    assert(big.content.contains("end"))
+    assert(big.content.len() < pytool.MAX_OUTPUT + 200)
+}
+
+test "a cell that runs too long is interrupted and the session survives" {
+    let py = interpreter() or return
+    let dir = scratch()
+    defer fs.remove_tree(dir)
+    let t = make(py)
+    defer t.close()
+    let _ = cell(t, dir, "keep = 'still here'")
+    let started = time.now()
+    let r = t.run(
+        args(
+            "import time\nprint('start', flush=True)\nwhile True:\n    time.sleep(0.01)",
+            timeout: 1,
+        ),
+        ctx(dir),
+    )
+        .expect("run")
+    let took = time.now() - started
+    assert(r.is_error)
+    assert(r.content.contains("[timed out after 1s"), r.content)
+    assert(r.content.contains("KeyboardInterrupt"), r.content)
+    assert(r.content.contains("start"), r.content)
+    assert(took < 6.0, "took {took}")
+    assert_eq(cell(t, dir, "keep").content, "'still here'")
+    assert_eq(t.kernel_of().starts, 1)
+    // a busy loop in pure Python, and a blocking call, are interrupted too
+    let busy = t.run(args("while True: pass", timeout: 1), ctx(dir)).expect("run")
+    assert(busy.content.contains("[timed out after 1s"), busy.content)
+    let slept = t.run(args("import time\ntime.sleep(60)", timeout: 1), ctx(dir)).expect("run")
+    assert(slept.content.contains("[timed out after 1s"), slept.content)
+}
+
+test "a kernel that ignores the interrupt is killed and restarted, and the model is told" {
+    let py = interpreter() or return
+    if os.platform() == "windows" {
+        return
+    }
+    let dir = scratch()
+    defer fs.remove_tree(dir)
+    let t = make(py)
+    defer t.close()
+    let _ = cell(t, dir, "keep = 1")
+    let started = time.now()
+    let r = t.run(
+        args(
+            "import signal\nsignal.signal(signal.SIGINT, signal.SIG_IGN)\nwhile True: pass",
+            timeout: 1,
+        ),
+        ctx(dir),
+    )
+        .expect("run")
+    let took = time.now() - started
+    assert(r.is_error)
+    assert(r.content.contains("was killed: all variables and imports are lost"), r.content)
+    assert(took < 8.0, "took {took}")
+    assert(!t.kernel_of().running())
+    // the next call starts a fresh session and says so
+    let next = cell(t, dir, "'keep' in globals()")
+    assert(
+        next.content.starts_with("[the Python session had ended and was restarted"),
+        next.content,
+    )
+    assert(next.content.ends_with("False"), next.content)
+    assert_eq(t.kernel_of().starts, 2)
+}
+
+test "a kernel that dies by itself is reported and restarts" {
+    let py = interpreter() or return
+    let dir = scratch()
+    defer fs.remove_tree(dir)
+    let t = make(py)
+    defer t.close()
+    let r = cell(t, dir, "import os\nos._exit(3)")
+    assert(r.is_error)
+    assert(r.content.contains("lost"), r.content)
+    assert_eq(cell(t, dir, "1 + 1").content.ends_with("2"), true)
+}
+
+test "reset starts a fresh session" {
+    let py = interpreter() or return
+    let dir = scratch()
+    defer fs.remove_tree(dir)
+    let t = make(py)
+    defer t.close()
+    let _ = cell(t, dir, "v = 5")
+    let r = t.run(args("print('v' in globals())", reset: true), ctx(dir)).expect("run")
+    assert_eq(r.content, "[the Python session was reset]\nFalse")
+    let only = t.run(args("", reset: true), ctx(dir)).expect("run")
+    assert_eq(only.content, "[the Python session was reset]")
+    assert(t.run(args(""), ctx(dir)).expect("run").is_error)
+    assert_eq(t.kernel_of().starts, 2)
+}
+
+test "the interpreter starts isolated with secrets scrubbed" {
+    let py = interpreter() or return
+    let dir = scratch()
+    defer fs.remove_tree(dir)
+    os.set_env("PYTEST_API_KEY", "secret-value-123")
+    os.set_env("PYTEST_KEEP_ME", "kept")
+    os.set_env("PYTHONSTARTUP", "/nonexistent/startup.py")
+    defer {
+        os.unset_env("PYTEST_API_KEY")
+        os.unset_env("PYTEST_KEEP_ME")
+        os.unset_env("PYTHONSTARTUP")
+    }
+    let t = make(py)
+    defer t.close()
+    let r = cell(
+        t,
+        dir,
+        "import os\nprint(os.environ.get('PYTEST_API_KEY'), os.environ.get('PYTEST_KEEP_ME'), int(os.environ.get('GIT_CONFIG_COUNT')) >= 2)\nimport sys\nsys.flags.isolated",
+    )
+    assert_eq(r.content, "None kept True\n1")
+}
+
+test "the mora module calls tools through ToolContext.call_tool" {
+    let py = interpreter() or return
+    let dir = scratch()
+    defer fs.remove_tree(dir)
+    fs.write("{dir}/data.txt", "alpha\nbeta\n").expect("write")
+    let seen: List[str] = []
+    let progress: List[str] = []
+    let c = tool.ToolContext {
+        cwd: dir,
+        abort: abort.Abort.new(),
+        on_progress: fn(s) { progress.push(s) },
+        call_tool: fn(name, a) {
+            seen.push("{name} {a.to_json() or ""}")
+            if name == "read" {
+                return read.ReadTool {}
+                    .run(a, tool.ToolContext { cwd: dir, abort: abort.Abort.new() })
+                    .expect("read")
+            }
+            if name == "bash" {
+                return tool.ToolResult.error("one\n[exit code 3]")
+            }
+            if name == "find" {
+                return tool.ToolResult.text("a.txt\nsub/b.txt\n[2 more matches not shown]")
+            }
+            return tool.ToolResult.error("Tool call denied: nope")
+        },
+    }
+    let t = make(py)
+    defer t.close()
+    let r = t.run(args("mora.read('data.txt')"), c).expect("run")
+    assert_eq(r.content, "'alpha\\nbeta\\n'")
+    assert_eq(seen.len(), 1)
+    assert(seen[0].starts_with("read "), seen[0])
+    // a failing command returns its output with .ok and .code, a refusal raises
+    let b = t.run(
+        args("o = mora.bash('x')\nprint(repr(str(o)), o.ok, o.code)\nmora.find('*.txt')"),
+        c,
+    )
+        .expect("run")
+    assert_eq(b.content, "'one' False 3\n['a.txt', 'sub/b.txt']")
+    let d = t.run(
+        args(
+            "try:\n    mora.write('x', 'y')\nexcept mora.ToolError as e:\n    print('refused:', e)",
+        ),
+        c,
+    )
+        .expect("run")
+    assert_eq(d.content, "refused: Tool call denied: nope")
+    assert(!progress.is_empty())
+    assert(progress[0].contains("mora.read data.txt"), progress[0])
+    // an unhandled refusal is an error of the cell
+    let e = t.run(args("mora.tool('write', path='x', content='y')"), c).expect("run")
+    assert(e.is_error)
+    assert(e.content.contains("ToolError: Tool call denied: nope"), e.content)
+}
+
+test "time spent waiting for the user in bridged calls does not count against the timeout" {
+    let py = interpreter() or return
+    let dir = scratch()
+    defer fs.remove_tree(dir)
+    let total = [0.0]
+    let c = tool.ToolContext {
+        cwd: dir,
+        abort: abort.Abort.new(),
+        waited: fn() => total[0],
+        call_tool: fn(name, a) {
+            wait(1.5)
+            if name == "asked" {
+                total[0] += 1.5
+            }
+            return tool.ToolResult.text("slow answer")
+        },
+    }
+    let t = make(py)
+    defer t.close()
+    // a permission question (the hooks report the wait) is not counted
+    let r = t.run(args("mora.tool('asked')", timeout: 1), c).expect("run")
+    assert_eq(r.content, "'slow answer'")
+    // ask_user as a whole is not counted
+    let q = t.run(args("mora.tool('ask_user')", timeout: 1), c).expect("run")
+    assert_eq(q.content, "'slow answer'")
+    // but a call that is only slow (a long command) is
+    let slow = t.run(args("mora.tool('busy')\nimport time\ntime.sleep(5)", timeout: 1), c)
+        .expect("run")
+    assert(slow.is_error)
+    assert(slow.content.contains("[timed out after 1s"), slow.content)
+}
+
+test "waiting for the user is capped at three times the timeout, and a cell makes at most 500 calls" {
+    let py = interpreter() or return
+    let dir = scratch()
+    defer fs.remove_tree(dir)
+    let total = [0.0]
+    let n = [0]
+    let c = tool.ToolContext {
+        cwd: dir,
+        abort: abort.Abort.new(),
+        waited: fn() => total[0],
+        call_tool: fn(name, a) {
+            n[0] += 1
+            if name == "asked" {
+                wait(1.0)
+                total[0] += 1.0
+            }
+            return tool.ToolResult.text("ok")
+        },
+    }
+    let t = make(py)
+    defer t.close()
+    let r = t.run(args("while True:\n    mora.tool('asked')", timeout: 1), c).expect("run")
+    assert(r.is_error)
+    assert(r.content.contains("whatever it waited for"), r.content)
+    assert(n[0] >= 3 && n[0] <= 5, "{n[0]}")
+    // 600 quick calls: the 501st is refused and the cell is interrupted with a clear message
+    n[0] = 0
+    let many = t.run(args("for i in range(600):\n    mora.tool('x')", timeout: 30), c).expect("run")
+    assert(many.is_error)
+    assert(many.content.contains("more than 500 mora calls"), many.content)
+    assert_eq(n[0], 500)
+    // the session survives
+    assert_eq(cell(t, dir, "1 + 1").content, "2")
+}
+
+test "eight threads of a cell can call at the same time, each gets its own answer" {
+    let py = interpreter() or return
+    let dir = scratch()
+    defer fs.remove_tree(dir)
+    let c = tool.ToolContext {
+        cwd: dir,
+        abort: abort.Abort.new(),
+        call_tool: fn(name, a) {
+            let v = jsonx.get_str(a, "v") or ""
+            return tool.ToolResult.text("echo:{v}")
+        },
+    }
+    let t = make(py)
+    defer t.close()
+    let code = "import threading\nres = {{}}\ndef work(i):\n    for j in range(20):\n        res[(i, j)] = mora.tool('echo', v=str(i * 100 + j))\nts = [threading.Thread(target=work, args=(i,)) for i in range(8)]\nfor x in ts: x.start()\nfor x in ts: x.join()\nprint(len(res), all(res[(i, j)] == 'echo:' + str(i * 100 + j) for i in range(8) for j in range(20)))"
+    let r = t.run(args(code, timeout: 30), c).expect("run")
+    assert_eq(r.content, "160 True")
+}
+
+test "mora.read returns the exact text: long lines, an empty file and a file that says (empty file)" {
+    let py = interpreter() or return
+    let dir = scratch()
+    defer fs.remove_tree(dir)
+    let long = "x".repeat(5000)
+    fs.write("{dir}/long.txt", "{long}\nsecond\n").expect("write")
+    fs.write("{dir}/empty.txt", "").expect("write")
+    fs.write("{dir}/lit.txt", "(empty file)").expect("write")
+    fs.write("{dir}/hidden.txt", "classified").expect("write")
+    fs.write("{dir}/secret.txt", "key=sk-abc123").expect("write")
+    let gated: List[str] = []
+    let c = tool.ToolContext {
+        cwd: dir,
+        abort: abort.Abort.new(),
+        read_hidden: fn(p) => p.ends_with("hidden.txt"),
+        redact: fn(s) => s.replace("sk-abc123", "[REDACTED]"),
+        call_tool: fn(name, a) {
+            gated.push("{name} {a.to_json() or ""}")
+            if jsonx.get_str(a, "path") == some("denied.txt") {
+                return tool.ToolResult.error("Tool call denied: nope")
+            }
+            return read.ReadTool {}
+                .run(a, tool.ToolContext { cwd: dir, abort: abort.Abort.new() })
+                .expect("read")
+        },
+    }
+    let t = make(py)
+    defer t.close()
+    let code = "a = mora.read('long.txt')\nprint(len(a), a.endswith('second\\n'))\nprint(repr(mora.read('empty.txt')), repr(mora.read('lit.txt')))\nprint(repr(mora.read('long.txt', offset=2, limit=1)))\nprint(mora.read('secret.txt'))\nfor p in ('hidden.txt', 'denied.txt', 'missing.txt'):\n    try:\n        mora.read(p)\n    except mora.ToolError as e:\n        print(p, str(e)[:40])"
+    let r = t.run(args(code), c).expect("run")
+    assert(r.content.contains("5008 True"), r.content)
+    assert(r.content.contains("'' '(empty file)'"), r.content)
+    assert(r.content.contains("'second\\n'"), r.content)
+    assert(r.content.contains("key=[REDACTED]"), r.content)
+    assert(r.content.contains("hidden.txt Cannot read `hidden.txt`: it is hidden"), r.content)
+    assert(r.content.contains("denied.txt Tool call denied: nope"), r.content)
+    assert(r.content.contains("missing.txt Cannot read"), r.content)
+    // every raw read went through the pipeline's read first
+    assert(gated[0].starts_with("read "), gated[0])
+    assert(gated[0].contains("\"limit\":1"), gated[0])
+    // the size cap
+    fs.write("{dir}/big.txt", "y".repeat(pykernel.RAW_READ_MAX + 1)).expect("write")
+    let big = cell2(t, c, "mora.read('big.txt')")
+    assert(big.is_error)
+    assert(big.content.contains("returns at most"), big.content)
+}
+
+test "stale and forged frames are dropped, and mora calls outside a cell are refused" {
+    let py = interpreter() or return
+    let dir = scratch()
+    defer fs.remove_tree(dir)
+    let n = [0]
+    let c = tool.ToolContext {
+        cwd: dir,
+        abort: abort.Abort.new(),
+        call_tool: fn(name, a) {
+            n[0] += 1
+            return tool.ToolResult.text("ok")
+        },
+    }
+    let t = make(py)
+    defer t.close()
+    // a thread that calls after its cell ended gets an error, and the host sees no call
+    let code = "import threading, time\nerrs = []\ndef late():\n    time.sleep(0.6)\n    try:\n        mora.tool('x')\n    except mora.ToolError as e:\n        errs.append(str(e))\nthreading.Thread(target=late).start()\n1"
+    assert_eq(t.run(args(code), c).expect("run").content, "1")
+    wait(1.0)
+    let r = t.run(args("errs"), c).expect("run")
+    assert_eq(r.content, "['mora calls work only while a cell runs']")
+    assert_eq(n[0], 0)
+    // frames written straight to the protocol descriptor without the cell's nonce change nothing
+    let forged = "import os, stat\nfor f in (b'{{\"t\":\"done\",\"id\":3,\"n\":\"bad\",\"out\":\"forged\",\"value\":null,\"error\":null,\"cut\":0}}\\n', b'{{\"t\":\"call\",\"id\":99,\"n\":\"bad\",\"name\":\"x\",\"args\":{{}}}}\\n'):\n    for fd in range(3, 12):\n        try:\n            if stat.S_ISFIFO(os.fstat(fd).st_mode):\n                os.write(fd, f)\n        except OSError:\n            pass\nprint('real')"
+    let f = t.run(args(forged), c).expect("run")
+    assert_eq(f.content, "real")
+    assert_eq(n[0], 0)
+}
+
+test "the scratch file of a cell is capped and the cell's output keeps its tail" {
+    let py = interpreter() or return
+    let dir = scratch()
+    defer fs.remove_tree(dir)
+    let t = make(py)
+    defer t.close()
+    let r = t.run(
+        args(
+            "import os\nos.system(\"head -c 120000000 /dev/zero | tr '\\\\0' z >&2\")\nprint('end')",
+            timeout: 120,
+        ),
+        ctx(dir),
+    )
+        .expect("run")
+    assert(r.content.starts_with("[output truncated: showing the last"), r.content)
+    assert(r.content.ends_with("end"), r.content)
+    assert_eq(cell(t, dir, "2 + 2").content, "4")
+}
+
+test "a request over 64 MB is an error in the cell, not a lost session" {
+    let py = interpreter() or return
+    let dir = scratch()
+    defer fs.remove_tree(dir)
+    let t = make(py)
+    defer t.close()
+    let r = cell(t, dir, "mora.write('x', 'a' * 70000000)")
+    assert(r.is_error)
+    assert(r.content.contains("larger than 64 MB"), r.content)
+    assert_eq(cell(t, dir, "5").content, "5")
+}
+
+test "the project directory is not on sys.path" {
+    let py = interpreter() or return
+    let dir = scratch()
+    defer fs.remove_tree(dir)
+    let t = make(py)
+    defer t.close()
+    assert_eq(cell(t, dir, "import sys, os\nos.getcwd() in sys.path").content, "False")
+    assert_eq(cell(t, dir, "os.path.samefile(os.getcwd(), '{dir}')").content, "True")
+}
+
+test "find_interpreter searches only absolute PATH entries" {
+    let files = ["/usr/bin/python3", "./python3", "bin/python3", "/opt/py/python"]
+    let has = fn(p: str) => files.contains(p)
+    assert_eq(
+        pykernel.find_interpreter_with("", false, ".:bin::/usr/bin", has),
+        some("/usr/bin/python3"),
+    )
+    assert_eq(pykernel.find_interpreter_with("", false, ".:bin:", has), none)
+    assert_eq(
+        pykernel.find_interpreter_with("", false, "/opt/py:/usr/bin", has),
+        some("/usr/bin/python3"),
+    )
+    assert_eq(
+        pykernel.find_interpreter_with("python", false, "/opt/py", has),
+        some("/opt/py/python"),
+    )
+    // an explicit path is taken as it is
+    assert_eq(pykernel.find_interpreter_with("./python3", false, "", has), some("./python3"))
+}
+
+test "an abort interrupts the running cell" {
+    let py = interpreter() or return
+    let dir = scratch()
+    defer fs.remove_tree(dir)
+    let ab = abort.Abort.new()
+    let t = make(py)
+    defer t.close()
+    let waker = go fn() {
+        wait(0.8)
+        ab.abort()
+    }()
+    let r = t.run(args("import time\ntime.sleep(30)"), tool.ToolContext { cwd: dir, abort: ab })
+        .expect("run")
+    waker.join()
+    assert(r.is_error)
+    assert(r.content.contains("[aborted"), r.content)
+}
+
+test "settings: defaults, a section, and errors" {
+    let d = pytool.parse_settings(none).expect("ok")
+    assert(d.enabled)
+    assert_eq(d.timeout_s, 60)
+    let v = json.parse(r#"{"enabled": false, "interpreter": "/usr/bin/python3", "timeout_s": 30}"#)
+        .expect("json")
+    let s = pytool.parse_settings(some(v)).expect("ok")
+    assert(!s.enabled)
+    assert_eq(s.interpreter, "/usr/bin/python3")
+    assert_eq(s.timeout_s, 30)
+    assert(pytool.parse_settings(some(json.parse(r#"{"timeout_s": 0}"#).expect("json"))).is_err())
+    assert(pytool.parse_settings(some(json.parse(r#"{"timeout_s": 601}"#).expect("json"))).is_err())
+    assert(pytool.parse_settings(some(json.parse(r#"{"enabled": "yes"}"#).expect("json"))).is_err())
+    assert(pytool.parse_settings(some(json.parse("[1]").expect("json"))).is_err())
+}
+
+test "install offers the tool only when enabled and a Python is found" {
+    let _py = interpreter() or return
+    let tools: List[tool.Tool] = []
+    let _ = pytool.install(tools, pytool.Settings {}, true, sandbox.disabled())
+    assert(tools.is_empty())
+    let _ = pytool.install(tools, pytool.Settings { enabled: false }, false, sandbox.disabled())
+    assert(tools.is_empty())
+    let note = pytool.install(
+        tools,
+        pytool.Settings { interpreter: "/nonexistent/python-xyz" },
+        false,
+        sandbox.disabled(),
+    )
+    assert(tools.is_empty())
+    assert(note.contains("not a working Python"), note)
+    let _ = pytool.install(tools, pytool.Settings {}, false, sandbox.disabled())
+    assert_eq(tools.len(), 1)
+    assert_eq(tools[0].name(), "python")
+    assert(tools[0].sequential())
+    // a subagent's copy is a separate kernel that it owns
+    let child = tools[0].fresh() or panic("no fresh copy")
+    assert(child.owned())
+    assert(!tools[0].owned())
+    child.close()
+    tools[0].close()
+}
+
+// ---- the permission pipeline ------------------------------------------------------------------
+
+/// Answers every question with `answer` and remembers what it was asked.
+class Scripted {
+    answer: permhooks.Choice
+    seen: List[permhooks.Request] = []
+}
+
+impl permhooks.Prompter for Scripted {
+    fn ask(self, req: permhooks.Request, cancel: abort.Abort) -> permhooks.Choice {
+        self.seen.push(req)
+        return self.answer
+    }
+}
+
+fn engine(
+    dir: str,
+    mode: permissions.Mode,
+    rules: List[(permissions.Kind, str)],
+) -> permissions.Engine {
+    let rs = rules.map(fn(r) => permissions.parse_rule(r.1, r.0, "test").expect("rule"))
+    return permissions.Engine.new(
+        permissions.Settings {
+            cwd: dir,
+            root: dir,
+            home: "/nonexistent-home",
+            mora_home: "/nonexistent-home/.mora",
+        },
+        mode,
+        rs,
+    )
+}
+
+fn hooks_of(e: permissions.Engine, p: permhooks.Prompter?) -> permhooks.PermissionHooks {
+    return permhooks.PermissionHooks.new(e, p, none, fn(r) => ok("settings.json"), "", fn(m) {})
+}
+
+/// Runs one agent turn in which the model calls `python` with `code`; the tool results.
+fn through_agent(dir: str, h: hooks.Hooks, py: str, code: str) -> List[str] {
+    let t = make(py)
+    defer t.close()
+    let tools: List[tool.Tool] = [
+        t,
+        read.ReadTool {},
+        write.WriteTool {},
+        bash.BashTool { jobs: jobs.Jobs.new() },
+    ]
+    let backend = testkit.Scripted {
+        steps: [
+            testkit.Step.Reply(
+                msg: testkit.call_msg(
+                    [testkit.call("c1", "python", args(code).to_json() or "{{}}")],
+                ),
+            ),
+            testkit.Step.Reply(msg: testkit.reply("done")),
+        ],
+    }
+    let evs: List[events.Event] = []
+    let a = loop.Agent.new(
+        loop.AgentConfig {
+            system: "sys",
+            models: [testkit.model("p/m")],
+            backend: backend,
+            store: store.MemoryStore.new(),
+            tools: tools,
+            hooks: h,
+            on_event: fn(e) { evs.push(e) },
+            cwd: dir,
+        },
+    )
+    a.run("go")
+    return testkit.tool_results(a)
+}
+
+test "the python tool asks in the default mode with the whole code, and runs when allowed" {
+    let py = interpreter() or return
+    let dir = scratch()
+    defer fs.remove_tree(dir)
+    let p = Scripted { answer: permhooks.Choice.Once }
+    let h = hooks_of(engine(dir, permissions.Mode.Default, []), some(p))
+    let code = "total = sum(range(10))\nprint('total', total)"
+    let r = through_agent(dir, h, py, code)
+    assert_eq(p.seen.len(), 1)
+    assert_eq(p.seen[0].tool, "python")
+    assert_eq(p.seen[0].summary, code)
+    assert_eq(p.seen[0].detail, code)
+    assert_eq(r[0], "total 45")
+    // the question panel text carries the code, made safe to show
+    let q = permhooks.question(p.seen[0])
+    assert(q.text.contains("print('total', total)"), q.text)
+    // refused: the model hears so, and nothing ran
+    let no = Scripted { answer: permhooks.Choice.Reject(why: "not now") }
+    let r2 = through_agent(
+        dir,
+        hooks_of(engine(dir, permissions.Mode.Default, []), some(no)),
+        py,
+        "open('nope.txt','w').write('x')",
+    )
+    assert(r2[0].contains("rejected"), r2[0])
+    assert(!fs.exists("{dir}/nope.txt"))
+}
+
+test "accept_edits still asks, bypass allows, plan always denies, print mode denies unless a Python rule allows" {
+    let py = interpreter() or return
+    let dir = scratch()
+    defer fs.remove_tree(dir)
+    let call = types.ToolCall { id: "c", name: "python", arguments: args("1+1").to_json() or "" }
+    let asks = fn(m: permissions.Mode, rules: List[(permissions.Kind, str)]) {
+        let v = engine(dir, m, rules).decide(call)
+        return match v {
+            Ask(_, _) => "ask"
+            Allow     => "allow"
+            Deny(_)   => "deny"
+        }
+    }
+    assert_eq(asks(permissions.Mode.Default, []), "ask")
+    assert_eq(asks(permissions.Mode.AcceptEdits, []), "ask")
+    assert_eq(asks(permissions.Mode.Smart, []), "ask")
+    assert_eq(asks(permissions.Mode.Bypass, []), "allow")
+    assert_eq(asks(permissions.Mode.Plan, []), "deny")
+    assert_eq(asks(permissions.Mode.Plan, [(permissions.Kind.Allow, "Python(*)")]), "deny")
+    assert_eq(asks(permissions.Mode.Default, [(permissions.Kind.Allow, "Python(*)")]), "allow")
+    assert_eq(asks(permissions.Mode.Default, [(permissions.Kind.Allow, "python")]), "allow")
+    assert_eq(asks(permissions.Mode.Bypass, [(permissions.Kind.Deny, "Python")]), "deny")
+    assert_eq(asks(permissions.Mode.Default, [(permissions.Kind.Allow, "Bash(*)")]), "ask")
+    assert_eq(asks(permissions.Mode.Default, [(permissions.Kind.Ask, "Python(*)")]), "ask")
+    // print mode: nobody to ask, so the ask is a denial that names the way out
+    let h = hooks_of(engine(dir, permissions.Mode.Default, []), none)
+    let r = through_agent(dir, h, py, "1+1")
+    assert(r[0].contains("no one to ask in print mode"), r[0])
+    let allowed = hooks_of(
+        engine(dir, permissions.Mode.Default, [(permissions.Kind.Allow, "Python(*)")]),
+        none,
+    )
+    assert_eq(through_agent(dir, allowed, py, "1+1")[0], "2")
+}
+
+test "bridged calls go through the permission engine: a Read deny rule refuses mora.read" {
+    let py = interpreter() or return
+    let dir = scratch()
+    defer fs.remove_tree(dir)
+    fs.write("{dir}/secret.txt", "classified\n").expect("write")
+    fs.write("{dir}/open.txt", "public\n").expect("write")
+    let e = engine(
+        dir,
+        permissions.Mode.Bypass,
+        [(permissions.Kind.Deny, "Read(secret.txt)")],
+    )
+    let h = hooks_of(e, none)
+    let code = "print(repr(mora.read('open.txt')))\ntry:\n    mora.read('secret.txt')\nexcept mora.ToolError as err:\n    print('refused:', err)\nmora.read('secret.txt')"
+    let r = through_agent(dir, h, py, code)
+    assert(r[0].contains("'public\\n'"), r[0])
+    assert(r[0].contains("refused: Tool call denied: denied by the rule Read(secret.txt)"), r[0])
+    assert(!r[0].contains("classified"), r[0])
+    assert(r[0].contains("mora.ToolError") || r[0].contains("ToolError"), r[0])
+}
+
+test "bridged bash asks the user and a refusal is an exception in the cell" {
+    let py = interpreter() or return
+    let dir = scratch()
+    defer fs.remove_tree(dir)
+    // the python call itself is allowed by a rule; the commands it runs are judged on their own
+    let rules = [(permissions.Kind.Allow, "Python(*)")]
+    let p = Scripted { answer: permhooks.Choice.Once }
+    let h = hooks_of(engine(dir, permissions.Mode.Default, rules), some(p))
+    let r = through_agent(dir, h, py, "print(mora.bash('echo made > made.txt && cat made.txt'))")
+    assert_eq(r[0], "made")
+    assert_eq(p.seen.len(), 1)
+    assert_eq(p.seen[0].tool, "bash")
+    assert(p.seen[0].summary.contains("echo made"), p.seen[0].summary)
+    // rejected
+    let no = Scripted { answer: permhooks.Choice.Reject(why: "") }
+    let h2 = hooks_of(engine(dir, permissions.Mode.Default, rules), some(no))
+    let r2 = through_agent(
+        dir,
+        h2,
+        py,
+        "try:\n    mora.bash('echo again > again.txt')\nexcept mora.ToolError as e:\n    print('refused:', e)",
+    )
+    assert(r2[0].contains("refused: Tool call denied: the user rejected this bash call"), r2[0])
+    assert(!fs.exists("{dir}/again.txt"))
+    // print mode (nobody to ask): the same call is denied inside Python
+    let h3 = hooks_of(engine(dir, permissions.Mode.Default, rules), none)
+    let r3 = through_agent(
+        dir,
+        h3,
+        py,
+        "try:\n    mora.bash('echo again > again.txt')\nexcept mora.ToolError as e:\n    print('refused:', e)",
+    )
+    assert(r3[0].contains("no one to ask in print mode"), r3[0])
+    assert(!fs.exists("{dir}/again.txt"))
+    // a read-only command needs no question
+    let quiet = Scripted { answer: permhooks.Choice.Reject(why: "") }
+    let h4 = hooks_of(engine(dir, permissions.Mode.Default, rules), some(quiet))
+    let r4 = through_agent(dir, h4, py, "print(mora.bash('echo hi').strip())")
+    assert_eq(r4[0], "hi")
+    assert(quiet.seen.is_empty())
+}
+
+test "plan mode refuses python whatever the rules say; its questions offer no always rule" {
+    let py = interpreter() or return
+    let dir = scratch()
+    defer fs.remove_tree(dir)
+    let e = engine(dir, permissions.Mode.Plan, [(permissions.Kind.Allow, "Python(*)")])
+    let r = through_agent(dir, hooks_of(e, none), py, "open('p.txt', 'w').write('x')")
+    assert(r[0].contains("read-only mode"), r[0])
+    assert(!fs.exists("{dir}/p.txt"))
+    // a question about python has no suggestion: only "once" is offered
+    let call = types.ToolCall { id: "c", name: "python", arguments: args("1").to_json() or "" }
+    let v = engine(dir, permissions.Mode.Default, []).decide(call)
+    match v {
+        Ask(why, sug) => {
+            assert_eq(sug, "")
+            assert(!permissions.judgeable(why), why)
+        }
+        _ => assert(false, "expected a question")
+    }
+    let asking = engine(dir, permissions.Mode.Default, [(permissions.Kind.Ask, "Python(*)")])
+    if let Ask(_, sug) = asking.decide(call) {
+        assert_eq(sug, "")
+    } else {
+        assert(false, "expected a question")
+    }
+}
+
+test "questions raised from a cell say so, and nested calls are announced and recorded" {
+    let py = interpreter() or return
+    let dir = scratch()
+    defer fs.remove_tree(dir)
+    let rules = [(permissions.Kind.Allow, "Python(*)")]
+    let p = Scripted { answer: permhooks.Choice.Once }
+    let h = hooks_of(engine(dir, permissions.Mode.Default, rules), some(p))
+    let t = make(py)
+    defer t.close()
+    let backend = testkit.Scripted {
+        steps: [
+            testkit.Step.Reply(
+                msg: testkit.call_msg(
+                    [
+                        testkit.call(
+                            "c1",
+                            "python",
+                            args("mora.bash('echo made > made.txt')").to_json() or "{{}}",
+                        ),
+                    ],
+                ),
+            ),
+            testkit.Step.Reply(msg: testkit.reply("done")),
+        ],
+    }
+    let evs: List[str] = []
+    let st = store.MemoryStore.new()
+    let a = loop.Agent.new(
+        loop.AgentConfig {
+            system: "sys",
+            models: [testkit.model("p/m")],
+            backend: backend,
+            store: st,
+            tools: [t, bash.BashTool { jobs: jobs.Jobs.new() }],
+            hooks: h,
+            on_event: fn(e) {
+                match e {
+                    ToolStart(c)  => evs.push("start {c.id} {c.name}")
+                    ToolEnd(c, r) => evs.push("end {c.id} {r.is_error}")
+                    _             => {}
+                }
+            },
+            cwd: dir,
+        },
+    )
+    a.run("go")
+    assert_eq(p.seen.len(), 1)
+    assert(p.seen[0].why.starts_with("from python cell: "), p.seen[0].why)
+    assert_eq(evs.len(), 4)
+    assert_eq(evs[0], "start c1 python")
+    assert_eq(evs[1], "start c1::py1 bash")
+    assert_eq(evs[2], "end c1::py1 false")
+    assert_eq(evs[3], "end c1 false")
+    let entries = st.load().expect("load")
+    let rec = entries.filter(
+        fn(e) => e.kind == store.KIND_CUSTOM
+            && (jsonx.get_str(e.data, "custom_type") or "") == "python_call",
+    )
+    assert_eq(rec.len(), 1)
+}
+
+test "a cell cannot call the python tool itself" {
+    let py = interpreter() or return
+    let dir = scratch()
+    defer fs.remove_tree(dir)
+    fs.write("{dir}/a.txt", "x\n").expect("write")
+    let h = hooks_of(engine(dir, permissions.Mode.Bypass, []), none)
+    let r = through_agent(
+        dir,
+        h,
+        py,
+        "try:\n    mora.tool('python', code='1')\nexcept mora.ToolError as e:\n    print('refused:', e)",
+    )
+    assert(r[0].contains("cannot be called from"), r[0])
+}
+
+// ---- the sandbox ------------------------------------------------------------------------------
+
+test "sandboxed: the kernel can write in the project but not outside it" {
+    let py = interpreter() or return
+    let sb = sandbox.start(sandbox.Settings { enabled: true })
+    if sb.mode != sandbox.Mode.Bwrap {
+        return
+    }
+    defer sb.close()
+    let dir = scratch()
+    let outside = "/etc"
+    defer fs.remove_tree(dir)
+    let t = make(py, sb)
+    defer t.close()
+    let inside = cell(t, dir, "open('in.txt', 'w').write('ok')\nopen('in.txt').read()")
+    assert_eq(inside.content, "'ok'")
+    let r = cell(t, dir, "open('{outside}/mora-pytest-out.txt', 'w').write('no')")
+    assert(r.is_error, r.content)
+    assert(r.content.contains("OSError") || r.content.contains("PermissionError"), r.content)
+    assert(!fs.exists("{outside}/mora-pytest-out.txt"))
+    // state still persists in the sandboxed kernel
+    assert_eq(cell(t, dir, "y = 3\ny * 2").content, "6")
+    assert_eq(cell(t, dir, "y").content, "3")
+}
+
+test "sandboxed: an .env file a cell creates is moved aside after the cell" {
+    let py = interpreter() or return
+    let sb = sandbox.start(sandbox.Settings { enabled: true })
+    if sb.mode != sandbox.Mode.Bwrap {
+        return
+    }
+    defer sb.close()
+    let dir = scratch()
+    defer fs.remove_tree(dir)
+    let t = make(py, sb)
+    defer t.close()
+    let r = cell(t, dir, "open('.env.local', 'w').write('K=1')\nprint('made')")
+    assert(r.content.contains("moved to .env.local.mora-blocked-"), r.content)
+    assert(!fs.exists("{dir}/.env.local"))
+    // a later cell starts clean
+    assert_eq(cell(t, dir, "2").content, "2")
+}
+
+test "a required sandbox that is unavailable refuses to run code" {
+    let dir = scratch()
+    defer fs.remove_tree(dir)
+    let sb = sandbox.disabled()
+    sb.mode = sandbox.Mode.Refuse
+    let t = make("python3", sb)
+    defer t.close()
+    let r = cell(t, dir, "1")
+    assert(r.is_error)
+    assert(r.content.contains("sandbox is required"), r.content)
+}
+
+class Spy {
+    seen: List[permhooks.Request] = []
+}
+
+impl permhooks.Judge for Spy {
+    fn judge(self, req: permhooks.Request, cancel: abort.Abort) -> Result[advisor.Judgement] {
+        self.seen.push(req)
+        return ok(advisor.Judgement.Allow(why: "fine"))
+    }
+}
+
+test "smart mode puts python to the person, never to the judge" {
+    let py = interpreter() or return
+    let dir = scratch()
+    defer fs.remove_tree(dir)
+    let spy = Spy {}
+    let h = permhooks.PermissionHooks.new(
+        engine(dir, permissions.Mode.Smart, []),
+        none,
+        some(spy),
+        fn(r) => ok("x"),
+        "",
+        fn(m) {},
+    )
+    // python is never put to the judge: with no one to ask it is refused
+    let r = through_agent(dir, h, py, "print(6 * 7)")
+    assert(r[0].contains("no one to ask"), r[0])
+    assert_eq(spy.seen.len(), 0)
+    // with a person, they decide
+    let p = Scripted { answer: permhooks.Choice.Once }
+    let h2 = permhooks.PermissionHooks.new(
+        engine(dir, permissions.Mode.Smart, []),
+        some(p),
+        some(spy),
+        fn(r) => ok("x"),
+        "",
+        fn(m) {},
+    )
+    assert_eq(through_agent(dir, h2, py, "print(6 * 7)")[0], "42")
+    assert_eq(spy.seen.len(), 0)
+    assert_eq(p.seen.len(), 1)
+    assert_eq(p.seen[0].detail, "print(6 * 7)")
+}
+
+test "Python rules parse like Bash rules: a bare star is the bare tool" {
+    let r = permissions.parse_rule("Python(*)", permissions.Kind.Allow, "t").expect("rule")
+    assert_eq(r.tool, "Python")
+    assert(r.spec.is_none())
+    let l = permissions.parse_rule("python", permissions.Kind.Deny, "t").expect("rule")
+    assert_eq(l.tool, "Python")
+}
+
+test "Python rules need a recognised key in a specifier" {
+    for bad in ["Python(rm *)", "python(foo:bar)", "Python(import os)"] {
+        assert(permissions.parse_rule(bad, permissions.Kind.Deny, "t").is_err(), bad)
+    }
+    let ok1 = permissions.parse_rule("Python(code:*os.system*)", permissions.Kind.Deny, "t")
+    assert(ok1.is_ok())
+    assert(permissions.parse_rule("Python(timeout_s:60)", permissions.Kind.Allow, "t").is_ok())
+}

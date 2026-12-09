@@ -1,0 +1,272 @@
+/// `python`: run Python cells in a persistent session (a kernel), and call mora's tools from them.
+///
+/// Modelled on the `eval` tool of oh-my-pi and Hermes Agent's `execute_code`: the model does data
+/// work (parse a log, join two files, loop over search hits) in a few cells instead of many tool
+/// calls. State (variables, imports, functions) persists between calls; `reset: true` starts over.
+/// Inside a cell the `mora` module runs mora's own tools through the same pipeline a call of the
+/// model goes through (see `ToolContext.call_tool`), so permission rules, hooks, redaction and the
+/// sandbox apply to each of them.
+///
+/// The tool is named `python` (not `eval`: that name suggests a shell or JavaScript `eval`, and
+/// the tool runs one language; rules spell it `Python` or `Python(*)`).
+import json
+import time
+import agent.tool
+import tools.pykernel
+import tools.sandbox
+import tools.support
+import util.jsonx
+import util.text as textutil
+
+/// Longest output kept (the tail), as for `bash`.
+pub const MAX_OUTPUT = 30000
+
+/// Default timeout of a cell in seconds.
+pub const DEFAULT_TIMEOUT = 60
+
+/// Longest timeout a cell may ask for.
+pub const MAX_TIMEOUT = 600
+
+/// The `python` section of the config.
+pub struct Settings {
+    pub enabled: bool = true
+    /// The interpreter program; empty: `python3` (`python` on Windows, and as a fallback).
+    pub interpreter: str = ""
+    /// Default timeout of a cell in seconds.
+    pub timeout_s: int = DEFAULT_TIMEOUT
+}
+
+/// Parses `{"enabled": true, "interpreter": "python3", "timeout_s": 60}`; the section may be
+/// missing.
+pub fn parse_settings(v: json.Value?) -> Result[Settings, str] {
+    let mut s = Settings {}
+    let sec = v or return ok(s)
+    if sec.kind() != "map" {
+        return err("`python` must be an object")
+    }
+    if let some(e) = sec.get("enabled") {
+        s.enabled = e.as_bool() or return err("`python.enabled` must be true or false")
+    }
+    if let some(i) = sec.get("interpreter") {
+        s.interpreter = i.as_str() or return err("`python.interpreter` must be a string")
+    }
+    if let some(t) = sec.get("timeout_s") {
+        let n = t.as_int() or return err("`python.timeout_s` must be a whole number")
+        if n < 1 || n > MAX_TIMEOUT {
+            return err("`python.timeout_s` must be between 1 and {MAX_TIMEOUT}")
+        }
+        s.timeout_s = n
+    }
+    return ok(s)
+}
+
+/// Appends the `python` tool to `tool_list` when it is enabled (`disabled` is `--no-python`) and
+/// a Python 3 is found; returns a note for the user when it is enabled but nothing was found
+/// (empty otherwise).
+pub fn install(
+    tool_list: List[tool.Tool],
+    s: Settings,
+    disabled: bool,
+    sb: sandbox.Sandbox,
+) -> str {
+    if disabled || !s.enabled {
+        return ""
+    }
+    let found = pykernel.find_interpreter(s.interpreter) or {
+        return if s.interpreter.trim().is_empty() {
+            ""
+        } else {
+            "python.interpreter `{s.interpreter}` is not a working Python 3.8+; the python tool is off"
+        }
+    }
+    tool_list.push(PythonTool.new(found, s.timeout_s, sb))
+    return ""
+}
+
+/// The tool. One kernel per agent (a subagent gets its own through `fresh`).
+pub class PythonTool {
+    interpreter: str
+    sb: sandbox.Sandbox = sandbox.disabled()
+    default_timeout: int = DEFAULT_TIMEOUT
+    kernel: pykernel.Kernel
+    is_owned: bool = false
+}
+
+impl PythonTool {
+    pub fn new(interpreter: str, timeout_s: int, sb: sandbox.Sandbox) -> PythonTool {
+        return PythonTool {
+            interpreter: interpreter,
+            sb: sb,
+            default_timeout: timeout_s,
+            kernel: pykernel.Kernel.new(interpreter, sb),
+        }
+    }
+
+    /// The kernel (for tests).
+    pub fn kernel_of(self) -> pykernel.Kernel => self.kernel
+}
+
+/// A short description of a bridged call for the progress line: the tool and its main argument.
+pub fn describe_call(name: str, args: json.Value) -> str {
+    let mut main = ""
+    for k in ["command", "path", "pattern", "url", "query"] {
+        if let some(v) = jsonx.get_str(args, k) {
+            main = v
+            break
+        }
+    }
+    let one = main.replace("\n", " ")
+    let clipped = if one.len() > 100 {
+        "{one[0..textutil.floor_boundary(one, 100)]}..."
+    } else {
+        one
+    }
+    return textutil.display_safe("mora.{name} {clipped}".trim())
+}
+
+/// The text of a finished cell for the model, and whether it is an error.
+pub fn format_cell(c: pykernel.Cell, timeout: int, before: str) -> tool.ToolResult {
+    let parts: List[str] = []
+    if !before.is_empty() {
+        parts.push(before)
+    }
+    let mut failed = c.error.is_some()
+    if c.cut > 0 {
+        parts.push("[output truncated: the first {c.cut} bytes were dropped]")
+    }
+    if !c.out.is_empty() {
+        parts.push(c.out.trim_end())
+    }
+    if let some(v) = c.value {
+        parts.push(v)
+    }
+    if let some(e) = c.error {
+        parts.push(e.trim_end())
+    }
+    match c.status {
+        Finished => {}
+        TimedOut => {
+            failed = true
+            if c.limit.is_empty() {
+                parts.push(
+                    "[timed out after {timeout}s: the cell was interrupted; the session and its variables are still there]",
+                )
+            } else {
+                parts.push("[{c.limit}]")
+            }
+        }
+        Aborted => {
+            failed = true
+            parts.push("[aborted: the cell was interrupted]")
+        }
+        Lost => {
+            failed = true
+            let why = if c.detail.is_empty() { "" } else { " ({c.detail})" }
+            parts.push(
+                "[the Python session did not stop when interrupted, or exited{why}, and was killed: all variables and imports are lost; the next call starts a fresh session]",
+            )
+        }
+    }
+    let body = support.keep_tail(parts.join("\n"), MAX_OUTPUT)
+    if body.is_empty() {
+        return tool.ToolResult.text("(no output)")
+    }
+    return tool.ToolResult { content: body, is_error: failed }
+}
+
+impl tool.Tool for PythonTool {
+    fn name(self) -> str => "python"
+
+    fn sequential(self) -> bool => true
+
+    fn description(self) -> str {
+        return "Run Python 3 code in a persistent session: variables, imports and functions stay defined between calls (pass reset=true to start over). Use it for data work that would take many tool calls: parse or aggregate files, loop over search hits, transform text, small calculations. Output is what the cell prints (stdout and stderr) followed by the repr of its last expression, like a notebook cell; an exception shows its traceback. Output is truncated to the last 30000 bytes; print summaries, not whole data. Cells time out after 60 seconds unless timeout_s is given (at most 600): the cell is interrupted and the session survives (time spent waiting for the user's answers does not count, up to 3x the timeout in all; a cell may make at most 500 mora calls).\n\nThe `mora` module runs mora's tools from the cell, with the same permission rules, hooks and sandbox as if you had called them yourself (a refused call raises mora.ToolError): mora.read(path, offset=None, limit=None) -> str (the exact file text, at most 10 MB; offset and limit count lines), mora.grep(pattern, path='.', glob=None, ignore_case=False) -> str, mora.find(glob, path='.') -> list of paths, mora.bash(cmd, timeout=None) -> str (has .ok and .code; a failing command does not raise), mora.write(path, text), mora.edit(path, old, new), and mora.tool(name, **args) for any other tool. Relative paths of mora.* are relative to the project directory, not to os.getcwd() after a chdir. Plain open() and subprocess also work (and are confined only by the sandbox, if one is active).\n\nThe interpreter starts in the project directory with an isolated environment (no PYTHON* variables, secrets scrubbed). Files you save (plots, CSVs) stay where you write them.{self.sb.describe()}"
+    }
+
+    fn schema(self) -> json.Value {
+        return support.object_schema(
+            [
+                support.req("code", "string", "Python code to run (may be empty with reset)"),
+                support.opt(
+                    "timeout_s",
+                    "integer",
+                    "Timeout in seconds (default {self.default_timeout}, at most {MAX_TIMEOUT})",
+                ),
+                support.opt(
+                    "reset",
+                    "boolean",
+                    "Restart the session first: all variables are lost",
+                ),
+            ],
+        )
+    }
+
+    fn close(self) {
+        self.kernel.stop()
+    }
+
+    fn stop_background(self) -> int {
+        self.kernel.stop()
+        return 0
+    }
+
+    fn fresh(self) -> tool.Tool? {
+        let t = PythonTool.new(self.interpreter, self.default_timeout, self.sb)
+        t.is_owned = true
+        return some(t)
+    }
+
+    fn owned(self) -> bool => self.is_owned
+
+    fn run(self, args: json.Value, ctx: tool.ToolContext) -> Result[tool.ToolResult] {
+        let code = jsonx.get_str(args, "code") or ""
+        let reset = jsonx.get_bool(args, "reset") == some(true)
+        if code.trim().is_empty() && !reset {
+            return ok(tool.ToolResult.error("Missing or empty argument `code`."))
+        }
+        if self.sb.mode == sandbox.Mode.Refuse {
+            return ok(tool.ToolResult.error(self.sb.refusal()))
+        }
+        if ctx.abort.is_aborted() {
+            return ok(tool.ToolResult.error("[aborted]"))
+        }
+        let asked = support.arg_int(args, "timeout_s") or self.default_timeout
+        let timeout = if asked < 1 {
+            1
+        } else if asked > MAX_TIMEOUT {
+            MAX_TIMEOUT
+        } else {
+            asked
+        }
+        let mut before = ""
+        if reset {
+            self.kernel.stop()
+            before = "[the Python session was reset]"
+            if code.trim().is_empty() {
+                return ok(tool.ToolResult.text(before))
+            }
+        } else if !self.kernel.running() && self.kernel.starts > 0 {
+            before = "[the Python session had ended and was restarted: earlier variables are gone]"
+        }
+        // a line per bridged call, at most about ten times a second
+        let pending = [""]
+        let last = [0.0]
+        let on_call = fn(name: str, a: json.Value) {
+            pending[0] = "{pending[0]}[{describe_call(name, a)}]\n"
+            let now = time.now()
+            if now - last[0] >= 0.1 {
+                ctx.on_progress(pending[0])
+                pending[0] = ""
+                last[0] = now
+            }
+        }
+        let cell = match self.kernel.execute(code, float(timeout), ctx.cwd, ctx, on_call) {
+            ok(c)  => c
+            err(e) => return ok(tool.ToolResult.error(e))
+        }
+        if !pending[0].is_empty() {
+            ctx.on_progress(pending[0])
+        }
+        return ok(format_cell(cell, timeout, before))
+    }
+}

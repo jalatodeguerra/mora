@@ -171,6 +171,7 @@ fn canonical_tool(t: str) -> str {
         "web_fetch"          => "WebFetch"
         "web_search"         => "WebSearch"
         "task" | "Agent"     => "Task"
+        "python"             => "Python"
         "grep"               => "Grep"
         "find"               => "Glob"
         "ls"                 => "LS"
@@ -203,8 +204,22 @@ pub fn parse_rule(text: str, kind: Kind, source: str) -> Result[Rule] {
     if tool.starts_with("mcp__") && spec.is_some() {
         return err("permission rule `{t}`: MCP tools take no specifier")
     }
-    if spec == some("*") && (tool == "Bash" || tool == "bash") {
+    if spec == some("*")
+        && (tool == "Bash" || tool == "bash" || tool == "Python" || tool == "python") {
         spec = none
+    }
+    if let some(sp) = spec {
+        if canonical_tool(tool) == "Python" {
+            let key = match sp.find(":") {
+                some(i) => sp[0..i].trim()
+                none    => ""
+            }
+            if !["code", "timeout_s", "reset"].contains(key) {
+                return err(
+                    "permission rule `{t}`: `Python` takes `Python`, `Python(*)` or `Python(code:pattern)` (also `timeout_s:` and `reset:`)",
+                )
+            }
+        }
     }
     return ok(Rule { kind: kind, tool: canonical_tool(tool), spec: spec, raw: t, source: source })
 }
@@ -472,6 +487,7 @@ impl Engine {
         let c = Call.of(call.name, args)
         return match c.cat {
             Bash         => self.decide_bash(call, c)
+            Python       => self.decide_python(call, c)
             Write        => self.decide_write(call, c)
             Read         => self.decide_read(call, c)
             Fetch        => self.decide_fetch(call, c)
@@ -549,6 +565,29 @@ impl Engine {
             }
         }
         return v
+    }
+
+    /// The `python` tool: arbitrary code, so it is refused in plan mode whatever the rules say
+    /// (like a bash command that is not read-only), and its questions offer no "always" rule: only
+    /// an explicit `Python` rule written by the user allows it (that is as wide as allowing every
+    /// bash command). Python questions are never put to the smart judge.
+    fn decide_python(self, call: types.ToolCall, c: Call) -> Verdict {
+        if let some(r) = self.first_rule(Kind.Deny, c, fn(r, s) => c.spec_matches(s)) {
+            return Verdict.Deny(reason: self.deny_text(r))
+        }
+        if self.mode.name() == "plan" {
+            return self.read_only_denial("`python` (code cannot be checked as read-only)")
+        }
+        let bypass = self.mode.name() == "bypass"
+        if !bypass {
+            if let some(r) = self.first_rule(Kind.Ask, c, fn(r, s) => c.spec_matches(s)) {
+                return Verdict.Ask(why: "the rule {r.describe()} asks", suggestion: "")
+            }
+        }
+        if bypass || self.first_rule(Kind.Allow, c, fn(r, s) => c.spec_matches(s)).is_some() {
+            return Verdict.Allow
+        }
+        return Verdict.Ask(why: "`python` runs arbitrary code", suggestion: "")
     }
 
     /// MCP tools and tools mora does not know: ask unless a rule allows them.
@@ -1124,7 +1163,8 @@ impl Engine {
         let c = Call.of(call.name, args)
         let mut text = ""
         match c.cat {
-            Bash => text = c.command or ""
+            Bash   => text = c.command or ""
+            Python => text = jsonx.get_str(args, "code") or ""
             Write => {
                 if call.name == "write" {
                     text = "write {c.path or ""}\n{jsonx.get_str(args, "content") or ""}"
@@ -1154,6 +1194,10 @@ impl Engine {
         let c = Call.of(call.name, args)
         return match c.cat {
             Bash => c.command or ""
+            Python => {
+                let code = jsonx.get_str(args, "code") or ""
+                if code.trim().is_empty() { "(reset the Python session)" } else { code }
+            }
             Write => {
                 let p = c.path or ""
                 let note = match call.name {
@@ -1203,6 +1247,10 @@ fn verdict_rank(v: Verdict) -> int {
 /// How the engine looks at a tool.
 enum Cat {
     Bash
+    /// The `python` tool: arbitrary code, like a command that cannot be read as read-only. Asks
+    /// in the default modes (also `accept_edits`), is allowed in `bypass` or by a `Python` rule,
+    /// refused in `plan` mode always and in print mode unless a `Python` rule allows it.
+    Python
     /// Writes a file (the `Edit` family).
     Write
     /// Reads paths.
@@ -1237,6 +1285,10 @@ impl Call {
         let mut names: List[str] = [name, hookcfg.cc_name(name)]
         match name {
             "bash" => cat = Cat.Bash
+            "python" => {
+                cat = Cat.Python
+                names = ["python", "Python"]
+            }
             "write" => {
                 cat = Cat.Write
                 names = ["write", "Write", "Edit"]

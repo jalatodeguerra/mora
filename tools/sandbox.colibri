@@ -892,6 +892,38 @@ impl Sandbox {
         return l
     }
 
+    /// Moves aside the `.env*` files created since the lease began (or its last sweep), and
+    /// returns the warnings so far, which are then cleared: for a process that lives across
+    /// several runs of user code (the Python kernel) and holds its lease the whole time.
+    pub fn sweep(self, l: Lease) -> str {
+        if l.released {
+            return ""
+        }
+        self.sweep_env(l)
+        let text = l.notes.join("\n")
+        l.notes = []
+        return text
+    }
+
+    fn sweep_env(self, l: Lease) {
+        if !l.root.is_empty() {
+            for name in names(l.root) {
+                let full = "{l.root}/{name}"
+                if name.starts_with(".env")
+                    && !name.contains(".mora-blocked-")
+                    && !l.env_before.contains(name)
+                    && (self.held_by(full)) <= 0 {
+                    let to = "{full}.mora-blocked-{int(time.now())}"
+                    if fs.rename(full, to).is_ok() {
+                        l.notes.push(
+                            "[sandbox: the command created {name}, which is protected; it was moved to {name}.mora-blocked-{int(time.now())}]",
+                        )
+                    }
+                }
+            }
+        }
+    }
+
     /// Gives the placeholders back, and moves aside any `.env*` file the command created
     /// (`<name>.mora-blocked-<time>`; the wildcard cannot be held in advance). Returns the
     /// warnings for the command's output (empty when there are none). Safe to call twice.
@@ -916,21 +948,7 @@ impl Sandbox {
                 remove_placeholder(p)
             }
         }
-        if !l.root.is_empty() {
-            for name in names(l.root) {
-                let full = "{l.root}/{name}"
-                if name.starts_with(".env")
-                    && !l.env_before.contains(name)
-                    && (self.held_by(full)) <= 0 {
-                    let to = "{full}.mora-blocked-{int(time.now())}"
-                    if fs.rename(full, to).is_ok() {
-                        l.notes.push(
-                            "[sandbox: the command created {name}, which is protected; it was moved to {name}.mora-blocked-{int(time.now())}]",
-                        )
-                    }
-                }
-            }
-        }
+        self.sweep_env(l)
         return l.notes.join("\n")
     }
 }

@@ -17,6 +17,7 @@ import agent.rules
 import agent.provider
 import agent.tool
 import acp.server
+import tools.pytool
 import tools.sandbox
 import tools.web_search
 import ai.providers
@@ -84,6 +85,9 @@ pub struct Options {
     pub pricing: Map[str, usage.Price] = Map[str, usage.Price]()
     /// `memory.max_chars`: characters of saved notes injected per scope.
     pub memory_max_chars: int = memstore.DEFAULT_MAX_CHARS
+    /// The `python` section of config.json, and `--no-python`.
+    pub python: pytool.Settings = pytool.Settings {}
+    pub no_python: bool = false
 }
 
 /// The line source of the transport: the next line of stdin. `io.read_line` suspends only the
@@ -106,6 +110,8 @@ fn build_session(o: Options, a: server.BuildArgs) -> server.Built {
         err(_) => []
     }
     let tool_list: List[tool.Tool] = base.map(fn(t) => a.wrap(t))
+    // one kernel per session: killed with the session's tools
+    let _ = pytool.install(tool_list, o.python, o.no_python, o.sandbox)
     let mut memory_section = ""
     let mut memory_notes = ""
     if !o.no_memory {

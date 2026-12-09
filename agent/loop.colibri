@@ -20,6 +20,7 @@ import agent.vision
 import memory.store as memstore
 import util.abort
 import util.jsonx
+import util.text as textutil
 import util.redact
 import ai.usage
 
@@ -178,6 +179,8 @@ pub class Agent {
     describer: vision.Describer
     /// Tokens of the vision model in the current run (also part of the run's usage).
     vision_usage: types.Usage = types.Usage {}
+    /// Calls tools made by running tools (`ToolContext.call_tool`) so far: their numbering.
+    nested_count: int = 0
 }
 
 impl Agent {
@@ -1617,6 +1620,79 @@ impl Agent {
         return out
     }
 
+    /// A tool call made by a running tool (`parent`) through `ToolContext.call_tool`: it goes
+    /// through the same pipeline as the model's own calls (the orchestrator's plan gate, the
+    /// `before_tool` hooks with their permission questions, the tool, `after_tool`, redaction),
+    /// so it is never more privileged than a direct call. A hook that stops the run makes this
+    /// call an error and aborts the run.
+    fn nested(self, parent: types.ToolCall, name: str, args: json.Value) -> tool.ToolResult {
+        if self.current.is_aborted() {
+            return tool.ToolResult.error("[aborted]")
+        }
+        if name == parent.name || is_switch(name) {
+            return tool.ToolResult.error("`{name}` cannot be called from `{parent.name}`.")
+        }
+        self.nested_count += 1
+        let call = types.ToolCall {
+            id: "{parent.id}{hooks.NESTED_MARK}{self.nested_count}",
+            name: name,
+            arguments: args.to_json() or "{{}}",
+        }
+        // announced and recorded like a call of the model, so the transcript, the ACP client and
+        // the session file show what the cell did
+        self.emit(events.Event.ToolStart(call: call))
+        let fin = self.nested_run(call)
+        self.emit(events.Event.ToolEnd(call: call, result: fin))
+        let v = jsonx.obj()
+        v.str("custom_type", "python_call")
+        let val = jsonx.obj()
+        val.str("id", call.id)
+        val.str("name", call.name)
+        val.str("arguments", self.cfg.redactor.apply(call.arguments))
+        val.bool("is_error", fin.is_error)
+        val.str("result", textutil.tail_bytes(fin.content, 2000))
+        v.val("value", val.build())
+        let _ = self.cfg.store.append(
+            store.Entry {
+                id: "",
+                parent_id: self.last_id,
+                kind: store.KIND_CUSTOM,
+                data: v.build(),
+            },
+        )
+        return fin
+    }
+
+    /// The pipeline of `nested` for one announced call; the result is redacted.
+    fn nested_run(self, first: types.ToolCall) -> tool.ToolResult {
+        let mut call = first
+        if let some(o) = self.cfg.orchestrator {
+            if o.state.phase == orchestrator.Phase.Plan {
+                if let some(why) = orchestrator.plan_denial(o, call) {
+                    return tool.ToolResult.error(why)
+                }
+            }
+        }
+        match self.cfg.hooks.before_tool(call) {
+            Deny(reason) => return tool.ToolResult.error("Tool call denied: {reason}")
+            Ask(reason, _) => return tool.ToolResult.error(
+                "Tool call denied: {reason} (confirmation is not available)",
+            )
+            AllowWith(a) => call = types.ToolCall { arguments: a, ..call }
+            Allow        => {}
+        }
+        let r = self.execute(call)
+        let fin = match self.cfg.hooks.after_tool(call, r) {
+            Keep        => r
+            Replace(nr) => nr
+            Stop(reason) => {
+                self.abort()
+                tool.ToolResult.error("stopped by a hook: {reason}")
+            }
+        }
+        return self.redact_result(fin)
+    }
+
     fn execute(self, call: types.ToolCall) -> tool.ToolResult {
         let found = self.cfg.tools.find(fn(t) => t.name() == call.name)
         let t = found or {
@@ -1651,6 +1727,8 @@ impl Agent {
             read_hidden: fn(p) => self.cfg.hooks.read_hidden(p),
             url_blocked: fn(u) => self.cfg.hooks.url_blocked(u),
             redact: fn(s) => self.cfg.redactor.apply(s),
+            waited: fn() => self.cfg.hooks.waited(),
+            call_tool: fn(name, a) => self.nested(call, name, a),
         }
         return t.run(args, ctx) or |e| => tool.ToolResult.error("Tool `{call.name}` failed: {e}")
     }

@@ -221,6 +221,8 @@ impl hooks.Hooks for AcpHooks {
     fn before_tool_asked(self, call: types.ToolCall, reason: str) -> hooks.ToolDecision {
         return self.server.before_tool_asked(self.sid, call, reason)
     }
+
+    fn waited(self) -> float => self.server.waited_total
 }
 
 /// `read` through the client's `fs/read_text_file` (which sees unsaved editor buffers); falls
@@ -396,6 +398,8 @@ pub class Server {
     /// started and the `cwd` of every session opened or loaded on this connection.
     roots: List[str] = []
     pending: Map[str, Channel[Reply]] = Map[str, Channel[Reply]]()
+    /// Seconds spent waiting for the client's permission answers so far.
+    waited_total: float = 0.0
     tasks: List[Coroutine[()]] = []
     next_id: int = 0
     client_read: bool = false
@@ -1492,7 +1496,10 @@ impl Server {
     fn ask_permission(self, s: Session, tid: str, call: types.ToolCall, why: str) -> str {
         let tc = jsonx.obj()
         tc.str("toolCallId", tid)
-        tc.str("title", proto.tool_title(call))
+        tc.str(
+            "title",
+            "{if hooks.is_nested(call.id) { "python: " } else { "" }}{proto.tool_title(call)}",
+        )
         tc.str("kind", proto.tool_kind(call.name))
         tc.val("_meta", proto.tool_meta(call.name))
         tc.str("status", "pending")
@@ -1506,7 +1513,9 @@ impl Server {
         p.str("sessionId", s.id)
         p.val("toolCall", tc.build())
         p.list("options", options)
+        let began = time.now()
         let reply = self.call_client("session/request_permission", p.build(), some(s))
+        self.waited_total += time.now() - began
         let res = match reply.value() {
             some(r) => r
             none    => return "cancelled"
@@ -1585,7 +1594,11 @@ impl Server {
                     self.notify(s.id, proto.text_chunk("agent_thought_chunk", t))
                 }
             }
-            ToolStart(call) => self.announce(s, prefix, label, call)
+            ToolStart(call) => {
+                // a call made from a python cell is announced as its own tool call
+                let tag = if hooks.is_nested(call.id) { "python: " } else { "" }
+                self.announce(s, prefix, "{label}{tag}", call)
+            }
             ToolEnd(call, result) => {
                 let tid = self.call_tid(s, prefix, call)
                 let diff = s.diffs.get(tid)
