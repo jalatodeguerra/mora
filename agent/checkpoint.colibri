@@ -17,6 +17,7 @@ import fs
 import hash
 import json
 import util.jsonx
+import util.platform
 
 /// What `after` holds for a file that does not exist.
 pub const ABSENT = "-"
@@ -63,7 +64,8 @@ impl Checkpoints {
             return
         }
         self.dirty = true
-        if self.seen.contains(p) {
+        let k = key(p)
+        if self.seen.any(fn(q) => key(q) == k) {
             return
         }
         if fs.exists(p) && !fs.is_file(p) {
@@ -90,6 +92,17 @@ impl Checkpoints {
         }
     }
 }
+
+/// The identity of path `p` in a manifest: on Windows paths are case-insensitive and may use
+/// either slash, so `C:\\Dir\\A.txt` and `c:/dir/a.txt` are one file; elsewhere it is `p`.
+pub fn key_for(p: str, windows: bool) -> str {
+    if !windows {
+        return p
+    }
+    return platform.normalize_for(p, true).to_lower()
+}
+
+fn key(p: str) -> str => key_for(p, platform.is_windows())
 
 /// File name of the copy of `p` inside a turn directory.
 fn blob_name(p: str) -> str => hash.sha256_hex(p.to_bytes())[0..24]
@@ -131,18 +144,19 @@ pub fn load_turn(dir: str, turn: str) -> List[Change] {
     for line in text.lines() {
         let v = json.parse(line) or continue
         let p = jsonx.get_str(v, "path") or continue
+        let k = key(p)
         if let some(d) = jsonx.get_str(v, "after") {
-            if let some(i) = index.get(p) {
+            if let some(i) = index.get(k) {
                 out[i].after = some(d)
             }
             continue
         }
-        if index.contains_key(p) {
+        if index.contains_key(k) {
             continue
         }
         let existed = jsonx.get_bool(v, "existed") or false
         let blob = jsonx.get_str(v, "blob") or ""
-        index[p] = out.len()
+        index[k] = out.len()
         out.push(Change { path: p, existed: existed, blob: "{tdir}/{blob}" })
     }
     return out
@@ -169,26 +183,28 @@ pub fn restore(dir: str, turns: List[str], force: bool) -> Restored {
     let last_turn = Map[str, str]()
     for t in turns {
         for c in load_turn(dir, t) {
-            if !first.contains_key(c.path) {
-                first[c.path] = c
-                order.push(c.path)
+            let k = key(c.path)
+            if !first.contains_key(k) {
+                first[k] = c
+                order.push(k)
             }
-            last_turn[c.path] = t
+            last_turn[k] = t
             if let some(a) = c.after {
-                expected[c.path] = a
+                expected[k] = a
             }
         }
     }
-    for p in order {
+    for k in order {
+        let p = first[k].path
         if !force {
-            if let some(want) = expected.get(p) {
+            if let some(want) = expected.get(k) {
                 if want != digest(p) {
                     res.conflicts.push(p)
                     continue
                 }
             }
         }
-        let c = first[p]
+        let c = first[k]
         if c.existed {
             if fs.copy(c.blob, p).is_ok() {
                 res.restored.push(p)
@@ -205,7 +221,7 @@ pub fn restore(dir: str, turns: List[str], force: bool) -> Restored {
             }
         }
         // a later rewind must see the restored content as "what mora last wrote"
-        append_after(dir, last_turn[p], p, digest(p))
+        append_after(dir, last_turn[k], p, digest(p))
     }
     return res
 }
@@ -284,4 +300,10 @@ test "the oldest snapshot of several turns wins, and a disabled checkpoint does 
     off.begin_turn("u9")
     off.snapshot("{root}/a.txt")
     assert(!fs.exists("{root}/u9"))
+}
+
+test "manifest keys fold case and slashes on Windows only" {
+    assert_eq(key_for("C:\\Dir\\A.txt", true), "c:/dir/a.txt")
+    assert_eq(key_for("c:/DIR/a.TXT", true), "c:/dir/a.txt")
+    assert_eq(key_for("/Dir/A.txt", false), "/Dir/A.txt")
 }
