@@ -192,10 +192,16 @@ test "foreground: output is reported while the command runs, throttled" {
         on_progress: fn(t) { chunks.push(t) },
     }
     let command = "i=0; while [ $i -lt 40 ]; do echo tick-$i; i=$((i+1)); sleep 0.05; done"
+    let started = time.now()
     let r = (bash.BashTool {}).run(args([("command", s(command))]), c).expect("run")
+    let elapsed = time.now() - started
     assert(r.content.contains("tick-39"))
     assert(chunks.len() >= 3, "{chunks.len()} chunks")
-    assert(chunks.len() <= 30, "{chunks.len()} chunks")
+    // about ten a second: the bound follows the real run time (slower shells on Windows), and
+    // stays well under one chunk per line (40)
+    let limit = int(elapsed * 10.0) + 3
+    assert(chunks.len() <= limit, "{chunks.len()} chunks in {elapsed}s")
+    assert(chunks.len() < 40, "{chunks.len()} chunks")
     assert(chunks[0].starts_with("tick-0"))
     // chunks are consecutive pieces of the output
     assert(r.content.starts_with(chunks.join("")))
