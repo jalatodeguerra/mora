@@ -15,6 +15,7 @@ import fs
 import json
 import path
 import rand
+import time
 import util.jsonx
 import util.text
 
@@ -121,7 +122,28 @@ pub fn load_file(file: str, scope: str) -> List[Memory] {
 pub fn load_all(p: Paths) -> List[Memory] {
     let out = load_file(p.project, PROJECT)
     out.extend(load_file(p.global, GLOBAL))
-    return out
+    let stamps = load_used(p)
+    if stamps.is_empty() {
+        return out
+    }
+    return out.map(
+        fn(m) => match stamps.get(used_key(p, m.scope, m.id)) {
+            some(t) => if t > m.used {
+                Memory {
+                    id: m.id,
+                    ts: m.ts,
+                    scope: m.scope,
+                    content: m.content,
+                    tags: m.tags,
+                    pinned: m.pinned,
+                    used: t,
+                }
+            } else {
+                m
+            }
+            none => m
+        },
+    )
 }
 
 /// Cleans a tag list: trimmed, lower-case, no `#`, no duplicates.
@@ -140,7 +162,7 @@ pub fn clean_tags(tags: List[str]) -> List[str] {
 pub fn normalize(s: str) -> str {
     let out: List[str] = []
     let mut cur = ""
-    for c in "{s.to_lower()} ".chars() {
+    for c in "{s.to_lower().replace("'", "").replace("\u{2019}", "")} ".chars() {
         if is_word(c) {
             cur = "{cur}{c}"
         } else {
@@ -153,11 +175,27 @@ pub fn normalize(s: str) -> str {
     return out.join(" ")
 }
 
+/// Words that turn a note around.
+const NEGATIONS = ["not", "never", "no", "avoid", "dont", "doesnt", "cant", "cannot", "without"]
+
+/// The negation words of a normalized note, sorted.
+fn negations(norm: str) -> List[str] {
+    let out: List[str] = []
+    for w in norm.split(" ") {
+        if NEGATIONS.contains(w) && !out.contains(w) {
+            out.push(w)
+        }
+    }
+    return out.sorted_by(fn(a, b) => a.cmp(b))
+}
+
 /// Shortest note (normalized) that counts as contained in another.
 const MIN_CONTAINED = 12
 
-/// Whether two notes say the same: equal when normalized, or one (at least `MIN_CONTAINED`
-/// characters) contained in the other.
+/// Whether two notes say the same: equal when normalized, or one contained in the other on word
+/// boundaries, at least `MIN_CONTAINED` characters long and at least 80% of the other's
+/// length, and with the same negation words (so "run npm test" and "do not run npm test" are
+/// different notes).
 pub fn near_duplicate(a: str, b: str) -> bool {
     let x = normalize(a)
     let y = normalize(b)
@@ -167,10 +205,14 @@ pub fn near_duplicate(a: str, b: str) -> bool {
     if x == y {
         return true
     }
-    if x.len() >= y.len() {
-        return y.len() >= MIN_CONTAINED && x.contains(y)
+    if negations(x) != negations(y) {
+        return false
     }
-    return x.len() >= MIN_CONTAINED && y.contains(x)
+    let (long, short) = if x.len() >= y.len() { (x, y) } else { (y, x) }
+    if short.len() < MIN_CONTAINED || short.len() * 5 < long.len() * 4 {
+        return false
+    }
+    return " {long} ".contains(" {short} ")
 }
 
 /// Appends a note. `err` for an empty note, an unknown scope or a file that cannot be written.
@@ -207,6 +249,20 @@ pub fn save_ex(
     if file.starts_with("/.mora") || file.is_empty() {
         return err("no location for {scope} memory")
     }
+    lock(file)?
+    let r = save_locked(p, file, body, tags, scope, pinned)
+    unlock(file)
+    return r
+}
+
+fn save_locked(
+    p: Paths,
+    file: str,
+    body: str,
+    tags: List[str],
+    scope: str,
+    pinned: bool,
+) -> Result[(Memory, bool)] {
     let existing = load_all(p)
     for m in existing {
         if m.scope == scope && near_duplicate(m.content, body) {
@@ -218,8 +274,9 @@ pub fn save_ex(
                 }
             }
             let keep_old = normalize(m.content).len() > normalize(body).len()
-            let upd = update(
+            let upd = update_in(
                 p,
+                scope,
                 m.id,
                 if keep_old { m.content } else { clipped },
                 some(merged),
@@ -250,10 +307,78 @@ pub fn save_ex(
     return ok((m, false))
 }
 
+// ---- locking ------------------------------------------------------------------------------
+
+/// A lock older than this many seconds is taken to be left behind by a crashed process.
+const LOCK_STALE = 10.0
+
+/// How long to wait for a lock, in seconds.
+const LOCK_WAIT = 5.0
+
+fn lock_file(file: str) -> str => "{file}.lock"
+
+/// Takes the lock of `file`: a symbolic link made next to it (making one fails when it exists,
+/// so only one process gets it). Retries for `LOCK_WAIT` seconds; a lock older than `LOCK_STALE`
+/// seconds is removed.
+fn lock(file: str) -> Result[()] {
+    let parent = path.parent(file) or "."
+    fs.create_dir(parent)?
+    let lk = lock_file(file)
+    let start = time.now()
+    while true {
+        if fs.symlink("{time.unix()}", lk).is_ok() {
+            return ok(())
+        }
+        if let ok(st) = fs.stat(lk) {
+            if time.unix() - st.modified > LOCK_STALE {
+                let _ = fs.remove(lk)
+                continue
+            }
+        }
+        if time.now() - start > LOCK_WAIT {
+            return err("the memory file is busy ({lk}); try again")
+        }
+        wait(0.02)
+    }
+}
+
+fn unlock(file: str) {
+    let _ = fs.remove(lock_file(file))
+}
+
+/// Writes `text` to `file` as a whole: a temporary file next to it, renamed over it.
+fn write_atomic(file: str, text: str) -> Result[()] {
+    let tmp = "{file}.tmp{rand.int(0, 16777215):06x}"
+    fs.write(tmp, text)?
+    match fs.rename(tmp, file) {
+        ok(_) => return ok(())
+        err(e) => {
+            let _ = fs.remove(tmp)
+            return err(e)
+        }
+    }
+}
+
 /// Rewrites the lines of `scope`'s file for which `change` returns a note (`none`: keep the
-/// line as it is). Lines that do not parse are kept verbatim. The changed notes, in file order.
+/// line as it is). The file is read again inside the lock, so a change made by another process
+/// meanwhile is not lost, and written through a temporary file. Lines that do not parse are
+/// kept verbatim. The changed notes, in file order.
 fn rewrite(p: Paths, scope: str, change: fn(Memory) -> Memory?) -> Result[List[Memory]] {
     let file = file_for(p, scope)
+    if !fs.exists(file) {
+        return ok([])
+    }
+    lock(file)?
+    let r = rewrite_locked(file, scope, change)
+    unlock(file)
+    return r
+}
+
+fn rewrite_locked(
+    file: str,
+    scope: str,
+    change: fn(Memory) -> Memory?,
+) -> Result[List[Memory]] {
     let out: List[Memory] = []
     let text = fs.read(file) or return ok(out)
     let lines: List[str] = []
@@ -273,9 +398,46 @@ fn rewrite(p: Paths, scope: str, change: fn(Memory) -> Memory?) -> Result[List[M
         lines.push(kept)
     }
     if !out.is_empty() {
-        fs.write(file, "{lines.join("\n")}\n")?
+        write_atomic(file, "{lines.join("\n")}\n")?
     }
     return ok(out)
+}
+
+fn updated(m: Memory, body: str, tags: List[str]?, pinned: bool?) -> Memory {
+    return Memory {
+        id: m.id,
+        ts: datetime.now().to_iso(),
+        scope: m.scope,
+        content: text.truncate_bytes(body, MAX_CONTENT),
+        tags: clean_tags(tags or m.tags),
+        pinned: pinned or m.pinned,
+        used: m.used,
+    }
+}
+
+/// `update` for the file of `scope`, which the caller has locked.
+fn update_in(
+    p: Paths,
+    scope: str,
+    id: str,
+    content: str,
+    tags: List[str]?,
+    pinned: bool?,
+) -> Result[Memory] {
+    let want = id.trim().trim_matches("[").trim_matches("]")
+    let body = content.trim()
+    if body.is_empty() {
+        return err("nothing to save: `content` is empty")
+    }
+    let done = rewrite_locked(
+        file_for(p, scope),
+        scope,
+        fn(m) => if m.id == want { some(updated(m, body, tags, pinned)) } else { none },
+    )?
+    if let some(m) = done.first() {
+        return ok(m)
+    }
+    return err("no memory with id `{want}`")
 }
 
 /// Changes note `id`: new content (and tags / pinned when given); `ts` becomes now. `err` when
@@ -296,21 +458,7 @@ pub fn update(
         let done = rewrite(
             p,
             scope,
-            fn(m) => if m.id == want {
-                some(
-                    Memory {
-                        id: m.id,
-                        ts: datetime.now().to_iso(),
-                        scope: m.scope,
-                        content: text.truncate_bytes(body, MAX_CONTENT),
-                        tags: clean_tags(tags or m.tags),
-                        pinned: pinned or m.pinned,
-                        used: m.used,
-                    },
-                )
-            } else {
-                none
-            },
+            fn(m) => if m.id == want { some(updated(m, body, tags, pinned)) } else { none },
         )?
         if let some(m) = done.first() {
             return ok(m)
@@ -319,30 +467,54 @@ pub fn update(
     return err("no memory with id `{want}`")
 }
 
-/// Marks the notes `ids` as used just now (a search returned them).
+// ---- when a note was last used ------------------------------------------------------------
+
+/// The file with the `used` stamps (`<mora home>/memory-used.json`): a search must not rewrite
+/// the notes themselves, so the stamps live apart, keyed by project path and note id.
+fn used_file(p: Paths) -> str {
+    return "{path.parent(p.global) or "."}/memory-used.json"
+}
+
+fn used_key(p: Paths, scope: str, id: str) -> str {
+    return if scope == GLOBAL { "global:{id}" } else { "{p.project}:{id}" }
+}
+
+fn load_used(p: Paths) -> Map[str, str] {
+    let out = Map[str, str]()
+    let text = fs.read(used_file(p)) or return out
+    let v = json.parse(text) or return out
+    if let some(o) = v.as_map() {
+        for k in o.keys() {
+            if let some(t) = jsonx.get_str(v, k) {
+                out[k] = t
+            }
+        }
+    }
+    return out
+}
+
+/// Marks the notes `ids` as used just now (a search returned them). Best effort: the notes are
+/// not touched, the stamps go to their own file, and a failure is ignored.
 pub fn touch(p: Paths, ids: List[str]) -> Result[()] {
     let now = datetime.now().to_iso()
-    for scope in [PROJECT, GLOBAL] {
-        let _ = rewrite(
-            p,
-            scope,
-            fn(m) => if ids.contains(m.id) {
-                some(
-                    Memory {
-                        id: m.id,
-                        ts: m.ts,
-                        scope: m.scope,
-                        content: m.content,
-                        tags: m.tags,
-                        pinned: m.pinned,
-                        used: now,
-                    },
-                )
-            } else {
-                none
-            },
-        )?
+    let stamps = load_used(p)
+    let mut any = false
+    for m in load_all(p) {
+        if ids.contains(m.id) {
+            stamps[used_key(p, m.scope, m.id)] = now
+            any = true
+        }
     }
+    if !any {
+        return ok(())
+    }
+    let o = jsonx.obj()
+    for k in stamps.keys().sorted_by(fn(a, b) => a.cmp(b)) {
+        o.str(k, stamps[k])
+    }
+    let file = used_file(p)
+    let _ = fs.create_dir(path.parent(file) or ".")
+    let _ = write_atomic(file, jsonx.stable_encode(o.build()))
     return ok(())
 }
 
@@ -351,29 +523,41 @@ pub fn forget(p: Paths, id: str) -> Result[bool] {
     let want = id.trim().trim_matches("[").trim_matches("]")
     for scope in [PROJECT, GLOBAL] {
         let file = file_for(p, scope)
-        let text = fs.read(file) or continue
-        let keep: List[str] = []
-        let mut found = false
-        for line in text.lines() {
-            if line.trim().is_empty() {
-                continue
-            }
-            let mut drop = false
-            if let ok(v) = json.parse(line) {
-                drop = jsonx.get_str(v, "id") == some(want)
-            }
-            if drop {
-                found = true
-            } else {
-                keep.push(line)
-            }
+        if !fs.exists(file) {
+            continue
         }
-        if found {
-            fs.write(file, if keep.is_empty() { "" } else { "{keep.join("\n")}\n" })?
+        lock(file)?
+        let r = forget_locked(file, want)
+        unlock(file)
+        if r? {
             return ok(true)
         }
     }
     return ok(false)
+}
+
+fn forget_locked(file: str, want: str) -> Result[bool] {
+    let text = fs.read(file) or return ok(false)
+    let keep: List[str] = []
+    let mut found = false
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            continue
+        }
+        let mut drop = false
+        if let ok(v) = json.parse(line) {
+            drop = jsonx.get_str(v, "id") == some(want)
+        }
+        if drop {
+            found = true
+        } else {
+            keep.push(line)
+        }
+    }
+    if found {
+        write_atomic(file, if keep.is_empty() { "" } else { "{keep.join("\n")}\n" })?
+    }
+    return ok(found)
 }
 
 /// A search hit.
@@ -476,8 +660,8 @@ pub fn is_notes(m: types.Message) -> bool {
     }
 }
 
-/// Default of `memory.max_chars`: characters of notes injected per scope.
-pub const DEFAULT_MAX_CHARS = 4000
+/// Default of `memory.max_chars`: characters of notes injected per scope (about 500 tokens each).
+pub const DEFAULT_MAX_CHARS = 2000
 
 /// The saved notes as a `<system-reminder>` user message text. Per scope (project, global) at
 /// most `max_chars` characters of notes are shown: pinned notes first, then the most recently

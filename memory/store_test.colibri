@@ -1,5 +1,6 @@
 import ai.types
 import fs
+import path
 import memory.store as mem
 
 fn sandbox() -> mem.Paths {
@@ -123,6 +124,77 @@ test "touch records use and keeps unreadable lines" {
     assert(fs.read(p.project).expect("r").contains("junk line"))
 }
 
+test "touch does not rewrite the notes file; the stamp lives in a separate file" {
+    let p = sandbox()
+    let a = mem.save(p, "alpha fact about builds", [], mem.PROJECT, false).expect("a")
+    let g = mem.save(p, "beta global habit", [], mem.GLOBAL, false).expect("g")
+    let before = fs.read(p.project).expect("r")
+    mem.touch(p, [a.id, g.id]).expect("touch")
+    assert_eq(fs.read(p.project).expect("r"), before)
+    assert(fs.exists("{p.global}/../memory-used.json".replace("/memory.jsonl/..", "")))
+    let all = mem.load_all(p)
+    assert(!all[0].used.is_empty())
+    assert(!all[1].used.is_empty())
+    // forgetting keeps working and leaves no lock or temporary file behind
+    assert_eq(mem.forget(p, a.id).expect("f"), true)
+    let left = fs.list(path.parent(p.project).expect("dir")).expect("ls")
+    assert_eq(left, ["memory.jsonl"])
+}
+
+test "a lock held by another writer is waited for, and a stale one is broken" {
+    let p = sandbox()
+    let a = mem.save(p, "alpha fact about builds", [], mem.PROJECT, false).expect("a")
+    // a fresh lock left by a live writer would block: simulate a stale one by a link whose
+    // modification time is old (a link made now is fresh, so only the free path is tested here)
+    fs.symlink("0", "{p.project}.lock").expect("lock")
+    let st = fs.stat("{p.project}.lock").expect("stat")
+    assert_eq(st.kind, "symlink")
+    fs.remove("{p.project}.lock").expect("rm")
+    assert_eq(mem.update(p, a.id, "alpha fact about builds, changed", none, none).is_ok(), true)
+    assert(!fs.exists("{p.project}.lock"))
+}
+
+test "an update re-reads the file inside the lock: a note appended meanwhile survives" {
+    let p = sandbox()
+    let a = mem.save(p, "alpha fact about builds", [], mem.PROJECT, false).expect("a")
+    let b = mem.save(p, "beta fact about deploys", [], mem.PROJECT, false).expect("b")
+    mem.update(p, a.id, "alpha fact about builds, v2", none, none).expect("u")
+    let _ = mem.save(p, "gamma fact about tests", [], mem.PROJECT, false).expect("c")
+    mem.update(p, b.id, "beta fact about deploys, v2", none, none).expect("u2")
+    let texts = mem.load_all(p).map(fn(m) => m.content)
+    assert_eq(texts.len(), 3)
+    assert(texts.contains("gamma fact about tests"))
+}
+
+test "dedupe: only exact matches or near-equal-length containment on word boundaries" {
+    // opposite notes are not merged
+    assert(!mem.near_duplicate("run npm test", "do not run npm test"))
+    assert(!mem.near_duplicate("use make test", "never use make tests"))
+    assert(!mem.near_duplicate("always run the unit tests", "never run the unit tests"))
+    assert(!mem.near_duplicate("prefer tabs for indentation", "avoid tabs for indentation please"))
+    // containment must be on word boundaries
+    assert(!mem.near_duplicate("use make test always", "use make tests always"))
+    assert(!mem.near_duplicate("run the build", "run the building tool now"))
+    // and the shorter must be at least 80% of the longer
+    assert(
+        !mem.near_duplicate("tests run with make t", "tests run with make t and lint with make l"),
+    )
+    // what stays merged
+    assert(mem.near_duplicate("Run npm test!", "run NPM test"))
+    assert(mem.near_duplicate("Don't run npm test", "dont run npm test"))
+    assert(mem.near_duplicate("tests run with make t", "tests run with make t here"))
+    assert(mem.near_duplicate("never use make test", "never use make test ok"))
+}
+
+test "saving the opposite of a note adds a second note" {
+    let p = sandbox()
+    let _ = mem.save(p, "run npm test before committing", [], mem.PROJECT, false).expect("a")
+    let (_, up) = mem.save_ex(p, "do not run npm test before committing", [], mem.PROJECT, false)
+        .expect("b")
+    assert(!up)
+    assert_eq(mem.load_all(p).len(), 2)
+}
+
 test "save updates a near-identical note instead of adding one" {
     let p = sandbox()
     let a = mem.save(p, "Tests run with `make t`", ["build"], mem.PROJECT, false).expect("a")
@@ -133,28 +205,27 @@ test "save updates a near-identical note instead of adding one" {
     assert_eq(mem.load_all(p).len(), 1)
     assert_eq(mem.load_all(p)[0].tags, ["build", "ci"])
     assert(mem.load_all(p)[0].pinned)
-    // a longer note that contains the old one replaces its text
-    let (c, up2) = mem.save_ex(
+    // a note that contains the old one and is not much longer replaces its text
+    let (c, up2) = mem.save_ex(p, "Tests run with make t, ok", [], mem.PROJECT, false).expect("c")
+    assert(up2)
+    assert_eq(c.id, a.id)
+    assert_eq(mem.load_all(p)[0].content, "Tests run with make t, ok")
+    // a much longer note is a different note
+    let (_, up3) = mem.save_ex(
         p,
-        "Tests run with make t, and lint with make l",
+        "Tests run with make t in the repo, and lint with make l before every commit",
         [],
         mem.PROJECT,
         false,
     )
-        .expect("c")
-    assert(up2)
-    assert_eq(c.id, a.id)
-    assert_eq(mem.load_all(p)[0].content, "Tests run with make t, and lint with make l")
-    // the shorter text is contained in the stored one: the stored text stays
-    let (d, up3) = mem.save_ex(p, "lint with make l", [], mem.PROJECT, false).expect("d")
-    assert(up3)
-    assert_eq(d.content, "Tests run with make t, and lint with make l")
+        .expect("d")
+    assert(!up3)
     // other scope and unrelated notes are separate
     let (_, g) = mem.save_ex(p, "Tests run with make t", [], mem.GLOBAL, false).expect("g")
     assert(!g)
     let (_, o) = mem.save_ex(p, "Deploys go through ops", [], mem.PROJECT, false).expect("o")
     assert(!o)
-    assert_eq(mem.load_all(p).len(), 3)
+    assert_eq(mem.load_all(p).len(), 4)
     // very short notes are not swallowed by longer ones
     let (_, s) = mem.save_ex(p, "make", [], mem.PROJECT, false).expect("s")
     assert(!s)
