@@ -6,6 +6,7 @@ import tools.hashline
 import tools.read
 import util.abort
 import util.jsonx
+import util.redact
 
 fn a(n: int, line: str) -> str => hashline.anchor_of(n, line)
 
@@ -294,4 +295,28 @@ test "every file-changing tool runs alone in its turn" {
             }
         }
     }
+}
+
+test "hashline_edit restores redacted lines and refuses unrestorable ones" {
+    let dir = fs.make_temp_dir("mora-hl-").expect("tmp")
+    defer fs.remove_tree(dir)
+    fs.write("{dir}/f.txt", "a\nkey=hunter2hunter2\nb\n").expect("w")
+    let rd = redact.Redactor.with_values(["hunter2hunter2"])
+    let c = tool.ToolContext { cwd: dir, abort: abort.Abort.new(), redact: fn(t) => rd.apply(t) }
+    let ed = hashline.HashlineEditTool {}
+    // replace line 1..2 with text that echoes the masked line back
+    let call = json.parse(
+        "\{\"path\":\"f.txt\",\"edits\":[\{\"op\":\"replace\",\"start\":\"{a(1, "a")}\",\"end\":\"{a(2, "key=hunter2hunter2")}\",\"text\":\"A\\nkey=[REDACTED]\"\}]\}",
+    )
+        .expect("json")
+    let res = ed.run(call, c).expect("edit")
+    assert(!res.is_error)
+    assert_eq(fs.read("{dir}/f.txt").expect("r"), "A\nkey=hunter2hunter2\nb\n")
+    let bad = json.parse(
+        "\{\"path\":\"f.txt\",\"edits\":[\{\"op\":\"insert_after\",\"anchor\":\"end\",\"text\":\"t=[REDACTED]\"\}]\}",
+    )
+        .expect("json")
+    let r2 = ed.run(bad, c).expect("edit")
+    assert(r2.is_error)
+    assert_eq(fs.read("{dir}/f.txt").expect("r"), "A\nkey=hunter2hunter2\nb\n")
 }

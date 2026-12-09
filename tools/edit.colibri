@@ -3,6 +3,7 @@ import fs
 import json
 import agent.tool
 import tools.support
+import util.redact
 
 /// Exact-match single replacement.
 pub class EditTool {}
@@ -72,7 +73,18 @@ impl tool.Tool for EditTool {
             ok(t)  => t
             err(e) => return ok(tool.ToolResult.error("Cannot read `{p}`: {e.message()}"))
         }
-        let updated = match apply_edit(content, old, new) {
+        let edited = match apply_edit(content, old, new) {
+            ok(t) => t
+            err(msg) => {
+                let hint = if old.contains(redact.MASK) {
+                    " (old_string contains {redact.MASK}, which is how secrets are shown to you; match the text around it instead)"
+                } else {
+                    ""
+                }
+                return ok(tool.ToolResult.error("Edit failed in `{p}`: {msg}{hint}"))
+            }
+        }
+        let updated = match support.restore_masked(content, edited, ctx.redact) {
             ok(t)    => t
             err(msg) => return ok(tool.ToolResult.error("Edit failed in `{p}`: {msg}"))
         }
