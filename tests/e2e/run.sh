@@ -195,6 +195,10 @@ mora -p "Read hello.txt" --model mock/default --no-session --no-skills >/dev/nul
 contains "$(req_query 'posts[0]["body"]["messages"][0]["content"]')" "available_skills" && bad "--no-skills hides skills" || ok "--no-skills hides skills"
 : > "$WORK/requests.jsonl"
 mora -p "/greet bob" --model mock/default --no-session >/dev/null 2>&1
+[ "$(req_query 'posts[0]["body"]["messages"][-1]["content"]')" = "/greet bob" ] && ok "project templates are not used in an untrusted project" || bad "untrusted template: $(req_query 'posts[0]["body"]["messages"][-1]["content"]')"
+: > "$WORK/requests.jsonl"
+export MORA_TRUST_ALL=1
+mora -p "/greet bob" --model mock/default --no-session >/dev/null 2>&1
 [ "$(req_query 'posts[0]["body"]["messages"][-1]["content"]')" = "Say hi to bob about bob" ] && ok "slash command expands \$1 and \$ARGUMENTS" || bad "template expansion: $(req_query 'posts[0]["body"]["messages"][-1]["content"]')"
 : > "$WORK/requests.jsonl"
 mora -p "/nosuch thing" --model mock/default --no-session >/dev/null 2>&1
@@ -209,6 +213,7 @@ OUT="$(mora config 2>&1 | tr '\\' '/')"
 contains "$OUT" "/greet" && contains "$OUT" "/sum" && contains "$OUT" "demo" && contains "$OUT" "$PROJ/CLAUDE.md" && ok "mora config lists resources" || bad "mora config: $OUT"
 mora -p hi --edit-mode bogus >/dev/null 2>"$WORK/err6"; RC=$?
 [ "$RC" = 1 ] && contains "$(cat "$WORK/err6")" "unknown edit mode" && ok "bad --edit-mode is rejected" || bad "bad edit mode (rc $RC)"
+unset MORA_TRUST_ALL
 rm -rf "$PROJ/.mora" "$PROJ/.claude" "$PROJ/CLAUDE.md"
 
 echo "== stream rules (TTSR)"

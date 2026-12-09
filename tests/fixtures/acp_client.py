@@ -38,7 +38,7 @@ def check(name, cond, detail=""):
 class Client:
     """One `mora acp` process."""
 
-    def __init__(self, base_url, model, work, home, extra=(), caps=None, handler=None):
+    def __init__(self, base_url, model, work, home, extra=(), caps=None, handler=None, trust=False):
         self.updates = []          # (sessionId, update) in arrival order
         self.agent_requests = []   # requests the agent sent us
         self.handler = handler or (lambda m, p: None)
@@ -46,8 +46,10 @@ class Client:
         self.next_id = 0
         env = dict(os.environ)
         env.update({"MORA_HOME": home, "HOME": home, "USERPROFILE": home, "MOCK_KEY": "k"})
-        for k in ("OPENCODE_API_KEY", "MORA_SHELL"):
+        for k in ("OPENCODE_API_KEY", "MORA_SHELL", "MORA_TRUST_ALL"):
             env.pop(k, None)
+        if trust:
+            env["MORA_TRUST_ALL"] = "1"
         cmd = [COLIBRI, "run", ROOT, "--", "--base-url", base_url, "--api-key-env", "MOCK_KEY",
                "--model", model, "--edit-mode", "replace", "--no-skills", *extra, "acp"]
         self.p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -233,7 +235,18 @@ def scenario_list(env):
     os.makedirs(cmd_dir)
     with open(os.path.join(cmd_dir, "greet.md"), "w", encoding="utf-8") as f:
         f.write("---\ndescription: Say hello\n---\nGreet $ARGUMENTS\n")
-    c = env.client("mock/default")
+    # project templates are text sent as the prompt: an untrusted project does not offer them
+    u = env.client("mock/default")
+    try:
+        init(u)
+        usid = new_session(u, env.work)
+        u.request("session/list", {"cwd": env.work})  # an answer after the update would have come
+        ucmds = [x for _, y in u.updates if y["sessionUpdate"] == "available_commands_update"
+                 for x in y["availableCommands"]]
+        check("an untrusted project's templates are not offered", all(x["name"] != "greet" for x in ucmds), ucmds)
+    finally:
+        u.close()
+    c = env.client("mock/default", trust=True)
     try:
         caps = init(c)["result"]["agentCapabilities"]
         check("initialize: sessionCapabilities.list", caps["sessionCapabilities"].get("list") == {}, caps)
