@@ -6,6 +6,8 @@ import agent.compaction
 import agent.hookcfg
 import agent.hooks
 import agent.loop
+import agent.permhooks
+import agent.permissions
 import agent.store
 import agent.testkit
 import agent.tool
@@ -385,4 +387,63 @@ test "SessionStart source: startup despite memory notes, clear after /new, compa
     a2.set_start_source("clear")
     let _ = a2.run("hi")
     assert_eq(probe2.seen, ["clear"])
+}
+
+class Yes {
+    seen: List[permhooks.Request]
+    answer: permhooks.Choice
+}
+
+impl permhooks.Prompter for Yes {
+    fn ask(self, req: permhooks.Request, cancel: abort.Abort) -> permhooks.Choice {
+        self.seen.push(req)
+        return self.answer
+    }
+}
+
+fn perm_hooks(p: permhooks.Prompter?, mode: permissions.Mode) -> permhooks.PermissionHooks {
+    let e = permissions.Engine.new(
+        permissions.Settings { cwd: "/w", root: "/w", home: "/h", mora_home: "/h/.mora" },
+        mode,
+        [],
+    )
+    return permhooks.PermissionHooks.new(e, p, none, fn(r) => ok("x"), "", fn(m) {})
+}
+
+test "a PreToolUse hook that asks goes through the chain to the permission prompt" {
+    let dir = sandbox()
+    defer fs.remove_tree(dir)
+    let ask = "echo '{{\"hookSpecificOutput\":{{\"permissionDecision\":\"ask\",\"permissionDecisionReason\":\"sure?\",\"updatedInput\":{{\"command\":\"echo safe\"}}}}}}'\n"
+    let h = make(config("PreToolUse", "", script(dir, "a.sh", ask)), dir)
+    // even in bypass mode the user is asked, and sees the command as the hook rewrote it
+    let yes = Yes { seen: [], answer: permhooks.Choice.Once }
+    let chain = hooks.Chain { items: [h, perm_hooks(some(yes), permissions.Mode.Bypass)] }
+    match chain.before_tool(bash_call("rm x")) {
+        AllowWith(a) => assert_eq(
+            jsonx.get_str(json.parse(a).expect("json"), "command"),
+            some("echo safe"),
+        )
+        _            => assert(false)
+    }
+    assert_eq(yes.seen.len(), 1)
+    assert_eq(yes.seen[0].why, "sure?")
+    assert_eq(yes.seen[0].summary, "echo safe")
+    // the user says no
+    let no = Yes { seen: [], answer: permhooks.Choice.Reject(why: "not now") }
+    let denied = hooks.Chain { items: [h, perm_hooks(some(no), permissions.Mode.Default)] }
+    match denied.before_tool(bash_call("rm x")) {
+        Deny(r) => assert(r.contains("not now"))
+        _       => assert(false)
+    }
+    // print mode: nobody to ask, the call is refused
+    let print_mode = hooks.Chain { items: [h, perm_hooks(none, permissions.Mode.Default)] }
+    match print_mode.before_tool(bash_call("rm x")) {
+        Deny(r) => assert(r.contains("print mode"))
+        _       => assert(false)
+    }
+    // without a permission hook at all the ask is refused too
+    match (hooks.Chain { items: [h] }).before_tool(bash_call("rm x")) {
+        Deny(r) => assert(r.contains("confirmation is not available"))
+        _       => assert(false)
+    }
 }

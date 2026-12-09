@@ -309,7 +309,7 @@ JSON
 "$COLIBRI" run "$ROOT" -- --cwd "$MCPPROJ" --base-url "$BASE" --api-key-env MOCK_KEY -p "hello" --model mock/default --no-session >/dev/null 2>"$WORK/err6u"
 [ "$(req_query 'sum(1 for t in posts[0]["body"]["tools"] if t["function"]["name"].startswith("mcp__"))')" = 0 ] && contains "$(cat "$WORK/err6u")" "untrusted project" && contains "$(cat "$WORK/err6u")" "mora trust" && ok "unknown project: MCP servers skipped with a notice" || bad "untrusted project skips MCP"
 : > "$WORK/requests.jsonl"
-OUT="$("$COLIBRI" run "$ROOT" -- --cwd "$MCPPROJ" --base-url "$BASE" --api-key-env MOCK_KEY -p "use mcp" --model mock/mcp --no-session --trust-project 2>"$WORK/err6")"
+OUT="$("$COLIBRI" run "$ROOT" -- --cwd "$MCPPROJ" --base-url "$BASE" --api-key-env MOCK_KEY -p "use mcp" --model mock/mcp --no-session --trust-project --allow 'mcp__fx__*' 2>"$WORK/err6")"
 [ "$OUT" = "mcp said: echo: via mcp" ] && ok "MCP tool called through the CLI" || bad "mcp stdout: $OUT"
 contains "$(cat "$WORK/err6")" "[mcp__fx__echo]" && ok "MCP tool activity shown" || bad "mcp tool activity"
 contains "$(cat "$WORK/err6")" "ghost" && ok "failing server skipped with a warning" || bad "ghost warning"
@@ -360,7 +360,7 @@ cat > "$WORK/lsphome/config.json" <<JSON
 {"lsp": {"servers": {"fake": {"command": "$PYCMD", "args": ["-I", "-X", "utf8", "$ROOT/tests/fixtures/lsp_server.py"], "extensions": ["fx"]}}}}
 JSON
 : > "$WORK/requests.jsonl"
-OUT="$(MORA_HOME="$WORK/lsphome" "$COLIBRI" run "$ROOT" -- --cwd "$LSPPROJ" --base-url "$BASE" --api-key-env MOCK_KEY -p "write it" --model mock/lspedit --no-session 2>"$WORK/err9")"
+OUT="$(MORA_HOME="$WORK/lsphome" "$COLIBRI" run "$ROOT" -- --cwd "$LSPPROJ" --base-url "$BASE" --api-key-env MOCK_KEY -p "write it" --model mock/lspedit --no-session --permission-mode accept_edits 2>"$WORK/err9")"
 contains "$OUT" "LSP diagnostics after edit (fake): 1 error, 0 warnings" && ok "edit result carries LSP diagnostics" || bad "lsp stdout: $OUT $(cat "$WORK/err9")"
 contains "$OUT" "sample.fx:2:1 error: found BAD [fake]" && ok "diagnostic shows line:col, severity and message" || bad "lsp diagnostic line"
 [ "$(cat "$LSPPROJ/sample.fx")" = "$(printf 'ok line\nBAD line')" ] && ok "the edit itself was applied" || bad "sample.fx content"
@@ -381,7 +381,7 @@ if command -v git >/dev/null 2>&1; then
   echo base > "$GITPROJ/base.txt"
   git -C "$GITPROJ" add -A
   git -C "$GITPROJ" commit -q -m init
-  OUT="$("$COLIBRI" run "$ROOT" -- --cwd "$GITPROJ" --base-url "$BASE" --api-key-env MOCK_KEY --edit-mode replace -p "delegate in a worktree" --model mock/wtwrite --no-session 2>"$WORK/err9")"
+  OUT="$("$COLIBRI" run "$ROOT" -- --cwd "$GITPROJ" --base-url "$BASE" --api-key-env MOCK_KEY --edit-mode replace -p "delegate in a worktree" --model mock/wtwrite --no-session --permission-mode accept_edits 2>"$WORK/err9")"
   [ "$OUT" = "delegate finished: child report" ] && ok "worktree task result reached the parent" || bad "worktree stdout: $OUT"
   BR="$(git -C "$GITPROJ" for-each-ref --format='%(refname:short)' refs/heads/mora/)"
   [ -n "$BR" ] && ok "task branch $BR exists" || bad "task branch missing"
@@ -427,6 +427,51 @@ if [ "$(uname -s 2>/dev/null)" = Linux ]; then
 else
   echo "  skip interactive UI: the pty test needs Linux"
 fi
+
+echo "== permissions (print mode asks nothing)"
+rm -f "$PROJ/acp_out.txt" "$PROJ/.env"
+: > "$WORK/requests.jsonl"
+OUT="$(mora -p "write the file" --model mock/acpwrite --no-session 2>"$WORK/err_p1")"
+RC=$?
+[ "$RC" = 0 ] && [ ! -e "$PROJ/acp_out.txt" ] && ok "an edit that would ask is denied in print mode" || bad "print-mode edit denial (rc $RC)"
+contains "$OUT" "permission needed" && contains "$OUT" "--allow 'Edit(/*.txt)'" && contains "$OUT" "--permission-mode accept_edits" && ok "the model is told which rule to add or mode to pass" || bad "denial text: $OUT"
+contains "$(cat "$WORK/err_p1")" "permission denied" && contains "$(cat "$WORK/err_p1")" "--allow 'Edit(/*.txt)'" && ok "stderr names the rule" || bad "denial on stderr: $(cat "$WORK/err_p1")"
+mora -p "write the file" --model mock/acpwrite --no-session --allow 'Edit(/*.txt)' >/dev/null 2>&1
+[ -e "$PROJ/acp_out.txt" ] && ok "--allow rule lets the edit through" || bad "--allow rule"
+rm -f "$PROJ/acp_out.txt"
+mora -p "write the file" --model mock/acpwrite --no-session --permission-mode accept_edits >/dev/null 2>&1
+[ -e "$PROJ/acp_out.txt" ] && ok "--permission-mode accept_edits allows edits in the workspace" || bad "accept_edits"
+rm -f "$PROJ/acp_out.txt"
+OUT="$(mora -p "write the file" --model mock/acpwrite --no-session --permission-mode plan 2>/dev/null)"
+[ ! -e "$PROJ/acp_out.txt" ] && contains "$OUT" "read-only mode" && ok "plan mode refuses edits as read-only" || bad "plan mode: $OUT"
+OUT="$(mora -p "write the file" --model mock/acpwrite --no-session --permission-mode bypass --deny 'Write(acp_out.txt)' 2>/dev/null)"
+[ ! -e "$PROJ/acp_out.txt" ] && contains "$OUT" "denied by the rule Write(acp_out.txt) (--deny)" && ok "--deny beats bypass" || bad "--deny: $OUT"
+OUT="$(mora -p "write env" --model mock/envwrite --no-session --permission-mode accept_edits --allow 'Edit(.env)' 2>/dev/null)"
+[ ! -e "$PROJ/.env" ] && contains "$OUT" "protected" && ok "a protected path asks even with an allow rule (denied in print mode)" || bad "protected path: $OUT"
+mora -p "write env" --model mock/envwrite --no-session --permission-mode bypass >/dev/null 2>&1
+[ -e "$PROJ/.env" ] && ok "bypass writes protected paths" || bad "bypass protected"
+rm -f "$PROJ/.env"
+OUT="$(mora -p "go" --model mock/rmroot --no-session --permission-mode bypass 2>/dev/null)"
+contains "$OUT" "blocked in every mode" && ok "the hard blocklist denies rm -rf / even in bypass" || bad "blocklist: $OUT"
+OUT="$(mora -p "go" --model mock/gitpush --no-session --allow 'Bash(git *)' --deny 'Bash(git push *)' 2>/dev/null)"
+contains "$OUT" "denied by the rule Bash(git push *)" && ok "a deny rule beats an allow rule" || bad "deny vs allow: $OUT"
+OUT="$(mora -p "go" --model mock/bashrun --no-session 2>/dev/null)"
+contains "$OUT" "flora-bash-ok" && ok "read-only commands run without a rule" || bad "read-only bash: $OUT"
+mora -p hi --permission-mode bogus >/dev/null 2>"$WORK/err_p2"; RC=$?
+[ "$RC" = 1 ] && contains "$(cat "$WORK/err_p2")" "unknown --permission-mode" && ok "unknown --permission-mode is an error" || bad "bogus mode (rc $RC)"
+# project rules: allow rules only for a trusted project, deny rules always
+PERMPROJ="$WORK/permproj"
+mkdir -p "$PERMPROJ/.mora" "$PERMPROJ/.git"
+cat > "$PERMPROJ/.mora/settings.json" <<'JSON'
+{"permissions": {"allow": ["Edit(/*.txt)"], "deny": ["Bash(git push *)"]}}
+JSON
+pmora() { "$COLIBRI" run "$ROOT" -- --cwd "$PERMPROJ" --base-url "$BASE" --api-key-env MOCK_KEY --no-lsp --no-memory --no-session "$@"; }
+pmora -p "write" --model mock/acpwrite >/dev/null 2>"$WORK/err_p3"
+[ ! -e "$PERMPROJ/acp_out.txt" ] && contains "$(cat "$WORK/err_p3")" "untrusted project" && ok "an untrusted project's allow rules are ignored (with a notice)" || bad "untrusted allow: $(cat "$WORK/err_p3")"
+OUT="$(pmora -p "go" --model mock/gitpush --permission-mode bypass 2>/dev/null)"
+contains "$OUT" "denied by the rule Bash(git push *)" && ok "an untrusted project's deny rules still load" || bad "untrusted deny: $OUT"
+MORA_TRUST_ALL=1 pmora -p "write" --model mock/acpwrite >/dev/null 2>&1
+[ -e "$PERMPROJ/acp_out.txt" ] && ok "a trusted project's allow rules apply" || bad "trusted allow"
 
 echo "== hooks: PreToolUse hook from .mora/hooks.json"
 mkdir -p "$PROJ/.mora"

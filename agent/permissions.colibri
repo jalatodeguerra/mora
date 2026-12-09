@@ -262,7 +262,15 @@ impl Engine {
 
     /// Why writing `p` (comparison form) always needs a say, or none.
     pub fn protected(self, p: str) -> str? {
-        let segs = p.split("/")
+        let mut segs = p.split("/")
+        // a task worktree (`.mora/worktrees/<id>/...`) is a checkout of the project: judge what is
+        // inside it as the project's own files
+        for (i, s) in segs.iter().enumerate() {
+            if s == ".mora" && i + 3 < segs.len() && segs[i + 1] == "worktrees" {
+                segs = segs[i + 3..segs.len()]
+                break
+            }
+        }
         if segs.contains(".git") {
             return some("it is inside .git")
         }
@@ -512,7 +520,7 @@ impl Engine {
                     } else {
                         "Edit(/*.{pair.1})"
                     }
-                    none       => "Edit(/{name})"
+                    none => "Edit(/{name})"
                 }
             }
             return "Edit(/{dir[root.len() + 1..dir.len()]}/**)"

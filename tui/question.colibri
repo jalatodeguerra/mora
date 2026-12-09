@@ -405,3 +405,36 @@ test "rendering: question, options with descriptions, checkboxes, every row fits
     let s = Panel.new(question(ask.Kind.Single, false))
     assert(s.render(60, st).join("\n").strip_ansi().contains("▌ 1. Postgres"))
 }
+
+test "a permission question: options with descriptions, the last row says No, and tell the model why" {
+    let st = viewkit.Style { color: false }
+    let q = ask.Question {
+        header: "Permission",
+        text: "bash: npm test (needs approval)",
+        kind: ask.Kind.Single,
+        options: [
+            ask.Choice { label: "Yes, once" },
+            ask.Choice {
+                label: "Yes, this session",
+                description: "don't ask again for Bash(npm test *)",
+            },
+            ask.Choice { label: "No" },
+        ],
+        allow_other: true,
+        other_label: "No, and tell the model why",
+    }
+    let p = Panel.new(q)
+    let text = p.render(80, st).join("\n").strip_ansi()
+    assert(text.contains("bash: npm test"))
+    assert(text.contains("2. Yes, this session"))
+    assert(text.contains("don't ask again for Bash(npm test *)"))
+    assert(text.contains("4. No, and tell the model why"))
+    assert(!text.contains("Other"))
+    assert_eq(picked(p.key(ch('1'))), (["Yes, once"], none))
+    let p2 = Panel.new(q)
+    assert_eq(p2.key(ch('4')), Step.Type)
+    assert_eq(picked(p2.submit_text("use the docker target")), ([], some("use the docker target")))
+    for r in p.render(40, st) {
+        assert(viewkit.width(r) <= 40)
+    }
+}

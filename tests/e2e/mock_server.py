@@ -203,7 +203,7 @@ class Handler(BaseHTTPRequestHandler):
             self.sse_start()
             self.emit_text(wire, [f"{model} answers (user messages: {users})"], usage=True)
             return self.sse_end()
-        if model in ("mcp", "delegate", "lspedit", "acpwrite", "wtwrite", "bashrun", "readimg"):
+        if model in ("mcp", "delegate", "lspedit", "acpwrite", "wtwrite", "bashrun", "readimg", "envwrite", "rmroot", "gitpush"):
             return self.scripted(body, wire, model, tool_text)
         self.sse_start()
         if model == "hang":
@@ -229,7 +229,7 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 self.emit_named_call("write", json.dumps({"path": "sample.fx", "content": "ok line\nBAD line\n"}))
         elif tool_text is not None:
-            prefix = {"mcp": "mcp said: ", "acpwrite": "write finished: ", "bashrun": "bash said: ", "readimg": "image said: "}.get(model, "delegate finished: ")
+            prefix = {"mcp": "mcp said: ", "acpwrite": "write finished: ", "bashrun": "bash said: ", "rmroot": "bash said: ", "gitpush": "bash said: ", "envwrite": "write finished: ", "readimg": "image said: "}.get(model, "delegate finished: ")
             if model == "wtwrite" and "task" not in names:
                 self.emit_text(wire, ["child report"])
             else:
@@ -246,6 +246,12 @@ class Handler(BaseHTTPRequestHandler):
             self.emit_named_call("bash", '{"command": "echo flora-bash-ok"}')
         elif model == "acpwrite":
             self.emit_named_call("write", '{"path": "acp_out.txt", "content": "from acp\\n"}')
+        elif model == "envwrite":
+            self.emit_named_call("write", '{"path": ".env", "content": "KEY=1\\n"}')
+        elif model == "rmroot":
+            self.emit_named_call("bash", '{"command": "echo start && rm -rf /"}')
+        elif model == "gitpush":
+            self.emit_named_call("bash", '{"command": "git push origin main"}')
         elif model == "mcp":
             self.emit_named_call("mcp__fx__echo", '{"text": "via mcp"}')
         elif "task" in names:

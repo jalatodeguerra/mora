@@ -7,6 +7,7 @@ import os
 import regex
 import agent.events
 import agent.hooks
+import agent.permissions
 import agent.provider
 import agent.rules
 import agent.tool
@@ -110,6 +111,7 @@ fn rig(
     providers: List[str] = [],
     with_ask: bool = false,
     wrapped: List[tool.Tool] = [],
+    perm_rules: List[(permissions.Kind, str)] = [],
 ) -> Rig {
     let lines: List[str] = []
     let inbox = Channel[str]()
@@ -119,6 +121,16 @@ fn rig(
         home: home,
         max_steps: max_steps,
         known_provider: fn(id) => providers.is_empty() || providers.contains(id),
+        engine: fn(cwd) => permissions.Engine.new(
+            permissions.Settings {
+                cwd: cwd,
+                root: cwd,
+                home: "/nonexistent-home",
+                mora_home: "/nonexistent-home/.mora",
+            },
+            permissions.Mode.Default,
+            perm_rules.map(fn(p) => permissions.parse_rule(p.1, p.0, "test").expect("rule")),
+        ),
         build: fn(a) {
             let mine = tools.map(fn(t) => a.wrap(t))
             for t in mine {
@@ -1161,5 +1173,142 @@ test "client write checkpoints the file first; client read leaves images to the 
     answer(r, wr, "\{\}")
     let res = h.join().expect("join")
     assert(!res.is_error)
+    finish(r)
+}
+
+fn set_mode(r: Rig, id: int, sid: str, mode: str) {
+    req(r, id, "session/set_mode", "\{\"sessionId\":\"{sid}\",\"modeId\":\"{mode}\"\}")
+    let _ = response(r, id)
+}
+
+fn asked(r: Rig) -> List[json.Value] {
+    return parsed(r).filter(
+        fn(m) => jsonx.get_str(m, "method") == some("session/request_permission"),
+    )
+}
+
+test "modes: accept_edits writes inside the workspace but still asks for protected paths" {
+    let dir = fs.make_temp_dir("mora-acp-m-").expect("tmp")
+    defer fs.remove_tree(dir)
+    let script = Script {
+        steps: [
+            calls("", [call("w1", "write", "\{\"path\":\"{dir}/a.txt\",\"content\":\"a\"\}")]),
+            calls("", [call("w2", "write", "\{\"path\":\"{dir}/.env\",\"content\":\"K=1\"\}")]),
+            say("done"),
+        ],
+    }
+    let r = rig(script, [write.WriteTool {}])
+    let sid = open(r, dir)
+    set_mode(r, 3, sid, "accept_edits")
+    let current = updates(r).filter(
+        fn(u) => jsonx.get_str(u, "sessionUpdate") == some("current_mode_update"),
+    )
+    assert_eq(jsonx.get_str(current[0], "currentModeId"), some("accept_edits"))
+    prompt(r, 4, sid, "go")
+    // a.txt needed no question; .env does
+    let ask = agent_request(r, "session/request_permission")
+    assert(fs.is_file("{dir}/a.txt"))
+    assert(!fs.exists("{dir}/.env"))
+    answer(r, ask, selected("reject_once"))
+    assert_eq(stop_reason(response(r, 4)), "end_turn")
+    assert_eq(asked(r).len(), 1)
+    assert(!fs.exists("{dir}/.env"))
+    finish(r)
+}
+
+test "modes: plan refuses edits with a read-only message and never asks" {
+    let dir = fs.make_temp_dir("mora-acp-p-").expect("tmp")
+    defer fs.remove_tree(dir)
+    let r = rig(write_script("{dir}/out.txt"), [write.WriteTool {}])
+    let sid = open(r, dir)
+    set_mode(r, 3, sid, "plan")
+    prompt(r, 4, sid, "go")
+    assert_eq(stop_reason(response(r, 4)), "end_turn")
+    assert(!fs.exists("{dir}/out.txt"))
+    assert(asked(r).is_empty())
+    let failed = updates(r).filter(fn(u) => jsonx.get_str(u, "status") == some("failed"))
+    assert(failed[0].to_json().expect("json").contains("read-only mode"))
+    finish(r)
+}
+
+test "modes: the old ask and auto ids still work, unknown ones are refused" {
+    let dir = fs.make_temp_dir("mora-acp-o-").expect("tmp")
+    defer fs.remove_tree(dir)
+    let r = rig(write_script("{dir}/out.txt"), [write.WriteTool {}])
+    let sid = open(r, dir)
+    set_mode(r, 3, sid, "auto")
+    let current = updates(r).filter(
+        fn(u) => jsonx.get_str(u, "sessionUpdate") == some("current_mode_update"),
+    )
+    assert_eq(jsonx.get_str(current[0], "currentModeId"), some("bypass"))
+    prompt(r, 4, sid, "go")
+    assert_eq(stop_reason(response(r, 4)), "end_turn")
+    assert(fs.is_file("{dir}/out.txt"))
+    assert(asked(r).is_empty())
+    req(r, 5, "session/set_mode", "\{\"sessionId\":\"{sid}\",\"modeId\":\"turbo\"\}")
+    assert(response(r, 5).get("error").is_some())
+    set_mode(r, 6, sid, "ask")
+    let last = updates(r).filter(
+        fn(u) => jsonx.get_str(u, "sessionUpdate") == some("current_mode_update"),
+    )
+    assert_eq(jsonx.get_str(last[last.len() - 1], "currentModeId"), some("default"))
+    finish(r)
+}
+
+test "rules: an allow rule skips the question, a deny rule refuses, always adds a rule" {
+    let dir = fs.make_temp_dir("mora-acp-q-").expect("tmp")
+    defer fs.remove_tree(dir)
+    let script = Script {
+        steps: [
+            calls("", [call("w1", "write", "\{\"path\":\"{dir}/ok/a.txt\",\"content\":\"a\"\}")]),
+            calls(
+                "",
+                [call("w2", "write", "\{\"path\":\"{dir}/secret/b.txt\",\"content\":\"b\"\}")],
+            ),
+            say("done"),
+        ],
+    }
+    fs.create_dir("{dir}/ok").expect("dir")
+    fs.create_dir("{dir}/secret").expect("dir")
+    let r = rig(
+        script,
+        [write.WriteTool {}],
+        perm_rules: [
+            (permissions.Kind.Allow, "Edit(/ok/**)"),
+            (permissions.Kind.Deny, "Edit(/secret/**)"),
+        ],
+    )
+    let sid = open(r, dir)
+    prompt(r, 3, sid, "go")
+    assert_eq(stop_reason(response(r, 3)), "end_turn")
+    assert(fs.is_file("{dir}/ok/a.txt"))
+    assert(!fs.exists("{dir}/secret/b.txt"))
+    assert(asked(r).is_empty())
+    let failed = updates(r).filter(fn(u) => jsonx.get_str(u, "status") == some("failed"))
+    assert(failed[0].to_json().expect("json").contains("denied by the rule Edit(/secret/**)"))
+    finish(r)
+}
+
+test "reject_always adds a deny rule for the suggested rule" {
+    let dir = fs.make_temp_dir("mora-acp-d-").expect("tmp")
+    defer fs.remove_tree(dir)
+    let script = Script {
+        steps: [
+            calls("", [call("w1", "write", "\{\"path\":\"{dir}/1.txt\",\"content\":\"1\"\}")]),
+            say("one"),
+            calls("", [call("w2", "write", "\{\"path\":\"{dir}/2.txt\",\"content\":\"2\"\}")]),
+            say("two"),
+        ],
+    }
+    let r = rig(script, [write.WriteTool {}])
+    let sid = open(r, dir)
+    prompt(r, 3, sid, "first")
+    answer(r, agent_request(r, "session/request_permission"), selected("reject_always"))
+    let _ = response(r, 3)
+    prompt(r, 4, sid, "second")
+    assert_eq(stop_reason(response(r, 4)), "end_turn")
+    assert_eq(asked(r).len(), 1)
+    assert(!fs.exists("{dir}/1.txt"))
+    assert(!fs.exists("{dir}/2.txt"))
     finish(r)
 }
