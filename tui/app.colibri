@@ -28,6 +28,7 @@ import tui.banner
 import tui.commands
 import tui.editor
 import tui.history
+import str
 import tui.picker
 import tui.provider
 import tui.question
@@ -184,6 +185,8 @@ class Ui {
     /// The run was aborted and has not reported back yet: questions that arrive are skipped.
     aborting: bool = false
     ask_reply: Channel[ask.Answer]? = none
+    /// Questions that arrived while one was open (permission prompts of parallel subagents).
+    ask_queue: List[(ask.Question, Channel[ask.Answer])] = []
     ask_draft: str = ""
     /// `/settings`: the panel is open (hidden while a picker or an input of a row is up).
     settings_open: bool = false
@@ -445,6 +448,7 @@ impl Ui {
             subagents: self.live.subs.len(),
             hint: self.hint,
             failed: self.last_failed,
+            mode: self.b.engine.mode.label(),
         }
     }
 
@@ -800,7 +804,8 @@ impl Ui {
                     self.menu = none
                 }
             }
-            Tab => {}
+            Tab       => {}
+            CycleMode => self.cycle_mode()
             ToggleThinking => {
                 self.live.show_thinking = !self.live.show_thinking
                 self.set_hint(
@@ -810,6 +815,72 @@ impl Ui {
             }
             PullQueue => self.pull_queue()
         }
+    }
+
+    /// Shift+Tab: default, accept edits, plan, default...
+    fn cycle_mode(self) {
+        let e = self.b.engine
+        e.mode = e.mode.cycle()
+        self.set_hint("permissions: {e.mode.label()}", 2.0)
+    }
+
+    /// `/permissions`: the mode, then every rule with where it came from. Enter on a rule of this
+    /// session removes it; rules of the settings files are edited there.
+    fn open_permissions_menu(self) {
+        let e = self.b.engine
+        let items: List[commands.MenuItem] = [
+            commands.header_item(
+                "mode: {e.mode.name()} (Shift+Tab cycles default, accept_edits, plan)",
+            ),
+        ]
+        for (i, r) in e.rules.iter().enumerate() {
+            items.push(
+                commands.MenuItem {
+                    value: "{i}",
+                    label: "{r.kind.name()}  {r.raw}",
+                    desc: if r.source == "session" || r.source.starts_with("--") {
+                        "{r.source} - Enter removes it"
+                    } else {
+                        "{r.source}"
+                    },
+                },
+            )
+        }
+        if e.rules.is_empty() {
+            items.push(commands.note_item("no rules: see `permissions` in the README"))
+        }
+        self.ed.clear()
+        self.menu = some(
+            commands.Menu.new(commands.MenuKind.Permission, "permissions (Esc closes)", items),
+        )
+    }
+
+    fn pick_permission(self, value: str) {
+        let e = self.b.engine
+        let i = str.parse_int(value).ok() or return
+        if i < 0 || i >= e.rules.len() {
+            return
+        }
+        let r = e.rules[i]
+        if r.source == "session" || r.source.starts_with("--") {
+            e.remove_rule(i)
+            self.notice(
+                transcript.Level.Dim,
+                "removed {r.kind.name()} rule {r.raw} for this session",
+            )
+            if r.source == "session" {
+                self.notice(
+                    transcript.Level.Dim,
+                    "(a rule saved with \"Yes, always\" stays in its file)",
+                )
+            }
+        } else {
+            self.notice(
+                transcript.Level.Dim,
+                "{r.raw} comes from {r.source}: edit that file to change it",
+            )
+        }
+        self.open_permissions_menu()
     }
 
     fn ctrl_c(self) {
@@ -926,9 +997,13 @@ impl Ui {
     /// The model asks: the question takes the keys (and, for a text answer, the editor) until
     /// it is answered or skipped.
     fn open_question(self, q: ask.Question, reply: Channel[ask.Answer]) {
-        if self.asking.is_some() || !self.running || self.aborting {
-            // one at a time (the tool is sequential); a stray second one is skipped
+        if !self.running || self.aborting {
             reply.send(ask.Answer.Dismissed)
+            return
+        }
+        if self.asking.is_some() {
+            // one panel at a time: permission prompts of parallel calls wait their turn
+            self.ask_queue.push((q, reply))
             return
         }
         self.ask_draft = self.ed.text()
@@ -1001,6 +1076,10 @@ impl Ui {
             r.send(a.clone())
         }
         self.ask_reply = none
+        if !self.ask_queue.is_empty() {
+            let next = self.ask_queue.remove(0)
+            self.open_question(next.0, next.1)
+        }
     }
 
     // ---- menus ----
@@ -1168,6 +1247,12 @@ impl Ui {
                 self.menu = none
                 self.ed.clear()
                 self.on_choice(it.value)
+            }
+            Permission => {
+                let it = sel or return
+                self.menu = none
+                self.ed.clear()
+                self.pick_permission(it.value)
             }
             Setting => {
                 let it = sel or return
@@ -1358,6 +1443,7 @@ impl Ui {
     fn run_command(self, name: str, args: str, raw: str) -> bool {
         match name {
             "quit" | "exit" => self.quit = true
+            "permissions"   => self.open_permissions_menu()
             "hotkeys" => {
                 let items: List[transcript.Item] = []
                 for l in commands.hotkeys_text() {

@@ -194,7 +194,7 @@ def scenario_basic(env):
         check("authenticate is a no-op", c.request("authenticate", {"methodId": "x"}).get("result") == {})
         nr = c.request("session/new", {"cwd": env.work, "mcpServers": []})["result"]
         sid = nr["sessionId"]
-        check("session/new gives an id and modes", bool(sid) and nr["modes"]["currentModeId"] == "ask", nr)
+        check("session/new gives an id and modes", bool(sid) and nr["modes"]["currentModeId"] == "default", nr)
         resp = c.request("session/prompt", {"sessionId": sid, "prompt": [
             {"type": "text", "text": "Read hello.txt and tell me what it says"}]})
         check("prompt ends with end_turn", resp.get("result") == {"stopReason": "end_turn"}, resp)
@@ -307,6 +307,25 @@ def scenario_permission(env):
         check("auto mode asks nothing and writes", not decisions and os.path.exists(out), decisions)
     finally:
         c.close()
+
+    print("== acp: permission modes")
+    for mode, asks, writes in [("accept_edits", False, True), ("bypass", False, True), ("plan", False, False), ("default", True, False)]:
+        env.pick = ["reject_once"]
+        decisions.clear()
+        if os.path.exists(out):
+            os.remove(out)
+        c = env.client("mock/acpwrite", handler=handler)
+        try:
+            init(c)
+            sid = new_session(c, env.work)
+            r = c.request("session/set_mode", {"sessionId": sid, "modeId": mode})
+            check(f"set_mode {mode} accepted", r.get("result") == {}, r)
+            modes = [u for _, u in c.updates if u.get("sessionUpdate") == "current_mode_update"]
+            check(f"{mode}: current_mode_update names it", modes and modes[-1]["currentModeId"] == mode, modes)
+            c.request("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": "write it"}]})
+            check(f"{mode}: asked={asks}, written={writes}", bool(decisions) == asks and os.path.exists(out) == writes, decisions)
+        finally:
+            c.close()
 
 
 def scenario_cancel(env):

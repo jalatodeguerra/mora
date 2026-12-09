@@ -31,6 +31,7 @@ pub fn builtin_commands() -> List[Command] {
         Command { name: "compact", desc: "summarize the conversation [focus]" },
         Command { name: "todo", desc: "show the todo list" },
         Command { name: "copy", desc: "copy the last answer to the clipboard" },
+        Command { name: "permissions", desc: "permission mode and rules (remove a session rule)" },
         Command { name: "hotkeys", desc: "list the keys" },
         Command { name: "quit", desc: "leave mora" },
         Command { name: "exit", desc: "leave mora" },
@@ -193,6 +194,8 @@ pub enum MenuKind {
     Choice
     /// A short fixed list for one row of `/settings`.
     Setting
+    /// `/permissions`: the rules in force.
+    Permission
 }
 
 impl MenuKind {
@@ -567,6 +570,8 @@ pub struct Footer {
     pub hint: str = ""
     /// The last run ended with an error: the dot turns rose.
     pub failed: bool = false
+    /// The permission mode (`accept edits`, `plan`...), empty for the default one.
+    pub mode: str = ""
 }
 
 /// `cwd` with the home directory shown as `~`.
@@ -679,6 +684,10 @@ pub fn footer_line(f: Footer, w: int, st: viewkit.Style) -> str {
     }
     let rest: List[str] = [f.cwd, f.branch].filter(fn(p) => !p.is_empty()).map(dim)
     let left_parts: List[str] = [state]
+    if !f.mode.is_empty() {
+        let tone = if f.mode == "default" { viewkit.Tone.Dim } else { viewkit.Tone.Accent }
+        left_parts.push(viewkit.paint(st, tone, "⏵⏵ {f.mode}"))
+    }
     for p in rest {
         left_parts.push(p)
     }
@@ -715,6 +724,7 @@ pub fn hotkeys_text() -> List[str] {
         "Ctrl+D           exit when the editor is empty",
         "Up / Down        move in the editor; on the first/last line browse history",
         "Alt+Up           pull queued messages back into the editor",
+        "Shift+Tab        cycle the permission mode: default, accept edits, plan (shown in the footer)",
         "Tab              complete /command or @file",
         "/provider         pick a provider and model, add a custom one, or /provider remove ID",
         "/settings        view and change the settings (config.json): model, providers, edit mode, compaction...",

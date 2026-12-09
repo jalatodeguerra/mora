@@ -113,36 +113,43 @@ pub fn print_denial(req: Request) -> str {
     return "permission needed ({req.why}) but there is no one to ask in print mode: {how}"
 }
 
-/// The options of the question the TUI shows (see `AskerPrompter`).
+/// The option labels of the question the TUI shows (see `AskerPrompter`).
 pub const YES_ONCE = "Yes, once"
+pub const YES_SESSION = "Yes, this session"
+pub const YES_ALWAYS = "Yes, always"
 pub const NO = "No"
+pub const NO_WHY = "No, and tell the model why"
 
 fn question_for(req: Request) -> ask.Question {
     let options: List[ask.Choice] = [ask.Choice { label: YES_ONCE }]
     if !req.suggestion.is_empty() {
         options.push(
-            ask.Choice { label: "Yes, and don't ask again for {req.suggestion} this session" },
+            ask.Choice { label: YES_SESSION, description: "don't ask again for {req.suggestion}" },
         )
         if !req.save_to.is_empty() {
             options.push(
-                ask.Choice { label: "Yes, always: save {req.suggestion} to {req.save_to}" },
+                ask.Choice {
+                    label: YES_ALWAYS,
+                    description: "save {req.suggestion} to {req.save_to}",
+                },
             )
         }
     }
     options.push(ask.Choice { label: NO })
     return ask.Question {
         header: "Permission",
-        text: "{req.tool}: {req.summary}\n{req.why}",
+        text: "{req.tool}: {req.summary} ({req.why})",
         kind: ask.Kind.Single,
         options: options,
         allow_other: true,
+        other_label: NO_WHY,
     }
 }
 
 /// The user's answer to `question_for(req)`.
 pub fn choice_of(a: ask.Answer, req: Request) -> Choice {
     return match a {
-        Dismissed      => Choice.Cancelled
+        Dismissed      => Choice.Reject(why: "")
         Unavailable(_) => Choice.Reject(why: "")
         Text(t)        => Choice.Reject(why: t)
         Picked(labels, other) => {
@@ -152,9 +159,9 @@ pub fn choice_of(a: ask.Answer, req: Request) -> Choice {
             let label = labels.get(0) or ""
             if label == YES_ONCE {
                 Choice.Once
-            } else if label.starts_with("Yes, and don't ask again") {
+            } else if label == YES_SESSION {
                 Choice.Session
-            } else if label.starts_with("Yes, always") {
+            } else if label == YES_ALWAYS {
                 Choice.Always
             } else {
                 Choice.Reject(why: "")
@@ -162,6 +169,9 @@ pub fn choice_of(a: ask.Answer, req: Request) -> Choice {
         }
     }
 }
+
+/// The question the TUI shows for `req` (exposed for tests).
+pub fn question(req: Request) -> ask.Question => question_for(req)
 
 /// Asks through the interactive UI's question panel (`agent.ask.Asker`): the four options of
 /// Claude Code's prompt, the last one ("No, and tell the model why") being the panel's inner
@@ -172,7 +182,11 @@ pub class AskerPrompter {
 
 impl Prompter for AskerPrompter {
     fn ask(self, req: Request, cancel: abort.Abort) -> Choice {
-        return choice_of(self.asker.ask(question_for(req), cancel), req)
+        let a = self.asker.ask(question_for(req), cancel)
+        if cancel.is_aborted() {
+            return Choice.Cancelled
+        }
+        return choice_of(a, req)
     }
 }
 
@@ -209,6 +223,19 @@ impl PermissionHooks {
             notify: notify,
             session: hooks.Session { id: "", cwd: "", abort: abort.Abort.new() },
         }
+    }
+
+    /// The same rules, prompter and judge for a subagent, with a session of its own (the cancel
+    /// handle of the child's run).
+    pub fn child(self) -> PermissionHooks {
+        return PermissionHooks.new(
+            self.engine,
+            self.prompter,
+            self.judge,
+            self.persist,
+            self.save_to,
+            self.notify,
+        )
     }
 
     /// What to do with a call that must be confirmed because of `why`.
@@ -290,7 +317,7 @@ impl PermissionHooks {
                 if save {
                     match self.persist(r) {
                         ok(where_) => self.notify("[permissions] saved {r.raw} to {where_}")
-                        err(e)     => self.notify(
+                        err(e) => self.notify(
                             "mora: warning: cannot save the rule: {e.message()}",
                         )
                     }

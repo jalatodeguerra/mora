@@ -18,9 +18,12 @@
 import fs
 import json
 import path
+import agent.permhooks
 import agent.permissions
 import cli.config
+import resources.trust
 import util.jsonx
+import util.platform
 
 /// The project files with a `permissions` key, relative to the project root.
 pub const PROJECT_FILES = [".mora/settings.json", ".claude/settings.json"]
@@ -184,6 +187,104 @@ fn copy_with(v: json.Value, key: str, val: json.Value) -> json.Value {
     }
     m[key] = val
     return json.Value.map(m)
+}
+
+/// The engine of a session in `cwd` with its rules and mode.
+pub class Built {
+    pub engine: permissions.Engine
+    pub warnings: List[str]
+    pub notice: str
+    /// Where "always" saves a rule (a path), and how it is shown.
+    pub target: str
+    pub shown: str
+}
+
+/// Reads every source (`home`/config.json, the project's settings when trusted, `argv`'s
+/// `--allow` / `--deny`) and applies `--permission-mode` (`mode_flag`).
+pub fn build_engine(home: str, cwd: str, argv: List[str], mode_flag: str?) -> Result[Built] {
+    let root = trust.project_root(cwd)
+    let trusted = trust.project_trusted(home, cwd)
+    let loaded = load(home, root, trusted)
+    add_cli_rules(option_values(argv, "allow"), permissions.Kind.Allow, loaded)
+    add_cli_rules(option_values(argv, "deny"), permissions.Kind.Deny, loaded)
+    let mut mode = loaded.mode or permissions.Mode.Default
+    if let some(m) = mode_flag {
+        mode = permissions.Mode.parse(m) or {
+            return err(
+                "unknown --permission-mode `{m}` (use default, accept_edits, plan, bypass or smart)",
+            )
+        }
+    }
+    let engine = permissions.Engine.new(
+        permissions.Settings {
+            cwd: cwd,
+            root: root,
+            home: platform.user_home(),
+            mora_home: home,
+            additional: loaded.additional,
+            windows: platform.is_windows(),
+        },
+        mode,
+        loaded.rules,
+    )
+    let notice = if loaded.skipped.is_empty() {
+        ""
+    } else {
+        trust.skipped_notice(root, "permission settings (allow/ask rules, mode)", loaded.skipped)
+    }
+    return ok(
+        Built {
+            engine: engine,
+            warnings: loaded.warnings,
+            notice: notice,
+            target: save_target(home, root, trusted),
+            shown: if trusted { ".mora/settings.json" } else { "{home}/config.json" },
+        },
+    )
+}
+
+/// The permission system of one session: the engine and the hook that enforces it.
+pub class Installed {
+    pub engine: permissions.Engine
+    pub hooks: permhooks.PermissionHooks
+    /// Problems with the rule files and flags, for stderr.
+    pub warnings: List[str]
+    /// The one-time notice about a project whose loosening settings were not loaded.
+    pub notice: str = ""
+}
+
+/// `build_engine` plus the hook that asks through `prompter` (none in print mode) and `judge`
+/// (`smart` mode).
+pub fn install(
+    home: str,
+    cwd: str,
+    argv: List[str],
+    mode_flag: str?,
+    prompter: permhooks.Prompter?,
+    judge: permhooks.Judge?,
+    notify: fn(str),
+) -> Result[Installed] {
+    let b = build_engine(home, cwd, argv, mode_flag)?
+    let target = b.target
+    let persist = fn(r: permissions.Rule) -> Result[str] {
+        save_rule(target, permissions.Kind.Allow, r.raw)?
+        return ok(target)
+    }
+    return ok(
+        Installed {
+            engine: b.engine,
+            hooks: permhooks.PermissionHooks.new(
+                b.engine,
+                prompter,
+                judge,
+                persist,
+                b.shown,
+                notify,
+            ),
+            warnings: b.warnings,
+            notice: b.notice,
+        },
+    )
 }
 
 test "read_object: rules, mode and directories; restrict_only keeps deny" {

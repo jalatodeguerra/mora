@@ -15,6 +15,8 @@ import agent.cmdhooks
 import agent.hookcfg
 import agent.hooks
 import agent.orchestrator
+import agent.permhooks
+import agent.permissions
 import agent.loop
 import agent.provider
 import agent.rules
@@ -28,6 +30,7 @@ import cli.acp_cmd
 import cli.attach
 import cli.config
 import cli.listing
+import cli.permcfg
 import cli.prompt
 import cli.render
 import resources.context
@@ -119,6 +122,18 @@ pub fn make_parser() -> args.Parser {
     )
     p.flag("no-rules", help: "Do not load stream rules (.mora/rules)")
     p.flag("no-hooks", help: "Do not run lifecycle hooks (hooks.json, config.json `hooks`)")
+    p.option(
+        "permission-mode",
+        help: "default, accept_edits, plan, bypass or smart (config.json: permissions.mode; Shift+Tab cycles in the UI)",
+    )
+    p.option(
+        "allow",
+        help: "Permission rule to allow, e.g. 'Bash(npm test *)' or 'Edit(/src/**)'; repeat for several",
+    )
+    p.option(
+        "deny",
+        help: "Permission rule to deny, e.g. 'Bash(git push *)' or 'Read(.env)'; repeat for several",
+    )
     p.flag(
         "trust-project",
         help: "Trust this project (remembered, like `mora trust`): its MCP servers load",
@@ -376,6 +391,8 @@ pub fn run(front: fn(Wiring) -> int) -> int {
                     err(e) => return fail("{e}")
                 },
                 orchestrator: orch,
+                argv: args.list(),
+                permission_mode: parsed.option("permission-mode"),
             },
         )
     }
@@ -483,6 +500,8 @@ pub class Built {
     pub parsed: args.Parsed
     /// The configuration `agent` was made from; `fresh_agent` derives new agents from it.
     pub agent_cfg: loop.AgentConfig
+    /// The permission rules and mode of the session (the UI changes the mode and the rules).
+    pub engine: permissions.Engine
     mcp_clients: List[mcp_client.Client]
     lsp_setup: setup.Installed
 }
@@ -665,7 +684,37 @@ pub fn build(
             io.eprintln(trust.skipped_notice(trust.project_root(cwd), "hooks", files))
         }
     }
-    let agent_hooks = hooks.Chain { items: [cmd_hooks.hooks, lsp_setup.hooks] }
+    // Command hooks may rewrite a call, so the permission check sees it as they left it.
+    let perm_prompter: permhooks.Prompter? = match asker {
+        some(a) => some(permhooks.AskerPrompter { asker: a })
+        none    => none
+    }
+    let perm_judge: permhooks.Judge? = match advisor_cfg {
+        some(a) => some(
+            permhooks.AdvisorJudge {
+                backend: provider.RegistryBackend { registry: reg },
+                settings: a,
+                session_id: session_id,
+            },
+        )
+        none => none
+    }
+    let perms = permcfg.install(
+        home,
+        cwd,
+        args.list(),
+        parsed.option("permission-mode"),
+        perm_prompter,
+        perm_judge,
+        fn(m) { io.eprintln(m) },
+    )?
+    for w in perms.warnings {
+        io.eprintln("mora: warning: permissions: {w}")
+    }
+    if !perms.notice.is_empty() && trust.state(home, cwd) == trust.State.Unknown {
+        io.eprintln(perms.notice)
+    }
+    let agent_hooks = hooks.Chain { items: [cmd_hooks.hooks, perms.hooks, lsp_setup.hooks] }
     let mcp_clients = add_ecosystem_tools(
         tool_list,
         parsed,
@@ -680,7 +729,9 @@ pub fn build(
         verbose,
         memory_section,
         memory_notes,
-        fn() => hooks.Chain { items: [cmd_hooks.child_hooks(), lsp_setup.hooks] },
+        fn() => hooks.Chain {
+            items: [cmd_hooks.child_hooks(), perms.hooks.child(), lsp_setup.hooks],
+        },
         vision_cfg,
     )
     // after the `task` tool took its copy of the tool list: subagents cannot ask the user
@@ -728,6 +779,7 @@ pub fn build(
         no_session: parsed.flag("no-session"),
         parsed: parsed,
         agent_cfg: agent_cfg,
+        engine: perms.engine,
         mcp_clients: mcp_clients,
         lsp_setup: lsp_setup,
     }

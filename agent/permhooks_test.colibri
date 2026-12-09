@@ -211,11 +211,11 @@ test "the question panel: four options and the answers map back" {
     let picked = fn(l: str) => permhooks.choice_of(ask.Answer.Picked(labels: [l], other: none), req)
     assert_eq(picked("Yes, once"), permhooks.Choice.Once)
     assert_eq(
-        picked("Yes, and don't ask again for Bash(npm test) this session"),
+        picked("Yes, this session"),
         permhooks.Choice.Session,
     )
     assert_eq(
-        picked("Yes, always: save Bash(npm test) to .mora/settings.json"),
+        picked("Yes, always"),
         permhooks.Choice.Always,
     )
     assert_eq(picked("No"), permhooks.Choice.Reject(why: ""))
@@ -223,5 +223,17 @@ test "the question panel: four options and the answers map back" {
         permhooks.choice_of(ask.Answer.Picked(labels: [], other: some("not now")), req),
         permhooks.Choice.Reject(why: "not now"),
     )
-    assert_eq(permhooks.choice_of(ask.Answer.Dismissed, req), permhooks.Choice.Cancelled)
+    assert_eq(permhooks.choice_of(ask.Answer.Dismissed, req), permhooks.Choice.Reject(why: ""))
+    let q = permhooks.question(req)
+    assert_eq(
+        q.options.map(fn(o) => o.label),
+        ["Yes, once", "Yes, this session", "Yes, always", "No"],
+    )
+    assert_eq(q.options[1].description, "don't ask again for Bash(npm test *)")
+    assert_eq(q.options[2].description, "save Bash(npm test *) to .mora/settings.json")
+    assert_eq(q.other_label, "No, and tell the model why")
+    assert(q.text.contains("npm test"))
+    // without a safe rule to offer there is only once / no
+    let bare = permhooks.Request { suggestion: "", save_to: "", ..req }
+    assert_eq(permhooks.question(bare).options.map(fn(o) => o.label), ["Yes, once", "No"])
 }

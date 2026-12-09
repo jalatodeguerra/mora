@@ -8,6 +8,9 @@ import agent.orchestrator
 import agent.compaction
 import agent.cmdhooks
 import agent.hooks
+import agent.permhooks
+import agent.permissions
+import cli.permcfg
 import resources.trust
 import agent.rules
 import agent.provider
@@ -55,6 +58,9 @@ pub struct Options {
     pub vision: vision.Settings
     /// Orchestrator mode; every session gets its own state.
     pub orchestrator: orchestrator.Settings?
+    /// The command line, for `--allow` / `--deny`, and `--permission-mode`.
+    pub argv: List[str] = []
+    pub permission_mode: str? = none
 }
 
 /// Token budget of the saved notes block of a session.
@@ -231,6 +237,39 @@ pub fn run(o: Options) -> int {
         version: providers.VERSION,
         known_provider: fn(id) => o.registry.get(id).is_some(),
         build: fn(a) => build_session(o, a),
+        engine: fn(cwd) {
+            return match permcfg.build_engine(o.home, cwd, o.argv, o.permission_mode) {
+                ok(b) => {
+                    for w in b.warnings {
+                        io.eprintln("mora acp: warning: permissions: {w}")
+                    }
+                    b.engine
+                }
+                err(e) => {
+                    io.eprintln("mora acp: {e.message()}")
+                    permissions.Engine.new(
+                        permissions.Settings {
+                            cwd: cwd,
+                            root: cwd,
+                            home: platform.user_home(),
+                            mora_home: o.home,
+                        },
+                        permissions.Mode.Default,
+                        [],
+                    )
+                }
+            }
+        },
+        judge: match o.advisor {
+            some(a) => some(
+                permhooks.AdvisorJudge {
+                    backend: provider.RegistryBackend { registry: o.registry },
+                    settings: a,
+                    session_id: "permissions",
+                },
+            )
+            none => none
+        },
     }
     let srv = server.Server.new(env, fn(line) { io.write("{line}\n") }, stdin_source())
     if o.verbose {
