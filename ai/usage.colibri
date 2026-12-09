@@ -116,6 +116,11 @@ pub class Report {
     seen: Map[str, bool] = Map[str, bool]()
 }
 
+impl Report {
+    /// An empty report.
+    pub fn new() -> Report => Report {}
+}
+
 fn bucket(m: Map[str, Totals], key: str) -> Totals {
     if let some(t) = m.get(key) {
         return t
@@ -397,4 +402,33 @@ test "spans" {
     assert(parse_span("x").is_err())
     assert(parse_span("7y").is_err())
     assert(parse_span("d").is_err())
+}
+
+test "scan_home reads every session file, subagent sessions and forks included" {
+    let home = fs.make_temp_dir("mora-usage-").expect("tmp")
+    defer fs.remove_tree(home)
+    fs.create_dir("{home}/sessions").expect("dir")
+    fs.create_dir("{home}/sessions/proj").expect("dir")
+    fs.create_dir("{home}/sessions/proj/subagents").expect("dir")
+    let u = types.Usage { input: 100, output: 10 }
+    let a = entry_line("e1", "2026-03-01T10:00:00Z", "p/a", u, none)
+    fs.write("{home}/sessions/proj/one.jsonl", a).expect("write")
+    // the fork copies the entry (same id) and adds its own
+    fs.write(
+        "{home}/sessions/proj/two.jsonl",
+        "{a}{entry_line("e2", "2026-03-01T11:00:00Z", "p/a", u, none)}",
+    )
+        .expect("write")
+    fs.write(
+        "{home}/sessions/proj/subagents/child.jsonl",
+        entry_line("e3", "2026-03-02T11:00:00Z", "p/b", u, none),
+    )
+        .expect("write")
+    fs.write("{home}/sessions/proj/notes.txt", "ignored").expect("write")
+    let rep = scan_home(home, none, Map[str, Price]())
+    assert_eq(rep.files, 3)
+    assert_eq(rep.total.turns, 3)
+    assert_eq(rep.by_model["p/a"].turns, 2)
+    assert_eq(rep.total.usage.input, 300)
+    assert_eq(scan_home("{home}/nowhere", none, Map[str, Price]()).total.turns, 0)
 }

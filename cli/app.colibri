@@ -3,6 +3,7 @@ import args
 import io
 import os
 import rand
+import time
 import str
 import term
 import agent.advisor
@@ -31,6 +32,7 @@ import cli.acp_cmd
 import cli.attach
 import cli.config
 import cli.listing
+import cli.notify
 import cli.permcfg
 import cli.prompt
 import cli.render
@@ -104,7 +106,8 @@ pub fn make_parser() -> args.Parser {
         help: "With --continue: copy the latest session into a new one and continue there",
     )
     p.flag("no-session", help: "Do not write a session file")
-    p.flag("json", help: "Print events as JSON lines")
+    p.flag("json", help: "Print events as JSON lines (with `usage`: the totals as JSON)")
+    p.option("since", help: "With `usage`: only turns of the last span, e.g. 7d, 12h, 2w")
     p.flag("verbose", short: "v", help: "Show thinking, usage and session details on stderr")
     p.option(
         "edit-mode",
@@ -255,6 +258,26 @@ test "models listing hides embeddings unless --all and shows names with -v" {
     assert(format_models("p", ms, false, true).contains("    GLM 5.4\n"))
 }
 
+/// `mora usage [--since 7d] [--json]`: tokens and estimated cost by model and by day, summed over
+/// the usage entries of every session file under the mora home.
+fn usage_command(home: str, cfg: config.Config, since: str?, as_json: bool) -> int {
+    let mut limit: float? = none
+    if let some(span) = since {
+        let secs = match usage.parse_span(span) {
+            ok(s)  => s
+            err(e) => return fail("--since: {e.message()}")
+        }
+        limit = some(time.now() - secs)
+    }
+    let rep = usage.scan_home(home, limit, cfg.pricing)
+    if as_json {
+        io.write("{usage.to_json(rep)}\n")
+    } else {
+        io.write(usage.render(rep))
+    }
+    return 0
+}
+
 /// What a front end needs to call `build`: the parsed command line and everything resolved from
 /// it and from the configuration so far.
 pub struct Wiring {
@@ -340,6 +363,9 @@ pub fn run(front: fn(Wiring) -> int) -> int {
         if let err(e) = trust.set(home, trust.project_root(dir), true) {
             return fail("cannot save the trust decision: {e}")
         }
+    }
+    if is_subcommand(positional, parsed.option("prompt"), "usage", 1) {
+        return usage_command(home, cfg, parsed.option("since"), parsed.flag("json"))
     }
     let edit_mode = parsed.option("edit-mode")
         or (os.env("MORA_EDIT_MODE") or (cfg.edit_mode or "hashline"))
@@ -492,10 +518,22 @@ pub fn run(front: fn(Wiring) -> int) -> int {
     // Ctrl-C aborts the run (kills the stream and any running command) instead of the process.
     let interrupts = os.interrupted()
     let watcher = go watch_interrupts(interrupts, agent)
+    let notifier = notify.Notifier.new(cfg.notify, fn(l) { notify.debug_log(home, l) })
+    let started = time.now()
     let outcome = agent.run_with_images(final_prompt, images)
     watcher.cancel()
+    notifier.turn_done(
+        built.session_id,
+        built.cwd,
+        agent.messages(),
+        outcome,
+        int((time.now() - started) * 1000.0),
+    )
     agent.end("exit")
     built.close()
+    // the process ends next: give the program a moment to finish
+    notifier.drain(5.0)
+    notifier.close()
 
     return match outcome.stop {
         Aborted => 130

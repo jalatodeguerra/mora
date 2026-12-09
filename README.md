@@ -25,6 +25,7 @@ $ colibri run . -- -p "And now add docs" --continue              # resume the la
 $ colibri run . -- -p "..." --json                               # events as JSON lines
 $ colibri run . -- models opencode-go                            # list a provider's models (--all adds embedding models, -v names)
 $ colibri run . -- models command-code                          # ids differ per provider: check before using one
+$ colibri run . -- usage --since 7d                             # tokens and estimated cost by model and by day (--json for JSON)
 $ colibri build . -o mora && ./mora -p "..."                      # one executable
 ```
 
@@ -49,6 +50,7 @@ $ colibri build . -o mora && ./mora -p "..."                      # one executab
 | `--keep-recent-tokens N` | recent tokens kept verbatim when compacting (default 20000) |
 | `--no-compact` | never compact |
 | `--no-mcp` | do not connect to MCP servers |
+| `--since SPAN` | with `usage`: only turns of the last span (`7d`, `12h`, `30m`, `2w`) |
 | `--trust-project` | trust the project (its MCP servers load; remembered, like `mora trust`) |
 | `--no-lsp` | no language servers: no `lsp` tool, no diagnostics after edits |
 | `--no-rules` | do not load stream rules (`.mora/rules`) |
@@ -197,7 +199,9 @@ an unknown `/name` is sent unchanged. `mora config` lists everything that was di
 }
 ```
 
-Other sections: `web_search` (see [web_search tool](#web_search-tool)), `sandbox` (see [Sandbox](#sandbox)), `lsp`, `advisor`, `vision`,
+Other sections: `web_search` (see [web_search tool](#web_search-tool)), `web_fetch` (`allow_private`, see [web_fetch tool](#web_fetch-tool)),
+`sandbox` (see [Sandbox](#sandbox)), `env` (see [Secrets in child processes](#secrets-in-child-processes-and-redaction)), `notify`
+and `pricing` (see [Notify and usage](#notify-and-usage)), `lsp`, `advisor`, `vision`,
 `orchestrator`, `compaction`, `permissions` (see [Permissions](#permissions)).
 
 `/provider` in the interactive UI edits this file for you: pick a provider and a model (saved as
@@ -323,7 +327,7 @@ in `config.json`; "+ Add a custom provider…" runs a form, Esc cancels it; `/pr
 providers of `config.json`), `/settings` (interactive panel of the settings saved in `config.json`: Up/Down select,
 Left/Right change, Enter edits or picks, Space toggles, `r` resets, Esc closes), `/new`,
 `/resume` (sessions of this directory, newest first), `/undo`, `/retry`, `/rewind`, `/fork` (see
-Session tree, undo and checkpoints), `/compact [focus]`, `/permissions` (mode and rules with their source; Enter removes a session rule), `/todo`, `/copy` (last
+Session tree, undo and checkpoints), `/compact [focus]`, `/permissions` (mode and rules with their source; Enter removes a session rule), `/todo`, `/usage` (tokens and estimated cost of this session), `/copy` (last
 answer to the clipboard through OSC 52), `/hotkeys`, `/quit` (`/exit`). Prompt templates appear as
 `/name` and skills as `/skill:name`. `@path` completes files of the project (`.gitignore`
 respected). `!cmd` runs a shell command with the bash tool, shows the output and adds it to the
@@ -685,6 +689,60 @@ default). Turn it on in `$MORA_HOME/config.json` or per run with `--sandbox` (`-
 - Not sandboxed: MCP servers, LSP servers, hooks and the TUI's `!command` shell escape. Tools like `git`
   or package managers that write to `$HOME` (caches, credentials) need an `allow_write` entry.
 
+### Secrets in child processes and redaction
+
+**Scrubbing.** `bash` commands (foreground and background jobs) and MCP stdio servers do not
+inherit environment variables that look like secrets: names containing `KEY`, `TOKEN`, `SECRET`,
+`PASSWORD`, `PASSWD`, `CREDENTIAL` or `SESSION`, ending in `_AUTH`, starting with `AWS_`, `OPENAI_`,
+`ANTHROPIC_`, `OPENROUTER_`, `OPENCODE_`, `BRAVE_`, `EXA_`, `AZURE_`, `GEMINI_`, `GROQ_`, `MISTRAL_`,
+`DEEPSEEK_`, `COMMAND_CODE_`, or equal to `GITHUB_TOKEN`, `GH_TOKEN`, `NPM_TOKEN`, `DATABASE_URL`
+(case-insensitive). `PATH`, `HOME`, `TERM`, `SSH_AUTH_SOCK`, `XDG_*`, `GIT_CONFIG_*` and `MORA_*` are never
+touched (the sandbox treats sockets separately), and the git settings the bash tool adds stay.
+MCP servers get exactly what their own `env` entry sets, whatever the names. Hooks and LSP servers are
+not scrubbed (they are your own configuration). On Unix the child is started through `env -u NAME ...`; on
+Windows the variables are set to the empty string.
+
+```json
+{"env": {"allow": ["AWS_REGION", "GH_TOKEN", "MY_PREFIX_*"], "scrub": true}}
+```
+
+`allow` keeps the listed variables (an exact name, or a prefix ending in `*`); `"scrub": false`
+turns scrubbing off.
+
+**Redaction.** `[REDACTED]` replaces (1) the secrets mora knows: provider keys from `auth.json`, the
+environment and the OpenCode store, and the values (8 characters or more) of secret-named environment
+variables, also those `env.allow` lets through; (2) text shaped like keys: `sk-...`, `ghp_`/`gho_`/`ghu_`/`ghs_`/`ghr_...`,
+`github_pat_...`, `xoxb-`/`xoxa-`/`xoxp-`/`xoxr-`/`xoxs-...`, `AKIA` + 16 characters and
+`-----BEGIN ... PRIVATE KEY-----` blocks. It applies to tool results and tool errors (before the model
+and the UI see them, also streamed `bash` progress), to provider errors, and to every line of the
+session file (`util/redact.colibri`). A secret the program transforms (base64, split over lines) is not
+recognised, and keys typed into the UI by `/provider` are known only after the next start.
+
+### Notify and usage
+
+`"notify": ["program", "arg", ...]` in `config.json` runs the program when a turn ends (print mode
+and the interactive UI; not for subagents, not for an aborted run) with one extra last argument, a JSON string:
+`{"type": "agent-turn-complete", "session_id", "cwd", "last_assistant_message" (cut at 2000
+characters), "input_messages" (user messages in the session), "usage": {input, output, cache_read,
+cache_write} (of this run, subagents included), "duration_ms"}`. It is fire and forget (own coroutine,
+output discarded, ended after 30 s); failures are written to `$MORA_HOME/debug.log` and never to the
+screen. Print mode waits up to 5 s for it before exiting. `config.json` is the user's own file (there
+is no project-level config), so there is nothing to gate by project trust; `mora acp` does not notify.
+
+Every model call appends a `custom` entry `usage` to the session file: `{model, input, output,
+cache_read, cache_write, cost?}`. `cost` (dollars) is there when `pricing` names the model, a table
+of dollars per million tokens (there are no built-in prices):
+
+```json
+{"pricing": {"opencode-go/glm-5.4": {"input": 0.6, "output": 2.2, "cache_read": 0.11, "cache_write": 0}}}
+```
+
+`mora usage [--since 7d] [--json]` sums every session file under `$MORA_HOME/sessions` (subagent
+sessions included, copied entries of forks once) by model and by day; entries without a stored cost
+are priced from the current table. `/usage` in the interactive UI shows the current session. The
+advisor, planner and vision models' own calls are not in these entries. Exporting traces over OTLP is
+not done.
+
 ### Parallel tools
 
 When the model returns several tool calls they run concurrently (coroutines), with Pi's semantics:
@@ -733,12 +791,24 @@ the draft comes back afterwards). The question and the answer are committed to t
 ### web_fetch tool
 
 `web_fetch {url, max_chars?, timeout?}` GETs an http(s) URL (other schemes are refused), follows up
-to 10 redirects (each hop is checked against the permission rules), reads at most 5 MB and gives the model readable text: HTML is converted to markdown
+to 10 redirects (each hop is checked against the permission rules and the private-address rule below), reads at most 5 MB and gives the model readable text: HTML is converted to markdown
 in pure Colibri (`tools/html.colibri`: script/style/nav/head/svg dropped, headings, links, lists,
 `pre` blocks, inline code, emphasis, images, simple tables, entities decoded, whitespace collapsed),
 plain text, JSON, XML and markdown pass through, other types are an error. Output is cut at
 `max_chars` (default 20000, max 200000) with a note saying how much was dropped. Default timeout 30 s
 (max 120); the abort handle cancels the request.
+
+**Private addresses are refused.** A URL whose host is `localhost`, `*.localhost`,
+`metadata.google.internal` or an IP literal in a loopback (`127/8`, `::1`), private (`10/8`,
+`172.16/12`, `192.168/16`, `fc00::/7`), link-local (`169.254/16`, which includes the cloud metadata
+address `169.254.169.254`, and `fe80::/10`), carrier-grade NAT (`100.64/10`) or unspecified (`0.0.0.0`, `::`) range
+is not fetched, also when a redirect leads there (`http://2130706433/`, `127.1`, `0x7f.0.0.1` and
+`::ffff:127.0.0.1` are caught too). `"web_fetch": {"allow_private": true}` in `config.json` lifts
+the rule (local dev servers). **Limit:** the check is on the text of the URL: Colibri has no DNS
+call that resolves without connecting, so a public name whose record points at a private address
+(and DNS rebinding) is not caught; use the sandbox network switch or a firewall when that matters.
+`web_search` only talks to fixed provider URLs (they are not configurable), so it has no such
+setting.
 
 ### web_search tool
 
@@ -1153,11 +1223,11 @@ context overflow is detected, everything else is final.
 
 ```
 main.colibri            entry point
-cli/                    app.colibri (flags, wiring), attach.colibri (image attachments), config.colibri, permcfg.colibri (permission settings), prompt.colibri, render.colibri
+cli/                    app.colibri (flags, wiring), notify.colibri (`notify` program), secrets.colibri (known secrets for redaction), attach.colibri (image attachments), config.colibri, permcfg.colibri (permission settings), prompt.colibri, render.colibri
 tui/                    interactive UI: app (event loop), question (the ask_user panel), commands (slash/menus/queue/footer), sources, transcript (events to items), markdown, editor, screen (inline renderer), ansi, text, history
 ai/                     provider layer (imports only util): types, request, sse, wire_openai,
                         wire_anthropic, image (image files), parser (interface), providers (specs/registry/keys/wire choice),
-                        errors, stream (the entry point: prepare + stream)
+                        errors, usage (pricing, per-turn usage entries, `mora usage` totals), stream (the entry point: prepare + stream)
 mcp/                    MCP client: jsonrpc (framing, SSE, result flattening), config, client (stdio + HTTP),
                         tools (McpTool, connect_all)
 subagent/               the task tool: agents (types, discovery), sessions (linked child sessions), worktree (git isolation), task_tool
@@ -1169,7 +1239,7 @@ memory/                 store.colibri: the memory JSONL files, search, prompt se
 tools/                  read write edit hashline bash (jobs, bash_jobs: background commands; sandbox: bwrap/Seatbelt) grep find ls todo ask_user web_fetch web_search look_at_image html, support (schemas, globs), all
 resources/              frontmatter, skills, context (AGENTS.md/CLAUDE.md), templates (slash commands), trust (project trust store and gate)
 session/                jsonl.colibri: SessionStore on JSONL files (branches, fork); rewind_test.colibri: undo/fork tests
-util/                   abort (cancellation), jsonx (deterministic JSON)
+util/                   abort (cancellation), jsonx (deterministic JSON), envscrub (child environment), redact (secret masking), netguard (private-address check)
 tests/e2e/              run.sh + mock_server.py: the real CLI against a mock provider
 tests/fixtures/         mcp_server.py (a tiny MCP server) and acp_client.py (an ACP test client) used by the tests
 *_test.colibri          unit tests next to the code
