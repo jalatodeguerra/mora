@@ -44,6 +44,8 @@ pub struct Memory {
     pub content: str
     pub tags: List[str] = []
     pub pinned: bool = false
+    /// When `memory_search` last returned the note (empty: never).
+    pub used: str = ""
 }
 
 impl Memory {
@@ -56,6 +58,9 @@ impl Memory {
         o.str("content", self.content)
         o.list("tags", self.tags.map(fn(t) => json.Value.str(t)))
         o.bool("pinned", self.pinned)
+        if !self.used.is_empty() {
+            o.str("used", self.used)
+        }
         return o.build()
     }
 
@@ -77,9 +82,13 @@ impl Memory {
                 content: content,
                 tags: tags,
                 pinned: jsonx.get_bool(v, "pinned") or false,
+                used: jsonx.get_str(v, "used") or "",
             },
         )
     }
+
+    /// The last time the note mattered: when it was last returned by a search, or else saved.
+    pub fn recent(self) -> str => if self.used > self.ts { self.used } else { self.ts }
 
     /// `[id] content (tags)`, one line.
     pub fn line(self, max: int) -> str {
@@ -127,7 +136,46 @@ pub fn clean_tags(tags: List[str]) -> List[str] {
     return out
 }
 
+/// The words of `s` joined by single spaces, lower-case: what notes are compared by.
+pub fn normalize(s: str) -> str {
+    let out: List[str] = []
+    let mut cur = ""
+    for c in "{s.to_lower()} ".chars() {
+        if is_word(c) {
+            cur = "{cur}{c}"
+        } else {
+            if !cur.is_empty() {
+                out.push(cur)
+            }
+            cur = ""
+        }
+    }
+    return out.join(" ")
+}
+
+/// Shortest note (normalized) that counts as contained in another.
+const MIN_CONTAINED = 12
+
+/// Whether two notes say the same: equal when normalized, or one (at least `MIN_CONTAINED`
+/// characters) contained in the other.
+pub fn near_duplicate(a: str, b: str) -> bool {
+    let x = normalize(a)
+    let y = normalize(b)
+    if x.is_empty() || y.is_empty() {
+        return false
+    }
+    if x == y {
+        return true
+    }
+    if x.len() >= y.len() {
+        return y.len() >= MIN_CONTAINED && x.contains(y)
+    }
+    return x.len() >= MIN_CONTAINED && y.contains(x)
+}
+
 /// Appends a note. `err` for an empty note, an unknown scope or a file that cannot be written.
+/// A note that near-duplicates one of the same scope (see `near_duplicate`) updates that one
+/// instead (see `save_ex`).
 pub fn save(
     p: Paths,
     content: str,
@@ -135,6 +183,19 @@ pub fn save(
     scope: str,
     pinned: bool,
 ) -> Result[Memory] {
+    let (m, _) = save_ex(p, content, tags, scope, pinned)?
+    return ok(m)
+}
+
+/// `save`, also telling whether an existing note was updated (`true`) rather than added. The
+/// longer text wins, the tags are merged and the note stays pinned if either was.
+pub fn save_ex(
+    p: Paths,
+    content: str,
+    tags: List[str],
+    scope: str,
+    pinned: bool,
+) -> Result[(Memory, bool)] {
     let body = content.trim()
     if body.is_empty() {
         return err("nothing to save: `content` is empty")
@@ -146,8 +207,29 @@ pub fn save(
     if file.starts_with("/.mora") || file.is_empty() {
         return err("no location for {scope} memory")
     }
+    let existing = load_all(p)
+    for m in existing {
+        if m.scope == scope && near_duplicate(m.content, body) {
+            let clipped = text.truncate_bytes(body, MAX_CONTENT)
+            let merged = clean_tags(m.tags)
+            for t in clean_tags(tags) {
+                if !merged.contains(t) {
+                    merged.push(t)
+                }
+            }
+            let keep_old = normalize(m.content).len() > normalize(body).len()
+            let upd = update(
+                p,
+                m.id,
+                if keep_old { m.content } else { clipped },
+                some(merged),
+                some(pinned || m.pinned),
+            )?
+            return ok((upd, true))
+        }
+    }
     let taken = Set[str]()
-    for m in load_all(p) {
+    for m in existing {
         taken.add(m.id)
     }
     let mut id = "{rand.int(0, 16777215):06x}"
@@ -165,7 +247,103 @@ pub fn save(
     let parent = path.parent(file) or "."
     fs.create_dir(parent)?
     fs.append(file, "{jsonx.stable_encode(m.to_value())}\n")?
-    return ok(m)
+    return ok((m, false))
+}
+
+/// Rewrites the lines of `scope`'s file for which `change` returns a note (`none`: keep the
+/// line as it is). Lines that do not parse are kept verbatim. The changed notes, in file order.
+fn rewrite(p: Paths, scope: str, change: fn(Memory) -> Memory?) -> Result[List[Memory]] {
+    let file = file_for(p, scope)
+    let out: List[Memory] = []
+    let text = fs.read(file) or return ok(out)
+    let lines: List[str] = []
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            continue
+        }
+        let mut kept = line
+        if let ok(v) = json.parse(line) {
+            if let some(m) = Memory.from_value(v, scope) {
+                if let some(n) = change(m) {
+                    kept = jsonx.stable_encode(n.to_value())
+                    out.push(n)
+                }
+            }
+        }
+        lines.push(kept)
+    }
+    if !out.is_empty() {
+        fs.write(file, "{lines.join("\n")}\n")?
+    }
+    return ok(out)
+}
+
+/// Changes note `id`: new content (and tags / pinned when given); `ts` becomes now. `err` when
+/// there is no such note.
+pub fn update(
+    p: Paths,
+    id: str,
+    content: str,
+    tags: List[str]?,
+    pinned: bool?,
+) -> Result[Memory] {
+    let want = id.trim().trim_matches("[").trim_matches("]")
+    let body = content.trim()
+    if body.is_empty() {
+        return err("nothing to save: `content` is empty")
+    }
+    for scope in [PROJECT, GLOBAL] {
+        let done = rewrite(
+            p,
+            scope,
+            fn(m) => if m.id == want {
+                some(
+                    Memory {
+                        id: m.id,
+                        ts: datetime.now().to_iso(),
+                        scope: m.scope,
+                        content: text.truncate_bytes(body, MAX_CONTENT),
+                        tags: clean_tags(tags or m.tags),
+                        pinned: pinned or m.pinned,
+                        used: m.used,
+                    },
+                )
+            } else {
+                none
+            },
+        )?
+        if let some(m) = done.first() {
+            return ok(m)
+        }
+    }
+    return err("no memory with id `{want}`")
+}
+
+/// Marks the notes `ids` as used just now (a search returned them).
+pub fn touch(p: Paths, ids: List[str]) -> Result[()] {
+    let now = datetime.now().to_iso()
+    for scope in [PROJECT, GLOBAL] {
+        let _ = rewrite(
+            p,
+            scope,
+            fn(m) => if ids.contains(m.id) {
+                some(
+                    Memory {
+                        id: m.id,
+                        ts: m.ts,
+                        scope: m.scope,
+                        content: m.content,
+                        tags: m.tags,
+                        pinned: m.pinned,
+                        used: now,
+                    },
+                )
+            } else {
+                none
+            },
+        )?
+    }
+    return ok(())
 }
 
 /// Removes the note `id` from whichever file holds it. `ok(false)` when there is none.
@@ -298,36 +476,49 @@ pub fn is_notes(m: types.Message) -> bool {
     }
 }
 
-/// The saved notes as a `<system-reminder>` user message text: pinned notes first, then the
-/// newest, as many as fit in about `max_tokens` (4 bytes a token). Empty when nothing is saved.
-/// It is built once when a session starts and stored with it; it sits in the conversation, after
-/// the tools and the system prompt, so a new note never invalidates the cached prefix.
-pub fn notes_block(all: List[Memory], max_tokens: int) -> str {
+/// Default of `memory.max_chars`: characters of notes injected per scope.
+pub const DEFAULT_MAX_CHARS = 4000
+
+/// The saved notes as a `<system-reminder>` user message text. Per scope (project, global) at
+/// most `max_chars` characters of notes are shown: pinned notes first, then the most recently
+/// used or updated; the rest is counted ("N older memories not shown (use memory_search)").
+/// Empty when nothing is saved. It is built once when a session starts and stored with it; it
+/// sits in the conversation, after the tools and the system prompt, so a new note never
+/// invalidates the cached prefix.
+pub fn notes_block(all: List[Memory], max_chars: int) -> str {
     if all.is_empty() {
         return ""
     }
-    let ordered = all.sorted_by(
-        fn(a, b) => if a.pinned != b.pinned {
-            if a.pinned { -1 } else { 1 }
-        } else {
-            b.ts.cmp(a.ts)
-        },
-    )
-    let mut budget = max_tokens * 4
     let lines: List[str] = []
-    for m in ordered {
-        let l = "- {m.line(240)}{if m.scope == GLOBAL { " (global)" } else { "" }}"
-        if l.len() > budget && !lines.is_empty() {
-            break
+    let mut hidden = 0
+    for scope in [PROJECT, GLOBAL] {
+        let mine = all.filter(fn(m) => m.scope == scope)
+        let ordered = mine.sorted_by(
+            fn(a, b) => if a.pinned != b.pinned {
+                if a.pinned { -1 } else { 1 }
+            } else if a.recent() != b.recent() {
+                b.recent().cmp(a.recent())
+            } else {
+                a.id.cmp(b.id)
+            },
+        )
+        let mut budget = max_chars
+        let mut shown = 0
+        for m in ordered {
+            let l = "- {m.line(240)}{if m.scope == GLOBAL { " (global)" } else { "" }}"
+            if l.len() > budget && shown > 0 {
+                break
+            }
+            budget -= l.len()
+            shown += 1
+            lines.push(l)
         }
-        budget -= l.len()
-        lines.push(l)
+        hidden += ordered.len() - shown
     }
-    let more = all.len() - lines.len()
     let sb = StrBuilder()
-    sb.push("{NOTES_PREFIX} (pinned and newest first):\n{lines.join("\n")}\n")
-    if more > 0 {
-        sb.push("({more} more; memory_search finds them)\n")
+    sb.push("{NOTES_PREFIX} (pinned and most recently used first):\n{lines.join("\n")}\n")
+    if hidden > 0 {
+        sb.push("({hidden} older memories not shown (use memory_search))\n")
     }
     sb.push("</system-reminder>")
     return sb.to_str()

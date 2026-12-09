@@ -13,6 +13,7 @@
 ///   "review": {"model": "opencode-go/glm-5.4"},
 ///   "vision": {"model": "openrouter/google/gemini-2.5-flash", "models": {"opencode-go/glm-5.1": false}},
 ///   "tui": {"show_thinking": false},
+///   "memory": {"reflect": "suggest", "max_chars": 4000},
 ///   "sandbox": {"enabled": false, "network": false, "allow_write": [], "deny_read": []},
 ///   "env": {"scrub": true, "allow": ["AWS_REGION", "MY_PREFIX_*"]},
 ///   "web_fetch": {"allow_private": false},
@@ -105,6 +106,11 @@ pub struct Config {
     pub notify: List[str] = []
     /// `pricing`: `provider/model` -> dollars per million tokens, for the cost estimates.
     pub pricing: Map[str, usage.Price] = Map[str, usage.Price]()
+    /// `memory.reflect`: `off`, `suggest` or `auto` (see `memory.reflect`); none: the front end's
+    /// default (suggest in the TUI, off elsewhere).
+    pub memory_reflect: str? = none
+    /// `memory.max_chars`: characters of saved notes injected per scope (default 4000).
+    pub memory_max_chars: int? = none
 }
 
 /// The environment scrubbing policy of the config.
@@ -182,6 +188,22 @@ pub fn parse(text: str) -> Result[Config] {
             )
         }
     }
+    let mem_sec = v.get("memory") or jsonx.empty_obj()
+    if mem_sec.kind() != "map" {
+        return err("`memory` must be an object")
+    }
+    let reflect = jsonx.get_str(mem_sec, "reflect")
+    if let some(r) = reflect {
+        if r != "off" && r != "suggest" && r != "auto" {
+            return err("`memory.reflect` must be \"off\", \"suggest\" or \"auto\", not \"{r}\"")
+        }
+    }
+    let max_chars = jsonx.get_int(mem_sec, "max_chars")
+    if let some(n) = max_chars {
+        if n < 200 {
+            return err("`memory.max_chars` must be at least 200")
+        }
+    }
     let tui = v.get("tui") or jsonx.empty_obj()
     let orch = v.get("orchestrator") or jsonx.empty_obj()
     let mut planner_tools: List[str]? = none
@@ -234,6 +256,8 @@ pub fn parse(text: str) -> Result[Config] {
             web_fetch_allow_private: jsonx.get_bool(fetch, "allow_private") or false,
             notify: notify,
             pricing: pricing,
+            memory_reflect: reflect,
+            memory_max_chars: max_chars,
         },
     )
 }

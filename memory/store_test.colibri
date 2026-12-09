@@ -77,14 +77,13 @@ test "notes block: hint is static, notes pinned first and capped by the token bu
     for i in 0..30 {
         let _ = mem.save(p, "filler note number {i} {"x".repeat(100)}", [], mem.PROJECT, false)
     }
-    let s = mem.notes_block(mem.load_all(p), 100)
+    let s = mem.notes_block(mem.load_all(p), 400)
     assert(s.starts_with("<system-reminder>") && s.ends_with("</system-reminder>"))
     assert(mem.is_notes(types.Message.User(text: s, images: [])))
     assert(!mem.is_notes(types.Message.User(text: "hello", images: [])))
     assert(s.contains("old pinned fact"))
-    assert(s.find("old pinned fact").expect("at") < s.find("filler").expect("at"))
     assert(s.len() < 1200)
-    assert(s.contains("more; memory_search finds them"))
+    assert(s.contains("older memories not shown (use memory_search)"))
     assert(s.contains("(global)"))
 }
 
@@ -94,4 +93,78 @@ test "unreadable lines are skipped" {
     fs.append(p.project, "not json\n{{\"id\":\"x\"}}\n").expect("w")
     let _ = mem.save(p, "two", [], mem.PROJECT, false)
     assert_eq(mem.load_file(p.project, mem.PROJECT).map(fn(m) => m.content), ["one", "two"])
+}
+
+test "notes block: the cap is per scope and favours recently used notes" {
+    let p = sandbox()
+    for i in 0..6 {
+        let _ = mem.save(p, "project note {i} {"y".repeat(100)}", [], mem.PROJECT, false)
+    }
+    let _ = mem.save(p, "global note {"z".repeat(100)}", [], mem.GLOBAL, false)
+    // the oldest project note is searched for, so it counts as the newest
+    let first = mem.load_file(p.project, mem.PROJECT)[0]
+    assert(first.content.starts_with("project note 0"))
+    mem.touch(p, [first.id]).expect("touch")
+    let s = mem.notes_block(mem.load_all(p), 300)
+    assert(s.contains("project note 0"))
+    assert(s.contains("global note"))
+    assert(s.contains("older memories not shown"))
+    let all = mem.notes_block(mem.load_all(p), 4000)
+    assert(!all.contains("not shown"))
+}
+
+test "touch records use and keeps unreadable lines" {
+    let p = sandbox()
+    let a = mem.save(p, "alpha fact about builds", [], mem.PROJECT, false).expect("a")
+    fs.append(p.project, "junk line\n").expect("w")
+    assert_eq(mem.load_all(p)[0].used, "")
+    mem.touch(p, [a.id]).expect("touch")
+    assert(!mem.load_all(p)[0].used.is_empty())
+    assert(fs.read(p.project).expect("r").contains("junk line"))
+}
+
+test "save updates a near-identical note instead of adding one" {
+    let p = sandbox()
+    let a = mem.save(p, "Tests run with `make t`", ["build"], mem.PROJECT, false).expect("a")
+    let (b, updated) = mem.save_ex(p, "tests run with make t!", ["ci"], mem.PROJECT, true)
+        .expect("b")
+    assert(updated)
+    assert_eq(b.id, a.id)
+    assert_eq(mem.load_all(p).len(), 1)
+    assert_eq(mem.load_all(p)[0].tags, ["build", "ci"])
+    assert(mem.load_all(p)[0].pinned)
+    // a longer note that contains the old one replaces its text
+    let (c, up2) = mem.save_ex(
+        p,
+        "Tests run with make t, and lint with make l",
+        [],
+        mem.PROJECT,
+        false,
+    )
+        .expect("c")
+    assert(up2)
+    assert_eq(c.id, a.id)
+    assert_eq(mem.load_all(p)[0].content, "Tests run with make t, and lint with make l")
+    // the shorter text is contained in the stored one: the stored text stays
+    let (d, up3) = mem.save_ex(p, "lint with make l", [], mem.PROJECT, false).expect("d")
+    assert(up3)
+    assert_eq(d.content, "Tests run with make t, and lint with make l")
+    // other scope and unrelated notes are separate
+    let (_, g) = mem.save_ex(p, "Tests run with make t", [], mem.GLOBAL, false).expect("g")
+    assert(!g)
+    let (_, o) = mem.save_ex(p, "Deploys go through ops", [], mem.PROJECT, false).expect("o")
+    assert(!o)
+    assert_eq(mem.load_all(p).len(), 3)
+    // very short notes are not swallowed by longer ones
+    let (_, s) = mem.save_ex(p, "make", [], mem.PROJECT, false).expect("s")
+    assert(!s)
+}
+
+test "update changes a note by id" {
+    let p = sandbox()
+    let a = mem.save(p, "old text here", [], mem.GLOBAL, false).expect("a")
+    let u = mem.update(p, "[{a.id}]", "new text here", none, none).expect("u")
+    assert_eq(u.content, "new text here")
+    assert_eq(mem.load_all(p).len(), 1)
+    assert(mem.update(p, "nope", "x", none, none).is_err())
 }

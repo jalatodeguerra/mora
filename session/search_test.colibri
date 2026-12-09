@@ -1,0 +1,97 @@
+import fs
+import json
+import session.jsonl
+import session.search
+import agent.store
+import ai.types
+
+fn add(s: jsonl.JsonlStore, m: types.Message) {
+    let _ = s.append(store.Entry { id: "", parent_id: none, message: m }).expect("append")
+}
+
+fn answer(t: str) -> types.Message {
+    return types.Message.Assistant(msg: types.AssistantMessage { text: t })
+}
+
+/// A session with the given exchanges; the file name carries `stamp` so ordering is known.
+fn session(home: str, cwd: str, stamp: str, turns: List[(str, str)]) -> str {
+    let s = jsonl.JsonlStore.create(home, cwd).expect("create")
+    for (q, a) in turns {
+        add(s, types.Message.user(q))
+        add(s, answer(a))
+    }
+    // give the file a known timestamp name
+    let dir = "{home}/sessions/{jsonl.cwd_slug(cwd)}"
+    let renamed = "{dir}/{stamp}_{s.id}.jsonl"
+    fs.rename(s.path, renamed).expect("rename")
+    return renamed
+}
+
+test "terms drop quotes and duplicates" {
+    assert_eq(search.terms("  Foo \"bar\" foo  "), ["foo", "bar"])
+    assert(search.terms("   ").is_empty())
+}
+
+test "search needs every word, ranks by frequency then recency, and skips tool output" {
+    let home = fs.make_temp_dir("mora-ss-").expect("tmp")
+    defer fs.remove_tree(home)
+    let old = session(
+        home,
+        "/w/a",
+        "20260101T100000",
+        [("fix the parser bug", "The parser bug is in lexer.rs. Parser fixed.")],
+    )
+    let _ = session(
+        home,
+        "/w/a",
+        "20260301T100000",
+        [("fix the parser bug", "Parser bug again, parser parser parser.")],
+    )
+    let _ = session(home, "/w/a", "20260201T100000", [("parser only", "nothing else")])
+    let _ = session(home, "/w/a", "20260401T100000", [("unrelated", "talk about css")])
+    // tool results and system reminders are not searched
+    let s = jsonl.JsonlStore.create(home, "/w/a").expect("create")
+    add(s, types.Message.user("<system-reminder>parser bug notes</system-reminder>"))
+    add(s, types.Message.user("hello"))
+    add(
+        s,
+        types.Message.ToolResult(
+            call_id: "1",
+            name: "bash",
+            content: "parser bug in output",
+            is_error: false,
+            images: [],
+        ),
+    )
+    add(s, answer("hi"))
+    let hits = search.search(home, "/w/a", "Parser BUG", false, 10)
+    assert_eq(hits.len(), 2)
+    assert(hits[0].date.starts_with("2026-03-01"))
+    assert(hits[1].date.starts_with("2026-01-01"))
+    assert(hits[0].score > hits[1].score)
+    assert_eq(hits[0].title, "fix the parser bug")
+    assert(hits[0].snippets.len() >= 1)
+    assert(hits[0].snippets[0].contains("arser"))
+    assert(search.search(home, "/w/a", "parser css", false, 10).is_empty())
+    assert_eq(search.search(home, "/w/a", "parser bug", false, 1).len(), 1)
+    // the open session is left out
+    assert_eq(search.search(home, "/w/a", "parser bug", false, 10, old).len(), 1)
+    assert(search.search(home, "/w/a", "", false, 10).is_empty())
+}
+
+test "search is scoped to the project unless all is set" {
+    let home = fs.make_temp_dir("mora-ss-").expect("tmp")
+    defer fs.remove_tree(home)
+    let _ = session(home, "/w/a", "20260101T100000", [("deploy script", "use deploy.sh")])
+    let _ = session(home, "/w/b", "20260102T100000", [("deploy to prod", "run deploy now")])
+    let mine = search.search(home, "/w/a", "deploy", false, 10)
+    assert_eq(mine.len(), 1)
+    assert_eq(mine[0].cwd, "/w/a")
+    let every = search.search(home, "/w/a", "deploy", true, 10)
+    assert_eq(every.len(), 2)
+    assert_eq(search.search(home, "/w/zzz", "deploy", false, 10).len(), 0)
+    let j = json.parse(search.to_json(every)).expect("json")
+    assert_eq(j.as_list().expect("list").len(), 2)
+    assert(search.render(every, true).contains("(/w/b)"))
+    assert_eq(search.render([], false), "No matching sessions.")
+}

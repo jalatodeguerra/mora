@@ -1,0 +1,49 @@
+/// `session_search`: finds past sessions by what was said in them (see `session.search`).
+import json
+import agent.tool
+import session.search as sessions
+import tools.support
+import util.jsonx
+
+/// Sessions returned unless asked for fewer or more.
+pub const DEFAULT_LIMIT = 5
+pub const MAX_LIMIT = 15
+
+/// Searches the session files under `home`.
+pub class SessionSearchTool {
+    pub home: str
+}
+
+impl tool.Tool for SessionSearchTool {
+    fn name(self) -> str => "session_search"
+
+    fn description(self) -> str {
+        return "Search past conversations (user messages and assistant answers, not tool output) of this project by words; every word must occur. Returns session id, date, title and matching snippets, best first. Set all to search every project. Use it to recall how something was done or decided earlier."
+    }
+
+    fn schema(self) -> json.Value {
+        return support.object_schema(
+            [
+                support.req("query", "string", "Words to look for (all must match)"),
+                support.opt("all", "boolean", "Search the sessions of every project"),
+                support.opt("limit", "integer", "Most sessions to return (default 5, max 15)"),
+            ],
+        )
+    }
+
+    fn run(self, args: json.Value, ctx: tool.ToolContext) -> Result[tool.ToolResult] {
+        let query = support.arg_str(args, "query") or |r| {
+            return ok(r)
+        }
+        let all = jsonx.get_bool(args, "all") or false
+        let mut limit = support.arg_int(args, "limit") or DEFAULT_LIMIT
+        if limit < 1 {
+            limit = 1
+        }
+        if limit > MAX_LIMIT {
+            limit = MAX_LIMIT
+        }
+        let hits = sessions.search(self.home, ctx.cwd, query, all, limit)
+        return ok(tool.ToolResult.text(sessions.render(hits, all)))
+    }
+}
