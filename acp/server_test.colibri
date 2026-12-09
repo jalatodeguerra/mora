@@ -5,6 +5,7 @@ import fs
 import json
 import os
 import regex
+import agent.advisor
 import agent.events
 import agent.hooks
 import agent.permissions
@@ -13,9 +14,12 @@ import agent.rules
 import agent.tool
 import acp.proto
 import acp.server
+import acp.sessions
 import ai.image
 import ai.request
 import ai.types
+import resources.skills
+import resources.templates
 import tools.ask_user
 import tools.read
 import tools.todo
@@ -35,6 +39,8 @@ class Script {
     sizes_seen: List[int] = []
     /// Images of the user messages of the latest request.
     images_seen: List[types.Image] = []
+    /// Text of the last user message of the latest request.
+    user_seen: str = ""
 }
 
 impl provider.ModelBackend for Script {
@@ -48,7 +54,8 @@ impl provider.ModelBackend for Script {
         self.sizes_seen.push(req.messages.len())
         self.images_seen = []
         for m in req.messages {
-            if let User(_, imgs) = m {
+            if let User(t, imgs) = m {
+                self.user_seen = t
                 for im in imgs {
                     self.images_seen.push(im)
                 }
@@ -112,6 +119,10 @@ fn rig(
     with_ask: bool = false,
     wrapped: List[tool.Tool] = [],
     perm_rules: List[(permissions.Kind, str)] = [],
+    tpls: List[templates.Template] = [],
+    sks: List[skills.Skill] = [],
+    adv: advisor.Settings? = none,
+    local_bash: bool = false,
 ) -> Rig {
     let lines: List[str] = []
     let inbox = Channel[str]()
@@ -119,6 +130,7 @@ fn rig(
         models: [types.ModelRef.parse("p/m").expect("model")],
         backend: backend,
         home: home,
+        local_bash: local_bash,
         max_steps: max_steps,
         known_provider: fn(id) => providers.is_empty() || providers.contains(id),
         engine: fn(cwd) => permissions.Engine.new(
@@ -145,6 +157,9 @@ fn rig(
                 system: "sys",
                 hooks: extra,
                 rules: rule_list,
+                templates: tpls,
+                skills: sks,
+                advisor: adv,
                 close: fn() { closed.push(sid) },
             }
         },
@@ -356,6 +371,7 @@ test "a prompt turn streams chunks and a tool call, then answers end_turn" {
             "tool_call_update",
             "tool_call_update",
             "agent_message_chunk",
+            "usage_update",
         ],
     )
     let us = updates(r)
@@ -803,8 +819,7 @@ fn error_code(m: json.Value) -> int {
 
 fn model_option(res: json.Value) -> json.Value {
     let opts = jsonx.get_list(res, "configOptions") or []
-    assert_eq(opts.len(), 1)
-    return opts[0]
+    return opts.find(fn(o) => jsonx.get_str(o, "id") == some("model")).expect("model option")
 }
 
 test "initialize advertises session resume; session/new lists the model config option" {
@@ -908,7 +923,8 @@ test "session/resume restores the context without replaying it; session/load rep
         some("default"),
     )
     assert_eq(jsonx.get_str(model_option(result_of(res)), "currentValue"), some("p/m"))
-    assert(updates(r).is_empty())
+    // no history is replayed (only the context size is reported)
+    assert_eq(kinds(r), ["usage_update"])
     prompt(r, 3, sid, "what did I say")
     assert_eq(stop_reason(response(r, 3)), "end_turn")
     // user, assistant of the first run, then the new user message
@@ -1310,5 +1326,520 @@ test "reject_always adds a deny rule for the suggested rule" {
     assert_eq(asked(r).len(), 1)
     assert(!fs.exists("{dir}/1.txt"))
     assert(!fs.exists("{dir}/2.txt"))
+    finish(r)
+}
+
+// ---- session/list, content blocks, commands, usage, config options, terminals -----------------
+
+fn caps_of(r: Rig) -> json.Value {
+    req(r, 1, "initialize", "\{\"protocolVersion\":1\}")
+    return result_of(response(r, 1)).get("agentCapabilities") or jsonx.empty_obj()
+}
+
+test "initialize advertises session/list, image and embedded context; audio is not offered" {
+    let r = rig(Script { steps: [] }, [])
+    let caps = caps_of(r)
+    let sc = caps.get("sessionCapabilities") or jsonx.empty_obj()
+    assert(sc.get("list").is_some())
+    let pc = caps.get("promptCapabilities") or jsonx.empty_obj()
+    assert_eq(jsonx.get_bool(pc, "image"), some(true))
+    assert_eq(jsonx.get_bool(pc, "embeddedContext"), some(true))
+    assert_eq(jsonx.get_bool(pc, "audio"), some(false))
+    finish(r)
+}
+
+test "session/list: newest first with title and updatedAt, filtered by cwd, paged by cursor" {
+    let home = fs.make_temp_dir("mora-acp-l-").expect("tmp")
+    let a = fs.make_temp_dir("mora-acp-la-").expect("tmp")
+    let b = fs.make_temp_dir("mora-acp-lb-").expect("tmp")
+    defer {
+        let _ = fs.remove_tree(home)
+        let _ = fs.remove_tree(a)
+        let _ = fs.remove_tree(b)
+    }
+    let r = rig(Script { steps: [say("1"), say("2"), say("3")] }, [], home: some(home))
+    let s1 = open(r, a)
+    prompt(r, 3, s1, "first question")
+    assert_eq(stop_reason(response(r, 3)), "end_turn")
+    wait(1.1)
+    req(r, 4, "session/new", "\{\"cwd\":\"{a}\",\"mcpServers\":[]\}")
+    let s2 = jsonx.get_str(result_of(response(r, 4)), "sessionId") or ""
+    prompt(r, 5, s2, "second question")
+    assert_eq(stop_reason(response(r, 5)), "end_turn")
+    req(r, 6, "session/new", "\{\"cwd\":\"{b}\",\"mcpServers\":[]\}")
+    let s3 = jsonx.get_str(result_of(response(r, 6)), "sessionId") or ""
+    prompt(r, 7, s3, "other project")
+    assert_eq(stop_reason(response(r, 7)), "end_turn")
+
+    req(r, 8, "session/list", "\{\"cwd\":\"{a}\"\}")
+    let listed = jsonx.get_list(result_of(response(r, 8)), "sessions") or []
+    assert_eq(listed.len(), 2)
+    assert_eq(jsonx.get_str(listed[0], "sessionId"), some(s2))
+    assert_eq(jsonx.get_str(listed[0], "title"), some("second question"))
+    assert_eq(jsonx.get_str(listed[0], "cwd"), some(a))
+    assert(!(jsonx.get_str(listed[0], "updatedAt") or "").is_empty())
+    assert_eq(jsonx.get_str(listed[1], "sessionId"), some(s1))
+
+    // without a cwd every project is listed
+    req(r, 9, "session/list", "\{\}")
+    assert_eq((jsonx.get_list(result_of(response(r, 9)), "sessions") or []).len(), 3)
+
+    // pages: one entry at a time, the cursor leads to the next
+    let page1 = sessions.list_page(home, a, "", 1)
+    assert_eq((jsonx.get_list(page1, "sessions") or []).len(), 1)
+    let cursor = jsonx.get_str(page1, "nextCursor") or ""
+    assert(!cursor.is_empty())
+    let page2 = sessions.list_page(home, a, cursor, 1)
+    let rest = jsonx.get_list(page2, "sessions") or []
+    assert_eq(rest.len(), 1)
+    assert_eq(jsonx.get_str(rest[0], "sessionId"), some(s1))
+    assert(page2.get("nextCursor").is_none())
+
+    req(r, 10, "session/list", "\{\"cwd\":\"relative\"\}")
+    assert_eq(error_code(response(r, 10)), -32602)
+    finish(r)
+}
+
+test "session/list without a session store answers an empty list" {
+    let r = rig(Script { steps: [] }, [])
+    req(r, 1, "session/list", "\{\}")
+    assert_eq((jsonx.get_list(result_of(response(r, 1)), "sessions") or []).len(), 0)
+    finish(r)
+}
+
+test "resource blocks: embedded text and a link to a file inside the cwd become context" {
+    let dir = fs.make_temp_dir("mora-acp-res-").expect("tmp")
+    let outside = fs.make_temp_dir("mora-acp-out-").expect("tmp")
+    defer {
+        let _ = fs.remove_tree(dir)
+        let _ = fs.remove_tree(outside)
+    }
+    fs.write("{dir}/notes.txt", "note body").expect("write")
+    fs.write("{outside}/secret.txt", "secret body").expect("write")
+    let script = Script { steps: [say("ok")] }
+    let r = rig(script, [])
+    let sid = open(r, dir)
+    let blocks = "[\{\"type\":\"text\",\"text\":\"look\"\},\{\"type\":\"resource\",\"resource\":\{\"uri\":\"file:///x/a.rs\",\"mimeType\":\"text/plain\",\"text\":\"embedded body\"\}\},\{\"type\":\"resource_link\",\"uri\":\"file://{dir}/notes.txt\",\"name\":\"notes.txt\"\},\{\"type\":\"resource_link\",\"uri\":\"file://{outside}/secret.txt\",\"name\":\"secret.txt\"\},\{\"type\":\"audio\",\"data\":\"AAAA\",\"mimeType\":\"audio/wav\"\}]"
+    req(r, 3, "session/prompt", "\{\"sessionId\":\"{sid}\",\"prompt\":{blocks}\}")
+    assert_eq(stop_reason(response(r, 3)), "end_turn")
+    assert(script.user_seen.contains("embedded body"))
+    assert(script.user_seen.contains("note body"))
+    assert(!script.user_seen.contains("secret body"))
+    assert(script.user_seen.contains("[Attached: secret.txt]"))
+    assert(script.user_seen.contains("audio attachment omitted"))
+    finish(r)
+}
+
+test "image blocks: more than the per-request limit are noted, and bad data is refused cleanly" {
+    let dir = fs.make_temp_dir("mora-acp-im-").expect("tmp")
+    defer fs.remove_tree(dir)
+    let script = Script { steps: [say("ok")] }
+    let r = rig(script, [])
+    let sid = open(r, dir)
+    let data = base64.encode(image.tiny_png())
+    let imgs: List[str] = []
+    for _ in 0..22 {
+        imgs.push("\{\"type\":\"image\",\"data\":\"{data}\",\"mimeType\":\"image/png\"\}")
+    }
+    imgs.push("\{\"type\":\"image\",\"data\":\"bm90IGFuIGltYWdl\",\"mimeType\":\"image/png\"\}")
+    req(r, 3, "session/prompt", "\{\"sessionId\":\"{sid}\",\"prompt\":[{imgs.join(",")}]\}")
+    assert_eq(stop_reason(response(r, 3)), "end_turn")
+    assert_eq(script.images_seen.len(), 20)
+    assert(script.user_seen.contains("at most 20 images per prompt"))
+    assert(script.user_seen.contains("not a PNG, JPEG, GIF or WebP"))
+    finish(r)
+}
+
+fn tpl(name: str, desc: str, body: str) -> templates.Template {
+    return templates.Template { name: name, description: desc, body: body, path: "/t/{name}.md" }
+}
+
+test "available_commands_update lists templates and skills after session/new and session/load" {
+    let home = fs.make_temp_dir("mora-acp-c-").expect("tmp")
+    let work = fs.make_temp_dir("mora-acp-cw-").expect("tmp")
+    defer {
+        let _ = fs.remove_tree(home)
+        let _ = fs.remove_tree(work)
+    }
+    let tpls = [tpl("review", "Review code", "Review $ARGUMENTS")]
+    let sks = [
+        skills.Skill { name: "pdf", description: "PDFs", path: "/s/pdf/SKILL.md", source: "/s" },
+    ]
+    let r = rig(Script { steps: [say("x")] }, [], home: some(home), tpls: tpls, sks: sks)
+    let sid = open(r, work)
+    let u = await_line(
+        r,
+        "available_commands_update",
+        fn(m) => (jsonx.get_str(m, "method") == some("session/update")) && (
+            jsonx.get_str(
+                (m.get("params") or jsonx.empty_obj()).get("update") or jsonx.empty_obj(),
+                "sessionUpdate",
+            ) ==
+                some("available_commands_update")
+        ),
+    )
+    let cmds = jsonx.get_list(
+        (u.get("params") or jsonx.empty_obj()).get("update") or jsonx.empty_obj(),
+        "availableCommands",
+    )
+        or []
+    assert_eq(cmds.map(fn(c) => jsonx.get_str(c, "name") or ""), ["review", "skill:pdf"])
+    assert_eq(jsonx.get_str(cmds[0], "description"), some("Review code"))
+    let hint = (cmds[0].get("input") or jsonx.empty_obj())
+    assert(jsonx.get_str(hint, "hint").is_some())
+    // after the answer of session/new, not before
+    let order = parsed(r).map(fn(m) => jsonx.get_str(m, "method") or "r")
+    assert(order.len() >= 2)
+    prompt(r, 3, sid, "hi")
+    let _ = response(r, 3)
+    req(r, 4, "session/load", "\{\"sessionId\":\"{sid}\",\"cwd\":\"{work}\",\"mcpServers\":[]\}")
+    let _ = response(r, 4)
+    let n = kinds(r).filter(fn(k) => k == "available_commands_update").len()
+    let mut waited = 0.0
+    while n < 2
+        && waited < 2.0
+        && kinds(r).filter(fn(k) => k == "available_commands_update").len() < 2 {
+        wait(0.01)
+        waited += 0.01
+    }
+    assert_eq(kinds(r).filter(fn(k) => k == "available_commands_update").len(), 2)
+    finish(r)
+}
+
+test "a prompt starting with /name args expands the template; /skill:name points at the skill" {
+    let dir = fs.make_temp_dir("mora-acp-e-").expect("tmp")
+    defer fs.remove_tree(dir)
+    let tpls = [tpl("review", "Review code", "Please review $1 carefully")]
+    let sks = [
+        skills.Skill { name: "pdf", description: "PDFs", path: "/s/pdf/SKILL.md", source: "/s" },
+    ]
+    let script = Script { steps: [say("a"), say("b"), say("c")] }
+    let r = rig(script, [], tpls: tpls, sks: sks)
+    let sid = open(r, dir)
+    prompt(r, 3, sid, "/review src/main.rs")
+    assert_eq(stop_reason(response(r, 3)), "end_turn")
+    assert_eq(script.user_seen, "Please review src/main.rs carefully")
+    prompt(r, 4, sid, "/skill:pdf fill the form")
+    assert_eq(stop_reason(response(r, 4)), "end_turn")
+    assert_eq(script.user_seen, "Use the `pdf` skill (read /s/pdf/SKILL.md first). fill the form")
+    prompt(r, 5, sid, "/unknown thing")
+    assert_eq(stop_reason(response(r, 5)), "end_turn")
+    assert_eq(script.user_seen, "/unknown thing")
+    finish(r)
+}
+
+test "usage_update reports the context size after a turn" {
+    let dir = fs.make_temp_dir("mora-acp-u-").expect("tmp")
+    defer fs.remove_tree(dir)
+    let r = rig(Script { steps: [say("hello")] }, [])
+    let sid = open(r, dir)
+    prompt(r, 3, sid, "hi")
+    assert_eq(stop_reason(response(r, 3)), "end_turn")
+    let us = updates(r).filter(fn(u) => jsonx.get_str(u, "sessionUpdate") == some("usage_update"))
+    assert_eq(us.len(), 1)
+    assert(jsonx.get_int(us[0], "used").expect("used") > 0)
+    assert(
+        jsonx.get_int(us[0], "size").expect("size") > jsonx.get_int(us[0], "used").expect("used"),
+    )
+    finish(r)
+}
+
+fn option_of(res: json.Value, id: str) -> json.Value? {
+    let opts = jsonx.get_list(res, "configOptions") or []
+    return opts.find(fn(o) => jsonx.get_str(o, "id") == some(id))
+}
+
+test "config options: the permission mode is a select and set_config_option changes it" {
+    let r = rig(Script { steps: [] }, [])
+    let sid = open(r, here())
+    req(r, 3, "session/new", "\{\"cwd\":\"{here()}\",\"mcpServers\":[]\}")
+    let created = result_of(response(r, 3))
+    let mode = option_of(created, "mode").expect("mode option")
+    assert_eq(jsonx.get_str(mode, "category"), some("mode"))
+    assert_eq(jsonx.get_str(mode, "currentValue"), some("default"))
+    assert_eq((jsonx.get_list(mode, "options") or []).len(), 4)
+    req(
+        r,
+        4,
+        "session/set_config_option",
+        "\{\"sessionId\":\"{sid}\",\"configId\":\"mode\",\"value\":\"plan\"\}",
+    )
+    let res = result_of(response(r, 4))
+    assert_eq(jsonx.get_str(option_of(res, "mode").expect("mode"), "currentValue"), some("plan"))
+    assert(kinds(r).contains("current_mode_update"))
+    req(
+        r,
+        5,
+        "session/set_config_option",
+        "\{\"sessionId\":\"{sid}\",\"configId\":\"mode\",\"value\":\"nope\"\}",
+    )
+    assert_eq(error_code(response(r, 5)), -32602)
+    req(
+        r,
+        6,
+        "session/set_config_option",
+        "\{\"sessionId\":\"{sid}\",\"configId\":\"advisor\",\"value\":\"on\"\}",
+    )
+    assert_eq(error_code(response(r, 6)), -32602)
+    finish(r)
+}
+
+test "config options: the advisor toggle exists only with an advisor and switches it" {
+    let dir = fs.make_temp_dir("mora-acp-adv-").expect("tmp")
+    defer fs.remove_tree(dir)
+    let adv = advisor.Settings { model: types.ModelRef.parse("p/adv").expect("model") }
+    let r = rig(Script { steps: [] }, [], adv: some(adv))
+    req(r, 1, "initialize", "\{\"protocolVersion\":1\}")
+    let _ = response(r, 1)
+    req(r, 2, "session/new", "\{\"cwd\":\"{dir}\",\"mcpServers\":[]\}")
+    let created = result_of(response(r, 2))
+    let sid = jsonx.get_str(created, "sessionId") or ""
+    assert_eq(
+        jsonx.get_str(option_of(created, "advisor").expect("advisor"), "currentValue"),
+        some("on"),
+    )
+    req(
+        r,
+        3,
+        "session/set_config_option",
+        "\{\"sessionId\":\"{sid}\",\"configId\":\"advisor\",\"value\":\"off\"\}",
+    )
+    let res = result_of(response(r, 3))
+    assert_eq(
+        jsonx.get_str(option_of(res, "advisor").expect("advisor"), "currentValue"),
+        some("off"),
+    )
+    req(
+        r,
+        4,
+        "session/set_config_option",
+        "\{\"sessionId\":\"{sid}\",\"configId\":\"advisor\",\"value\":\"maybe\"\}",
+    )
+    assert_eq(error_code(response(r, 4)), -32602)
+    finish(r)
+}
+
+// ---- client terminals -------------------------------------------------------------------------
+
+/// A local `bash` stand-in: proves the local path was (not) taken.
+class DummyBash {
+    ran: List[str] = []
+}
+
+impl tool.Tool for DummyBash {
+    fn name(self) -> str => "bash"
+
+    fn description(self) -> str => "runs"
+
+    fn schema(self) -> json.Value => jsonx.empty_obj()
+
+    fn run(self, args: json.Value, ctx: tool.ToolContext) -> Result[tool.ToolResult] {
+        self.ran.push(jsonx.get_str(args, "command") or "")
+        return ok(tool.ToolResult.text("local output"))
+    }
+}
+
+const TERMINAL = "\{\"terminal\":true\}"
+
+fn bash_script(args: str) -> Script {
+    return Script { steps: [calls("", [call("b1", "bash", args)]), say("done")] }
+}
+
+fn terminal_methods(r: Rig) -> List[str] {
+    return parsed(r)
+        .map(fn(m) => jsonx.get_str(m, "method") or "")
+        .filter(fn(m) => m.starts_with("terminal/"))
+}
+
+/// Answers the terminal requests of a command that exits 0 with `output`; returns the methods seen.
+fn serve_terminal(r: Rig, output: str, code: int) {
+    let create = agent_request(r, "terminal/create")
+    answer(r, create, "\{\"terminalId\":\"term-1\"\}")
+    let wait_req = agent_request(r, "terminal/wait_for_exit")
+    answer(r, wait_req, "\{\"exitCode\":{code}\}")
+    let out = agent_request(r, "terminal/output")
+    answer(
+        r,
+        out,
+        "\{\"output\":\"{output}\",\"truncated\":false,\"exitStatus\":\{\"exitCode\":{code}\}\}",
+    )
+}
+
+test "terminals: bash runs in the client's terminal, embedded in the tool call, then released" {
+    let dir = fs.make_temp_dir("mora-acp-t-").expect("tmp")
+    defer fs.remove_tree(dir)
+    let local = DummyBash {}
+    let script = bash_script("\{\"command\":\"make test\"\}")
+    let r = rig(script, [local])
+    let sid = open(r, dir, TERMINAL)
+    req(r, 3, "session/set_mode", "\{\"sessionId\":\"{sid}\",\"modeId\":\"bypass\"\}")
+    let _ = response(r, 3)
+    prompt(r, 4, sid, "go")
+    let create = agent_request(r, "terminal/create")
+    let cp = create.get("params") or jsonx.empty_obj()
+    assert_eq(jsonx.get_str(cp, "sessionId"), some(sid))
+    assert(jsonx.get_str(cp, "command").is_some())
+    assert((jsonx.get_list(cp, "args") or []).contains(json.Value.str("make test")))
+    assert_eq(jsonx.get_str(cp, "cwd"), some(proto.native_path(dir)))
+    assert(jsonx.get_int(cp, "outputByteLimit").is_some())
+    answer(r, create, "\{\"terminalId\":\"term-1\"\}")
+    // the terminal is shown in the call as soon as it exists
+    let shown = await_line(
+        r,
+        "terminal content",
+        fn(m) => (m.to_json().expect("json")).contains("\"type\":\"terminal\""),
+    )
+    assert(shown.to_json().expect("json").contains("term-1"))
+    let wait_req = agent_request(r, "terminal/wait_for_exit")
+    answer(r, wait_req, "\{\"exitCode\":0\}")
+    let out = agent_request(r, "terminal/output")
+    answer(
+        r,
+        out,
+        "\{\"output\":\"all green\\n\",\"truncated\":false,\"exitStatus\":\{\"exitCode\":0\}\}",
+    )
+    let rel = agent_request(r, "terminal/release")
+    answer(r, rel, "\{\}")
+    assert_eq(stop_reason(response(r, 4)), "end_turn")
+    assert(local.ran.is_empty())
+    assert_eq(
+        terminal_methods(r),
+        ["terminal/create", "terminal/wait_for_exit", "terminal/output", "terminal/release"],
+    )
+    // the final update still embeds the terminal and carries the text the model got
+    let done = updates(r).filter(
+        fn(u) => jsonx.get_str(u, "toolCallId") == some("t1:b1")
+            && jsonx.get_str(u, "status") == some("completed"),
+    )
+    assert_eq(done.len(), 1)
+    let text = done[0].to_json().expect("json")
+    assert(text.contains("term-1"))
+    assert(text.contains("all green"))
+    // release came after the final update that embeds the terminal
+    let order = parsed(r)
+    let mut last_update = -1
+    let mut release_at = -1
+    for i in 0..order.len() {
+        let m = order[i]
+        if jsonx.get_str(m, "method") == some("terminal/release") {
+            release_at = i
+        }
+        if jsonx.get_str(m, "method") == some("session/update")
+            && m.to_json().expect("json").contains("\"completed\"") {
+            last_update = i
+        }
+    }
+    assert(release_at > last_update && last_update >= 0)
+    finish(r)
+}
+
+test "terminals: the permission engine still asks before the command runs" {
+    let dir = fs.make_temp_dir("mora-acp-tp-").expect("tmp")
+    defer fs.remove_tree(dir)
+    let r = rig(bash_script("\{\"command\":\"make test\"\}"), [DummyBash {}])
+    let sid = open(r, dir, TERMINAL)
+    prompt(r, 3, sid, "go")
+    let perm = agent_request(r, "session/request_permission")
+    assert(terminal_methods(r).is_empty())
+    answer(r, perm, selected("reject_once"))
+    assert_eq(stop_reason(response(r, 3)), "end_turn")
+    assert(terminal_methods(r).is_empty())
+    finish(r)
+}
+
+test "terminals: a non-zero exit is an error result with the exit code" {
+    let dir = fs.make_temp_dir("mora-acp-tx-").expect("tmp")
+    defer fs.remove_tree(dir)
+    let r = rig(bash_script("\{\"command\":\"false\"\}"), [DummyBash {}])
+    let sid = open(r, dir, TERMINAL)
+    req(r, 3, "session/set_mode", "\{\"sessionId\":\"{sid}\",\"modeId\":\"bypass\"\}")
+    let _ = response(r, 3)
+    prompt(r, 4, sid, "go")
+    serve_terminal(r, "boom", 3)
+    answer(r, agent_request(r, "terminal/release"), "\{\}")
+    assert_eq(stop_reason(response(r, 4)), "end_turn")
+    let done = updates(r).filter(
+        fn(u) => jsonx.get_str(u, "toolCallId") == some("t1:b1")
+            && jsonx.get_str(u, "status") == some("failed"),
+    )
+    assert_eq(done.len(), 1)
+    assert(done[0].to_json().expect("json").contains("[exit code 3]"))
+    finish(r)
+}
+
+test "terminals: without the capability, with local_bash (sandbox) or in the background bash stays local" {
+    let dir = fs.make_temp_dir("mora-acp-tl-").expect("tmp")
+    defer fs.remove_tree(dir)
+    // no capability
+    let local = DummyBash {}
+    let r = rig(bash_script("\{\"command\":\"ls\"\}"), [local])
+    let sid = open(r, dir)
+    req(r, 3, "session/set_mode", "\{\"sessionId\":\"{sid}\",\"modeId\":\"bypass\"\}")
+    let _ = response(r, 3)
+    prompt(r, 4, sid, "go")
+    assert_eq(stop_reason(response(r, 4)), "end_turn")
+    assert_eq(local.ran, ["ls"])
+    assert(terminal_methods(r).is_empty())
+    finish(r)
+    // the client has terminals but the sandbox is on
+    let local2 = DummyBash {}
+    let r2 = rig(bash_script("\{\"command\":\"ls\"\}"), [local2], local_bash: true)
+    let sid2 = open(r2, dir, TERMINAL)
+    req(r2, 3, "session/set_mode", "\{\"sessionId\":\"{sid2}\",\"modeId\":\"bypass\"\}")
+    let _ = response(r2, 3)
+    prompt(r2, 4, sid2, "go")
+    assert_eq(stop_reason(response(r2, 4)), "end_turn")
+    assert_eq(local2.ran, ["ls"])
+    assert(terminal_methods(r2).is_empty())
+    finish(r2)
+    // background jobs stay local
+    let local3 = DummyBash {}
+    let r3 = rig(bash_script("\{\"command\":\"sleep 1\",\"background\":true\}"), [local3])
+    let sid3 = open(r3, dir, TERMINAL)
+    req(r3, 3, "session/set_mode", "\{\"sessionId\":\"{sid3}\",\"modeId\":\"bypass\"\}")
+    let _ = response(r3, 3)
+    prompt(r3, 4, sid3, "go")
+    assert_eq(stop_reason(response(r3, 4)), "end_turn")
+    assert_eq(local3.ran, ["sleep 1"])
+    assert(terminal_methods(r3).is_empty())
+    finish(r3)
+}
+
+test "terminals: a client that lacks terminal/create falls back to the local tool" {
+    let dir = fs.make_temp_dir("mora-acp-tf-").expect("tmp")
+    defer fs.remove_tree(dir)
+    let local = DummyBash {}
+    let r = rig(bash_script("\{\"command\":\"ls\"\}"), [local])
+    let sid = open(r, dir, TERMINAL)
+    req(r, 3, "session/set_mode", "\{\"sessionId\":\"{sid}\",\"modeId\":\"bypass\"\}")
+    let _ = response(r, 3)
+    prompt(r, 4, sid, "go")
+    answer_error(r, agent_request(r, "terminal/create"), -32601, "method not found")
+    assert_eq(stop_reason(response(r, 4)), "end_turn")
+    assert_eq(local.ran, ["ls"])
+    finish(r)
+}
+
+test "terminals: session/cancel kills the terminal and the turn ends as cancelled" {
+    let dir = fs.make_temp_dir("mora-acp-tc-").expect("tmp")
+    defer fs.remove_tree(dir)
+    let r = rig(bash_script("\{\"command\":\"sleep 100\"\}"), [DummyBash {}])
+    let sid = open(r, dir, TERMINAL)
+    req(r, 3, "session/set_mode", "\{\"sessionId\":\"{sid}\",\"modeId\":\"bypass\"\}")
+    let _ = response(r, 3)
+    prompt(r, 4, sid, "go")
+    answer(r, agent_request(r, "terminal/create"), "\{\"terminalId\":\"term-9\"\}")
+    let wait_req = agent_request(r, "terminal/wait_for_exit")
+    send(
+        r,
+        "\{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":\{\"sessionId\":\"{sid}\"\}\}",
+    )
+    let kill = agent_request(r, "terminal/kill")
+    assert_eq(jsonx.get_str(kill.get("params") or jsonx.empty_obj(), "terminalId"), some("term-9"))
+    answer(r, kill, "\{\}")
+    answer(r, wait_req, "\{\"signal\":\"SIGKILL\"\}")
+    answer(r, agent_request(r, "terminal/output"), "\{\"output\":\"\",\"truncated\":false\}")
+    answer(r, agent_request(r, "terminal/release"), "\{\}")
+    assert_eq(stop_reason(response(r, 4)), "cancelled")
     finish(r)
 }

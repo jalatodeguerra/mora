@@ -3,12 +3,15 @@
 /// Newline-delimited JSON-RPC 2.0. This module is pure: it builds and parses messages and maps
 /// mora's events, tool calls and sessions onto ACP's shapes. `acp.server` does the talking.
 import base64
+import fs
 import json
+import path
 import str
 import agent.ask
 import agent.compaction
 import agent.events
 import agent.todo
+import agent.vision
 import ai.image
 import ai.types
 import mcp.config
@@ -277,6 +280,24 @@ pub fn text_content(t: str) -> json.Value {
     return o.build()
 }
 
+/// A `content` item embedding a client terminal (`terminal/create`) by its id.
+pub fn terminal_content(terminal_id: str) -> json.Value {
+    let o = jsonx.obj()
+    o.str("type", "terminal")
+    o.str("terminalId", terminal_id)
+    return o.build()
+}
+
+/// A `tool_call_update` that shows a client terminal in the call (and sets the status).
+pub fn tool_terminal_update(id: str, terminal_id: str) -> json.Value {
+    let o = jsonx.obj()
+    o.str("sessionUpdate", "tool_call_update")
+    o.str("toolCallId", id)
+    o.str("status", "in_progress")
+    o.list("content", [terminal_content(terminal_id)])
+    return o.build()
+}
+
 /// Most text of a tool result sent to the client.
 pub const MAX_RESULT_CHARS = 30000
 
@@ -377,12 +398,16 @@ pub fn tool_result_update(
     is_error: bool,
     diff: json.Value?,
     name: str = "",
+    terminal: str? = none,
 ) -> json.Value {
     let o = jsonx.obj()
     o.str("sessionUpdate", "tool_call_update")
     o.str("toolCallId", id)
     o.str("status", if is_error { "failed" } else { "completed" })
     let content: List[json.Value] = []
+    if let some(t) = terminal {
+        content.push(terminal_content(t))
+    }
     if let some(d) = diff {
         content.push(d)
     }
@@ -473,6 +498,87 @@ pub fn model_config_option(current: str, values: List[str]) -> json.Value {
     c.str("currentValue", current)
     c.list("options", opts)
     return c.build()
+}
+
+/// A select config option (`category` may be empty).
+pub fn select_config_option(
+    id: str,
+    name: str,
+    description: str,
+    category: str,
+    current: str,
+    values: List[(str, str, str)],
+) -> json.Value {
+    let opts: List[json.Value] = []
+    for (v, n, d) in values {
+        let o = jsonx.obj()
+        o.str("value", v)
+        o.str("name", n)
+        if !d.is_empty() {
+            o.str("description", d)
+        }
+        opts.push(o.build())
+    }
+    let c = jsonx.obj()
+    c.str("id", id)
+    c.str("name", name)
+    c.str("description", description)
+    if !category.is_empty() {
+        c.str("category", category)
+    }
+    c.str("type", "select")
+    c.str("currentValue", current)
+    c.list("options", opts)
+    return c.build()
+}
+
+/// A slash command offered to the client (`available_commands_update`).
+pub struct Command {
+    pub name: str
+    pub description: str
+    /// Placeholder shown while no argument has been typed (empty: the command takes none).
+    pub hint: str = ""
+}
+
+/// The `available_commands_update` for `commands`.
+pub fn available_commands_update(commands: List[Command]) -> json.Value {
+    let items: List[json.Value] = []
+    for c in commands {
+        let o = jsonx.obj()
+        o.str("name", c.name)
+        o.str("description", if c.description.is_empty() { c.name } else { c.description })
+        if !c.hint.is_empty() {
+            let i = jsonx.obj()
+            i.str("hint", c.hint)
+            o.val("input", i.build())
+        }
+        items.push(o.build())
+    }
+    let u = jsonx.obj()
+    u.str("sessionUpdate", "available_commands_update")
+    u.list("availableCommands", items)
+    return u.build()
+}
+
+/// The `usage_update`: `used` tokens in the context of `size`.
+pub fn usage_update(used: int, size: int) -> json.Value {
+    let u = jsonx.obj()
+    u.str("sessionUpdate", "usage_update")
+    u.int("used", used)
+    u.int("size", size)
+    return u.build()
+}
+
+/// One entry of the `session/list` answer.
+pub fn session_info(sid: str, cwd: str, title: str, updated_at: str) -> json.Value {
+    let o = jsonx.obj()
+    o.str("sessionId", sid)
+    o.str("cwd", cwd)
+    o.str("title", title)
+    if !updated_at.is_empty() {
+        o.str("updatedAt", updated_at)
+    }
+    return o.build()
 }
 
 /// A `session/update` notification line.
@@ -746,10 +852,14 @@ pub fn block_image(b: json.Value) -> types.Image? {
     return some(im)
 }
 
-/// The images of a prompt, in order (see `block_image`).
+/// The images of a prompt, in order (see `block_image`); at most `vision.MAX_IMAGES`, as in a
+/// request.
 pub fn prompt_images(blocks: List[json.Value]) -> List[types.Image] {
     let out: List[types.Image] = []
     for b in blocks {
+        if out.len() >= vision.MAX_IMAGES {
+            break
+        }
         if let some(im) = block_image(b) {
             out.push(im)
         }
@@ -757,11 +867,38 @@ pub fn prompt_images(blocks: List[json.Value]) -> List[types.Image] {
     return out
 }
 
-/// Text of a prompt: text blocks as they are, links and embedded resources as references the
-/// model can act on. Valid images are returned by `prompt_images` and add no text; images that
-/// cannot be used and audio are noted as omitted.
-pub fn prompt_text(blocks: List[json.Value]) -> str {
+/// Largest file a `resource_link` is read from.
+pub const MAX_LINK_BYTES = 200000
+
+/// The text of the file a `resource_link` names, when it is a `file://` URI (or a plain path)
+/// inside `cwd` and a readable text file of reasonable size.
+pub fn link_text(uri: str, cwd: str) -> str? {
+    if cwd.is_empty() || !(uri.starts_with("file://") || path.is_absolute(uri)) {
+        return none
+    }
+    let full = support.resolve(cwd, uri_to_path(uri))
+    let windows = platform.is_windows()
+    let root = platform.normalize(cwd)
+    let f = if windows { full.to_lower() } else { full }
+    let r0 = if windows { root.to_lower() } else { root }
+    let r = if r0.ends_with("/") { r0 } else { "{r0}/" }
+    if !f.starts_with(r) || !fs.is_file(full) {
+        return none
+    }
+    let text = fs.read(full).ok() or return none
+    if text.len() > MAX_LINK_BYTES {
+        return none
+    }
+    return some(text)
+}
+
+/// Text of a prompt: text blocks as they are, embedded text resources as attachments, links to
+/// files inside `cwd` read as attachments (any other link stays a reference). Valid images are
+/// returned by `prompt_images` and add no text; images that cannot be used and audio are noted
+/// as omitted.
+pub fn prompt_text_in(blocks: List[json.Value], cwd: str) -> str {
     let parts: List[str] = []
+    let mut images = 0
     for b in blocks {
         let kind = jsonx.get_str(b, "type") or ""
         if kind == "text" {
@@ -769,7 +906,11 @@ pub fn prompt_text(blocks: List[json.Value]) -> str {
         } else if kind == "resource_link" {
             let uri = jsonx.get_str(b, "uri") or ""
             let name = jsonx.get_str(b, "name") or uri
-            parts.push("[Attached: {name}]({uri})")
+            if let some(t) = link_text(uri, cwd) {
+                parts.push("<attachment uri=\"{uri}\">\n{t}\n</attachment>")
+            } else {
+                parts.push("[Attached: {name}]({uri})")
+            }
         } else if kind == "resource" {
             let r = b.get("resource") or jsonx.empty_obj()
             let uri = jsonx.get_str(r, "uri") or ""
@@ -781,6 +922,13 @@ pub fn prompt_text(blocks: List[json.Value]) -> str {
         } else if kind == "image" {
             if block_image(b).is_none() {
                 parts.push("[image attachment omitted: not a PNG, JPEG, GIF or WebP, or too large]")
+            } else {
+                images += 1
+                if images > vision.MAX_IMAGES {
+                    parts.push(
+                        "[image attachment omitted: at most {vision.MAX_IMAGES} images per prompt]",
+                    )
+                }
             }
         } else if kind == "audio" {
             parts.push("[audio attachment omitted: not supported]")
@@ -788,6 +936,9 @@ pub fn prompt_text(blocks: List[json.Value]) -> str {
     }
     return parts.join("\n\n")
 }
+
+/// `prompt_text_in` without a working directory (links are never read).
+pub fn prompt_text(blocks: List[json.Value]) -> str => prompt_text_in(blocks, "")
 
 /// `file://` URIs and plain paths to a path.
 pub fn uri_to_path(uri: str) -> str {

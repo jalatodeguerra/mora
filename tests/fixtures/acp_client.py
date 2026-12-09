@@ -147,8 +147,10 @@ class Client:
         return [u["sessionUpdate"] for s, u in self.updates if sid is None or s == sid]
 
 
-def init(c, fs=False):
+def init(c, fs=False, terminal=False):
     caps = {"fs": {"readTextFile": fs, "writeTextFile": fs}} if fs else {}
+    if terminal:
+        caps["terminal"] = True
     return c.request("initialize", {"protocolVersion": 1, "clientCapabilities": caps,
                                     "clientInfo": {"name": "acp-test", "version": "0"}})
 
@@ -198,7 +200,7 @@ def scenario_basic(env):
         resp = c.request("session/prompt", {"sessionId": sid, "prompt": [
             {"type": "text", "text": "Read hello.txt and tell me what it says"}]})
         check("prompt ends with end_turn", resp.get("result") == {"stopReason": "end_turn"}, resp)
-        ks = c.kinds(sid)
+        ks = [k for k in c.kinds(sid) if k != "usage_update"]
         check("thought, message, tool call, updates, message in order",
               ks[0] == "agent_thought_chunk" and "tool_call" in ks and ks.count("tool_call_update") >= 2
               and ks.index("agent_message_chunk") < ks.index("tool_call") < len(ks) - 1
@@ -223,6 +225,100 @@ def scenario_basic(env):
     finally:
         rc = c.close()
     check("agent exits 0 when stdin closes", rc == 0, rc)
+
+
+def scenario_list(env):
+    print("== acp: session/list, usage, slash commands")
+    cmd_dir = os.path.join(env.work, ".claude", "commands")
+    os.makedirs(cmd_dir)
+    with open(os.path.join(cmd_dir, "greet.md"), "w", encoding="utf-8") as f:
+        f.write("---\ndescription: Say hello\n---\nGreet $ARGUMENTS\n")
+    c = env.client("mock/default")
+    try:
+        caps = init(c)["result"]["agentCapabilities"]
+        check("initialize: sessionCapabilities.list", caps["sessionCapabilities"].get("list") == {}, caps)
+        check("initialize: audio is not advertised", caps["promptCapabilities"]["audio"] is False, caps)
+        sid = new_session(c, env.work)
+        c.pump(lambda: "available_commands_update" in c.kinds(sid), 10)
+        cmds = [u for _, u in c.updates if u["sessionUpdate"] == "available_commands_update"]
+        names = [x["name"] for x in cmds[0]["availableCommands"]] if cmds else []
+        check("available_commands_update after session/new lists the template", "greet" in names, cmds)
+        greet = [x for x in cmds[0]["availableCommands"] if x["name"] == "greet"][0] if cmds else {}
+        check("the command has its description and an input hint",
+              greet.get("description") == "Say hello" and "hint" in greet.get("input", {}), greet)
+        empty = c.request("session/list", {"cwd": env.work})["result"]
+        check("a session without messages is not listed", empty["sessions"] == [], empty)
+        resp = c.request("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": "/greet world"}]})
+        check("a slash command turn ends with end_turn", resp.get("result", {}).get("stopReason") == "end_turn", resp)
+        uu = [u for _, u in c.updates if u["sessionUpdate"] == "usage_update"]
+        check("the turn reports usage_update with used and size",
+              bool(uu) and uu[-1]["used"] > 0 and uu[-1]["size"] > uu[-1]["used"], uu)
+        listed = c.request("session/list", {"cwd": env.work})["result"]
+        one = listed["sessions"][0] if listed["sessions"] else {}
+        check("session/list returns the session with title and updatedAt",
+              one.get("sessionId") == sid and one.get("cwd") == env.work
+              and one.get("title") == "Greet world" and one.get("updatedAt"), listed)
+        other = c.request("session/list", {"cwd": os.path.join(env.tmp, "elsewhere")})["result"]
+        check("session/list filters by cwd", other["sessions"] == [], other)
+        rel = c.request("session/list", {"cwd": "relative"})
+        check("session/list rejects a relative cwd", rel.get("error", {}).get("code") == -32602, rel)
+    finally:
+        c.close()
+
+
+def scenario_terminal(env):
+    print("== acp: client terminals")
+    terms = {}
+    seen = []
+
+    def handler(method, params):
+        seen.append(method)
+        if method == "terminal/create":
+            r = subprocess.run([params["command"], *params["args"]], cwd=params["cwd"],
+                               capture_output=True, text=True)
+            tid = f"term{len(terms) + 1}"
+            terms[tid] = {"output": r.stdout + r.stderr, "code": r.returncode, "params": params}
+            return {"terminalId": tid}
+        if method == "terminal/output":
+            t = terms[params["terminalId"]]
+            return {"output": t["output"], "truncated": False, "exitStatus": {"exitCode": t["code"]}}
+        if method == "terminal/wait_for_exit":
+            return {"exitCode": terms[params["terminalId"]]["code"]}
+        if method in ("terminal/kill", "terminal/release"):
+            return {}
+        if method == "session/request_permission":
+            return {"outcome": {"outcome": "selected", "optionId": "allow_once"}}
+
+    c = env.client("mock/bashrun", handler=handler)
+    try:
+        init(c, terminal=True)
+        sid = new_session(c, env.work)
+        resp = c.request("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": "run it"}]})
+        check("the turn ends with end_turn", resp.get("result", {}).get("stopReason") == "end_turn", resp)
+        order = [m for m in seen if m.startswith("terminal/")]
+        check("create, wait_for_exit, output, release in order",
+              order == ["terminal/create", "terminal/wait_for_exit", "terminal/output", "terminal/release"], order)
+        embedded = [u for _, u in c.updates if u["sessionUpdate"] == "tool_call_update"
+                    and any(x.get("type") == "terminal" for x in u.get("content", []))]
+        check("the terminal is embedded in the tool call (before and after the end)",
+              len(embedded) >= 2 and embedded[0]["content"][0]["terminalId"] == "term1"
+              and embedded[-1]["status"] == "completed", embedded)
+        check("the model saw the terminal's output", "bash said: flora-bash-ok" in text_of(c, "agent_message_chunk"),
+              text_of(c, "agent_message_chunk"))
+    finally:
+        c.close()
+    # a client without the capability keeps the local path
+    seen.clear()
+    c = env.client("mock/bashrun", handler=handler)
+    try:
+        init(c)
+        sid = new_session(c, env.work)
+        c.request("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": "run it"}]})
+        check("no terminal request without the capability",
+              not [m for m in seen if m.startswith("terminal/")], seen)
+        check("the command still ran locally", "bash said: flora-bash-ok" in text_of(c, "agent_message_chunk"))
+    finally:
+        c.close()
 
 
 def scenario_permission(env):
@@ -615,7 +711,7 @@ def main():
     fixture = os.path.join(ROOT, "tests", "fixtures", "mcp_server.py")
     scenarios = {
         "basic": scenario_basic, "permission": scenario_permission, "cancel": scenario_cancel,
-        "load": scenario_load, "config": scenario_config_resume, "fs": scenario_fs, "mcp": lambda e: scenario_mcp(e, fixture), "ask": scenario_ask,
+        "load": scenario_load, "config": scenario_config_resume, "fs": scenario_fs, "list": scenario_list, "terminal": scenario_terminal, "mcp": lambda e: scenario_mcp(e, fixture), "ask": scenario_ask,
     }
     names = argv or list(scenarios)
     try:
