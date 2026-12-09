@@ -451,3 +451,28 @@ test "image markers are atomic, tracked and cleared with the text" {
     ed.attach_image(types.Image { media_type: "image/png", data: "QUJD", name: "c.png" })
     assert_eq(ed.text(), "[image #1 c.png]")
 }
+
+test "the hint sits at the right of the first row only when it fits after the text" {
+    let ed = editor.Editor.new()
+    let v = ed.render(
+        40,
+        ansi.Theme.plain(),
+        ansi.GREY_SGR,
+        placeholder: "Ask mora",
+        hint: "⏎ send",
+    )
+    assert_eq(v.lines[1].strip_ansi(), "│ › Ask mora                    ⏎ send │")
+    plain_widths(v, 40)
+    // typed text that leaves no room hides the hint and is never overlapped
+    let full = mk("this is a long line of typed text")
+    let w = full.render(40, ansi.Theme.plain(), ansi.GREY_SGR, hint: "⏎ send")
+    assert_eq(w.lines[1].strip_ansi(), "│ › this is a long line of typed text  │")
+    let short = mk("hi")
+    let s = short.render(40, ansi.Theme.plain(), ansi.GREY_SGR, hint: "⏎ send")
+    assert(s.lines[1].strip_ansi().contains("› hi"))
+    assert(s.lines[1].strip_ansi().contains("⏎ send │"))
+    // the hint is dim and the prompt bold accent in colour
+    let c = short.render(40, ansi.Theme.colour(), ansi.GREY_SGR, hint: "⏎ send")
+    assert(c.lines[1].contains("\u{1b}[1m\u{1b}[38;2;177;151;252m› "))
+    assert(c.lines[1].contains("\u{1b}[38;2;140;134;163m⏎ send"))
+}

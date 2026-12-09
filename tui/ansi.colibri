@@ -10,16 +10,132 @@ import os
 /// The escape character.
 pub const ESC = "\u{1b}"
 
-/// Accent colour (blue, #7aa2f7).
-pub const ACCENT_SGR = "38;2;122;162;247"
-/// OK colour (green).
-pub const OK_SGR = "38;2;158;206;106"
-/// Error colour (red).
-pub const ERR_SGR = "38;2;247;118;142"
-/// Warning / running colour (orange).
-pub const WARN_SGR = "38;2;255;158;100"
-/// Muted grey for borders and secondary text.
-pub const GREY_SGR = "38;5;244"
+/// The "Neon blackberry" palette. Every colour has a truecolor code and the nearest xterm-256
+/// index (precomputed, no colour math at paint time); `fg_code` and `bg_code` pick one.
+pub enum Hue {
+    /// Body text (#E7E3F3). Normally the terminal default is used instead.
+    Text
+    /// Values in settings rows (#C9C3DC).
+    Value
+    /// Secondary text (#8C86A3).
+    Dim
+    /// Decoration and key hints (#5B5670).
+    Faint
+    /// Box borders and separators (#3A3450).
+    Border
+    /// Empty meter cells and rules (#2C2640).
+    Track
+    /// Accent (#B197FC).
+    Berry
+    /// OK (#5EE6A0).
+    Leaf
+    /// Error (#FF8FA3).
+    Rose
+    /// Hand-off and info (#7DD3FC).
+    Sky
+    /// Warning (#FBBF77).
+    Amber
+    /// User message band (#15121F).
+    Band
+    /// Selected row band (#1E1830).
+    Select
+    /// Added line tint (#0F2A20).
+    AddTint
+    /// Removed line tint (#2E1820).
+    DelTint
+}
+
+/// Accent colour, berry (#B197FC).
+pub const ACCENT_SGR = "38;2;177;151;252"
+/// OK colour, leaf (#5EE6A0).
+pub const OK_SGR = "38;2;94;230;160"
+/// Error colour (#FF8FA3).
+pub const ERR_SGR = "38;2;255;143;163"
+/// Warning / running colour (#FBBF77).
+pub const WARN_SGR = "38;2;251;191;119"
+/// Border grey (#3A3450).
+pub const GREY_SGR = "38;2;58;52;80"
+
+/// Foreground SGR parameters of `h`: `38;2;r;g;b` with `tc`, else `38;5;n`.
+pub fn fg_code(h: Hue, tc: bool) -> str {
+    if tc {
+        return match h {
+            Text    => "38;2;231;227;243"
+            Value   => "38;2;201;195;220"
+            Dim     => "38;2;140;134;163"
+            Faint   => "38;2;91;86;112"
+            Border  => "38;2;58;52;80"
+            Track   => "38;2;44;38;64"
+            Berry   => "38;2;177;151;252"
+            Leaf    => "38;2;94;230;160"
+            Rose    => "38;2;255;143;163"
+            Sky     => "38;2;125;211;252"
+            Amber   => "38;2;251;191;119"
+            Band    => "38;2;21;18;31"
+            Select  => "38;2;30;24;48"
+            AddTint => "38;2;15;42;32"
+            DelTint => "38;2;46;24;32"
+        }
+    }
+    return match h {
+        Text    => "38;5;255"
+        Value   => "38;5;252"
+        Dim     => "38;5;103"
+        Faint   => "38;5;59"
+        Border  => "38;5;238"
+        Track   => "38;5;236"
+        Berry   => "38;5;141"
+        Leaf    => "38;5;79"
+        Rose    => "38;5;211"
+        Sky     => "38;5;117"
+        Amber   => "38;5;216"
+        Band    => "38;5;234"
+        Select  => "38;5;236"
+        AddTint => "38;5;22"
+        DelTint => "38;5;52"
+    }
+}
+
+/// Background SGR parameters of `h`.
+pub fn bg_code(h: Hue, tc: bool) -> str {
+    let f = fg_code(h, tc)
+    return "4{f[1..f.len()]}"
+}
+
+/// Foreground code of berry shade `i` (0 lightest .. 6 darkest) for the logo dots.
+pub fn shade_code(i: int, tc: bool) -> str {
+    if tc {
+        return match i {
+            0 => "38;2;221;214;254"
+            1 => "38;2;177;151;252"
+            2 => "38;2;139;92;246"
+            3 => "38;2;124;58;237"
+            4 => "38;2;109;40;217"
+            5 => "38;2;91;33;182"
+            _ => "38;2;76;29;149"
+        }
+    }
+    return match i {
+        0 => "38;5;189"
+        1 => "38;5;141"
+        2 => "38;5;99"
+        3 => "38;5;99"
+        4 => "38;5;56"
+        5 => "38;5;55"
+        _ => "38;5;54"
+    }
+}
+
+/// Whether the terminal is known to do 24-bit colour: `COLORTERM` is `truecolor` or `24bit`, or
+/// Windows Terminal (`WT_SESSION` set).
+pub fn is_truecolor(colorterm: str, wt_session: str) -> bool {
+    return colorterm == "truecolor" || colorterm == "24bit" || !wt_session.is_empty()
+}
+
+/// `is_truecolor` for this environment.
+pub fn truecolor_requested() -> bool {
+    return is_truecolor(os.env("COLORTERM") or "", os.env("WT_SESSION") or "")
+}
 
 /// The SGR sequence `ESC [ code m`.
 pub fn sgr(code: str) -> str => "{ESC}[{code}m"
@@ -31,6 +147,8 @@ pub fn reset() -> str => "{ESC}[0m"
 pub struct Theme {
     /// Emit colour SGR codes. Bold, dim and italic are emitted either way.
     pub color: bool = true
+    /// 24-bit colour codes; otherwise the nearest xterm-256 index.
+    pub tc: bool = true
 }
 
 /// Whether the environment asks for no colour (`NO_COLOR` set to a non-empty value).
@@ -41,7 +159,7 @@ pub fn no_color_requested() -> bool {
 
 impl Theme {
     /// Colour on, unless `NO_COLOR` is set.
-    pub fn detect() -> Theme => Theme { color: !no_color_requested() }
+    pub fn detect() -> Theme => Theme { color: !no_color_requested(), tc: truecolor_requested() }
 
     /// Colours always on (for tests).
     pub fn colour() -> Theme => Theme { color: true }
@@ -66,24 +184,37 @@ impl Theme {
 
     /// Bold.
     pub fn bold(self, s: str) -> str => self.wrap(s, "1", "22")
-    /// Dim (faint).
-    pub fn dim(self, s: str) -> str => self.wrap(s, "2", "22")
+    /// Secondary text: the dim colour, or the faint attribute with colour off.
+    pub fn dim(self, s: str) -> str {
+        if self.color {
+            return self.hue(s, Hue.Dim)
+        }
+        return self.wrap(s, "2", "22")
+    }
     /// Italic.
     pub fn italic(self, s: str) -> str => self.wrap(s, "3", "23")
     /// Underline.
     pub fn underline(self, s: str) -> str => self.wrap(s, "4", "24")
     /// Reverse video.
     pub fn reverse(self, s: str) -> str => self.wrap(s, "7", "27")
-    /// Accent (blue).
-    pub fn accent(self, s: str) -> str => self.paint(s, ACCENT_SGR)
-    /// Success (green).
-    pub fn success(self, s: str) -> str => self.paint(s, OK_SGR)
-    /// Error (red).
-    pub fn error(self, s: str) -> str => self.paint(s, ERR_SGR)
-    /// Warning / running (orange).
-    pub fn warn(self, s: str) -> str => self.paint(s, WARN_SGR)
-    /// Grey text (borders; use `dim` for secondary text).
-    pub fn grey(self, s: str) -> str => self.paint(s, GREY_SGR)
+    /// Accent (berry).
+    pub fn accent(self, s: str) -> str => self.hue(s, Hue.Berry)
+    /// Success (leaf).
+    pub fn success(self, s: str) -> str => self.hue(s, Hue.Leaf)
+    /// Error.
+    pub fn error(self, s: str) -> str => self.hue(s, Hue.Rose)
+    /// Warning / running.
+    pub fn warn(self, s: str) -> str => self.hue(s, Hue.Amber)
+    /// Border grey (decoration; use `dim` for secondary text).
+    pub fn grey(self, s: str) -> str => self.hue(s, Hue.Border)
+    /// Hand-off / info.
+    pub fn info(self, s: str) -> str => self.hue(s, Hue.Sky)
+    /// Decoration fainter than `dim`.
+    pub fn faint(self, s: str) -> str => self.hue(s, Hue.Faint)
+    /// `s` in a palette colour; plain when colour is off.
+    pub fn hue(self, s: str, h: Hue) -> str => self.paint(s, fg_code(h, self.tc))
+    /// The SGR parameters of `h` for this theme (foreground).
+    pub fn code(self, h: Hue) -> str => fg_code(h, self.tc)
 
     /// Paint with a raw foreground SGR code such as `WARN_SGR`; plain when colour is off.
     pub fn fg(self, s: str, code: str) -> str => self.paint(s, code)
@@ -129,7 +260,7 @@ pub fn clipboard_copy(text: str) -> str {
 test "theme with colour wraps in specific off codes" {
     let t = Theme.colour()
     assert_eq(t.bold("x"), "\u{1b}[1mx\u{1b}[22m")
-    assert_eq(t.accent("x"), "\u{1b}[38;2;122;162;247mx\u{1b}[39m")
+    assert_eq(t.accent("x"), "\u{1b}[38;2;177;151;252mx\u{1b}[39m")
     assert_eq(t.dim(""), "")
 }
 
@@ -151,4 +282,31 @@ test "cursor helpers" {
 test "link and clipboard" {
     assert_eq(link("http://a", "t"), "\u{1b}]8;;http://a\u{1b}\\t\u{1b}]8;;\u{1b}\\")
     assert_eq(clipboard_copy("hi"), "\u{1b}]52;c;aGk=\u{7}")
+}
+
+test "256-colour fallback maps the palette to xterm indexes" {
+    let t = Theme { color: true, tc: false }
+    assert_eq(t.accent("x"), "\u{1b}[38;5;141mx\u{1b}[39m")
+    assert_eq(t.success("x"), "\u{1b}[38;5;79mx\u{1b}[39m")
+    assert_eq(fg_code(Hue.Border, false), "38;5;238")
+    assert_eq(bg_code(Hue.Band, false), "48;5;234")
+    assert_eq(bg_code(Hue.Band, true), "48;2;21;18;31")
+    // the four tinted backgrounds stay apart without truecolor
+    let bgs = [Hue.Band, Hue.Select, Hue.AddTint, Hue.DelTint].map(fn(h) => bg_code(h, false))
+    assert_eq(bgs, ["48;5;234", "48;5;236", "48;5;22", "48;5;52"])
+    assert_eq(shade_code(6, false), "38;5;54")
+    assert_eq(shade_code(0, true), "38;2;221;214;254")
+}
+
+test "truecolor is detected from COLORTERM or WT_SESSION" {
+    assert(is_truecolor("truecolor", ""))
+    assert(is_truecolor("24bit", ""))
+    assert(is_truecolor("", "abc-123"))
+    assert(!is_truecolor("", ""))
+    assert(!is_truecolor("xterm", ""))
+}
+
+test "dim is the dim colour, and the faint attribute without colour" {
+    assert_eq(Theme.colour().dim("x"), "\u{1b}[38;2;140;134;163mx\u{1b}[39m")
+    assert_eq(Theme.plain().dim("x"), "\u{1b}[2mx\u{1b}[22m")
 }

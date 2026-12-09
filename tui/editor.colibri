@@ -710,9 +710,11 @@ impl Editor {
 
     /// Draws the rounded input box at `width` columns and says where the cursor goes.
     ///
-    /// - `border_sgr`: the SGR code of the border (`ansi.GREY_SGR` normally, `ansi.WARN_SGR`
+    /// - `border_sgr`: the SGR code of the border (the accent normally, `ansi.GREY_SGR`
     ///   while a run is going); ignored when the theme has no colour.
     /// - `placeholder`: dim text shown while the editor is empty.
+    /// - `hint`: dim text flush right on the first text row, shown only when it fits after the
+    ///   text (or the placeholder) with two columns between.
     /// - `max_rows`: at most this many text rows are shown; the view scrolls to keep the cursor
     ///   visible.
     ///
@@ -725,6 +727,7 @@ impl Editor {
         border_sgr: str,
         placeholder: str = "",
         max_rows: int = 10,
+        hint: str = "",
     ) -> View {
         let w = width.max(7)
         let tw = w - 6
@@ -747,7 +750,7 @@ impl Editor {
         let empty = self.is_empty()
         for i in self.scroll..hi {
             let (r, a, b) = rows[i]
-            let prefix = if i == 0 { theme.accent("› ") } else { "  " }
+            let prefix = if i == 0 { theme.bold(theme.accent("› ")) } else { "  " }
             let content = StrBuilder()
             if empty {
                 content.push(theme.dim(placeholder))
@@ -758,7 +761,15 @@ impl Editor {
                     content.push(if self.pastes.contains_key(u) { theme.accent(u) } else { u })
                 }
             }
-            let body = text.fit(content.to_str(), tw)
+            let shown = content.to_str()
+            let mut body = text.fit(shown, tw)
+            if i == 0 && !hint.is_empty() {
+                let room = tw - text.visible_width(shown) - 2
+                let hw = text.visible_width(hint)
+                if room >= hw {
+                    body = "{shown}{" ".repeat(room - hw + 2)}{theme.dim(hint)}"
+                }
+            }
             out.push("{bar("│")} {prefix}{body} {bar("│")}")
         }
         out.push(bar("╰{"─".repeat(w - 2)}╯"))

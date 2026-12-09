@@ -1,0 +1,194 @@
+/// The start screen: a berry of dots next to the wordmark, a few facts about the session and the
+/// key hints. Narrow terminals lose the berry first, then everything but a one-line banner.
+import tui.ansi
+import tui.viewkit
+
+/// Columns under which the berry is dropped.
+pub const BERRY_MIN_WIDTH = 60
+/// Columns under which only the one-line banner is shown.
+pub const TINY_WIDTH = 30
+
+/// What the splash says. Empty strings leave a row out.
+pub struct Info {
+    pub version: str
+    /// `provider/model`.
+    pub model: str
+    /// Context window in tokens, 0 when unknown.
+    pub ctx_window: int = 0
+    pub cwd: str
+    /// What else is known about the project (`AGENTS.md · 4 skills`).
+    pub project_extra: str = ""
+    /// `planner X → executor Y` in orchestrator mode, else empty.
+    pub mode: str = ""
+    /// `new` or `resumed ...`.
+    pub session: str = "new"
+    /// Show the `/resume` hint after the session (only for a new session).
+    pub resume_hint: bool = true
+}
+
+fn shade_dot(st: viewkit.Style, i: int) -> str {
+    if !st.color {
+        return "●"
+    }
+    return "{viewkit.ESC}[{ansi.shade_code(i, st.tc)}m●{viewkit.RESET}"
+}
+
+/// The berry rows: leading spaces, then the shade index of each dot. Row 0 is the leaf.
+fn berry_rows(st: viewkit.Style) -> List[str] {
+    let dot = fn(i: int) => shade_dot(st, i)
+    let paintc = fn(
+        shades: List[int],
+        pad: int,
+    ) => "{viewkit.spaces(pad)}{shades.map(dot).join(" ")}"
+    let leaf = viewkit.paint(st, viewkit.Tone.Ok, "◥◣◢◤")
+    return [
+        "   {leaf}",
+        paintc([0, 1, 2, 3], 2),
+        paintc([1, 0, 2, 3, 4], 1),
+        paintc([2, 2, 3, 4], 2),
+        paintc([3, 4, 5], 3),
+        paintc([5, 6], 4),
+    ]
+}
+
+fn with_label(st: viewkit.Style, label: str, value: str, extra: str) -> str {
+    let l = viewkit.paint(st, viewkit.Tone.Dim, "{label}{viewkit.spaces(9 - label.len())}")
+    let x = if extra.is_empty() {
+        ""
+    } else {
+        "  {viewkit.paint(st, viewkit.Tone.Dim, "· {extra}")}"
+    }
+    return "{l}{value}{x}"
+}
+
+fn key_hints(st: viewkit.Style) -> str {
+    let k = fn(key: str, word: str) => "{key} {viewkit.paint(st, viewkit.Tone.Dim, word)}"
+    return [
+        k("/", "commands"),
+        k("@", "files"),
+        k("!", "shell"),
+        k("ctrl+o", "tool details"),
+        k("esc", "stop"),
+    ].join("   ")
+}
+
+/// The splash at width `w`; every line fits `w`.
+pub fn render(info: Info, w: int, st: viewkit.Style) -> List[str] {
+    let dim = fn(s: str) => viewkit.paint(st, viewkit.Tone.Dim, s)
+    if w < TINY_WIDTH {
+        let dots = "{shade_dot(st, 5)}{shade_dot(st, 2)}"
+        return [viewkit.fit("{dots} mora {info.version}", w)]
+    }
+    let mark1 = viewkit.paint(st, viewkit.Tone.AccentBold, "█▀▄▀█ █▀█ █▀█ ▄▀█")
+    let mark2 = viewkit.paint(st, viewkit.Tone.AccentBold, "█ ▀ █ █▄█ █▀▄ █▀█")
+    let tag = "{dim("coding agent")}  {viewkit.paint(st, viewkit.Tone.Ok, "●")} {dim("ready")}  {dim(info.version)}"
+    let out: List[str] = []
+    if w >= BERRY_MIN_WIDTH {
+        let berry = berry_rows(st)
+        let right = ["", mark1, mark2, tag, "", ""]
+        let mut i = 0
+        for b in berry {
+            let l = viewkit.pad_to(b, 11)
+            out.push(viewkit.fit(if right[i].is_empty() { b } else { "{l}   {right[i]}" }, w))
+            i += 1
+        }
+    } else {
+        out.push(viewkit.fit(mark1, w))
+        out.push(viewkit.fit(mark2, w))
+        out.push(viewkit.fit(tag, w))
+    }
+    out.push("")
+    let diamond = viewkit.paint(st, viewkit.Tone.Accent, "◆")
+    let ctx = if info.ctx_window > 0 { "ctx {viewkit.tokens(info.ctx_window)}" } else { "" }
+    out.push(viewkit.fit(with_label(st, "model", "{diamond} {info.model}", ctx), w))
+    out.push(viewkit.fit(with_label(st, "project", info.cwd, info.project_extra), w))
+    if !info.mode.is_empty() {
+        out.push(viewkit.fit(with_label(st, "mode", "orchestrator", info.mode), w))
+    }
+    let hint = if info.resume_hint { "/resume to pick up an earlier one" } else { "" }
+    out.push(viewkit.fit(with_label(st, "session", info.session, hint), w))
+    out.push("")
+    for l in viewkit.wrap(key_hints(st), w) {
+        out.push(l)
+    }
+    out.push("")
+    return out
+}
+
+fn sample() -> Info {
+    return Info {
+        version: "0.1.0",
+        model: "opencode-go/deepseek-v4.1-flash",
+        ctx_window: 200000,
+        cwd: "~/mora",
+        project_extra: "AGENTS.md · 4 skills",
+        mode: "planner glm-5.4 → executor deepseek-v4.1-flash",
+    }
+}
+
+fn plain(ls: List[str]) -> List[str] => ls.map(fn(l) => l.strip_ansi())
+
+test "wide splash has the berry, the wordmark, the facts and the key hints" {
+    let ls = plain(render(sample(), 100, viewkit.Style {}))
+    assert_eq(ls[0], "   ◥◣◢◤")
+    assert_eq(ls[1], "  ● ● ● ●     █▀▄▀█ █▀█ █▀█ ▄▀█")
+    assert_eq(ls[2], " ● ● ● ● ●    █ ▀ █ █▄█ █▀▄ █▀█")
+    assert_eq(ls[3], "  ● ● ● ●     coding agent  ● ready  0.1.0")
+    assert(ls.contains("model    ◆ opencode-go/deepseek-v4.1-flash  · ctx 200k"))
+    assert(ls.contains("project  ~/mora  · AGENTS.md · 4 skills"))
+    assert(ls.contains("mode     orchestrator  · planner glm-5.4 → executor deepseek-v4.1-flash"))
+    assert(ls.contains("session  new  · /resume to pick up an earlier one"))
+    assert(ls.contains("/ commands   @ files   ! shell   ctrl+o tool details   esc stop"))
+}
+
+test "the berry is painted with the shades and the leaf" {
+    let ls = render(sample(), 100, viewkit.Style {})
+    assert(ls[0].contains("38;2;94;230;160m◥◣◢◤"))
+    assert(ls[5].contains("38;2;91;33;182m●"))
+    assert(ls[5].contains("38;2;76;29;149m●"))
+    let c = render(sample(), 100, viewkit.Style { tc: false })
+    assert(c[5].contains("38;5;54m●"))
+}
+
+test "the mode row only shows in orchestrator mode" {
+    let mut i = sample()
+    i.mode = ""
+    let ls = plain(render(i, 100, viewkit.Style {}))
+    assert(!ls.any(fn(l) => l.starts_with("mode ")))
+}
+
+test "narrow splash drops the berry, tiny falls back to one line" {
+    let n = plain(render(sample(), 50, viewkit.Style {}))
+    assert_eq(n[0], "█▀▄▀█ █▀█ █▀█ ▄▀█")
+    assert(!n.any(fn(l) => l.contains("◥")))
+    let t = plain(render(sample(), 20, viewkit.Style {}))
+    assert_eq(t, ["●● mora 0.1.0"])
+}
+
+test "every splash line fits its width, with and without colour" {
+    for w in [10, 20, 29, 30, 40, 59, 60, 61, 80, 120] {
+        for c in [true, false] {
+            for l in render(sample(), w, viewkit.Style { color: c }) {
+                assert(viewkit.width(l) <= w)
+            }
+        }
+    }
+}
+
+test "a resumed session says so and leaves out the hint" {
+    let mut i = sample()
+    i.session = "resumed 12 messages"
+    i.resume_hint = false
+    let ls = plain(render(i, 100, viewkit.Style {}))
+    assert(ls.contains("session  resumed 12 messages"))
+}
+
+test "without colour no splash line carries a colour escape (bold and dim stay)" {
+    for w in [10, 20, 29, 30, 40, 60, 100, 120] {
+        for l in render(sample(), w, viewkit.Style { color: false }) {
+            assert(!l.contains("38;"))
+            assert(!l.contains("48;"))
+            assert(!l.contains("m●"))
+        }
+    }
+}

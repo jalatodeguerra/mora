@@ -357,7 +357,10 @@ test "summaries per tool kind and failed counts" {
     let _ = run_tool(live, "3", "read", r#"{"path":"b"}"#, tool.ToolResult.text("1:a|x"), 2.0)
     let items = transcript.apply(live, outcome(types.StopReason.Stop, none), 3.0)
     let line = plain(transcript.render_item(items[0], 80, ST))
-    assert_eq(line, ["▸ 3 tools  read ×2 · bash   ✗ 1 failed   ✓ 2 ok"])
+    assert_eq(line.len(), 1)
+    assert(line[0].starts_with("◆ 3 tools  read ×2 · bash   ✗ 1 failed  ✓ 2"))
+    assert(line[0].ends_with("  ctrl+o"))
+    assert_eq(viewkit.width(line[0]), 80)
 }
 
 test "collapsed single tool, collapsed vs expanded group" {
@@ -371,9 +374,13 @@ test "collapsed single tool, collapsed vs expanded group" {
         0.0,
     )
     let single = transcript.apply(live, outcome(types.StopReason.Stop, none), 1.0)
+    let one = plain(transcript.render_item(single[0], 80, ST))
+    assert(one[0].starts_with("◆ read ai/parser.colibri   ✓ 3 lines"))
+    assert(one[0].ends_with("  ctrl+o"))
+    // no room for the hint: it is left out
     assert_eq(
-        plain(transcript.render_item(single[0], 80, ST)),
-        ["▸ read ai/parser.colibri   ✓ 3 lines"],
+        plain(transcript.render_item(single[0], 36, ST)),
+        ["◆ read ai/parser.colibri   ✓ 3 lines"],
     )
 
     let _ = run_tool(
@@ -395,12 +402,17 @@ test "collapsed single tool, collapsed vs expanded group" {
     let items = transcript.apply(live, outcome(types.StopReason.Stop, none), 4.0)
     let col = transcript.render_item(items[0], 80, ST)
     assert_eq(col.len(), 1)
-    let exp = plain(transcript.render_expanded(tools_of(items, 0), 80, ST))
-    assert(exp[0].starts_with("▾ 2 tools"))
+    let exp = plain(transcript.render_expanded(tools_of(items, 0), 80, ST)).map(
+        fn(l) => l.trim_end(),
+    )
+    assert(exp[0].starts_with("◆ 2 tools"))
+    assert(!exp[0].contains("ctrl+o"))
     assert(exp.any(fn(l) => l.contains("● ") || l.contains("✓ edit p.colibri")))
-    assert(exp.contains("      - a"))
-    assert(exp.contains("      + b"))
-    assert(exp.contains("      + c"))
+    assert(exp.contains("  ╭─ p.colibri  +2 −1"))
+    assert(exp.contains("  │     - a"))
+    assert(exp.contains("  │     + b"))
+    assert(exp.contains("  │     + c"))
+    assert(exp.contains("  ╰─"))
     assert(exp.contains("      error: x"))
     assert_fits(transcript.render_expanded(tools_of(items, 0), 20, ST), 20)
     // diff capped at 12 lines
@@ -415,8 +427,9 @@ test "collapsed single tool, collapsed vs expanded group" {
         0.0,
     )
     let it2 = transcript.apply(live2, outcome(types.StopReason.Stop, none), 1.0)
-    let e2 = plain(transcript.render_expanded(tools_of(it2, 0), 60, ST))
-    assert(e2.contains("      … 18 more"))
+    let e2 = plain(transcript.render_expanded(tools_of(it2, 0), 60, ST)).map(fn(l) => l.trim_end())
+    assert(e2.contains("  │ … 18 more"))
+    assert(e2.contains("  │   1 + x"))
 }
 
 fn json_str(s: str) -> str => "\"{s.replace("\n", "\\n")}\""
@@ -427,8 +440,9 @@ test "thinking: collapsed line and expanded text" {
     let items = transcript.apply(live, events.Event.TextDelta(text: "answer"), 12.0)
     assert_eq(
         plain(transcript.render_item(items[0], 60, ST)),
-        ["✻ thought for 2s · Ctrl+T to show"],
+        ["∴ thought for 2s{" ".repeat(60 - 16 - 6)}ctrl+t"],
     )
+    assert_eq(plain(transcript.render_item(items[0], 20, ST)), ["∴ thought for 2s"])
     live.show_thinking = true
     let _ = transcript.apply(
         live,
@@ -437,7 +451,7 @@ test "thinking: collapsed line and expanded text" {
     )
     let it2 = transcript.apply(live, events.Event.ToolCallStart(id: "x", name: "ls"), 21.0)
     let e = plain(transcript.render_item(it2[0], 60, ST))
-    assert_eq(e, ["✻ thought for 1s", "  second thought", "  line two"])
+    assert_eq(e, ["∴ thought for 1s", "  second thought", "  line two"])
 }
 
 test "live area: running group, subagents, thinking and answer tail" {
@@ -456,7 +470,7 @@ test "live area: running group, subagents, thinking and answer tail" {
     )
     transcript.set_tail(live, "2", "building\nerror: nope\nfine")
     let ls = plain(transcript.render_live(live, 80, ST, 0, 2.4))
-    assert_eq(ls[0], "⠋ 3 tools  read  now: bash sleep 5 0.4s (+1)")
+    assert_eq(ls[0], "◆ 3 tools  read  now: bash sleep 5 0.4s (+1)")
     assert_eq(ls[1], "    building")
     assert_eq(ls[2], "    error: nope")
 
@@ -478,7 +492,7 @@ test "live area: running group, subagents, thinking and answer tail" {
 
     let l3 = transcript.Live.new()
     let _ = transcript.apply(l3, events.Event.ThinkingDelta(text: "pondering"), 0.0)
-    assert_eq(plain(transcript.render_live(l3, 40, ST, 0, 1.0)), ["✻ pondering"])
+    assert_eq(plain(transcript.render_live(l3, 40, ST, 0, 1.0)), ["∴ pondering"])
     let l4 = transcript.Live.new()
     let _ = transcript.apply(l4, events.Event.TextDelta(text: "Para one.\n\nPara two\n"), 0.0)
     let d = transcript.drain_stable(l4, 40, ST)
@@ -643,13 +657,17 @@ test "hashline_edit shows +a -b and a diff in the expanded group" {
         0.0,
     )
     let items = transcript.apply(live, outcome(types.StopReason.Stop, none), 1.0)
-    assert_eq(
-        plain(transcript.render_item(items[0], 80, ST)),
-        ["▸ hashline_edit p.txt   ✓ +3 -2"],
+    assert(
+        plain(transcript.render_item(items[0], 80, ST))[0].starts_with(
+            "◆ hashline_edit p.txt   ✓ +3 -2",
+        ),
     )
-    let exp = plain(transcript.render_expanded(tools_of(items, 0), 80, ST))
-    assert(exp.any(fn(l) => l.contains("- 2 line(s) at 3:abc")))
-    assert(exp.any(fn(l) => l.contains("+ new two")))
+    let exp = plain(transcript.render_expanded(tools_of(items, 0), 80, ST)).map(
+        fn(l) => l.trim_end(),
+    )
+    assert(exp.contains("  ╭─ p.txt  +3 −2"))
+    assert(exp.any(fn(l) => l.contains("  3 - 2 line(s) at 3:abc")))
+    assert(exp.any(fn(l) => l.contains("  4 + new two")))
 }
 
 test "cap_rows cuts to the rows available and says how many were left out" {
@@ -679,7 +697,8 @@ test "tool progress shows the last five lines under the running tool and clears 
     )
     let _ = transcript.apply(live, events.Event.ToolProgress(call_id: "1", text: "ial\n"), 1.3)
     let ls = plain(transcript.render_live(live, 80, ST, 0, 1.5))
-    assert_eq(ls.len(), 6)
+    // the tool group line, five tail lines, then the running line
+    assert_eq(ls.len(), 7)
     assert_eq(ls[1], "    l3")
     assert_eq(ls[5], "    partial")
     let _ = transcript.apply(live, events.Event.ToolProgress(call_id: "zz", text: "x"), 1.6)
@@ -720,5 +739,101 @@ test "live tool output is stripped of escape sequences and control characters" {
     assert(ls.contains("    next"))
     for l in ls {
         assert(!l.contains("\u{1b}") && !l.contains("\u{7}"))
+    }
+}
+
+test "user message: bold accent chevron on a band that fills the row" {
+    let ls = transcript.render_item(transcript.Item.User(text: "hello there"), 30, ST)
+    assert_eq(ls[0], "")
+    assert_eq(ls[1].strip_ansi(), "› hello there{" ".repeat(30 - 13)}")
+    assert_eq(viewkit.width(ls[1]), 30)
+    assert(ls[1].starts_with("\u{1b}[48;2;21;18;31m"))
+    assert(ls[1].contains("\u{1b}[1;38;2;177;151;252m› "))
+    // a second line of a wrapped message is on the band too
+    let two = transcript.render_item(transcript.Item.User(text: "a\nb"), 20, ST)
+    assert_eq(two.len(), 3)
+    assert(two[2].starts_with("\u{1b}[48;2;21;18;31m"))
+    // without colour the text is plain
+    let nc = transcript.render_item(
+        transcript.Item.User(text: "hi"),
+        20,
+        viewkit.Style { color: false },
+    )
+    assert_eq(nc[1].strip_ansi(), "› hi")
+}
+
+test "orchestrator hand-offs and the running line" {
+    let live = transcript.Live.new()
+    let _ = transcript.apply(live, events.Event.AgentStart, 100.0)
+    let _ = transcript.apply(
+        live,
+        events.Event.ToolStart(call: call("h", "handoff", r#"{"plan":"repaint once\nthen test"}"#)),
+        101.0,
+    )
+    let items = transcript.apply(
+        live,
+        events.Event.Phase(phase: "execute", reason: "handoff", model: "p/m"),
+        102.0,
+    )
+    let hand = items[items.len() - 1]
+    assert_eq(
+        plain(transcript.render_item(hand, 80, ST)),
+        ["⇄ planner → executor  \"repaint once\""],
+    )
+    assert(transcript.render_item(hand, 80, ST)[0].contains("\u{1b}[38;2;125;211;252m⇄"))
+    let back = transcript.apply(
+        live,
+        events.Event.Phase(phase: "plan", reason: "errors", model: "p/m"),
+        103.0,
+    )
+    assert_eq(
+        plain(transcript.render_item(back[back.len() - 1], 80, ST)),
+        ["⇄ executor → planner  repeated errors"],
+    )
+    let start = transcript.Item.Handoff(phase: "plan", reason: "start", model: "p/big", text: "")
+    assert_eq(plain(transcript.render_item(start, 80, ST)), ["⇄ planner  p/big"])
+    assert_fits(transcript.render_item(hand, 12, ST), 12)
+
+    live.phase = "execute"
+    let _ = transcript.apply(live, events.Event.ThinkingDelta(text: "hm"), 104.0)
+    let ls = plain(transcript.render_live(live, 60, ST, 3, 138.0))
+    assert_eq(ls[ls.len() - 1], "⠸ thinking  · executor · 38s{" ".repeat(60 - 28 - 11)}esc to stop")
+    live.phase = ""
+    let l2 = plain(transcript.render_live(live, 60, ST, 3, 138.0))
+    assert(l2[l2.len() - 1].starts_with("⠸ thinking  · 38s"))
+    assert_fits(transcript.render_live(live, 20, ST, 3, 138.0), 20)
+}
+
+test "a !cmd or compaction job shows the running line with spinner, elapsed time and esc to stop" {
+    let l = transcript.busy_line("running !make test", 100.0, 60, ST, 3, 107.0)
+    let p = l.strip_ansi()
+    assert(p.starts_with("{viewkit.spinner(3)} running !make test  · 7.0s"))
+    assert(p.ends_with("esc to stop"))
+    assert_eq(viewkit.width(p), 60)
+    for w in [5, 20, 30] {
+        assert(viewkit.width(transcript.busy_line("compacting", 0.0, w, ST, 0, 1.0)) <= w)
+    }
+}
+
+test "the diff gutter widens for line numbers of four digits and the text still fits" {
+    let live = transcript.Live.new()
+    let _ = run_tool(
+        live,
+        "1",
+        "hashline_edit",
+        r#"{"path":"p.txt","edits":[{"op":"replace","start":"1000:abc","end":"1001:def","text":"new one\nnew two"}]}"#,
+        tool.ToolResult.text("Edited p.txt (1 edit(s))."),
+        0.0,
+    )
+    let items = transcript.apply(live, outcome(types.StopReason.Stop, none), 1.0)
+    for w in [44, 80] {
+        let exp = plain(transcript.render_expanded(tools_of(items, 0), w, ST)).map(
+            fn(l) => l.trim_end(),
+        )
+        assert(exp.any(fn(l) => l.contains("│ 1000 - 2 line(s) at 1000:abc")))
+        assert(exp.any(fn(l) => l.contains("│ 1001 + new two")))
+        for l in exp {
+            assert(viewkit.width(l) <= w)
+        }
     }
 }

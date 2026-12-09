@@ -6,6 +6,7 @@ import str
 import agent.compaction
 import ai.types
 import cli.config
+import tui.ansi
 import tui.viewkit
 import util.jsonx
 
@@ -526,6 +527,8 @@ pub struct View {
     pub text: str = ""
     /// The row that was just saved (shows a `saved` mark).
     pub saved_key: str = ""
+    /// The file the settings live in, shown at the right of the title (empty: nothing).
+    pub path: str = ""
 }
 
 pub const HINT = "↑↓ move · ←→ change · Enter edit/pick · Space toggle · r reset · Esc close"
@@ -589,19 +592,18 @@ pub fn control(r: Row, v: View, selected: bool) -> str {
     }
 }
 
-/// The right part of a row: the control and its tags. A selected row stays unpainted (the whole
-/// line is reversed).
+/// The right part of a row: the control and its tags. The selected row's value is the lightest
+/// berry shade; a value still at its default is dim.
 fn right_part(r: Row, v: View, selected: bool, st: viewkit.Style) -> str {
     let c = control(r, v, selected)
     let dimmed = r.unset && !(selected && v.editing)
     let saved = r.key == v.saved_key && !r.key.is_empty()
-    if selected {
-        let d = if dimmed { " default" } else { "" }
-        let n = if r.next { "  (next start)" } else { "" }
-        let s = if saved { "  ✓ saved" } else { "" }
-        return "{c}{d}{n}{s}"
+    let tone = if selected { viewkit.Tone.Bright } else { viewkit.Tone.Value }
+    let mut out = if dimmed {
+        "{viewkit.paint(st, tone, c)}{viewkit.paint(st, viewkit.Tone.Dim, " default")}"
+    } else {
+        viewkit.paint(st, tone, c)
     }
-    let mut out = if dimmed { viewkit.paint(st, viewkit.Tone.Dim, "{c} default") } else { c }
     if r.next {
         out = "{out}{viewkit.paint(st, viewkit.Tone.Dim, "  (next start)")}"
     }
@@ -611,34 +613,40 @@ fn right_part(r: Row, v: View, selected: bool, st: viewkit.Style) -> str {
     return out
 }
 
-fn row_line(
-    r: Row,
-    v: View,
-    selected: bool,
-    name_w: int,
-    inner: int,
-    w: int,
-    st: viewkit.Style,
-) -> str {
+/// One row inside `inner` columns: `▌ Name` (accent bar, bold name, on a band) when selected,
+/// else two spaces and the name; the value flush right.
+fn row_line(r: Row, v: View, selected: bool, name_w: int, inner: int, st: viewkit.Style) -> str {
     let name = viewkit.pad_to(viewkit.fit(r.name, name_w), name_w)
     if r.kind == Kind.Info {
-        return viewkit.fit(
-            viewkit.paint(st, viewkit.Tone.Dim, "  {name}  {r.value}"),
-            w,
-        )
+        return viewkit.fit(viewkit.paint(st, viewkit.Tone.Dim, "  {name}  {r.value}"), inner)
     }
     let right = right_part(r, v, selected, st)
     let gap = (inner - 2 - name_w - viewkit.width(right)).max(2)
     if selected {
-        let plain = viewkit.fit("› {name}{viewkit.spaces(gap)}{right}", w)
-        return viewkit.paint(st, viewkit.Tone.Reverse, viewkit.pad_to(plain, inner.min(w)))
+        let line = "{viewkit.paint(st, viewkit.Tone.Accent, "▌")} {viewkit.paint(st, viewkit.Tone.Bold, name)}{viewkit.spaces(gap)}{right}"
+        return viewkit.band(st, ansi.Hue.Select, viewkit.fit(line, inner), inner)
     }
-    return viewkit.fit("  {name}{viewkit.spaces(gap)}{right}", w)
+    return viewkit.fit("  {name}{viewkit.spaces(gap)}{right}", inner)
 }
 
-/// The panel: a title, the rows under dim section headers (the selected one reversed, its
-/// description under the rows) and the key hint, at most `max` lines of at most `w` columns. The
-/// rows scroll with the selection.
+/// `MODEL ────────` : the section in small accent capitals and a faint rule to the edge.
+fn section_line(sec: str, inner: int, st: viewkit.Style) -> str {
+    let caps = sec.to_upper()
+    let rule = "─".repeat((inner - viewkit.width(caps) - 1).max(0))
+    return viewkit.fit(
+        "{viewkit.paint(st, viewkit.Tone.Accent, caps)} {viewkit.paint(st, viewkit.Tone.Track, rule)}",
+        inner,
+    )
+}
+
+/// Rows needed for the boxed panel (borders, title, a section header, a row, description and
+/// hint); with fewer the panel is drawn without the box.
+pub const BOX_MIN_ROWS = 8
+
+/// The panel: a rounded box with a title, the rows under accent section headers (the selected
+/// one on a band, its description under the rows) and the key hint, at most `max` lines of at
+/// most `w` columns. The rows scroll with the selection. Short terminals get the same content
+/// without the box.
 pub fn render(
     rows: List[Row],
     sel: int,
@@ -663,14 +671,16 @@ pub fn render(
             let r = rows[sel.max(0).min(n - 1)]
             tight.push(
                 viewkit.fit(
-                    "{viewkit.paint(st, viewkit.Tone.Accent, "› ")}{r.name}  {shown_value(r)}",
+                    "{viewkit.paint(st, viewkit.Tone.Accent, "▌")} {r.name}  {shown_value(r)}",
                     w,
                 ),
             )
         }
         return tight
     }
-    let inner = w.min(72).max(20)
+    let boxed = max >= BOX_MIN_ROWS && w >= 30
+    let bw = w.min(84)
+    let inner = if boxed { bw - 4 } else { w.min(72).max(1) }
     let mut name_w = 0
     for r in rows {
         name_w = name_w.max(viewkit.width(r.name))
@@ -683,33 +693,60 @@ pub fn render(
         let r = rows[i]
         let sec = section(r)
         if sec != last {
-            body.push(viewkit.fit(viewkit.paint(st, viewkit.Tone.Dim, "  {sec}"), w))
+            body.push(
+                if boxed {
+                    section_line(sec, inner, st)
+                } else {
+                    viewkit.fit(viewkit.paint(st, viewkit.Tone.Dim, "  {sec}"), w)
+                },
+            )
             last = sec
         }
         if i == sel {
             sel_line = body.len()
         }
-        body.push(row_line(r, v, i == sel, name_w, inner, w, st))
+        body.push(row_line(rows[i], v, i == sel, name_w, inner, st))
     }
-    let cap = max - 3
+    let chrome = if boxed { 5 } else { 3 }
+    let cap = max - chrome
     let mut from = 0
     if body.len() > cap {
         from = (sel_line - cap / 2).max(0).min(body.len() - cap)
     }
     let to = (from + cap).min(body.len())
     let pos = if body.len() > cap { "  {sel + 1}/{n}" } else { "" }
-    let out: List[str] = [viewkit.fit(viewkit.paint(st, viewkit.Tone.Dim, "  settings{pos}"), w)]
-    for i in from..to {
-        out.push(body[i])
-    }
     let desc = if n > 0 { rows[sel.max(0).min(n - 1)].desc } else { "" }
-    out.push(viewkit.fit(viewkit.paint(st, viewkit.Tone.Dim, "  {desc}"), w))
-    out.push(
-        viewkit.fit(
-            viewkit.paint(st, viewkit.Tone.Dim, "  {if v.editing { HINT_EDIT } else { HINT }}"),
-            w,
-        ),
-    )
+    let hint = if v.editing { HINT_EDIT } else { HINT }
+    if !boxed {
+        let out: List[str] = [
+            viewkit.fit(viewkit.paint(st, viewkit.Tone.Dim, "  settings{pos}"), w),
+        ]
+        for i in from..to {
+            out.push(body[i])
+        }
+        out.push(viewkit.fit(viewkit.paint(st, viewkit.Tone.Dim, "  {desc}"), w))
+        out.push(viewkit.fit(viewkit.paint(st, viewkit.Tone.Dim, "  {hint}"), w))
+        return out
+    }
+    let bar = viewkit.paint(st, viewkit.Tone.Border, "│")
+    let line = fn(c: str) => "{bar} {viewkit.pad_to(viewkit.fit(c, inner), inner)} {bar}"
+    let title = viewkit.paint(st, viewkit.Tone.Bold, "settings{pos}")
+    let room = inner - viewkit.width(title) - 2
+    let path = if v.path.is_empty() || room < 8 {
+        ""
+    } else {
+        let p = viewkit.fit(v.path, room)
+        "{viewkit.spaces(room - viewkit.width(p) + 2)}{viewkit.paint(st, viewkit.Tone.Dim, p)}"
+    }
+    let rule = "─".repeat(bw - 2)
+    let out: List[str] = [viewkit.paint(st, viewkit.Tone.Border, "╭{rule}╮")]
+    out.push(line("{title}{path}"))
+    for i in from..to {
+        out.push(line(body[i]))
+    }
+    out.push(line(viewkit.paint(st, viewkit.Tone.Dim, desc)))
+    out.push(line(viewkit.paint(st, viewkit.Tone.Dim, hint)))
+    out.push(viewkit.paint(st, viewkit.Tone.Border, "╰{rule}╯"))
     return out
 }
 
@@ -1163,7 +1200,7 @@ test "the panel never exceeds the rows it is given and scrolls with the selectio
     let st = viewkit.Style { color: false }
     for max in [0, 1, 2, 3, 4, 5, 8, 30] {
         for sel in [0, 5, 11, 15] {
-            for w in [20, 40, 60, 120] {
+            for w in [1, 2, 5, 10, 19, 20, 29, 30, 40, 60, 120] {
                 let out = render(rows, sel, w, max, st, View { saved_key: "shell" })
                 assert(out.len() <= max)
                 for l in out {
@@ -1182,16 +1219,21 @@ test "the panel never exceeds the rows it is given and scrolls with the selectio
     assert(small.join("\n").contains("Show thinking"))
     // everything fits: title, 8 headers, 21 rows, description and hint
     let all = render(rows, 0, 80, 40, st, View {})
-    assert_eq(all.len(), rows.len() + 8 + 3)
-    assert(all[2].contains("› Model"))
-    assert(all[2].contains("▸"))
+    // plus the top and bottom border of the box
+    assert_eq(all.len(), rows.len() + 8 + 3 + 2)
+    assert(all[0].starts_with("╭"))
+    assert(all[all.len() - 1].starts_with("╰"))
+    assert(all[2].starts_with("│ MODEL ─"))
+    assert(all[3].strip_ansi().contains("▌ Model"))
+    assert(all[3].contains("▸"))
+    assert(all[1].contains("settings"))
 }
 
 test "the selected row shows its description and controls show inline" {
     let rows = rows_of(r#"{"edit_mode":"replace","compaction":{"enabled":false}}"#)
     let st = viewkit.Style { color: false }
     let out = render(rows, 2, 80, 40, st, View { saved_key: "edit_mode" })
-    let txt = out.join("\n")
+    let txt = out.join("\n").strip_ansi()
     assert(txt.contains("‹ replace ›"))
     assert(txt.contains("(next start)"))
     assert(txt.contains("✓ saved"))
@@ -1200,17 +1242,17 @@ test "the selected row shows its description and controls show inline" {
     assert(txt.contains("‹ 16384 › default"))
     assert(txt.contains("[on] default") == false)
     // only the selected row's description is shown
-    assert(out[out.len() - 2].contains("hashline anchors or string replace"))
+    assert(out[out.len() - 3].contains("hashline anchors or string replace"))
     assert(!txt.contains("prompt-cache header"))
     assert(
-        out[out.len() - 1].contains(
+        out[out.len() - 2].contains(
             "↑↓ move · ←→ change · Enter edit/pick · Space toggle · r reset · Esc close",
         ),
     )
     // editing shows the typed text in the cell
     let ed = render(rows, 6, 80, 40, st, View { editing: true, text: "123" })
     assert(ed.join("\n").contains("✎ 123▏"))
-    assert(ed[ed.len() - 1].contains("Enter confirm"))
+    assert(ed[ed.len() - 2].contains("Enter confirm"))
 }
 
 test "orchestrator rows: a toggle and two model pickers with off, saved under orchestrator" {
@@ -1251,4 +1293,23 @@ test "the vision model row opens the model picker with an off row" {
     assert_eq(shown_value(row_of(rows_of("{{}}"), "vision.model")), "default (off)")
     assert(is_act(react(row_of(rows, "vision.model"), Input.Enter, lim()), "advisor"))
     assert_eq(section(row_of(rows, "vision.model")), "Vision")
+}
+
+test "the boxed panel: border, accent section caps, the path at the right, the selected band" {
+    let rows = rows_of("{{}}")
+    let out = render(rows, 0, 60, 40, viewkit.Style {}, View { path: "~/.mora/config.json" })
+    for l in out {
+        assert_eq(viewkit.width(l), 60)
+    }
+    assert(out[0].contains("\u{1b}[38;2;58;52;80m╭"))
+    assert(out[1].strip_ansi().contains("settings"))
+    assert(out[1].strip_ansi().contains("~/.mora/config.json │"))
+    assert(out[2].contains("\u{1b}[38;2;177;151;252mMODEL"))
+    assert(out[2].contains("\u{1b}[38;2;44;38;64m─"))
+    // the selected row sits on the band and has the accent bar
+    assert(out[3].contains("\u{1b}[48;2;30;24;48m"))
+    assert(out[3].contains("\u{1b}[38;2;177;151;252m▌"))
+    assert(!out[4].contains("48;2;30;24;48"))
+    let nc = render(rows, 0, 60, 40, viewkit.Style { color: false }, View {})
+    assert(nc[3].strip_ansi().contains("▌ Model"))
 }

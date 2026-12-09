@@ -2,6 +2,7 @@
 /// agent coroutine, a timer and the signal watcher all feed. State changes happen only in
 /// `Ui.handle`; `Ui.draw` turns the state into one frame (commit finished lines, redraw the live
 /// area) through `tui.screen`.
+import fs
 import io
 import os
 import term
@@ -22,6 +23,7 @@ import resources.templates
 import session.jsonl
 import tools.bash
 import tui.ansi
+import tui.banner
 import tui.commands
 import tui.editor
 import tui.history
@@ -116,6 +118,9 @@ class Ui {
     running: bool = false
     /// `compact` or `shell` while one of those jobs runs, else empty.
     busy: str = ""
+    /// What the busy job shows in the running line (`running !ls`, `compacting`), and when it began.
+    busy_label: str = ""
+    busy_start: float = 0.0
     menu: commands.Menu? = none
     frame: int = 0
     tick_pending: bool = false
@@ -140,6 +145,8 @@ class Ui {
     run_cache: int = 0
     ctx_tokens: int = 0
     ctx_window: int = 0
+    /// The last run ended with an error (the footer dot turns rose).
+    last_failed: bool = false
     model_name: str = ""
     /// Model picked with `/model`; `/new` and `/resume` build their agent with it.
     model_ref: types.ModelRef? = none
@@ -323,11 +330,41 @@ fn clip(s: str, n: int) -> str {
     return "{s.get(0..cut) or ""}…"
 }
 
-fn banner_text() -> str {
-    return "mora {providers.VERSION} · / for commands · @ for files · ! for shell"
-}
-
 impl Ui {
+    /// What the start screen says about this session.
+    fn banner_info(self, resumed: int) -> banner.Info {
+        let extra: List[str] = []
+        if fs.exists("{self.b.cwd}/AGENTS.md") {
+            extra.push("AGENTS.md")
+        } else if fs.exists("{self.b.cwd}/CLAUDE.md") {
+            extra.push("CLAUDE.md")
+        }
+        let ns = self.b.skills.len()
+        if ns > 0 {
+            extra.push("{ns} skill{if ns == 1 { "" } else { "s" }}")
+        }
+        let mut mode = ""
+        if let some(o) = self.b.agent_cfg.orchestrator {
+            if !o.planner.is_empty() && !o.executor.is_empty() {
+                mode = "planner {o.planner[0].model} → executor {o.executor[0].model}"
+            }
+        }
+        let model = match self.model_ref {
+            some(m) => m.to_str()
+            none    => self.b.models[0].to_str()
+        }
+        return banner.Info {
+            version: providers.VERSION,
+            model: model,
+            ctx_window: self.ctx_window,
+            cwd: commands.short_cwd(self.b.cwd, self.home_dir),
+            project_extra: extra.join(" · "),
+            mode: mode,
+            session: if resumed > 0 { "resumed {resumed} messages" } else { "new" },
+            resume_hint: resumed == 0,
+        }
+    }
+
     fn animating(self) -> bool {
         return self.running
             || !self.busy.is_empty()
@@ -376,7 +413,6 @@ impl Ui {
             cwd: commands.short_cwd(self.b.cwd, self.home_dir),
             branch: self.branch,
             model: self.model_name,
-            working: self.running || !self.busy.is_empty(),
             waiting: self.asking.is_some(),
             frame: self.frame,
             ctx_tokens: self.ctx_tokens,
@@ -388,6 +424,7 @@ impl Ui {
             todo_total: n,
             subagents: self.live.subs.len(),
             hint: self.hint,
+            failed: self.last_failed,
         }
     }
 
@@ -434,6 +471,18 @@ impl Ui {
     fn live_frame(self) -> (List[str], (int, int)?) {
         let now = time.now()
         let lines: List[str] = transcript.render_live(self.live, self.w, self.st, self.frame, now)
+        if !self.running && !self.busy.is_empty() && self.live.compacting.is_empty() {
+            lines.push(
+                transcript.busy_line(
+                    self.busy_label,
+                    self.busy_start,
+                    self.w,
+                    self.st,
+                    self.frame,
+                    now,
+                ),
+            )
+        }
         let below: List[str] = self.q.render(self.w, self.st)
         if let some(m) = self.menu {
             // as many rows as fit above the editor box (3 rows) and the footer
@@ -443,12 +492,14 @@ impl Ui {
                 below.push(l)
             }
         }
-        let border = if self.running || !self.busy.is_empty() {
-            ansi.WARN_SGR
+        let working = self.running || !self.busy.is_empty()
+        let border = self.theme.code(if working { ansi.Hue.Border } else { ansi.Hue.Berry })
+        let mut hint = if self.running {
+            "⏎ steer · alt+⏎ queue"
         } else {
-            ansi.GREY_SGR
+            "⏎ send · ctrl+j newline"
         }
-        let mut ph = "Message mora"
+        let mut ph = "Ask mora to build, fix or explain…"
         if let some(p) = self.asking {
             // rows left for the panel: the editor box (at least 3) and the footer stay
             let room = self.h - lines.len() - below.len() - 4
@@ -456,9 +507,11 @@ impl Ui {
                 below.push(l)
             }
             ph = if p.typing { p.placeholder() } else { "Answer the question above" }
+            hint = ""
         }
         if let some(f) = self.form {
             ph = f.placeholder()
+            hint = ""
             if self.menu.is_none() {
                 below.push(
                     viewkit.fit(viewkit.paint(self.st, viewkit.Tone.Dim, "  {f.header()}"), self.w),
@@ -467,6 +520,7 @@ impl Ui {
         }
         if self.set_input {
             ph = "value, or empty"
+            hint = ""
             for r in self.set_rows {
                 if r.key == self.set_key {
                     below.push(
@@ -482,7 +536,7 @@ impl Ui {
                 }
             }
         }
-        let view = self.ed.render(self.w, self.theme, border, placeholder: ph)
+        let view = self.ed.render(self.w, self.theme, border, placeholder: ph, hint: hint)
         let panel = self.expanded_panel(lines.len() + below.len() + view.lines.len() + 1)
         for l in panel {
             lines.push(l)
@@ -493,6 +547,7 @@ impl Ui {
                 editing: self.set_input,
                 text: self.ed.text(),
                 saved_key: self.saved_key,
+                path: commands.short_cwd("{self.b.home}/config.json", self.home_dir),
             }
             for l in settings.render(self.set_rows, self.set_sel, self.w, room, self.st, sv) {
                 lines.push(l)
@@ -617,6 +672,7 @@ impl Ui {
                 self.refresh_ctx()
             }
             AgentEnd(o) => {
+                self.last_failed = o.stop == types.StopReason.Error
                 self.tok_in += o.usage.input
                 self.tok_out += o.usage.output
                 self.cache_read += o.usage.cache_read
@@ -1324,6 +1380,8 @@ impl Ui {
             "compact" => {
                 if self.need_idle("/compact") {
                     self.busy = "compact"
+                    self.busy_label = "compacting"
+                    self.busy_start = time.now()
                     self.compact_events = false
                     let _ = go compact_job(self.agent, args, self.ch)
                 }
@@ -2178,7 +2236,7 @@ impl Ui {
         }
         self.scr.reset()
         self.history = []
-        self.commit_items([transcript.Item.Banner(text: banner_text())])
+        self.commit_items([transcript.Item.Splash(info: self.banner_info(0))])
     }
 
     fn reset_conversation(self) {
@@ -2381,6 +2439,8 @@ impl Ui {
             return
         }
         self.busy = "shell"
+        self.busy_label = "running !{cmd}"
+        self.busy_start = time.now()
         let ab = abort.Abort.new()
         self.shell_abort = some(ab)
         self.pending.push(
@@ -2503,10 +2563,9 @@ fn run(b: cli_app.Built, ch: Channel[Msg]) -> int {
     let reader = go read_terminal(ch)
     let timer = go ticker(ui)
 
-    ui.commit_items([transcript.Item.Banner(text: banner_text())])
+    ui.commit_items([transcript.Item.Splash(info: ui.banner_info(b.agent.messages().len()))])
     if !b.agent.messages().is_empty() {
         ui.replay(b.agent.messages(), 12)
-        ui.notice(transcript.Level.Dim, "resumed {b.agent.messages().len()} messages")
     }
     ui.draw()
 

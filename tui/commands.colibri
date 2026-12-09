@@ -1,6 +1,7 @@
 /// The pure logic of the interactive UI: input parsing (`/command`, `!shell`), menus with fuzzy
 /// filtering, the queue of steering / follow-up messages and the footer. Nothing here touches the
 /// terminal or the agent, so it is all unit tested.
+import tui.ansi
 import tui.viewkit
 
 // ---- slash commands -------------------------------------------------------------------------
@@ -255,10 +256,13 @@ impl Menu {
         return m
     }
 
-    /// Item rows to show: `avail` rows are free for the menu (its title and scroll hint take 2),
+    /// Item rows to show: `avail` rows are free for the menu (its title and scroll hint take 2, the
+    /// box of a picker 2 more),
     /// at least `PICKER_MIN_ROWS` and at most `cap`.
     pub fn fit_rows(self, avail: int, cap: int) {
-        self.rows = (avail - 2).max(PICKER_MIN_ROWS).min(cap)
+        // a picker's box takes two more rows (its borders)
+        let chrome = if self.kind.is_picker() { 4 } else { 2 }
+        self.rows = (avail - chrome).max(PICKER_MIN_ROWS).min(cap)
     }
 
     /// Re-filters; the selection returns to the best match.
@@ -371,13 +375,31 @@ impl Menu {
     /// The rows, each at most `w` columns: an optional title row, a window of `rows` items
     /// around the selection with a `›` mark, a dim scroll hint when the list scrolls, and a dim
     /// "no match" row when nothing matches.
+    ///
+    /// Pickers (not the slash and file menus) are drawn in a rounded box of border grey.
     pub fn render(self, w: int, st: viewkit.Style) -> List[str] {
+        if !self.kind.is_picker() || w < 24 {
+            return self.render_rows(w, st)
+        }
+        let bw = w.min(100)
+        let inner = bw - 4
+        let bar = viewkit.paint(st, viewkit.Tone.Border, "│")
+        let rule = "─".repeat(bw - 2)
+        let out: List[str] = [viewkit.paint(st, viewkit.Tone.Border, "╭{rule}╮")]
+        for l in self.render_rows(inner, st) {
+            out.push("{bar} {viewkit.pad_to(l, inner)} {bar}")
+        }
+        out.push(viewkit.paint(st, viewkit.Tone.Border, "╰{rule}╯"))
+        return out
+    }
+
+    fn render_rows(self, w: int, st: viewkit.Style) -> List[str] {
         let out: List[str] = []
         if !self.title.is_empty() {
-            out.push(viewkit.fit(viewkit.paint(st, viewkit.Tone.Dim, "  {self.title}"), w))
+            out.push(viewkit.fit(viewkit.paint(st, viewkit.Tone.Bold, "  {self.title}"), w))
         }
         if self.shown.is_empty() {
-            out.push(viewkit.paint(st, viewkit.Tone.Dim, "  no match"))
+            out.push(viewkit.fit(viewkit.paint(st, viewkit.Tone.Dim, "  no match"), w))
             return out
         }
         let n = self.shown.len()
@@ -392,7 +414,7 @@ impl Menu {
         for i in from..to {
             let it = self.shown[i]
             if it.skip {
-                let tone = if it.header { viewkit.Tone.Bold } else { viewkit.Tone.Dim }
+                let tone = if it.header { viewkit.Tone.Accent } else { viewkit.Tone.Dim }
                 let pre = if it.header { "" } else { "  " }
                 out.push(viewkit.fit(viewkit.paint(st, tone, "{pre}  {it.label}"), w))
                 continue
@@ -404,19 +426,15 @@ impl Menu {
                 "  {viewkit.paint(st, viewkit.Tone.Dim, it.desc.replace("\n", " "))}"
             }
             if i == self.sel {
-                out.push(
-                    viewkit.fit(
-                        "{viewkit.paint(st, viewkit.Tone.Accent, "› ")}{viewkit.paint(st, viewkit.Tone.AccentBold, label)}{desc}",
-                        w,
-                    ),
-                )
+                let line = "{viewkit.paint(st, viewkit.Tone.Accent, "▌")} {viewkit.paint(st, viewkit.Tone.Bold, label)}{desc}"
+                out.push(viewkit.band(st, ansi.Hue.Select, viewkit.fit(line, w), w))
             } else {
                 out.push(viewkit.fit("  {label}{desc}", w))
             }
         }
         let hint = scroll_hint(from, to, n)
         if !hint.is_empty() {
-            out.push(viewkit.paint(st, viewkit.Tone.Dim, "  {hint}"))
+            out.push(viewkit.fit(viewkit.paint(st, viewkit.Tone.Dim, "  {hint}"), w))
         }
         return out
     }
@@ -533,7 +551,6 @@ pub struct Footer {
     pub cwd: str = ""
     pub branch: str = ""
     pub model: str = ""
-    pub working: bool = false
     /// A question of the model is open: the footer says the run waits for the user.
     pub waiting: bool = false
     pub frame: int = 0
@@ -548,6 +565,8 @@ pub struct Footer {
     pub subagents: int = 0
     /// A transient message replacing the model (Ctrl+C hint, errors).
     pub hint: str = ""
+    /// The last run ended with an error: the dot turns rose.
+    pub failed: bool = false
 }
 
 /// `cwd` with the home directory shown as `~`.
@@ -574,15 +593,46 @@ pub fn cache_percent(input: int, cache_read: int) -> int? {
     return some(cache_read * 100 / total)
 }
 
-/// The right part of the footer: `ctx 38% · 12.4k↑ 1.1k↓ · cache 97% · todo 3/7 · 2 subagents`,
-/// without the parts that have nothing to say.
-pub fn footer_right(f: Footer) -> str {
-    let parts: List[str] = []
-    if f.ctx_window > 0 && f.ctx_tokens > 0 {
-        parts.push("ctx {(f.ctx_tokens * 100 / f.ctx_window).min(999)}%")
+/// Cells of the context meter.
+pub const METER_CELLS = 10
+
+/// Filled cells of the meter for `pct` percent: none at 0, at least one above it, at most all.
+pub fn meter_filled(pct: int) -> int {
+    if pct <= 0 {
+        return 0
     }
+    return ((pct + 5) / 10).max(1).min(METER_CELLS)
+}
+
+/// `ctx ▰▰▰▱▱▱▱▱▱▱ 34%`: filled cells in the accent, empty ones in the track colour (hollow
+/// cells without colour, so that the meter still reads).
+pub fn ctx_meter(pct: int, st: viewkit.Style) -> str {
+    let n = meter_filled(pct)
+    let full = viewkit.paint(st, viewkit.Tone.Accent, "▰".repeat(n))
+    let empty = if st.color {
+        viewkit.paint(st, viewkit.Tone.Track, "▰".repeat(METER_CELLS - n))
+    } else {
+        "▱".repeat(METER_CELLS - n)
+    }
+    return "{viewkit.paint(st, viewkit.Tone.Dim, "ctx")} {full}{empty} {viewkit.paint(st, viewkit.Tone.Dim, "{pct.min(999)}%")}"
+}
+
+/// The context use in percent, or none when the window is unknown.
+pub fn ctx_percent(f: Footer) -> int? {
+    if f.ctx_window <= 0 {
+        return none
+    }
+    return some(f.ctx_tokens * 100 / f.ctx_window)
+}
+
+fn sep(st: viewkit.Style) -> str => viewkit.paint(st, viewkit.Tone.Border, "│")
+
+/// The parts of the right side that are not the meter: `↑ 12.4k  ↓ 1.1k`, `cache 97%`,
+/// `todo 3/7`, `2 subagents`, plain text.
+pub fn footer_extras(f: Footer) -> List[str] {
+    let parts: List[str] = []
     if f.tok_in > 0 || f.tok_out > 0 {
-        parts.push("{viewkit.tokens(f.tok_in)}↑ {viewkit.tokens(f.tok_out)}↓")
+        parts.push("↑ {viewkit.tokens(f.tok_in)}  ↓ {viewkit.tokens(f.tok_out)}")
     }
     if let some(p) = cache_percent(f.tok_in, f.cache_read) {
         parts.push("cache {p}%")
@@ -593,31 +643,64 @@ pub fn footer_right(f: Footer) -> str {
     if f.subagents > 0 {
         parts.push("{f.subagents} subagent{if f.subagents == 1 { "" } else { "s" }}")
     }
-    return parts.join(" · ")
+    return parts
 }
 
-/// The footer line, exactly `w` columns wide at most: left part (cwd, branch, model) cut to make
-/// room for the right part.
+/// The right part of the footer, richest first: extras and meter, the meter alone, `ctx NN%`.
+fn right_variants(f: Footer, st: viewkit.Style) -> List[str] {
+    let dim = fn(s: str) => viewkit.paint(st, viewkit.Tone.Dim, s)
+    let extras = footer_extras(f).map(dim)
+    let out: List[str] = []
+    if let some(p) = ctx_percent(f) {
+        let meter = ctx_meter(p, st)
+        let all: List[str] = extras.clone()
+        all.push(meter)
+        out.push(all.join("  {sep(st)}  "))
+        out.push(meter)
+        out.push(dim("ctx {p.min(999)}%"))
+    } else if !extras.is_empty() {
+        out.push(extras.join("  {sep(st)}  "))
+        out.push(extras[0])
+    }
+    return out
+}
+
+/// The footer line, at most `w` columns wide: `● model │ cwd │ branch` on the left (the dot is
+/// leaf green, rose after a failed run), extras and the context meter on the right. The right
+/// side loses parts before the left side is cut.
 pub fn footer_line(f: Footer, w: int, st: viewkit.Style) -> str {
-    let right = footer_right(f)
-    let left_parts: List[str] = []
-    if f.waiting {
-        left_parts.push("{viewkit.spinner(f.frame)} waiting for your answer")
-    } else if f.working {
-        left_parts.push("{viewkit.spinner(f.frame)} working")
+    let dim = fn(s: str) => viewkit.paint(st, viewkit.Tone.Dim, s)
+    let dot = viewkit.paint(st, if f.failed { viewkit.Tone.Err } else { viewkit.Tone.Ok }, "●")
+    let gap = "  {sep(st)}  "
+    let state = if f.waiting {
+        "{viewkit.paint(st, viewkit.Tone.Accent, viewkit.spinner(f.frame))} {dim("waiting for your answer")}"
+    } else {
+        "{dot} {dim(if f.hint.is_empty() { f.model } else { f.hint })}"
     }
-    left_parts.push(f.cwd)
-    if !f.branch.is_empty() {
-        left_parts.push(f.branch)
+    let rest: List[str] = [f.cwd, f.branch].filter(fn(p) => !p.is_empty()).map(dim)
+    let left_parts: List[str] = [state]
+    for p in rest {
+        left_parts.push(p)
     }
-    left_parts.push(if f.hint.is_empty() { f.model } else { f.hint })
-    let left = left_parts.filter(fn(p) => !p.is_empty()).join(" · ")
+    let left = left_parts.join(gap)
+    let lw = viewkit.width(left)
+    let mut right = ""
+    for r in right_variants(f, st) {
+        right = r
+        // the whole left side fits next to this variant
+        if lw + viewkit.width(r) + 2 <= w {
+            break
+        }
+    }
     let rw = viewkit.width(right)
-    let room = if rw == 0 { w } else { w - rw - 2 }
-    let left_cut = viewkit.fit(left, room.max(0))
-    let gap = (w - viewkit.width(left_cut) - rw).max(1)
-    let line = "{viewkit.paint(st, viewkit.Tone.Dim, left_cut)}{viewkit.spaces(gap)}{viewkit.paint(st, viewkit.Tone.Dim, right)}"
-    return viewkit.fit(line, w)
+    // a right side that would leave the left under 16 columns is dropped
+    if rw > 0 && w - rw - 2 < lw.min(16) {
+        right = ""
+    }
+    let rw2 = viewkit.width(right)
+    let left_cut = if rw2 == 0 { viewkit.fit(left, w) } else { viewkit.fit(left, w - rw2 - 2) }
+    let pad = (w - viewkit.width(left_cut) - rw2).max(1)
+    return viewkit.fit("{left_cut}{viewkit.spaces(pad)}{right}", w)
 }
 
 /// The key reference printed by `/hotkeys`.
@@ -753,17 +836,54 @@ test "footer: pieces, percentages and width" {
         todo_done: 3,
         todo_total: 7,
     }
-    assert_eq(footer_right(f), "ctx 38% · 3.0k↑ 1.1k↓ · cache 97% · todo 3/7")
-    let line = footer_line(f, 100, viewkit.Style { color: false })
-    assert(viewkit.width(line) <= 100)
-    assert(line.strip_ansi().contains("~/mora · main · deepseek-v4.1-flash"))
-    assert(line.strip_ansi().ends_with("todo 3/7"))
-    let narrow = footer_line(f, 40, viewkit.Style { color: false })
-    assert(viewkit.width(narrow) <= 40)
-    let busy = Footer { working: true, cwd: "/x", subagents: 2 }
-    assert(footer_line(busy, 60, viewkit.Style { color: false }).strip_ansi().contains("working"))
-    assert_eq(footer_right(busy), "2 subagents")
-    assert_eq(footer_right(Footer {}), "")
+    let nc = viewkit.Style { color: false }
+    assert_eq(footer_extras(f), ["↑ 3.0k  ↓ 1.1k", "cache 97%", "todo 3/7"])
+    let line = footer_line(f, 130, nc)
+    assert(viewkit.width(line) <= 130)
+    assert(line.strip_ansi().starts_with("● deepseek-v4.1-flash  │  ~/mora  │  main"))
+    assert(line.strip_ansi().ends_with("ctx ▰▰▰▰▱▱▱▱▱▱ 38%"))
+    assert(line.strip_ansi().contains("↑ 3.0k  ↓ 1.1k  │  cache 97%  │  todo 3/7  │  ctx"))
+    for w in [20, 30, 40, 50, 60, 80] {
+        assert(viewkit.width(footer_line(f, w, nc)) <= w)
+        assert(viewkit.width(footer_line(f, w, viewkit.Style {})) <= w)
+    }
+    // narrow: the right side shrinks to the meter, then to a percentage
+    let mid = footer_line(f, 70, nc).strip_ansi()
+    assert(mid.ends_with("ctx ▰▰▰▰▱▱▱▱▱▱ 38%"))
+    assert(!mid.contains("cache"))
+    assert(footer_line(f, 60, nc).strip_ansi().ends_with("ctx 38%"))
+    let busy = Footer { cwd: "/x", subagents: 2 }
+    assert_eq(footer_extras(busy), ["2 subagents"])
+    assert(footer_line(busy, 60, nc).strip_ansi().ends_with("2 subagents"))
+    assert_eq(footer_extras(Footer {}), [])
+}
+
+test "ctx meter: ten cells, accent for the filled ones and the track colour for the rest" {
+    assert_eq(meter_filled(0), 0)
+    assert_eq(meter_filled(4), 1)
+    assert_eq(meter_filled(34), 3)
+    assert_eq(meter_filled(100), 10)
+    assert_eq(meter_filled(250), 10)
+    let m = ctx_meter(34, viewkit.Style {})
+    assert(m.contains("\u{1b}[38;2;177;151;252m▰▰▰{viewkit.RESET}"))
+    assert(m.contains("\u{1b}[38;2;44;38;64m{"▰".repeat(7)}{viewkit.RESET}"))
+    assert_eq(m.strip_ansi(), "ctx ▰▰▰▰▰▰▰▰▰▰ 34%")
+    assert_eq(ctx_meter(34, viewkit.Style { color: false }).strip_ansi(), "ctx ▰▰▰▱▱▱▱▱▱▱ 34%")
+    assert(ctx_meter(34, viewkit.Style { tc: false }).contains("38;5;141m▰▰▰"))
+}
+
+test "footer: separators are border grey, the dot is leaf or rose after a failure" {
+    let f = Footer { cwd: "~/mora", branch: "main", model: "m", ctx_window: 1000 }
+    let l = footer_line(f, 100, viewkit.Style {})
+    assert(l.contains("\u{1b}[38;2;58;52;80m│{viewkit.RESET}"))
+    assert(l.contains("\u{1b}[38;2;94;230;160m●"))
+    let bad = footer_line(Footer { cwd: "~", model: "m", failed: true }, 100, viewkit.Style {})
+    assert(bad.contains("\u{1b}[38;2;255;143;163m●"))
+    assert(
+        footer_line(Footer { cwd: "~", model: "m" }, 40, viewkit.Style { tc: false }).contains(
+            "38;5;79m●",
+        ),
+    )
 }
 
 test "short_cwd replaces the home directory" {
@@ -868,14 +988,32 @@ test "fit_rows keeps 3..cap item rows and render shows the hint" {
     assert_eq(m.rows, 20)
     m.fit_rows(1, PICKER_MAX_ROWS)
     assert_eq(m.rows, PICKER_MIN_ROWS)
-    m.fit_rows(7, PICKER_MAX_ROWS)
+    m.fit_rows(9, PICKER_MAX_ROWS)
     assert_eq(m.rows, 5)
     m.rows = 4
     let ls = m.render(40, viewkit.Style {})
-    // title, 4 rows, hint
-    assert_eq(ls.len(), 6)
-    assert(ls[5].contains("↓ 6 more"))
+    // box, title, 4 rows, hint, box
+    assert_eq(ls.len(), 8)
+    assert(ls[0].strip_ansi().starts_with("╭") && ls[7].strip_ansi().starts_with("╰"))
+    assert(ls[6].contains("↓ 6 more"))
     m.end()
     let ls2 = m.render(40, viewkit.Style {})
-    assert(ls2[ls2.len() - 1].contains("↑ "))
+    assert(ls2[ls2.len() - 2].contains("↑ "))
+}
+
+test "boxed picker lines fit at the narrowest box widths, hint and no-match rows included" {
+    let names = (0..60).to_list().map(fn(i) => "model-{i}-with-a-rather-long-label")
+    for w in [24, 25, 26, 27, 28] {
+        let m = Menu.new(MenuKind.Model, "pick", items(names))
+        for _ in 0..30 {
+            m.down()
+        }
+        for l in m.render(w, viewkit.Style {}) {
+            assert(viewkit.width(l) <= w)
+        }
+        m.set_query("zzzzzz")
+        for l in m.render(w, viewkit.Style {}) {
+            assert(viewkit.width(l) <= w)
+        }
+    }
 }

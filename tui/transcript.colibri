@@ -9,6 +9,8 @@ import agent.events
 import agent.todo
 import ai.types
 import cli.render
+import tui.ansi
+import tui.banner
 import tui.markdown
 import tui.viewkit
 import util.jsonx
@@ -59,6 +61,8 @@ pub class SubRec {
 /// An entry of the scrollback.
 pub enum Item {
     Banner(text: str)
+    /// The start screen.
+    Splash(info: banner.Info)
     User(text: str)
     Steer(text: str)
     /// `expanded`: show the text instead of one collapsed line.
@@ -67,6 +71,9 @@ pub enum Item {
     /// Answer text; the first `skip` blocks were already committed with `drain_stable`.
     Assistant(text: str, skip: int)
     Notice(level: Level, text: str)
+    /// Orchestrator control moved to `phase` (`plan` or `execute`) for `reason`, answered by
+    /// `model`; `text` is the first line of the plan or of the executor's question.
+    Handoff(phase: str, reason: str, model: str, text: str)
     Todos(items: List[todo.Item])
     /// A question the model asked and what the user answered (`skipped`: dismissed).
     Asked(question: str, answer: str, skipped: bool)
@@ -87,6 +94,12 @@ pub class Live {
     pub running: bool = false
     /// Reason of a running compaction, empty otherwise.
     pub compacting: str = ""
+    /// When the run started (`now` of `AgentStart`).
+    pub run_start: float = 0.0
+    /// Orchestrator mode: `plan` or `execute` once a `Phase` event arrived, else empty.
+    pub phase: str = ""
+    /// First line of the latest `handoff` plan or `ask_planner` question.
+    pub switch_text: str = ""
 }
 
 impl Live {
@@ -382,7 +395,10 @@ fn level_text(out: events.Outcome) -> (Level, str)? {
 pub fn apply(live: Live, ev: events.Event, now: float) -> List[Item] {
     let out: List[Item] = []
     match ev {
-        AgentStart          => live.running = true
+        AgentStart => {
+            live.running = true
+            live.run_start = now
+        }
         TurnStart(_)        => {}
         SteeringInjected(_) => {}
         TextDelta(t) => {
@@ -420,6 +436,11 @@ pub fn apply(live: Live, ev: events.Event, now: float) -> List[Item] {
             r.name = c.name
             r.args = c.arguments
             r.target = target_of(c.name, c.arguments)
+            if c.name == "handoff" {
+                live.switch_text = first_line(arg_str(c.arguments, "plan"))
+            } else if c.name == "ask_planner" {
+                live.switch_text = first_line(arg_str(c.arguments, "question"))
+            }
             r.status = Status.Running
             r.started = now
         }
@@ -490,13 +511,17 @@ pub fn apply(live: Live, ev: events.Event, now: float) -> List[Item] {
             "advisor failed: {first_line(e)}",
         )
         Warning(text) => notice(live, now, out, Level.Warn, first_line(text))
-        Phase(phase, reason, model) => notice(
-            live,
-            now,
-            out,
-            Level.Dim,
-            "{phase} phase: {model} ({reason})",
-        )
+        Phase(phase, reason, model) => {
+            close_all(live, now, out)
+            live.phase = phase
+            let text = if reason == "handoff" || reason == "ask_planner" {
+                live.switch_text
+            } else {
+                ""
+            }
+            live.switch_text = ""
+            out.push(Item.Handoff(phase: phase, reason: reason, model: model, text: text))
+        }
         Subagent(task_id, agent, inner) => on_subagent(live, task_id, agent, inner)
         AgentEnd(o) => {
             close_all(live, now, out)
@@ -704,13 +729,38 @@ fn tool_right(st: viewkit.Style, r: ToolRec, cap: int) -> (str, str) {
     return (plain, styled)
 }
 
+/// The key that opens the tool details, shown faint at the right end of a collapsed group.
+pub const DETAILS_HINT = "ctrl+o"
+
+/// The key that shows or hides the thinking, shown faint at the right end of the collapsed line.
+pub const THINKING_HINT = "ctrl+t"
+
+/// `line` with the faint `ctrl+o` flush right when there is room for it.
+fn with_details_hint(st: viewkit.Style, line: str, w: int) -> str {
+    return with_key_hint(st, line, w, DETAILS_HINT)
+}
+
+/// `line` with the faint `key` flush right when there is room for it.
+fn with_key_hint(st: viewkit.Style, line: str, w: int, key: str) -> str {
+    let room = w - viewkit.width(line) - 2 - key.len()
+    if room < 1 {
+        return line
+    }
+    return "{line}{viewkit.spaces(room + 2)}{viewkit.paint(st, viewkit.Tone.Faint, key)}"
+}
+
 fn group_header(st: viewkit.Style, tools: List[ToolRec], expanded: bool, w: int) -> str {
-    let arrow = viewkit.paint(st, viewkit.Tone.Dim, if expanded { "▾ " } else { "▸ " })
+    let lead = "{viewkit.paint(st, viewkit.Tone.Accent, "◆")} "
     let (good, bad) = counts(tools)
+    let hint_room = if expanded { 0 } else { DETAILS_HINT.len() + 2 }
     if tools.len() == 1 && !expanded {
         let r = tools[0]
         let (plain, styled) = tool_right(st, r, (w / 2).max(10))
-        return lr(st, arrow, r.name, r.target, plain, styled, w)
+        return with_details_hint(
+            st,
+            lr(st, lead, r.name, r.target, plain, styled, w),
+            w,
+        )
     }
     let parts_plain: List[str] = []
     let parts: List[str] = []
@@ -719,62 +769,108 @@ fn group_header(st: viewkit.Style, tools: List[ToolRec], expanded: bool, w: int)
         parts.push(viewkit.paint(st, viewkit.Tone.Err, "✗ {bad} failed"))
     }
     if good > 0 {
-        parts_plain.push("✓ {good} ok")
-        parts.push(viewkit.paint(st, viewkit.Tone.Ok, "✓ {good} ok"))
+        parts_plain.push("✓ {good}")
+        parts.push(viewkit.paint(st, viewkit.Tone.Ok, "✓ {good}"))
     }
-    let right_plain = parts_plain.join("   ")
-    let right = parts.join("   ")
+    let right_plain = parts_plain.join("  ")
+    let right = parts.join("  ")
     let count = "{tools.len()} tool{if tools.len() == 1 { "" } else { "s" }}"
-    let room = w - 2 - count.len() - viewkit.width(right_plain) - 5
+    let room = w - 2 - count.len() - viewkit.width(right_plain) - 5 - hint_room
     let names = viewkit.fit(names_of(tools), room.max(0))
-    let left = "{arrow}{viewkit.paint(st, viewkit.Tone.Bold, count)}{if names.is_empty() { "" } else { "  {names}" }}"
-    if right_plain.is_empty() {
-        return left
-    }
-    return "{left}   {right}"
+    let nm = if names.is_empty() { "" } else { "  {viewkit.paint(st, viewkit.Tone.Dim, names)}" }
+    let left = "{lead}{count}{nm}"
+    let line = if right_plain.is_empty() { left } else { "{left}   {right}" }
+    return if expanded { line } else { with_details_hint(st, line, w) }
 }
 
-fn diff_lines(st: viewkit.Style, r: ToolRec, w: int) -> List[str] {
-    let rows: List[(bool, str)] = []
+/// One row of an edit: added or removed, its text, and the line number (0 when unknown).
+struct DiffRow {
+    add: bool
+    text: str
+    n: int
+}
+
+/// The rows of an `edit`, `hashline_edit` or `write` call, and the lines added and removed.
+fn diff_rows(r: ToolRec) -> (List[DiffRow], int, int) {
+    let rows: List[DiffRow] = []
+    let mut plus = 0
+    let mut minus = 0
     if r.name == "edit" {
         for l in arg_str(r.args, "old_string").lines() {
-            rows.push((false, l))
+            rows.push(DiffRow { add: false, text: l, n: 0 })
+            minus += 1
         }
         for l in arg_str(r.args, "new_string").lines() {
-            rows.push((true, l))
+            rows.push(DiffRow { add: true, text: l, n: 0 })
+            plus += 1
         }
     } else if r.name == "hashline_edit" {
         // the old text is not in the call: show which lines go, then the new ones
         for e in hash_edits(r.args) {
+            let mut n = anchor_line(e.start) or 0
             if e.removed > 0 {
-                rows.push((false, "{e.removed} line(s) at {e.start}"))
+                rows.push(DiffRow { add: false, text: "{e.removed} line(s) at {e.start}", n: n })
+                minus += e.removed
             } else if e.op.starts_with("insert") {
-                rows.push((true, "({e.op} {e.start})"))
+                rows.push(DiffRow { add: true, text: "({e.op} {e.start})", n: n })
             }
             for l in e.added {
-                rows.push((true, l))
+                rows.push(DiffRow { add: true, text: l, n: n })
+                plus += 1
+                if n > 0 {
+                    n += 1
+                }
             }
         }
     } else if r.name == "write" {
+        let mut n = 1
         for l in arg_str(r.args, "content").lines() {
-            rows.push((true, l))
+            rows.push(DiffRow { add: true, text: l, n: n })
+            plus += 1
+            n += 1
         }
     }
+    return (rows, plus, minus)
+}
+
+/// `  ╭─ path  +a −b`, the changed lines behind a `│ NNN ` gutter (removed in the error colour,
+/// added in leaf, both on a faint tint), and `  ╰─`. Nothing for tools that are not edits.
+fn diff_lines(st: viewkit.Style, r: ToolRec, w: int) -> List[str] {
+    let (rows, plus, minus) = diff_rows(r)
     let out: List[str] = []
+    if rows.is_empty() {
+        return out
+    }
+    let dim = fn(s: str) => viewkit.paint(st, viewkit.Tone.Dim, s)
+    let counts = "{viewkit.paint(st, viewkit.Tone.Ok, "+{plus}")} {viewkit.paint(st, viewkit.Tone.Err, "−{minus}")}"
+    let head = "  {dim("╭─ ")}{viewkit.fit(r.target, (w - 14).max(4))}  {counts}"
+    out.push(viewkit.fit(head, w))
     let cap = 12
     let mut i = 0
-    for (add, l) in rows {
+    let mut gw = 3
+    for d in rows {
+        gw = gw.max("{d.n}".len())
+    }
+    let tw = (w - gw - 5).max(1)
+    for d in rows {
         if i >= cap {
-            out.push(
-                "      {viewkit.paint(st, viewkit.Tone.Dim, "… {rows.len() - cap} more")}",
-            )
+            out.push("  {dim("│ ")}{dim("… {rows.len() - cap} more")}")
             break
         }
-        let tone = if add { viewkit.Tone.Ok } else { viewkit.Tone.Err }
-        let t = "{if add { "+" } else { "-" }} {l.replace("\t", "    ")}"
-        out.push("      {viewkit.paint(st, tone, viewkit.fit(t, w - 6))}")
+        let num = if d.n > 0 {
+            "{viewkit.spaces(gw - "{d.n}".len())}{d.n}"
+        } else {
+            viewkit.spaces(gw)
+        }
+        let t = "{if d.add { "+" } else { "-" }} {d.text.replace("\t", "    ")}"
+        let body = viewkit.fit(t, tw)
+        let tone = if d.add { viewkit.Tone.Ok } else { viewkit.Tone.Err }
+        let tint = if d.add { ansi.Hue.AddTint } else { ansi.Hue.DelTint }
+        let row = viewkit.band(st, tint, viewkit.paint(st, tone, body), tw)
+        out.push("  {dim("│ {num} ")}{row}")
         i += 1
     }
+    out.push("  {dim("╰─")}")
     return out
 }
 
@@ -846,16 +942,44 @@ fn user_lines(st: viewkit.Style, text: str, w: int, mark: str, tone: viewkit.Ton
     return out
 }
 
+fn reason_label(reason: str) -> str {
+    return match reason {
+        "errors"   => "repeated errors"
+        "check"    => "progress check"
+        "review"   => "review"
+        "steering" => "steering"
+        _          => reason
+    }
+}
+
+/// `⇄ planner → executor  "first line of the plan"`, `⇄ executor → planner  reason`, or
+/// `⇄ planner  model` when the run starts in a phase.
+fn handoff_line(st: viewkit.Style, phase: str, reason: str, model: str, text: str) -> str {
+    let dim = fn(s: str) => viewkit.paint(st, viewkit.Tone.Dim, s)
+    let arrow = viewkit.paint(st, viewkit.Tone.Info, "⇄")
+    let to = if phase == "plan" { "planner" } else { "executor" }
+    if reason == "start" {
+        return "{arrow} {dim(to)}  {model}"
+    }
+    let from = if phase == "plan" { "executor" } else { "planner" }
+    let head = "{arrow} {dim(from)} {viewkit.paint(st, viewkit.Tone.Faint, "→")} {dim(to)}"
+    if phase == "execute" {
+        return "{head}  {if text.is_empty() { dim(reason_label(reason)) } else { "\"{text}\"" }}"
+    }
+    return "{head}  {if text.is_empty() { reason_label(reason) } else { text }}"
+}
+
 /// Lines of one scrollback item, each at most `w` columns. A user message is preceded by a blank
 /// line; the others carry no outer blank lines.
 pub fn render_item(item: Item, w: int, st: viewkit.Style) -> List[str] {
     let dim = fn(s: str) => viewkit.paint(st, viewkit.Tone.Dim, s)
     let lines: List[str] = match item {
         Banner(text) => viewkit.wrap(dim(text), w)
+        Splash(info) => banner.render(info, w, st)
         User(text) => {
             let ls: List[str] = [""]
-            for l in user_lines(st, text, w, "> ", viewkit.Tone.Bold) {
-                ls.push(l)
+            for l in user_lines(st, text, w, "› ", viewkit.Tone.Plain) {
+                ls.push(viewkit.band(st, ansi.Hue.Band, l, w))
             }
             ls
         }
@@ -867,15 +991,16 @@ pub fn render_item(item: Item, w: int, st: viewkit.Style) -> List[str] {
             let t = if secs < 1 { "<1s" } else { "{secs}s" }
             if !expanded {
                 [
-                    viewkit.paint(
+                    with_key_hint(
                         st,
-                        viewkit.Tone.DimItalic,
-                        "✻ thought for {t} · Ctrl+T to show",
+                        viewkit.paint(st, viewkit.Tone.DimItalic, "∴ thought for {t}"),
+                        w,
+                        THINKING_HINT,
                     ),
                 ]
             } else {
                 let ls: List[str] = [
-                    viewkit.paint(st, viewkit.Tone.DimItalic, "✻ thought for {t}"),
+                    viewkit.paint(st, viewkit.Tone.DimItalic, "∴ thought for {t}"),
                 ]
                 for para in text.split("\n") {
                     for l in viewkit.wrap(para, w - 2) {
@@ -914,6 +1039,7 @@ pub fn render_item(item: Item, w: int, st: viewkit.Style) -> List[str] {
             }
             ls
         }
+        Handoff(phase, reason, model, text) => [handoff_line(st, phase, reason, model, text)]
         Todos(items) => {
             let (d, n) = todo_progress(items)
             let ls: List[str] = [dim("todo {d}/{n}")]
@@ -970,17 +1096,17 @@ pub fn render_live(live: Live, w: int, st: viewkit.Style, frame: int, now: float
                 running.push(r)
             }
         }
-        let mut line = "{spin} {viewkit.paint(st, viewkit.Tone.Bold, "{n} tool{if n == 1 { "" } else { "s" }}")}"
+        let mut line = "{viewkit.paint(st, viewkit.Tone.Accent, "◆")} {n} tool{if n == 1 { "" } else { "s" }}"
         let dn = names_of(done)
         if !dn.is_empty() {
-            line = "{line}  {dn}"
+            line = "{line}  {viewkit.paint(st, viewkit.Tone.Dim, dn)}"
         }
         if !running.is_empty() {
             let r = running[0]
             let nm = if r.name.is_empty() { "…" } else { r.name }
             let el = if r.status == Status.Running { " {viewkit.dur(now - r.started)}" } else { "" }
             let more = if running.len() > 1 { " (+{running.len() - 1})" } else { "" }
-            line = "{line}  now: {nm} {r.target}{el}{more}"
+            line = "{line}  {viewkit.paint(st, viewkit.Tone.Dim, "now: {nm} {r.target}{el}{more}")}"
             out.push(viewkit.fit(line, w))
             if r.status == Status.Running && !r.tail.is_empty() {
                 for l in tail_lines(st, r.tail, w) {
@@ -1018,7 +1144,7 @@ pub fn render_live(live: Live, w: int, st: viewkit.Style, frame: int, now: float
         let from = if ls.len() > 4 { ls.len() - 4 } else { 0 }
         let mut k = 0
         for l in ls[from..ls.len()] {
-            let lead = if k == 0 { "✻ " } else { "  " }
+            let lead = if k == 0 { "∴ " } else { "  " }
             out.push("{viewkit.paint(st, viewkit.Tone.DimItalic, "{lead}{l}")}")
             k += 1
         }
@@ -1043,5 +1169,60 @@ pub fn render_live(live: Live, w: int, st: viewkit.Style, frame: int, now: float
             out.push(viewkit.paint(st, viewkit.Tone.Accent, "▍"))
         }
     }
+    if live.running && live.compacting.is_empty() {
+        out.push(running_line(live, w, st, frame, now))
+    }
     return viewkit.clamp(out, w)
+}
+
+/// What the run is doing now, in a few words.
+fn doing(live: Live) -> str {
+    for r in live.group {
+        if r.status == Status.Running {
+            return "running {if r.name.is_empty() { "a tool" } else { r.name }}"
+        }
+    }
+    if !live.text.is_empty() {
+        return "writing"
+    }
+    if !live.thinking.is_empty() {
+        return "thinking"
+    }
+    return "working"
+}
+
+/// `⠹ running bash  · executor · 38s            esc to stop`: the spinner in the accent, what is
+/// happening, the role (orchestrator mode only) and the time, `esc to stop` flush right.
+pub fn running_line(live: Live, w: int, st: viewkit.Style, frame: int, now: float) -> str {
+    let role = if live.phase == "plan" {
+        "planner · "
+    } else if live.phase == "execute" {
+        "executor · "
+    } else {
+        ""
+    }
+    return status_line(doing(live), role, now - live.run_start, w, st, frame)
+}
+
+/// The running line of a job that is not an agent run (`!cmd`, `/compact`).
+pub fn busy_line(
+    label: str,
+    start: float,
+    w: int,
+    st: viewkit.Style,
+    frame: int,
+    now: float,
+) -> str {
+    return status_line(label, "", now - start, w, st, frame)
+}
+
+fn status_line(what: str, role: str, elapsed: float, w: int, st: viewkit.Style, frame: int) -> str {
+    let secs = viewkit.dur(elapsed.max(0.0))
+    let left = "{viewkit.paint(st, viewkit.Tone.Accent, viewkit.spinner(frame))} {what}  {viewkit.paint(st, viewkit.Tone.Dim, "· {role}{secs}")}"
+    let stop = "esc to stop"
+    let room = w - viewkit.width(left) - 2 - stop.len()
+    if room < 0 {
+        return viewkit.fit(left, w)
+    }
+    return "{left}{viewkit.spaces(room + 2)}{viewkit.paint(st, viewkit.Tone.Dim, stop)}"
 }
