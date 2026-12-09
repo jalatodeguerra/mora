@@ -1,0 +1,300 @@
+/// Helpers for handing the composer to the user's editor (Ctrl+G, `/editor`): which editor to
+/// run, how to split its command, the temp-file round trip and when the key is refused. Nothing
+/// here touches the terminal, so it is all unit tested; `tui.app` does the hand-over.
+import fs
+import os
+import path
+
+/// The editor command as a list: program first, then its arguments. `$VISUAL`, else `$EDITOR`
+/// (empty and blank values count as unset), else `notepad` on Windows and `vi` elsewhere.
+pub fn resolve_editor(lookup: fn(str) -> str?, windows: bool) -> List[str] {
+    for name in ["VISUAL", "EDITOR"] {
+        if let some(v) = lookup(name) {
+            let parts = split_command(v)
+            if !parts.is_empty() {
+                return parts
+            }
+        }
+    }
+    return [if windows { "notepad" } else { "vi" }]
+}
+
+/// Splits a command line on white space. A word may be quoted with `'` or `"` (the quotes are
+/// dropped, white space inside is kept); there is no escape character, so Windows paths with
+/// backslashes survive. An unterminated quote runs to the end.
+pub fn split_command(s: str) -> List[str] {
+    let out: List[str] = []
+    let mut cur = ""
+    let mut has = false
+    let mut quote = ""
+    for c in s.chars() {
+        let g = c.to_str()
+        if !quote.is_empty() {
+            if g == quote {
+                quote = ""
+            } else {
+                cur = "{cur}{g}"
+            }
+        } else if g == "'" || g == "\"" {
+            quote = g
+            has = true
+        } else if g == " " || g == "\t" || g == "\n" || g == "\r" {
+            if has {
+                out.push(cur)
+                cur = ""
+                has = false
+            }
+        } else {
+            cur = "{cur}{g}"
+            has = true
+        }
+    }
+    if has {
+        out.push(cur)
+    }
+    return out
+}
+
+/// What the editor left: `text` without one trailing newline (`\n` or `\r\n`); editors add one.
+pub fn strip_one_newline(s: str) -> str {
+    if s.ends_with("\r\n") {
+        return s[0..s.len() - 2]
+    }
+    if s.ends_with("\n") {
+        return s[0..s.len() - 1]
+    }
+    return s
+}
+
+/// How an editing round ended.
+pub enum Edit {
+    /// The new text of the composer.
+    Done(text: str)
+    /// The old text stays; `reason` goes in a notice.
+    Failed(reason: str)
+}
+
+/// Writes `text` to a new temp file (`.md`, in a folder of its own under the OS temp
+/// directory), calls `run` with the full command (editor words, then the file) and reads the
+/// file back. `run` gives `none` when the editor exited 0, else why it did not. The file and
+/// its folder are removed in every case.
+pub fn edit_text(text: str, editor: List[str], run: fn(List[str]) -> str?) -> Edit {
+    let dir = match fs.make_temp_dir("mora-edit-") {
+        ok(d)  => d
+        err(e) => return Edit.Failed(reason: "cannot make a temp file: {e}")
+    }
+    let file = "{dir}/prompt.md"
+    let result = edit_in(file, text, editor, run)
+    let _ = fs.remove_tree(dir)
+    return result
+}
+
+fn edit_in(file: str, text: str, editor: List[str], run: fn(List[str]) -> str?) -> Edit {
+    if let err(e) = fs.write(file, text) {
+        return Edit.Failed(reason: "cannot write the temp file: {e}")
+    }
+    let cmd = editor.clone()
+    cmd.push(file)
+    if let some(why) = run(cmd) {
+        return Edit.Failed(reason: why)
+    }
+    if !fs.exists(file) {
+        return Edit.Failed(reason: "the editor removed the file")
+    }
+    return match fs.read(file) {
+        ok(t)  => Edit.Done(text: strip_one_newline(t))
+        err(e) => Edit.Failed(reason: "cannot read the file back: {e}")
+    }
+}
+
+/// What owns the composer right now, for `refusal`.
+pub struct Owner {
+    /// A question of the model is open.
+    pub asking: bool
+    /// The settings panel has the keys.
+    pub panel: bool
+    /// A picker (model, session, ...) is open.
+    pub picker: bool
+    /// An API key is being typed (the composer is masked).
+    pub secret: bool
+    /// The composer is the input of a settings row, a form or a provider entry.
+    pub input: bool
+    /// Images are attached to the composer (the editor round trip would lose them).
+    pub images: bool
+}
+
+/// Why Ctrl+G is refused now, as a hint; `none` when it may go ahead.
+pub fn refusal(o: Owner) -> str? {
+    if o.secret {
+        return some("Ctrl+G: not while typing an API key")
+    }
+    if o.asking {
+        return some("Ctrl+G: answer the question first")
+    }
+    if o.panel || o.picker {
+        return some("Ctrl+G: close the panel first (Esc)")
+    }
+    if o.input {
+        return some("Ctrl+G: finish or cancel this input first (Esc)")
+    }
+    if o.images {
+        return some("Ctrl+G: remove the attached images first")
+    }
+    return none
+}
+
+// ---- tests ------------------------------------------------------------------------------------
+
+fn env_of(visual: str?, editor: str?) -> fn(str) -> str? {
+    return fn(n: str) -> str? {
+        if n == "VISUAL" {
+            return visual
+        }
+        if n == "EDITOR" {
+            return editor
+        }
+        return none
+    }
+}
+
+test "resolve_editor prefers VISUAL, then EDITOR, then the platform default" {
+    assert_eq(resolve_editor(env_of(some("nano"), some("vim")), false), ["nano"])
+    assert_eq(resolve_editor(env_of(none, some("vim")), false), ["vim"])
+    assert_eq(resolve_editor(env_of(some("  "), some("vim")), false), ["vim"])
+    assert_eq(resolve_editor(env_of(some(""), none), false), ["vi"])
+    assert_eq(resolve_editor(env_of(none, none), false), ["vi"])
+    assert_eq(resolve_editor(env_of(none, none), true), ["notepad"])
+}
+
+test "resolve_editor splits arguments" {
+    assert_eq(resolve_editor(env_of(none, some("code --wait")), false), ["code", "--wait"])
+    assert_eq(
+        resolve_editor(env_of(some("emacsclient -t  -a ''"), none), false),
+        ["emacsclient", "-t", "-a", ""],
+    )
+}
+
+test "split_command handles quotes and white space" {
+    assert_eq(split_command(""), [])
+    assert_eq(split_command("   "), [])
+    assert_eq(split_command("vi"), ["vi"])
+    assert_eq(split_command("  a   b\tc "), ["a", "b", "c"])
+    assert_eq(split_command("\"/opt/my editor/ed\" -w"), ["/opt/my editor/ed", "-w"])
+    assert_eq(split_command("'a b' \"c d\" e'f g'h"), ["a b", "c d", "ef gh"])
+    assert_eq(
+        split_command("\"C:\\Program Files\\Ed\\ed.exe\" -n"),
+        ["C:\\Program Files\\Ed\\ed.exe", "-n"],
+    )
+    assert_eq(split_command("ed \"open end"), ["ed", "open end"])
+}
+
+test "strip_one_newline removes exactly one" {
+    assert_eq(strip_one_newline("a\n"), "a")
+    assert_eq(strip_one_newline("a\r\n"), "a")
+    assert_eq(strip_one_newline("a\n\n"), "a\n")
+    assert_eq(strip_one_newline("a"), "a")
+    assert_eq(strip_one_newline(""), "")
+    assert_eq(strip_one_newline("\n"), "")
+}
+
+test "edit_text round trip: the editor sees the text, its result comes back without the newline" {
+    let seen: List[str] = []
+    let r = edit_text(
+        "hello",
+        ["myed", "--wait"],
+        fn(cmd: List[str]) -> str? {
+            seen.push(cmd[0])
+            seen.push(cmd[1])
+            let file = cmd[2]
+            seen.push(file)
+            let old = fs.read(file).expect("read")
+            let _ = fs.write(file, "{old}\nsecond line\n")
+            return none
+        },
+    )
+    assert_eq(r, Edit.Done(text: "hello\nsecond line"))
+    assert_eq(seen[0], "myed")
+    assert_eq(seen[1], "--wait")
+    assert(seen[2].ends_with(".md"))
+    assert(seen[2].starts_with(os.temp_dir()))
+    assert(!fs.exists(seen[2]))
+    assert(!fs.exists(path.parent(seen[2]) or ""))
+}
+
+test "edit_text: a failing editor or a missing file keeps the old text" {
+    let seen: List[str] = []
+    let r = edit_text(
+        "x",
+        ["ed"],
+        fn(cmd: List[str]) -> str? {
+            seen.push(cmd[1])
+            return some("the editor exited with status 1")
+        },
+    )
+    assert_eq(r, Edit.Failed(reason: "the editor exited with status 1"))
+    assert(!fs.exists(seen[0]))
+    let r2 = edit_text(
+        "x",
+        ["ed"],
+        fn(cmd: List[str]) -> str? {
+            let _ = fs.remove(cmd[1])
+            return none
+        },
+    )
+    assert_eq(r2, Edit.Failed(reason: "the editor removed the file"))
+}
+
+test "edit_text keeps an empty result and inner newlines" {
+    let r = edit_text(
+        "abc",
+        ["ed"],
+        fn(cmd: List[str]) -> str? {
+            let _ = fs.write(cmd[1], "")
+            return none
+        },
+    )
+    assert_eq(r, Edit.Done(text: ""))
+    let r2 = edit_text(
+        "",
+        ["ed"],
+        fn(cmd: List[str]) -> str? {
+            let _ = fs.write(cmd[1], "a\n\nb\n")
+            return none
+        },
+    )
+    assert_eq(r2, Edit.Done(text: "a\n\nb"))
+}
+
+fn idle_owner() -> Owner {
+    return Owner {
+        asking: false,
+        panel: false,
+        picker: false,
+        secret: false,
+        input: false,
+        images: false,
+    }
+}
+
+test "refusal rules" {
+    assert_eq(refusal(idle_owner()), none)
+    let mut o = idle_owner()
+    o.asking = true
+    assert(refusal(o).expect("refused").contains("question"))
+    o = idle_owner()
+    o.panel = true
+    assert(refusal(o).expect("refused").contains("panel"))
+    o = idle_owner()
+    o.picker = true
+    assert(refusal(o).expect("refused").contains("panel"))
+    o = idle_owner()
+    o.input = true
+    assert(refusal(o).expect("refused").contains("input"))
+    o = idle_owner()
+    o.images = true
+    assert(refusal(o).expect("refused").contains("images"))
+    o = idle_owner()
+    o.secret = true
+    o.asking = true
+    assert(refusal(o).expect("refused").contains("API key"))
+}

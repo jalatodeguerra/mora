@@ -5,6 +5,7 @@
 import fs
 import io
 import os
+import process
 import term
 import time
 import agent.ask
@@ -27,6 +28,7 @@ import tui.ansi
 import tui.banner
 import tui.commands
 import tui.editor
+import tui.external
 import tui.history
 import tui.picker
 import tui.provider
@@ -669,7 +671,95 @@ impl Ui {
                 let _ = go settle_after(self.resize_seq, self.ch.clone())
             }
             Focus(_) => {}
-            _        => {}
+            // stopped and continued from outside (`kill -TSTP` / `kill -CONT`, job control)
+            Resumed => self.terminal_returned()
+            _       => {}
+        }
+    }
+
+    /// The terminal was ours again after a stop or an editor: take its size and repaint the
+    /// whole screen from the history the way a resize does (the shell or the editor may have
+    /// written anywhere; the composer must be at the bottom again).
+    fn terminal_returned(self) {
+        if let ok((c, r)) = term.size() {
+            self.w = c
+            self.h = r
+            self.scr.resize(c, r)
+        }
+        self.resizing = false
+        self.repaint = true
+    }
+
+    /// Ctrl+Z: stop like a shell job. The live region is erased as on exit (what was committed
+    /// stays on screen), `term.suspend` gives the terminal back and stops the process, and
+    /// the repaint follows when the shell continues it. Windows has no job control.
+    fn suspend_ui(self) {
+        if platform.is_windows() {
+            self.set_hint("Ctrl+Z (suspend) is not available on Windows", 2.5)
+            return
+        }
+        self.scr.clear_live()
+        let r = term.suspend()
+        self.terminal_returned()
+        if let err(e) = r {
+            self.set_hint("cannot suspend: {e}", 3.0)
+        }
+    }
+
+    /// Ctrl+G and `/editor`: edit the composer text in `$VISUAL` / `$EDITOR`. The terminal is
+    /// handed over (only the input reader pauses, nothing is drawn while this waits, so a run
+    /// goes on in the background and its events are shown afterwards).
+    fn open_editor(self) {
+        let mut picker = false
+        if let some(m) = self.menu {
+            picker = m.kind.is_picker()
+        }
+        if let some(why) = external.refusal(
+            external.Owner {
+                asking: self.asking.is_some(),
+                panel: self.panel_visible(),
+                picker: picker,
+                secret: self.secret_input(),
+                input: self.set_input || self.entry.is_some() || self.form.is_some(),
+                images: !self.ed.images().is_empty(),
+            },
+        ) {
+            self.set_hint(why, 2.5)
+            return
+        }
+        let editor = external.resolve_editor(fn(n: str) => os.env(n), platform.is_windows())
+        let cwd = self.b.cwd
+        self.scr.clear_live()
+        let r = external.edit_text(
+            self.ed.text(),
+            editor,
+            fn(cmd: List[str]) -> str? {
+                let mut o = process.options()
+                o.terminal = true
+                o.cwd = some(cwd)
+                let res = term.hand_over(fn() => process.run_with(cmd[0], cmd[1..], o))
+                return match res {
+                    ok(out) => {
+                        if out.status == 0 {
+                            none
+                        } else {
+                            some("the editor exited with status {out.status}")
+                        }
+                    }
+                    err(e) => some("cannot run {cmd[0]}: {e}")
+                }
+            },
+        )
+        self.terminal_returned()
+        match r {
+            Done(text) => {
+                self.ed.set_text(text)
+                self.hist.reset()
+                self.update_menu()
+            }
+            Failed(reason) => {
+                self.notice(transcript.Level.Error, "editor: {reason} (the text is unchanged)")
+            }
         }
     }
 
@@ -747,6 +837,16 @@ impl Ui {
     // ---- keys ----
 
     fn on_key(self, k: term.Key) {
+        if k.ctrl && !k.alt && !k.shift {
+            if k.code == .Char('z') {
+                self.suspend_ui()
+                return
+            }
+            if k.code == .Char('g') {
+                self.open_editor()
+                return
+            }
+        }
         if self.asking.is_some() {
             self.on_question_key(k)
             return
@@ -1304,7 +1404,7 @@ impl Ui {
             Slash(name, args) => {
                 if self.run_command(name, args, text) {
                     self.hist.add(text)
-                    if self.menu.is_none() {
+                    if self.menu.is_none() && name != "editor" {
                         self.ed.clear()
                     }
                 } else {
@@ -1363,6 +1463,10 @@ impl Ui {
     fn run_command(self, name: str, args: str, raw: str) -> bool {
         match name {
             "quit" | "exit" => self.quit = true
+            "editor" => {
+                self.ed.clear()
+                self.open_editor()
+            }
             "hotkeys" => {
                 let items: List[transcript.Item] = []
                 for l in commands.hotkeys_text() {
