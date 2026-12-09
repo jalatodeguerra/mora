@@ -14,13 +14,15 @@ pub const RESET = "\u{1b}[0m"
 /// italic. The caller reads the environment; the views stay pure.
 pub struct Style {
     pub color: bool = true
+    /// 24-bit colour codes; otherwise the nearest xterm-256 index.
+    pub tc: bool = true
 }
 
 /// The style for this environment: colour unless `NO_COLOR` is set (same rule as `ansi.Theme`).
-pub fn detect() -> Style => Style { color: !ansi.no_color_requested() }
+pub fn detect() -> Style => Style { color: !ansi.no_color_requested(), tc: ansi.truecolor_requested() }
 
 /// The `ansi.Theme` that agrees with `st`.
-pub fn theme_of(st: Style) -> ansi.Theme => ansi.Theme { color: st.color }
+pub fn theme_of(st: Style) -> ansi.Theme => ansi.Theme { color: st.color, tc: st.tc }
 
 /// A paint job.
 pub enum Tone {
@@ -35,23 +37,42 @@ pub enum Tone {
     Ok
     Err
     Warn
+    /// Hand-off and info (sky).
+    Info
+    /// Decoration (#5B5670).
+    Faint
+    /// Separators and borders (#3A3450).
+    Border
+    /// Empty meter cells and rules (#2C2640).
+    Track
+    /// Values of settings rows.
+    Value
+    /// Bold accent text for titles.
+    Title
 }
 
 /// SGR parameters of `tone`, empty for none.
 pub fn sgr(st: Style, tone: Tone) -> str {
     let c = st.color
+    let f = fn(h: ansi.Hue) => ansi.fg_code(h, st.tc)
     return match tone {
         Plain      => ""
         Bold       => "1"
-        Dim        => "2"
+        Dim        => if c { f(ansi.Hue.Dim) } else { "2" }
         Reverse    => "7"
         Italic     => "3"
-        DimItalic  => "2;3"
-        Accent     => if c { ansi.ACCENT_SGR } else { "" }
-        AccentBold => if c { "1;{ansi.ACCENT_SGR}" } else { "1" }
-        Ok         => if c { ansi.OK_SGR } else { "" }
-        Err        => if c { ansi.ERR_SGR } else { "" }
-        Warn       => if c { ansi.WARN_SGR } else { "" }
+        DimItalic  => if c { "3;{f(ansi.Hue.Dim)}" } else { "2;3" }
+        Accent     => if c { f(ansi.Hue.Berry) } else { "" }
+        AccentBold => if c { "1;{f(ansi.Hue.Berry)}" } else { "1" }
+        Title      => if c { "1;{f(ansi.Hue.Berry)}" } else { "1" }
+        Ok         => if c { f(ansi.Hue.Leaf) } else { "" }
+        Err        => if c { f(ansi.Hue.Rose) } else { "" }
+        Warn       => if c { f(ansi.Hue.Amber) } else { "" }
+        Info       => if c { f(ansi.Hue.Sky) } else { "" }
+        Faint      => if c { f(ansi.Hue.Faint) } else { "2" }
+        Border     => if c { f(ansi.Hue.Border) } else { "" }
+        Track      => if c { f(ansi.Hue.Track) } else { "" }
+        Value      => if c { f(ansi.Hue.Value) } else { "" }
     }
 }
 
@@ -62,6 +83,18 @@ pub fn paint(st: Style, tone: Tone, s: str) -> str {
         return s
     }
     return "{ESC}[{p}m{s}{RESET}"
+}
+
+/// `line` on a background band `w` columns wide: the background is set at the start and again
+/// after every reset inside the line, and the rest of the row is padded with spaces. Without
+/// colour the line is returned unchanged (no padding).
+pub fn band(st: Style, h: ansi.Hue, line: str, w: int) -> str {
+    if !st.color {
+        return line
+    }
+    let on = "{ESC}[{ansi.bg_code(h, st.tc)}m"
+    let body = line.replace(RESET, "{RESET}{on}")
+    return "{on}{pad_to(body, w)}{RESET}"
 }
 
 /// Columns `s` takes, escape sequences ignored.
@@ -152,4 +185,23 @@ pub fn cap_rows(lines: List[str], max: int, st: Style) -> List[str] {
     let out: List[str] = lines[0..max - 1]
     out.push(paint(st, Tone.Dim, "… {lines.len() - (max - 1)} more lines"))
     return out
+}
+
+test "band keeps its background across inner resets and pads to the width" {
+    let st = Style {}
+    let inner = paint(st, Tone.Accent, "ab")
+    let l = band(st, ansi.Hue.Band, "{inner}cd", 8)
+    assert_eq(width(l), 8)
+    assert(l.starts_with("\u{1b}[48;2;21;18;31m"))
+    assert(l.contains("{RESET}\u{1b}[48;2;21;18;31mcd"))
+    assert_eq(band(Style { color: false }, ansi.Hue.Band, "x", 8), "x")
+    let l2 = band(Style { tc: false }, ansi.Hue.Band, "x", 4)
+    assert(l2.starts_with("\u{1b}[48;5;234m"))
+}
+
+test "tones follow the palette and the 256 fallback" {
+    assert_eq(sgr(Style {}, Tone.Accent), "38;2;177;151;252")
+    assert_eq(sgr(Style { tc: false }, Tone.Accent), "38;5;141")
+    assert_eq(sgr(Style { color: false }, Tone.Dim), "2")
+    assert_eq(sgr(Style { color: false }, Tone.AccentBold), "1")
 }
