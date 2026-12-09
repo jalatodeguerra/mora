@@ -551,6 +551,9 @@ impl Agent {
                 "{instructions.trim()} {orchestrator.SUMMARY_FOCUS}"
             }
         }
+        if !s.models.is_empty() {
+            summary_models = s.models
+        }
         let summarizer = compaction.Summarizer {
             prev_read: self.files_read,
             prev_modified: self.files_modified,
@@ -1296,7 +1299,11 @@ impl Agent {
                         if !retryable {
                             return err(e)
                         }
-                        if attempt >= self.cfg.max_retries {
+                        let skip = match e.as[errors.ApiError]() {
+                            some(api) => api.skip_model
+                            none      => false
+                        }
+                        if skip || attempt >= self.cfg.max_retries {
                             self.emit(
                                 events.Event.Retry(
                                     model: model.to_str(),

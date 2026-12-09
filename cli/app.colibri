@@ -10,6 +10,7 @@ import json
 import path
 import term
 import agent.advisor
+import agent.roles
 import agent.vision
 import tools.look_at_image
 import agent.ask
@@ -172,6 +173,15 @@ pub fn make_parser() -> args.Parser {
         "vision-model",
         help: "provider/model that describes images for models that cannot see them (config.json: vision.model)",
     )
+    p.option(
+        "role",
+        help: "NAME=provider/model[,fallback]: model of a role (default, smol, slow, vision, commit); repeat for several (config.json: models)",
+    )
+    p.option(
+        "smol",
+        help: "Shorthand for --role smol=...: the cheap model (subagents, compaction summaries)",
+    )
+    p.option("slow", help: "Shorthand for --role slow=...: the strong model (orchestrator planner)")
     p.option("advisor-every", help: "When the advisor looks: turn (default) or tool_batch")
     p.flag(
         "orchestrator",
@@ -221,6 +231,13 @@ pub fn parse_models(spec: str) -> Result[List[types.ModelRef]] {
         return err("no model given")
     }
     return ok(out)
+}
+
+/// `cfg` with the roles of the `--role` / `--smol` / `--slow` flags in `argv` laid over the
+/// `models` section of the config file.
+pub fn with_role_flags(cfg: config.Config, argv: List[str]) -> Result[config.Config] {
+    let merged = roles.effective(cfg.roles, roles.flag_values(argv))?
+    return ok(config.Config { roles: merged, ..cfg })
 }
 
 fn list_models(reg: providers.Registry, name: str, show_all: bool, verbose: bool) -> int {
@@ -332,7 +349,7 @@ pub fn run(front: fn(Wiring) -> int) -> int {
         return 0
     }
     let home = jsonl.mora_home()
-    let cfg = match config.load(home) {
+    let cfg = match config.load(home).and_then(fn(c) => with_role_flags(c, args.list())) {
         ok(c)  => c
         err(e) => return fail("{e}")
     }
@@ -343,12 +360,19 @@ pub fn run(front: fn(Wiring) -> int) -> int {
     }
     let reg = providers.Registry.new()
     reg.set_key_store(keystore.path_in(home))
+    if parsed.flag("verbose") {
+        // key rotations (masked keys only) on stderr
+        reg.set_notice_sink(fn(m: str) { io.eprintln(m) })
+    }
     for s in cfg.providers {
         reg.add(s)
     }
     let model_spec = parsed.option("model")
-        or (os.env("MORA_MODEL") or (cfg.default_model or config.DEFAULT_MODEL))
-    let models = match parse_models(model_spec) {
+        or (
+            os.env("MORA_MODEL")
+                or (cfg.default_model or (cfg.roles.get(roles.DEFAULT) or config.DEFAULT_MODEL))
+        )
+    let models = match roles.expand(cfg.roles, model_spec).and_then(fn(m) => parse_models(m)) {
         ok(m)  => m
         err(e) => return fail("{e}")
     }
@@ -462,6 +486,7 @@ pub fn run(front: fn(Wiring) -> int) -> int {
                 web_search: cfg.web_search,
                 sandbox: sb,
                 advisor: advisor_cfg,
+                roles: cfg.roles,
                 vision: match vision_settings(parsed, cfg, reg) {
                     ok(v)  => v
                     err(e) => return fail("{e}")
@@ -1065,6 +1090,7 @@ pub fn build(
         config.env_policy(cfg),
         redactor,
         cfg.pricing,
+        cfg.roles,
     )
     // after the `task` tool took its copy of the tool list: subagents cannot ask the user
     if let some(a) = asker {
@@ -1140,8 +1166,10 @@ pub const MEMORY_PROMPT_TOKENS = acp_cmd.MEMORY_PROMPT_TOKENS
 
 /// The advisor from `--advisor` / `--advisor-every`, then `config.json`; none when no model is named.
 pub fn advisor_settings(parsed: args.Parsed, cfg: config.Config) -> Result[advisor.Settings?] {
-    let spec = parsed.option("advisor") or cfg.advisor_model or return ok(none)
-    let model = types.ModelRef.parse(spec).map_err(fn(e) => error("--advisor: {e.message()}"))?
+    let raw = parsed.option("advisor") or cfg.advisor_model or return ok(none)
+    // the advisor is one model: the first of a role's chain
+    let spec = roles.expand(cfg.roles, raw)?
+    let model = parse_models(spec).map_err(fn(e) => error("--advisor: {e.message()}"))?[0]
     let every_name = parsed.option("advisor-every") or (cfg.advisor_every or "turn")
     let every = advisor.Every.parse(every_name) or {
         return err("unknown advisor schedule `{every_name}` (use turn or tool_batch)")
@@ -1158,10 +1186,15 @@ pub fn vision_settings(
     cfg: config.Config,
     reg: providers.Registry,
 ) -> Result[vision.Settings] {
-    let model = match parsed.option("vision-model") or cfg.vision_model {
-        some(spec) => some(
-            types.ModelRef.parse(spec).map_err(fn(e) => error("--vision-model: {e.message()}"))?,
-        )
+    // `--vision-model`, then `vision.model`, then the `vision` role
+    let model = match parsed.option("vision-model")
+        or (cfg.vision_model or cfg.roles.get(roles.VISION)) {
+        some(raw) => {
+            let spec = roles.expand(cfg.roles, raw)?
+            some(
+                parse_models(spec).map_err(fn(e) => error("--vision-model: {e.message()}"))?[0],
+            )
+        }
         none => none
     }
     return ok(
@@ -1193,17 +1226,20 @@ pub fn orchestrator_settings(
     if !on {
         return ok(none)
     }
-    let planner = match planner_spec or cfg.orchestrator_planner {
-        some(spec) => parse_models(spec).map_err(
-            fn(e) => error("orchestrator planner: {e.message()}"),
-        )?
-        none => models
+    // planner: `--planner`, `orchestrator.planner`, the `slow` role, then the main chain
+    let planner = match planner_spec or (cfg.orchestrator_planner or cfg.roles.get(roles.SLOW)) {
+        some(spec) => roles
+            .expand(cfg.roles, spec)
+            .and_then(fn(t) => parse_models(t))
+            .map_err(fn(e) => error("orchestrator planner: {e.message()}"))?
+        none       => models
     }
     let executor = match executor_spec or cfg.orchestrator_executor {
-        some(spec) => parse_models(spec).map_err(
-            fn(e) => error("orchestrator executor: {e.message()}"),
-        )?
-        none => models
+        some(spec) => roles
+            .expand(cfg.roles, spec)
+            .and_then(fn(t) => parse_models(t))
+            .map_err(fn(e) => error("orchestrator executor: {e.message()}"))?
+        none       => models
     }
     let base = orchestrator.Settings { planner: planner, executor: executor }
     return ok(
@@ -1265,6 +1301,8 @@ pub fn compaction_settings(
         compaction.Settings {
             enabled: cfg.compaction_enabled && !parsed.flag("no-compact"),
             context_window: window,
+            // the `smol` role writes the summaries when it is set
+            models: roles.chain(cfg.roles, roles.SMOL) or [],
             reserve_tokens: int_flag(parsed, "reserve-tokens")?
                 or (cfg.reserve_tokens or base.reserve_tokens),
             keep_recent_tokens: int_flag(parsed, "keep-recent-tokens")?
@@ -1337,6 +1375,7 @@ fn add_ecosystem_tools(
     env_policy: envscrub.Policy,
     redactor: redact.Redactor,
     pricing: Map[str, usage.Price],
+    role_map: Map[str, str],
 ) -> (List[mcp_client.Client], int, task_tool.TaskTool?) {
     let clients: List[mcp_client.Client] = []
     let mut blocked = 0
@@ -1391,6 +1430,7 @@ fn add_ecosystem_tools(
                 vision: vision_cfg,
                 redactor: redactor,
                 pricing: pricing,
+                roles: role_map,
             },
         )
         task = some(tt)
@@ -1560,4 +1600,70 @@ test "subcommands are recognised only as the first word, without -p" {
     assert(is_subcommand(["models", "openai", "x"], none, "models", 99))
     assert(!is_subcommand(["models"], some("p"), "models", 99))
     assert(!is_subcommand([], none, "acp", 99))
+}
+
+fn cfg_with_roles(json_text: str) -> config.Config {
+    return config.parse(json_text).expect("parses")
+}
+
+test "roles: a feature setting beats the role, the role beats the built-in behaviour" {
+    let p = make_parser()
+    let none_given = p.parse(["mora"]).expect("parses")
+    let cfg = cfg_with_roles(
+        r#"{"models":{"slow":"r/big","smol":"r/small","vision":"r/eyes"},"advisor":{"model":"a/own"},"vision":{"model":"v/own"}}"#,
+    )
+    let main = parse_models("m/main").expect("parses")
+    // advisor.model and vision.model win over the roles
+    assert_eq(advisor_settings(none_given, cfg).expect("ok").expect("some").model.to_str(), "a/own")
+    let vcfg = vision_settings(none_given, cfg, providers.Registry.new()).expect("ok")
+    assert_eq(vcfg.model.expect("some").to_str(), "v/own")
+    // without them: the advisor stays off (a role never switches it on), vision uses its role
+    let bare = cfg_with_roles(r#"{"models":{"slow":"r/big","vision":"r/eyes"}}"#)
+    assert(advisor_settings(none_given, bare).expect("ok").is_none())
+    let v2 = vision_settings(none_given, bare, providers.Registry.new()).expect("ok")
+    assert_eq(v2.model.expect("some").to_str(), "r/eyes")
+    // `--advisor slow` names the role
+    let via = p.parse(["mora", "--advisor", "slow"]).expect("parses")
+    assert_eq(advisor_settings(via, bare).expect("ok").expect("some").model.to_str(), "r/big")
+    let unset = p.parse(["mora", "--advisor", "smol"]).expect("parses")
+    assert(advisor_settings(unset, bare).err().expect("err").message().contains("role `smol`"))
+    // the orchestrator: --planner > orchestrator.planner > slow role > the main chain
+    let on = p.parse(["mora", "--orchestrator"]).expect("parses")
+    let o1 = orchestrator_settings(on, bare, main).expect("ok").expect("some")
+    assert_eq(o1.planner.map(fn(m) => m.to_str()), ["r/big"])
+    assert_eq(o1.executor.map(fn(m) => m.to_str()), ["m/main"])
+    let explicit = cfg_with_roles(
+        r#"{"models":{"slow":"r/big"},"orchestrator":{"planner":"o/own"}}"#,
+    )
+    let o2 = orchestrator_settings(on, explicit, main).expect("ok").expect("some")
+    assert_eq(o2.planner.map(fn(m) => m.to_str()), ["o/own"])
+    let flag = p.parse(["mora", "--planner", "f/flag"]).expect("parses")
+    let o3 = orchestrator_settings(flag, explicit, main).expect("ok").expect("some")
+    assert_eq(o3.planner.map(fn(m) => m.to_str()), ["f/flag"])
+    let o4 = orchestrator_settings(on, config.Config {}, main).expect("ok").expect("some")
+    assert_eq(o4.planner.map(fn(m) => m.to_str()), ["m/main"])
+    // role names are accepted in the orchestrator settings too
+    let named = cfg_with_roles(
+        r#"{"models":{"slow":"r/big","smol":"r/small"},"orchestrator":{"executor":"smol,x/y"}}"#,
+    )
+    let o5 = orchestrator_settings(on, named, main).expect("ok").expect("some")
+    assert_eq(o5.executor.map(fn(m) => m.to_str()), ["r/small", "x/y"])
+}
+
+test "roles: smol writes the compaction summaries, --role flags beat the config" {
+    let p = make_parser()
+    let parsed = p.parse(["mora"]).expect("parses")
+    let primary = types.ModelRef.parse("m/main").expect("m")
+    let cfg = cfg_with_roles(r#"{"models":{"smol":"r/small"}}"#)
+    let s = compaction_settings(parsed, cfg, primary).expect("ok")
+    assert_eq(s.models.map(fn(m) => m.to_str()), ["r/small"])
+    assert(compaction_settings(parsed, config.Config {}, primary).expect("ok").models.is_empty())
+    let argv = ["mora", "--role", "smol=f/flag", "--slow", "f/slow", "--role=default=f/main"]
+    let merged = with_role_flags(cfg, argv).expect("ok")
+    assert_eq(merged.roles["smol"], "f/flag")
+    assert_eq(merged.roles["slow"], "f/slow")
+    assert_eq(merged.roles["default"], "f/main")
+    assert(with_role_flags(cfg, ["mora", "--role", "tiny=a/b"]).is_err())
+    let s2 = compaction_settings(parsed, merged, primary).expect("ok")
+    assert_eq(s2.models.map(fn(m) => m.to_str()), ["f/flag"])
 }

@@ -2,6 +2,7 @@
 import io
 import json
 import agent.advisor
+import agent.roles
 import agent.vision
 import tools.look_at_image
 import agent.orchestrator
@@ -37,6 +38,15 @@ import util.platform
 import util.redact
 import ai.usage
 
+/// The settings the permission judge asks with: the advisor's, else the `smol` role's first model.
+pub fn judge_settings(o: Options) -> advisor.Settings? {
+    if let some(a) = o.advisor {
+        return some(a)
+    }
+    let m = roles.chain(o.roles, roles.SMOL)?
+    return some(advisor.Settings { model: m[0] })
+}
+
 /// What the command needs from `cli.app` (which owns the flag handling).
 pub struct Options {
     pub home: str
@@ -60,6 +70,8 @@ pub struct Options {
     /// Confines the `bash` tool (shared by all sessions of the agent process).
     pub sandbox: sandbox.Sandbox
     pub advisor: advisor.Settings?
+    /// The model roles; `smol` is the model of the permission judge when there is no advisor.
+    pub roles: Map[str, str] = Map[str, str]()
     pub vision: vision.Settings
     /// Orchestrator mode; every session gets its own state.
     pub orchestrator: orchestrator.Settings?
@@ -205,6 +217,7 @@ fn build_session(o: Options, a: server.BuildArgs) -> server.Built {
                     vision: o.vision,
                     redactor: o.redactor,
                     pricing: o.pricing,
+                    roles: o.roles,
                 },
             ),
         )
@@ -271,7 +284,7 @@ pub fn run(o: Options) -> int {
                 }
             }
         },
-        judge: match o.advisor {
+        judge: match judge_settings(o) {
             some(a) => some(
                 permhooks.AdvisorJudge {
                     backend: provider.RegistryBackend { registry: o.registry },
@@ -288,4 +301,44 @@ pub fn run(o: Options) -> int {
     }
     srv.run()
     return 0
+}
+
+fn judge_options(adv: advisor.Settings?, smol: str?) -> Options {
+    let r = Map[str, str]()
+    if let some(m) = smol {
+        r["smol"] = m
+    }
+    return Options {
+        home: "/h",
+        models: [],
+        registry: providers.Registry.new(),
+        edit_mode: "hashline",
+        settings: compaction.Settings {},
+        max_steps: 1,
+        no_session: true,
+        no_mcp: true,
+        no_skills: true,
+        subagent_depth: 0,
+        verbose: false,
+        no_lsp: true,
+        no_memory: true,
+        no_rules: true,
+        no_hooks: true,
+        lsp: none,
+        web_search: none,
+        sandbox: sandbox.disabled(),
+        advisor: adv,
+        roles: r,
+        vision: vision.Settings {},
+        orchestrator: none,
+    }
+}
+
+test "the permission judge uses the advisor, else the smol role, else none" {
+    let a = advisor.Settings { model: types.ModelRef.parse("a/adv").expect("m") }
+    let with_adv = judge_settings(judge_options(some(a), some("r/small,r/s2"))).expect("some")
+    assert_eq(with_adv.model.to_str(), "a/adv")
+    let via_role = judge_settings(judge_options(none, some("r/small,r/s2"))).expect("some")
+    assert_eq(via_role.model.to_str(), "r/small")
+    assert(judge_settings(judge_options(none, none)).is_none())
 }

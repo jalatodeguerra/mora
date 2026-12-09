@@ -104,6 +104,29 @@ test "crossing the threshold summarizes older messages and keeps the recent ones
     )
 }
 
+test "the models of the compaction settings (the smol role) write the summary" {
+    let st = long_store()
+    let b = testkit.Scripted {
+        steps: [
+            testkit.Step.Reply(msg: testkit.reply("SUMMARY")),
+            testkit.Step.Reply(msg: testkit.reply("final")),
+        ],
+    }
+    let cheap = types.ModelRef.parse("r/small").expect("m")
+    let a = testkit.make_agent(
+        b,
+        st,
+        [],
+        settings: compaction.Settings { models: [cheap], ..small() },
+    )
+    let _ = a.resume()
+    let _ = a.run("next question")
+    assert_eq(b.requests[0].system, compaction.SUMMARY_SYSTEM)
+    assert_eq(b.requests[0].model.to_str(), "r/small")
+    // the conversation itself stays on the agent's own model
+    assert(b.requests[1].model.to_str() != "r/small")
+}
+
 test "a compacted session rebuilds as summary plus kept messages on resume" {
     let st = long_store()
     let b = testkit.Scripted {

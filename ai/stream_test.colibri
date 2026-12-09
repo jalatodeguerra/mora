@@ -3,6 +3,7 @@ import fs
 import json
 import os
 import ai.errors
+import ai.keystore
 import ai.providers
 import ai.request
 import ai.stream
@@ -139,4 +140,192 @@ test "a rejected key falls back to the next candidate and is remembered" {
     if let some(x) = old_xdg { os.set_env("XDG_DATA_HOME", x) }
     assert_eq(out, ["hi"])
     assert_eq(seen, ["Bearer stale", "Bearer fresh"])
+}
+
+fn ok_body() -> str {
+    return "data: \{\"choices\":[\{\"delta\":\{\"content\":\"hi\"\}\}]\}\n\ndata: \{\"choices\":[\{\"delta\":\{\},\"finish_reason\":\"stop\"\}]\}\n\ndata: [DONE]\n\n"
+}
+
+/// A provider `rot` with the keys `keys` in mora's key store of `dir`, the server answering as
+/// `answer(authorization header) -> (status, retry-after or "")`.
+fn rotating(
+    dir: str,
+    keys: List[str],
+    answer: fn(str) -> (int, str),
+    seen: List[str],
+) -> (providers.Registry, httpd.Server, httpd.Router) {
+    let router = httpd.Router()
+    router.post(
+        "/chat/completions",
+        fn(r) {
+            let a = r.header("authorization") or "-"
+            seen.push(a)
+            let (status, retry) = answer(a)
+            if status == 200 {
+                return ok(httpd.bytes(200, ok_body().to_bytes(), "text/event-stream"))
+            }
+            let resp = httpd.text(status, r#"{"error":{"message":"nope"}}"#)
+            if !retry.is_empty() {
+                return ok(resp.header("retry-after", retry))
+            }
+            return ok(resp)
+        },
+    )
+    let server = httpd.listen("127.0.0.1:0").expect("listen")
+    let store = keystore.path_in(dir)
+    for k in keys {
+        keystore.add(store, "rot", k).expect("add")
+    }
+    let reg = providers.Registry.new()
+    reg.set_key_store(store)
+    reg.add(providers.ProviderSpec { id: "rot", openai_base: "http://{server.addr()}" })
+    return (reg, server, router)
+}
+
+fn run_rot(
+    reg: providers.Registry,
+    server: httpd.Server,
+    router: httpd.Router,
+) -> Result[types.AssistantMessage] {
+    let group = CoGroup()
+    group.go(guard(server, 30.0))
+    let out: List[Result[types.AssistantMessage]] = []
+    group.go(
+        (
+            fn() {
+                out.push(stream.stream(reg, req("rot/m"), abort.Abort.new(), fn(e) {}))
+                server.stop(0.0)
+            }
+        )(),
+    )
+    server.serve(router.handler()).expect("serve")
+    group.cancel()
+    return out[0]
+}
+
+test "429 rotates to the next key, cools the first one, and sticks with the second" {
+    let dir = fs.make_temp_dir("mora-rot-").expect("tmp")
+    defer fs.remove_tree(dir)
+    let seen: List[str] = []
+    let notes: List[str] = []
+    let (reg, server, router) = rotating(
+        dir,
+        ["sk-first-AAAA1111", "sk-second-BBBB2222"],
+        fn(a) => if a == "Bearer sk-second-BBBB2222" { (200, "") } else { (429, "120") },
+        seen,
+    )
+    reg.set_notice_sink(fn(m: str) { notes.push(m) })
+    let spec = reg.get("rot").expect("spec")
+    let m = run_rot(reg, server, router).expect("ok")
+    assert_eq(m.text, "hi")
+    assert_eq(seen, ["Bearer sk-first-AAAA1111", "Bearer sk-second-BBBB2222"])
+    assert(!reg.key_usable("rot", "sk-first-AAAA1111"))
+    assert(reg.key_usable("rot", "sk-second-BBBB2222"))
+    // the next request starts with the key that worked
+    assert_eq(reg.usable_keys_for(spec), ["sk-second-BBBB2222"])
+    assert_eq(notes.len(), 1)
+    assert(notes[0].contains("…1111"))
+    assert(notes[0].contains("…2222"))
+    assert(notes[0].contains("120s"))
+    for n in notes {
+        assert(!n.contains("sk-first"))
+        assert(!n.contains("sk-second"))
+    }
+}
+
+test "401 disables a key for the run and its notice names no key material" {
+    let dir = fs.make_temp_dir("mora-rot-").expect("tmp")
+    defer fs.remove_tree(dir)
+    let seen: List[str] = []
+    let notes: List[str] = []
+    let (reg, server, router) = rotating(
+        dir,
+        ["sk-first-AAAA1111", "sk-second-BBBB2222"],
+        fn(a) => if a == "Bearer sk-second-BBBB2222" { (200, "") } else { (401, "") },
+        seen,
+    )
+    reg.set_notice_sink(fn(m: str) { notes.push(m) })
+    let clock = [0.0]
+    reg.set_clock(fn() => clock[0])
+    assert(run_rot(reg, server, router).is_ok())
+    clock[0] = 100000.0
+    // a cool-down would be over by now; a disabled key stays out
+    assert(!reg.key_usable("rot", "sk-first-AAAA1111"))
+    assert(notes[0].contains("disabled"))
+    assert(!notes[0].contains("AAAA1111") || notes[0].contains("…1111"))
+    assert(!notes[0].contains("sk-first"))
+}
+
+test "when every key is cooling down the error tells the loop to try the next model" {
+    let dir = fs.make_temp_dir("mora-rot-").expect("tmp")
+    defer fs.remove_tree(dir)
+    let seen: List[str] = []
+    let (reg, server, router) = rotating(
+        dir,
+        ["sk-first-AAAA1111", "sk-second-BBBB2222"],
+        fn(a) => (429, ""),
+        seen,
+    )
+    let e = run_rot(reg, server, router).err().expect("fails")
+    let api = e.as[errors.ApiError]().expect("api error")
+    assert(api.skip_model)
+    assert_eq(seen.len(), 2)
+    // the next request fails before any HTTP: nothing is usable
+    let again = stream.prepare(reg, req("rot/m")).err().expect("no key")
+    let api2 = again.as[errors.ApiError]().expect("api error")
+    assert(api2.skip_model)
+    assert(api2.message.contains("cooling down"))
+    assert(!api2.message.contains("sk-"))
+    // after the cool-down (30 s, then doubled) the keys are back
+    reg.set_clock(fn() => 1.0e12)
+    assert_eq(reg.usable_keys_for(reg.get("rot").expect("spec")).len(), 2)
+}
+
+test "a single key is never cooled down, so its 429 is retried by the loop as before" {
+    let dir = fs.make_temp_dir("mora-rot-").expect("tmp")
+    defer fs.remove_tree(dir)
+    let seen: List[str] = []
+    let (reg, server, router) = rotating(dir, ["sk-only-CCCC3333"], fn(a) => (429, ""), seen)
+    let e = run_rot(reg, server, router).err().expect("fails")
+    let api = e.as[errors.ApiError]().expect("api error")
+    assert(api.retryable)
+    assert(!api.skip_model)
+    assert(reg.key_usable("rot", "sk-only-CCCC3333"))
+}
+
+test "extra keys come from NAME_2, NAME_3 in the environment and the old single key works" {
+    os.set_env("ROTX_API_KEY", "e1")
+    os.set_env("ROTX_API_KEY_2", "e2")
+    os.set_env("ROTX_API_KEY_3", "e3")
+    os.unset_env("ROTX_API_KEY_4")
+    let spec = providers.ProviderSpec { id: "rotx", key_envs: ["ROTX_API_KEY"] }
+    let got = providers.resolve_api_keys_in(spec, fn(n) => os.env(n), "", "")
+    assert_eq(got, ["e1", "e2", "e3"])
+    os.unset_env("ROTX_API_KEY")
+    os.unset_env("ROTX_API_KEY_2")
+    os.unset_env("ROTX_API_KEY_3")
+    os.set_env("ROTX_API_KEY", "solo")
+    assert_eq(providers.resolve_api_keys_in(spec, fn(n) => os.env(n), "", ""), ["solo"])
+    os.unset_env("ROTX_API_KEY")
+}
+
+test "cool-down backoff: Retry-After or 30 s, doubling, capped at 15 minutes" {
+    assert_eq(providers.cooldown_secs(0.0, 1), 30.0)
+    assert_eq(providers.cooldown_secs(0.0, 2), 60.0)
+    assert_eq(providers.cooldown_secs(10.0, 3), 40.0)
+    assert_eq(providers.cooldown_secs(0.0, 10), 900.0)
+    assert_eq(providers.cooldown_secs(5000.0, 1), 900.0)
+}
+
+test "a cooling key comes back when the clock passes its deadline" {
+    let reg = providers.Registry.new()
+    let clock = [100.0]
+    reg.set_clock(fn() => clock[0])
+    assert_eq(reg.cool_key("p", "k", 0.0), 30.0)
+    assert(!reg.key_usable("p", "k"))
+    clock[0] = 131.0
+    assert(reg.key_usable("p", "k"))
+    assert_eq(reg.cool_key("p", "k", 0.0), 60.0)
+    reg.remember_key("p", "k")
+    assert_eq(reg.cool_key("p", "k", 0.0), 30.0)
 }

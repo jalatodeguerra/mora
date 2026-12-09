@@ -8,6 +8,7 @@
 ///   "context_window": 128000,
 ///   "context_windows": {"opencode-go/deepseek-v4.1-flash": 200000},
 ///   "compaction": {"enabled": true, "reserve_tokens": 16384, "keep_recent_tokens": 20000},
+///   "models": {"smol": "opencode-go/deepseek-v4.1-flash", "slow": "p/strong,p/strong-fallback"},
 ///   "advisor": {"model": "opencode-go/glm-5.4", "every": "turn", "prompt": "..."},
 ///   "review": {"model": "opencode-go/glm-5.4"},
 ///   "vision": {"model": "openrouter/google/gemini-2.5-flash", "models": {"opencode-go/glm-5.1": false}},
@@ -32,6 +33,7 @@ import os
 import rand
 import time
 import agent.compaction
+import agent.roles
 import ai.providers
 import tools.sandbox
 import ai.usage
@@ -50,6 +52,9 @@ pub struct Config {
     /// Shell program for the `bash` tool (`$MORA_SHELL` takes precedence).
     pub shell: str? = none
     pub providers: List[providers.ProviderSpec] = []
+    /// The `models` section: role (`default`, `smol`, `slow`, `vision`, `commit`) -> model chain
+    /// text (see `agent.roles`).
+    pub roles: Map[str, str] = Map[str, str]()
     /// Context window for models without an entry in `context_windows`.
     pub context_window: int? = none
     /// Context window per `provider/model`.
@@ -147,6 +152,7 @@ pub fn parse(text: str) -> Result[Config] {
             return err("`routing` must be \"session\" or \"project\", not \"{r}\"")
         }
     }
+    let role_map = roles.parse_section(v.get("models"))?
     web_search.parse_settings(v.get("web_search"))?
     sandbox.parse_settings(v.get("sandbox"), false, false)?
     envscrub.parse(v.get("env"))?
@@ -199,6 +205,7 @@ pub fn parse(text: str) -> Result[Config] {
             edit_mode: jsonx.get_str(v, "edit_mode"),
             shell: jsonx.get_str(v, "shell"),
             providers: specs,
+            roles: role_map,
             context_window: jsonx.get_int(v, "context_window"),
             context_windows: windows,
             compaction_enabled: jsonx.get_bool(comp, "enabled") or true,
@@ -493,6 +500,15 @@ test "config keeps the sandbox section and rejects a bad one" {
 test "config reads the review model" {
     assert_eq(parse(r#"{"review":{"model":"p/m"}}"#).expect("parses").review_model, some("p/m"))
     assert_eq(parse("{{}}").expect("parses").review_model, none)
+}
+
+test "config reads the models section (roles) and rejects a bad one" {
+    let c = parse(r#"{"models":{"smol":"a/b","slow":["a/big","c/d"]}}"#).expect("parses")
+    assert_eq(c.roles["smol"], "a/b")
+    assert_eq(c.roles["slow"], "a/big,c/d")
+    assert(parse("{{}}").expect("parses").roles.is_empty())
+    assert(parse(r#"{"models":{"huge":"a/b"}}"#).is_err())
+    assert(parse(r#"{"models":{"smol":"nope"}}"#).is_err())
 }
 
 test "config reads the advisor section" {

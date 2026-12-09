@@ -203,7 +203,7 @@ an unknown `/name` is sent unchanged. `mora config` lists everything that was di
 
 Other sections: `web_search` (see [web_search tool](#web_search-tool)), `web_fetch` (`allow_private`, see [web_fetch tool](#web_fetch-tool)),
 `sandbox` (see [Sandbox](#sandbox)), `env` (see [Secrets in child processes](#secrets-in-child-processes-and-redaction)), `notify`
-and `pricing` (see [Notify and usage](#notify-and-usage)), `lsp`, `advisor`, `review` (`{"model": "p/m"}`, see [Review](#review)), `vision`,
+and `pricing` (see [Notify and usage](#notify-and-usage)), `lsp`, `models` (see [Model roles](#model-roles)), `advisor`, `review` (`{"model": "p/m"}`, see [Review](#review)), `vision`,
 `orchestrator`, `compaction`, `permissions` (see [Permissions](#permissions)).
 
 `/provider` in the interactive UI edits this file for you: pick a provider and a model (saved as
@@ -213,7 +213,7 @@ provider of `config.json`. Other keys of the file are kept as they are; the file
 with 2-space indentation, and an invalid file is never overwritten.
 
 `/settings` is an interactive panel over the same file, grouped under Model, Agent, Compaction, Advisor, Orchestrator, Vision,
-Interface and Info. Every row is edited in place with an inline control: toggles `[on]`, choices
+Roles, Interface and Info. Every row is edited in place with an inline control: toggles `[on]`, choices
 `‹ hashline ›`, numbers `‹ 16384 ›` and models `name ▸`. Up/Down select; Left/Right change the value
 (toggles flip, choices cycle, numbers step: reserve and keep-recent tokens by 1024, the context window
 through 8k, 16k, 32k, 64k, 128k, 200k, 256k, 400k and 1M; Shift/Alt+arrow or PageUp/PageDown step ten
@@ -245,6 +245,35 @@ Sessions are JSONL files at `$MORA_HOME/sessions/<cwd-slug>/<timestamp>_<id>.jso
 (`type`, `version`, `id`, `cwd`, `created`; a fork adds `parent_session` and `parent_entry`) and one
 line per message with `id` and `parent_id`. Besides messages a file can hold `compaction` entries and
 `custom` entries (see below); both carry a `data` object.
+
+### Model roles
+
+Instead of naming a model for every feature, name a few roles once. The `models` section of
+`config.json` maps a role to a model id or a fallback chain (a comma separated string or a list):
+
+```json
+{"models": {"default": "p/main", "smol": "p/cheap", "slow": ["p/strong", "p/strong-fallback"],
+            "vision": "p/eyes", "commit": "p/cheap"}}
+```
+
+| role | used for |
+| --- | --- |
+| `default` | the main model (`/model`, `--model`, `default_model` keep meaning this role; `default_model` wins over `models.default`) |
+| `smol` | the cheap model: `task` subagents that name no model, compaction summaries, and the ACP permission judge when no advisor is set |
+| `slow` | the strong model: the orchestrator's planner |
+| `vision` | the image describer (see [vision model](#models-that-cannot-see-images-vision-model)) |
+| `commit` | reserved for commit messages (mora writes none yet; the role is only stored) |
+
+An explicit feature setting wins over the role (`--advisor`/`advisor.model`, `--vision-model`/`vision.model`,
+`--planner`/`orchestrator.planner`, `--model`, an agent file's `model:`, the `model` argument of `task`);
+without one the role is used; without the role nothing changes. A role never switches a feature on: the
+advisor still needs `advisor.model` (which may be a role name: `--advisor slow`). Anywhere a model is
+taken, a role name stands for its chain (`"executor": "smol,p/backup"`). Agent files can say
+`model: smol` or `model: slow`; on a machine where that role is unset the agent inherits the parent's
+model. `--role NAME=provider/model[,fallback]` (repeatable) overrides the file for one run, and `--smol X` /
+`--slow X` are shorthands for `--role smol=X` / `--role slow=X`. `/settings` lists the roles under Roles
+(`smol`, `slow`, `vision`, `commit`; each applies at the next start); the Model row is the default role.
+The advisor, the judge and the vision model are single models: a chain gives its first entry.
 
 ### Session tree, undo and checkpoints
 
@@ -1250,6 +1279,20 @@ mora runs `icacls <path> /inheritance:r /grant:r <user>:F` (`<user>:(OI)(CI)F` o
 folder and the empty temporary file before the key is written, and again on the final `auth.json`, where
 `<user>` is `%USERDOMAIN%\%USERNAME%` (just `%USERNAME%` without a domain). If `USERNAME` is unset or
 `icacls` fails, the key is not saved.
+
+**Several keys per provider (rotation).** A provider can have more than one key: `PROVIDER_API_KEY`
+plus `PROVIDER_API_KEY_2`, `_3`, ... in the environment (for `opencode-go`: `OPENCODE_API_KEY`,
+`OPENCODE_API_KEY_2`), and in `<MORA_HOME>/auth.json` a list: `{"openrouter": {"type": "api", "key": "k1",
+"keys": ["k1", "k2"]}}` (`"key"` may also itself be a list). The old single-key entry still works, and
+saving one key writes the old shape. The first usable key is used until it fails, so the provider's prompt
+cache stays warm. On HTTP 429, 402 or a quota/credit error the key cools down (the `Retry-After` header, else
+30 s, doubling for every failure in a row, at most 15 min) and the same request is repeated with the next
+key; on 401/403 the key is disabled for the rest of the run. When every key is out, the model chain moves on
+to its next model at once. Providers with a single key behave as before (their 429s are retried with
+back-off). State is per process. `-v` prints a line per rotation (`mora: key …abcd of p out of quota
+(HTTP 429), cooling down 30s; rotating to key …wxyz`), showing the last four characters only; in the
+interactive UI the line is shown as a warning. `/provider` shows `· N keys` and offers `Add another key…`
+next to `Set API key…` (typed hidden, saved to `auth.json`; keys are never displayed in full).
 
 ### Windows
 

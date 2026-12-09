@@ -12,6 +12,7 @@ import agent.hooks
 import agent.loop
 import agent.provider
 import agent.structured
+import agent.roles
 import agent.tool
 import agent.vision
 import ai.types
@@ -59,6 +60,9 @@ pub struct TaskConfig {
     /// The parent's redactor, shared by every child.
     pub redactor: redact.Redactor = redact.Redactor.new()
     pub pricing: Map[str, usage.Price] = Map[str, usage.Price]()
+    /// The model roles (see `agent.roles`): `model: smol` of an agent file or of a call names one,
+    /// and children that name no model use the `smol` role when it is set.
+    pub roles: Map[str, str] = Map[str, str]()
 }
 
 /// The tool. `depth` is the nesting level of the agent that owns this instance (0 at the top).
@@ -125,10 +129,21 @@ impl TaskTool {
         return out
     }
 
+    /// Whether `spec` names a role that is not set (then an agent file's choice is ignored).
+    fn role_unset(self, spec: str) -> bool {
+        for part in spec.split(",") {
+            if roles.is_role(part) && !self.cfg.roles.contains_key(part.trim()) {
+                return true
+            }
+        }
+        return false
+    }
+
     /// Resolves a `provider/model[,fallback...]` list; a bare id uses the parent's provider.
     pub fn resolve_models(self, spec: str) -> Result[List[types.ModelRef]] {
         let out: List[types.ModelRef] = []
-        for part in spec.split(",") {
+        let expanded = roles.expand(self.cfg.roles, spec)?
+        for part in expanded.split(",") {
             let p = part.trim()
             if p.is_empty() {
                 continue
@@ -253,8 +268,13 @@ impl tool.Tool for TaskTool {
             }
             none => def.output_schema
         }
-        let model_spec = jsonx.get_str(args, "model") or (def.model or "")
+        let call_model = jsonx.get_str(args, "model") or ""
+        let model_spec = if call_model.trim().is_empty() { def.model or "" } else { call_model }
         let models = if model_spec.trim().is_empty() {
+            // no model named: the `smol` role, else the parent's models
+            roles.chain(self.cfg.roles, roles.SMOL) or self.cfg.models
+        } else if call_model.trim().is_empty() && self.role_unset(model_spec) {
+            // an agent file says `model: smol` but this machine has no such role: inherit
             self.cfg.models
         } else {
             match self.resolve_models(model_spec) {

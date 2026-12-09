@@ -366,6 +366,20 @@ test "retryable errors are retried, then fall back to the next model" {
     assert_eq(retries.len(), 3)
 }
 
+test "an error that says skip_model goes to the next model without retrying" {
+    let cooled = errors.ApiError {
+        status: 429,
+        message: "all keys cooling down",
+        retryable: true,
+        context_overflow: false,
+        skip_model: true,
+    }
+    let b = Scripted { steps: [Step.Fail(error: cooled), Step.Reply(msg: reply("from b"))] }
+    let a = make_agent(b, store.MemoryStore.new(), [], models: [model("p/a"), model("p/b")])
+    assert_eq(a.run("hi").text, "from b")
+    assert_eq(b.requests.map(fn(r) => r.model.model), ["a", "b"])
+}
+
 test "a retry that succeeds keeps the primary model" {
     let flaky = errors.ApiError {
         status: 429,

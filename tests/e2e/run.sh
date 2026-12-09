@@ -586,6 +586,17 @@ echo '{"notify": ["/nonexistent/notify-prog"]}' > "$NOTEHOME/config.json"
 OUT="$(MORA_HOME="$NOTEHOME" mora -p "hi" --model mock/plain --no-session 2>"$WORK/err_notify")"; RC=$?
 [ "$RC" = 0 ] && ! contains "$(cat "$WORK/err_notify")" "notify" && contains "$(cat "$NOTEHOME/debug.log")" "cannot start" && ok "a failing notify program never reaches the screen, only debug.log" || bad "notify failure (rc $RC): $(cat "$WORK/err_notify")"
 
+echo "== model roles and key rotation"
+OUT="$(mora -p "Read hello.txt and tell me what it says" --role default=mock/default --no-session 2>/dev/null)"
+contains "$OUT" "hello from mora" && ok "--role default=... picks the main model" || bad "--role default: $OUT"
+[ "$(req_query 'posts[-1]["body"]["model"]')" = "default" ] && ok "the role's model id reaches the provider" || bad "role model id"
+mora -p "hi" --role tiny=mock/default --no-session >/dev/null 2>"$WORK/err_role"
+[ "$?" != 0 ] && contains "$(cat "$WORK/err_role")" "unknown role" && ok "an unknown role is refused" || bad "unknown role: $(cat "$WORK/err_role")"
+mora -p "hi" --model smol --no-session >/dev/null 2>"$WORK/err_role2"
+[ "$?" != 0 ] && contains "$(cat "$WORK/err_role2")" "role \`smol\` is not set" && ok "an unset role is named in the error" || bad "unset role: $(cat "$WORK/err_role2")"
+OUT="$(MOCK_KEY_2=second-key mora -p "Read hello.txt and tell me what it says" --model mock/default --no-session -v 2>"$WORK/err_rot")"
+contains "$OUT" "hello from mora" && ! contains "$(cat "$WORK/err_rot")" "secret-key" && ok "extra key variables work and no key is printed with -v" || bad "extra keys: $(cat "$WORK/err_rot")"
+
 echo
 echo "e2e: $PASS passed, $FAIL failed"
 [ "$FAIL" = 0 ]
