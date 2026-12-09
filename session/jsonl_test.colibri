@@ -2,6 +2,9 @@ import fs
 import json
 import agent.compaction
 import agent.store
+import agent.testkit
+import util.jsonx
+import util.redact
 import ai.types
 import session.jsonl
 
@@ -149,4 +152,65 @@ test "images in user messages and tool results survive the session file" {
     assert_eq(loaded.len(), 2)
     assert_eq(loaded[0].message, user)
     assert_eq(loaded[1].message, result)
+}
+
+test "the session file never holds known secrets or key shapes, and still loads" {
+    let home = fs.make_temp_dir("mora-home-").expect("tmp")
+    defer fs.remove_tree(home)
+    let s = jsonl.JsonlStore.create(home, "/work/proj").expect("create")
+    let secret = "my-provider-key-0123456789"
+    let b = testkit.Scripted {
+        steps: [
+            testkit.Step.Reply(
+                msg: testkit.call_msg(
+                    [
+                        testkit.call(
+                            "c1",
+                            "echo",
+                            "\{\"text\":\"{secret} AKIAIOSFODNN7EXAMPLE\"\}",
+                        ),
+                    ],
+                ),
+            ),
+            testkit.Step.Reply(msg: testkit.reply("the key was {secret}")),
+        ],
+    }
+    let a = testkit.make_agent(
+        b,
+        s,
+        [testkit.EchoTool {}],
+        redactor: redact.Redactor.with_values([secret]),
+    )
+    let _ = a.run("use {secret} and ghp_abcdefghijklmnopqrstuvwxyz0123456789")
+    let text = fs.read(s.path).expect("read")
+    assert(!text.contains(secret))
+    assert(!text.contains("AKIAIOSFODNN7EXAMPLE"))
+    assert(!text.contains("ghp_abcdefghij"))
+    assert(text.contains("[REDACTED]"))
+    let entries = s.load().expect("loads")
+    assert(entries.len() >= 4)
+    // the per-turn usage entries are in the file too
+    assert(entries.any(fn(e) => testkit.is_usage(e)))
+}
+
+test "masking works inside the value tree: quotes and backslashes in a secret, numbers intact" {
+    let home = fs.make_temp_dir("mora-home-").expect("tmp")
+    defer fs.remove_tree(home)
+    let s = jsonl.JsonlStore.create(home, "/work/proj").expect("create")
+    let secret = "pa\"ss\\word-0123456789"
+    s.set_redactor(redact.Redactor.with_values([secret]))
+    let o = jsonx.obj()
+    o.int("count", 12345678)
+    o.str("text", "the pass is {secret}!")
+    let _ = s.append(
+        store.Entry { id: "", parent_id: none, kind: store.KIND_CUSTOM, data: o.build() },
+    )
+        .expect("append")
+    let _ = s.flush()
+    let text = fs.read(s.path).expect("read")
+    assert(!text.contains("0123456789"))
+    assert(text.contains("12345678"))
+    let back = s.load().expect("load")
+    assert_eq(jsonx.get_str(back[0].data, "text"), some("the pass is [REDACTED]!"))
+    assert_eq(jsonx.get_int(back[0].data, "count"), some(12345678))
 }

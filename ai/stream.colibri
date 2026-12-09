@@ -1,6 +1,7 @@
 /// The streaming entry point of the provider layer.
 import http
 import ai.errors
+import ai.keystore
 import ai.parser
 import ai.providers
 import ai.request
@@ -22,14 +23,28 @@ pub struct Prepared {
     pub provider: str = ""
     /// The key in `headers`, if any.
     pub key: str = ""
-    /// Other candidate keys with their headers, tried in order after a 401.
+    /// Other usable keys with their headers, tried in order when `key` is refused or out of quota.
     pub alts: List[Alt] = []
+    /// The provider has more than one key, so a failing key is cooled down or disabled.
+    pub multi: bool = false
 }
 
 /// A fallback credential: the key and the full request headers that carry it.
 pub struct Alt {
     pub key: str
     pub headers: Map[str, str]
+}
+
+/// Longest the agent sleeps for a cooling key before it tries again.
+pub const MAX_KEY_WAIT = 60.0
+
+/// How long to sleep when every key cools: until the first is back, at most `MAX_KEY_WAIT`; 0
+/// when none will come back (all disabled).
+pub fn wait_hint(w: float) -> float {
+    if w >= 1.0e8 {
+        return 0.0
+    }
+    return if w > MAX_KEY_WAIT { MAX_KEY_WAIT } else { w }
 }
 
 /// Resolves provider, wire, credentials and builds the HTTP request (no I/O except the catalog
@@ -41,8 +56,27 @@ pub fn prepare(reg: providers.Registry, req: request.Request) -> Result[Prepared
         )
     }
     let wire = reg.wire_for(spec, req.model.model)
-    let keys = reg.keys_for(spec)
+    let all_keys = reg.keys_for(spec)
+    let keys = reg.usable_keys_for(spec)
     let key = keys.first()
+    if key.is_none() && !all_keys.is_empty() && spec.requires_key {
+        let w = reg.wait_for_key(spec)
+        let when = if w >= 1.0e8 {
+            "all were refused"
+        } else {
+            "the first is back in {int(w) + 1}s"
+        }
+        return err(
+            errors.ApiError {
+                status: 429,
+                message: "all {all_keys.len()} API keys for provider `{spec.id}` are cooling down or disabled ({when})",
+                retryable: true,
+                context_overflow: false,
+                retry_after: wait_hint(w),
+                skip_model: true,
+            },
+        )
+    }
     if key.is_none() && spec.requires_key {
         let hint = if spec.key_envs.is_empty() { "" } else { ": set {spec.key_envs[0]}" }
         return err(
@@ -79,6 +113,7 @@ pub fn prepare(reg: providers.Registry, req: request.Request) -> Result[Prepared
             provider: spec.id,
             key: key or "",
             alts: alts,
+            multi: all_keys.len() > 1,
         },
     )
 }
@@ -129,8 +164,13 @@ pub fn stream(
     return stream_with_fallback(reg, p, model, abort, on_event)
 }
 
-/// Streams `p`; when the key is rejected (401) and other candidate keys exist (an expired entry
-/// next to a fresh one in an auth file), tries them in turn and remembers the one that works.
+/// Streams `p`. When the provider has several keys and the one in use is refused (401/403: out
+/// for the run) or out of quota (429, 402, quota text: cooling down for `Retry-After` or 30 s,
+/// doubling per failure up to 15 min), the request is repeated with the next usable key before
+/// the error goes up; the key that works is remembered (the same key is kept until it fails, for
+/// the prompt cache). When no key is left the error says `skip_model` (with `retry_after`: how long until a key is back), so the
+/// caller moves on to the next model, or waits when this was the last one. A provider with one key is not touched: its errors are retried as before.
+/// Rotations are reported to the notice sink with masked keys only.
 pub fn stream_with_fallback(
     reg: providers.Registry,
     p: Prepared,
@@ -138,27 +178,63 @@ pub fn stream_with_fallback(
     abort: abort.Abort,
     on_event: fn(types.StreamEvent),
 ) -> Result[types.AssistantMessage] {
+    let cands = [Alt { key: p.key, headers: p.headers }]
+    for a in p.alts {
+        cands.push(a)
+    }
     let mut r = stream_prepared(p, model, abort, on_event)
-    for alt in p.alts {
-        let rejected = match r {
-            err(e) => match e.as[errors.ApiError]() {
-                some(a) => a.status == 401
-                none    => false
-            }
-            ok(_) => false
+    let mut i = 0
+    while true {
+        let api = match r {
+            err(e) => e.as[errors.ApiError]()
+            ok(_)  => none
         }
-        if !rejected {
+        let cur = cands[i]
+        let a = match api {
+            some(x) => x
+            none => {
+                if r.is_ok() && !cur.key.is_empty() {
+                    reg.remember_key(p.provider, cur.key)
+                }
+                break
+            }
+        }
+        if !p.multi || cur.key.is_empty() {
             break
         }
+        let rejected = errors.key_rejected(a)
+        if !rejected && !errors.key_exhausted(a) {
+            break
+        }
+        let what = if rejected {
+            reg.disable_key(p.provider, cur.key)
+            "rejected (HTTP {a.status}), disabled for this run"
+        } else {
+            let d = reg.cool_key(p.provider, cur.key, a.retry_after)
+            "out of quota (HTTP {a.status}), cooling down {int(d)}s"
+        }
+        i += 1
+        if i >= cands.len() {
+            let hint = match reg.get(p.provider) {
+                some(spec) => wait_hint(reg.wait_for_key(spec))
+                none       => 0.0
+            }
+            let all_gone = errors.ApiError { skip_model: true, retry_after: hint, ..a }
+            reg.notice(
+                "mora: key {keystore.mask(cur.key)} of `{p.provider}` {what}; no other key left",
+            )
+            r = err(all_gone)
+            break
+        }
+        reg.notice(
+            "mora: key {keystore.mask(cur.key)} of `{p.provider}` {what}; rotating to key {keystore.mask(cands[i].key)}",
+        )
         r = stream_prepared(
-            Prepared { headers: alt.headers, key: alt.key, ..p },
+            Prepared { headers: cands[i].headers, key: cands[i].key, ..p },
             model,
             abort,
             on_event,
         )
-        if r.is_ok() {
-            reg.remember_key(p.provider, alt.key)
-        }
     }
     return r
 }
@@ -192,7 +268,7 @@ pub fn stream_prepared(
     if resp.status < 200 || resp.status >= 300 {
         let text = read_all_text(body)
         body.close()
-        return err(errors.from_http(resp.status, text))
+        return err(errors.from_http_headers(resp.status, text, resp.headers))
     }
     let token = abort.on_abort(fn() { body.close() })
     defer abort.remove(token)

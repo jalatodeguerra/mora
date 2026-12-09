@@ -430,3 +430,37 @@ test "a worktree child sends the parent's routing header, tools and system promp
     assert_eq(wt.tools.map(fn(t) => t.description), plain.tools.map(fn(t) => t.description))
     assert_eq(wt.model.to_str(), plain.model.to_str())
 }
+
+test "with an output_schema the result stays exactly the JSON; the worktree report is the note" {
+    if !have_git() {
+        return
+    }
+    let repo = make_repo()
+    defer fs.remove_tree(repo)
+    let b = Brain {
+        answer: fn(req) {
+            if req.messages.len() == 1 {
+                return types.AssistantMessage {
+                    tool_calls: [types.ToolCall { id: "w1", name: "scribble", arguments: "{{}}" }],
+                    stop: types.StopReason.ToolUse,
+                    usage: types.Usage { input: 1, output: 1 },
+                }
+            }
+            return say(r#"{"n":3}"#)
+        },
+    }
+    let tt = tool_for(b)
+    let o = jsonx.obj()
+    o.str("prompt", "do it")
+    o.str("isolation", "worktree")
+    o.val(
+        "output_schema",
+        json.parse(r#"{"type":"object","properties":{"n":{"type":"integer"}},"required":["n"]}"#)
+            .expect("schema"),
+    )
+    let r = tt.run(o.build(), ctx(repo)).expect("run")
+    assert(!r.is_error, r.content)
+    assert_eq(r.content, r#"{"n":3}"#)
+    assert(r.note.contains("branch: mora/abcdef01-t1"), r.note)
+    assert(r.note.contains("note.txt"), r.note)
+}

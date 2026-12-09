@@ -20,6 +20,8 @@ import agent.vision
 import memory.store as memstore
 import util.abort
 import util.jsonx
+import util.redact
+import ai.usage
 
 /// Everything an `Agent` needs. Only `system`, `models`, `backend` and `store` are required.
 pub struct AgentConfig {
@@ -67,6 +69,10 @@ pub struct AgentConfig {
     pub checkpoints: bool = true
     /// Called with a file's path before a tool changes it, in addition to the checkpoints.
     pub before_write: fn(str) = fn(p) {}
+    /// Masks secrets in tool results, in errors shown to the user and in the session file.
+    pub redactor: redact.Redactor = redact.Redactor.new()
+    /// Prices (`provider/model` -> dollars per million tokens) for the cost in the usage entries.
+    pub pricing: Map[str, usage.Price] = Map[str, usage.Price]()
 }
 
 /// Mutable bookkeeping of one `run`.
@@ -176,12 +182,16 @@ impl Agent {
     /// A fresh agent with an empty history.
     pub fn new(cfg: AgentConfig) -> Agent {
         let dir = if cfg.checkpoints { cfg.store.checkpoint_dir() } else { "" }
+        cfg.store.set_redactor(cfg.redactor)
         return Agent {
             cfg: cfg,
             cp: checkpoint.Checkpoints.new(dir),
             describer: vision.Describer.new(cfg.backend, cfg.vision),
         }
     }
+
+    /// The id of the session this agent records into.
+    pub fn session_id(self) -> str => self.cfg.session_id
 
     /// Loads the history from the store (for `--continue`): the active branch of the session
     /// tree. Returns the number of messages.
@@ -350,6 +360,9 @@ impl Agent {
     /// The conversation so far.
     pub fn messages(self) -> List[types.Message] => self.history
 
+    /// The model chain in use (first is primary).
+    pub fn models(self) -> List[types.ModelRef] => self.cfg.models
+
     /// Replaces the model chain (first is primary) for the calls that follow. In orchestrator
     /// mode this replaces the executor's chain (the planner's comes from the configuration), so
     /// switching the model in the TUI or over ACP changes the executor.
@@ -358,6 +371,11 @@ impl Agent {
         if let some(o) = self.cfg.orchestrator {
             self.cfg.orchestrator = some(orchestrator.Settings { executor: models, ..o })
         }
+    }
+
+    /// Turns the advisor on (`some`) or off (`none`) for the calls that follow.
+    pub fn set_advisor(self, a: advisor.Settings?) {
+        self.cfg.advisor = a
     }
 
     /// The compaction settings in force.
@@ -456,6 +474,29 @@ impl Agent {
         return ok(())
     }
 
+    /// Appends the tokens of a model call (and their price, when known) to the session as a
+    /// `usage` entry. A store failure is ignored: the conversation matters more than the ledger.
+    fn record_usage(self, msg: types.AssistantMessage) {
+        if msg.usage.total() == 0 {
+            return
+        }
+        let price = self.cfg.pricing.get(msg.model)
+        let cost: float? = match price {
+            some(p) => some(usage.cost_of(p, msg.usage))
+            none    => none
+        }
+        // hangs off the message it belongs to without becoming the parent of the next one, so
+        // the chain of messages (rewind, forks) is the same as without the ledger
+        let _ = self.cfg.store.append(
+            store.Entry {
+                id: "",
+                parent_id: self.last_id,
+                kind: store.KIND_CUSTOM,
+                data: usage.entry_data(msg.model, msg.usage, cost),
+            },
+        )
+    }
+
     /// Persists the todo list as a custom entry and tells listeners.
     fn todos_changed(self) {
         let v = jsonx.obj()
@@ -518,6 +559,9 @@ impl Agent {
                 "{instructions.trim()} {orchestrator.SUMMARY_FOCUS}"
             }
         }
+        if !s.models.is_empty() {
+            summary_models = s.models
+        }
         let summarizer = compaction.Summarizer {
             prev_read: self.files_read,
             prev_modified: self.files_modified,
@@ -543,6 +587,14 @@ impl Agent {
                 return err(e)
             }
         }
+        // the summary call costs tokens like any other: it goes into the usage ledger
+        self.record_usage(
+            types.AssistantMessage {
+                model: done.model,
+                usage: done.usage,
+                stop: types.StopReason.Stop,
+            },
+        )
         let summary = done.text
         let first_kept = self.history_ids[idx]
         let appended = self.cfg.store.append(
@@ -652,7 +704,7 @@ impl Agent {
             vision: self.vision_usage,
             planner: st.planner_usage,
             steps: st.steps,
-            reason: reason,
+            reason: self.cfg.redactor.apply_opt(reason),
         }
     }
 
@@ -794,7 +846,7 @@ impl Agent {
             }
             redo = false
             let msg = match self.call_model(st.rule_retries < self.cfg.max_rule_retries) {
-                ok(m) => m
+                ok(m) => self.masked(m)
                 err(e) => {
                     let overflow = match e.as[errors.ApiError]() {
                         some(api) => api.context_overflow
@@ -838,6 +890,7 @@ impl Agent {
                 // told to it, and the same turn is asked again.
                 self.rule_hit = none
                 self.add_usage(st, msg.usage)
+                self.record_usage(msg)
                 st.rule_retries += 1
                 redo = true
                 self.inject_rule(rule) or |e| {
@@ -861,6 +914,7 @@ impl Agent {
                     )
                 }
             }
+            self.record_usage(msg)
             self.emit(events.Event.TurnEnd(msg: msg, usage: msg.usage))
             match msg.stop {
                 Aborted => return self.finish(st, types.StopReason.Aborted, none)
@@ -1182,7 +1236,7 @@ impl Agent {
             some(o) => o.models_for(o.state.phase)
             none    => self.cfg.models
         }
-        for model in chain {
+        for (mi, model) in chain.iter().enumerate() {
             let mut attempt = 0
             while true {
                 let messages = self.for_model(model, base)
@@ -1261,25 +1315,45 @@ impl Agent {
                         if !retryable {
                             return err(e)
                         }
-                        if attempt >= self.cfg.max_retries {
+                        let skip = match e.as[errors.ApiError]() {
+                            some(api) => api.skip_model
+                            none      => false
+                        }
+                        // all keys cooling: another model later in the chain is tried at once;
+                        // on the last one, wait for the first key (like a single-key user)
+                        let key_wait = match e.as[errors.ApiError]() {
+                            some(api) => api.retry_after
+                            none      => 0.0
+                        }
+                        let wait_here = skip
+                            && mi + 1 >= chain.len()
+                            && key_wait > 0.0
+                            && attempt < self.cfg.max_retries
+                        if !wait_here && (skip || attempt >= self.cfg.max_retries) {
                             self.emit(
                                 events.Event.Retry(
                                     model: model.to_str(),
                                     attempt: attempt,
                                     delay: 0.0,
-                                    reason: "giving up on {model.to_str()}: {e}",
+                                    reason: self.cfg.redactor.apply(
+                                        "giving up on {model.to_str()}: {e}",
+                                    ),
                                 ),
                             )
                             break
                         }
-                        let delay = self.cfg.retry_base_delay * float(1 << attempt)
+                        let delay = if wait_here {
+                            key_wait
+                        } else {
+                            self.cfg.retry_base_delay * float(1 << attempt)
+                        }
                         attempt += 1
                         self.emit(
                             events.Event.Retry(
                                 model: model.to_str(),
                                 attempt: attempt,
                                 delay: delay,
-                                reason: "{e}",
+                                reason: self.cfg.redactor.apply("{e}"),
                             ),
                         )
                         self.pause(delay)
@@ -1440,7 +1514,8 @@ impl Agent {
         let mut k = next
         while k < slots.len() {
             let slot = slots[k]
-            let r = slot.result or break
+            let raw = slot.result or break
+            let r = self.redact_result(raw)
             if !slot.quiet {
                 self.emit(events.Event.ToolEnd(call: slot.call, result: r))
             }
@@ -1456,6 +1531,28 @@ impl Agent {
             k += 1
         }
         return ok(k)
+    }
+
+    /// `m` with a provider error text masked (it may quote the request, including a key).
+    fn masked(self, m: types.AssistantMessage) -> types.AssistantMessage {
+        match m.error {
+            some(e) => {
+                let mut c = m
+                c.error = some(self.cfg.redactor.apply(e))
+                return c
+            }
+            none => return m
+        }
+    }
+
+    /// `r` with secrets masked: what the model, the user and the session file get to see.
+    fn redact_result(self, r: tool.ToolResult) -> tool.ToolResult {
+        let full = if r.note.is_empty() { r.content } else { "{r.content}\n\n{r.note}" }
+        let masked = self.cfg.redactor.apply(full)
+        if masked == r.content {
+            return r
+        }
+        return tool.ToolResult { content: masked, is_error: r.is_error, images: r.images }
     }
 
     fn cleans_up(self, call: types.ToolCall) -> bool {
@@ -1519,12 +1616,18 @@ impl Agent {
             cwd: self.cfg.cwd,
             abort: self.current,
             session_id: self.cfg.session_id,
+            call_id: call.id,
             routing_id: self.routing(),
             todos: self.todos,
             on_todos: fn() { self.todos_changed() },
             add_usage: fn(u) { self.child_usage = self.child_usage + u },
             on_progress: fn(text) {
-                self.emit(events.Event.ToolProgress(call_id: call.id, text: text))
+                self.emit(
+                    events.Event.ToolProgress(
+                        call_id: call.id,
+                        text: self.cfg.redactor.apply(text),
+                    ),
+                )
             },
             before_write: fn(p) {
                 self.cp.snapshot(p)
@@ -1532,6 +1635,7 @@ impl Agent {
             },
             read_hidden: fn(p) => self.cfg.hooks.read_hidden(p),
             url_blocked: fn(u) => self.cfg.hooks.url_blocked(u),
+            redact: fn(s) => self.cfg.redactor.apply(s),
         }
         return t.run(args, ctx) or |e| => tool.ToolResult.error("Tool `{call.name}` failed: {e}")
     }

@@ -1,0 +1,151 @@
+/// `session/list`: the session files under mora's home, newest first, one page at a time.
+import fs
+import json
+import acp.proto
+import session.jsonl
+import util.jsonx
+import util.text
+
+/// Sessions per page.
+pub const PAGE_SIZE = 20
+
+/// Longest title (bytes).
+const TITLE_MAX = 100
+
+/// One listed session file.
+struct Entry {
+    /// File name; names start with the creation time, so they sort by age.
+    file: str
+    path: str
+    id: str
+    cwd: str
+    title: str
+    updated: str
+}
+
+/// The text of the first real user message (the memory reminder is skipped), on one line.
+fn first_user_text(lines: List[str]) -> str {
+    for line in lines {
+        let v = json.parse(line) or continue
+        if (jsonx.get_str(v, "type") or "") != "message" {
+            continue
+        }
+        let m = v.get("message") or continue
+        if (jsonx.get_str(m, "role") or "") != "user" {
+            continue
+        }
+        let t = jsonx.get_str(m, "content") or (jsonx.get_str(m, "text") or "")
+        if t.trim().is_empty() || t.trim().starts_with("<system-reminder>") {
+            continue
+        }
+        return text.truncate_bytes(t.replace("\n", " ").trim(), TITLE_MAX)
+    }
+    return ""
+}
+
+/// Reads a session file; `none` when it is not a session or has no user message yet.
+fn read_entry(dir: str, name: str) -> Entry? {
+    let p = "{dir}/{name}"
+    let body = fs.read(p).ok() or return none
+    let lines = body.lines()
+    let head = json.parse(lines.first() or return none).ok() or return none
+    if (jsonx.get_str(head, "type") or "") != "session" {
+        return none
+    }
+    let title = first_user_text(lines)
+    if title.is_empty() {
+        return none
+    }
+    let mut updated = jsonx.get_str(head, "created") or ""
+    let mut i = lines.len() - 1
+    while i > 0 {
+        let v = json.parse(lines[i]).ok() or {
+            i -= 1
+            continue
+        }
+        if let some(ts) = jsonx.get_str(v, "ts") {
+            updated = ts
+            break
+        }
+        i -= 1
+    }
+    return some(
+        Entry {
+            file: name,
+            path: p,
+            id: jsonx.get_str(head, "id") or "",
+            cwd: jsonx.get_str(head, "cwd") or "",
+            title: title,
+            updated: updated,
+        },
+    )
+}
+
+/// The `session/list` result for `cwd` (every directory when empty) under `home`: up to
+/// `PAGE_SIZE` sessions newest first, after `cursor` (the file name the previous page ended at).
+pub fn list(home: str, cwd: str, cursor: str) -> json.Value => list_page(
+    home,
+    cwd,
+    cursor,
+    PAGE_SIZE,
+)
+
+/// `list` with the page size given.
+/// With `only` given and no `cwd`, just the sessions whose directory is in `only`.
+pub fn list_page(
+    home: str,
+    cwd: str,
+    cursor: str,
+    size: int,
+    only: List[str]? = none,
+) -> json.Value {
+    let root = "{home}/sessions"
+    let dirs: List[str] = []
+    if cwd.is_empty() && only.is_some() {
+        for c in only or [] {
+            dirs.push("{root}/{jsonl.cwd_slug(c)}")
+        }
+    } else if cwd.is_empty() {
+        for n in fs.list(root) or [] {
+            if fs.is_dir("{root}/{n}") {
+                dirs.push("{root}/{n}")
+            }
+        }
+    } else {
+        dirs.push("{root}/{jsonl.cwd_slug(cwd)}")
+    }
+    // (file name, directory) of every candidate, newest first
+    let files: List[(str, str)] = []
+    for d in dirs {
+        for n in fs.list(d) or [] {
+            if n.ends_with(".jsonl") && (cursor.is_empty() || n < cursor) {
+                files.push((n, d))
+            }
+        }
+    }
+    let ordered = files.sorted_by(fn(a, b) => b.0.cmp(a.0))
+    let items: List[json.Value] = []
+    let mut last = ""
+    let mut more = false
+    for (n, d) in ordered {
+        if items.len() >= size {
+            more = true
+            break
+        }
+        let e = read_entry(d, n) or continue
+        if !cwd.is_empty() && e.cwd != cwd {
+            continue
+        }
+        if cwd.is_empty() && only.is_some() && !(only or []).contains(e.cwd) {
+            continue
+        }
+        items.push(proto.session_info(e.id, e.cwd, e.title, e.updated))
+        last = n
+    }
+    let o = jsonx.obj()
+    o.list("sessions", items)
+    if more {
+        o.str("nextCursor", last)
+    }
+    return o.build()
+}

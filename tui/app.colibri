@@ -2,6 +2,7 @@
 /// agent coroutine, a timer and the signal watcher all feed. State changes happen only in
 /// `Ui.handle`; `Ui.draw` turns the state into one frame (commit finished lines, redraw the live
 /// area) through `tui.screen`.
+import args
 import fs
 import io
 import os
@@ -18,10 +19,13 @@ import ai.image
 import ai.keystore
 import ai.providers
 import ai.types
+import ai.usage
 import cli.app as cli_app
 import cli.attach
 import cli.config
+import cli.notify
 import resources.templates
+import subagent.review
 import session.jsonl
 import tools.bash
 import tui.ansi
@@ -72,6 +76,8 @@ pub enum Msg {
     KeyChecked(id: str, seq: int, probe: providers.KeyProbe)
     /// A `/compact` finished (`error` set when it failed).
     CompactDone(error: str?)
+    /// A `/review` finished: the markdown report, or the error.
+    ReviewDone(report: str?, error: str?)
     /// A `!cmd` finished.
     ShellDone(cmd: str, send: bool, output: str, failed: bool)
     /// The `@` file list is ready.
@@ -139,6 +145,9 @@ class Ui {
     last_answer: str = ""
     /// Images of the message being submitted, taken from the editor before it is cleared.
     next_images: List[types.Image] = []
+    /// Runs the `notify` program when a turn ends (nothing when none is configured).
+    notifier: notify.Notifier = notify.Notifier.new([], fn(l) {})
+    run_started: float = 0.0
     /// Tokens of finished runs and of the run in progress.
     tok_in: int = 0
     tok_out: int = 0
@@ -281,6 +290,57 @@ fn compact_job(agent: loop.Agent, focus: str, ch: Channel[Msg]) {
     match agent.compact(focus) {
         ok(_)  => ch.send(Msg.CompactDone(error: none))
         err(e) => ch.send(Msg.CompactDone(error: some("{e}")))
+    }
+}
+
+/// The `/review` job: diff, reviewer subagent, report.
+fn review_job(b: cli_app.Built, words: List[str], ab: abort.Abort, ch: Channel[Msg]) {
+    let req = match review.parse_request(words) {
+        ok(r) => r
+        err(e) => {
+            ch.send(Msg.ReviewDone(report: none, error: some(e.message())))
+            return
+        }
+    }
+    let diff = match review.build_diff(b.cwd, req.target, fn(p) => b.engine.read_denied(p)) {
+        ok(d) => d
+        err(e) => {
+            ch.send(Msg.ReviewDone(report: none, error: some(e.message())))
+            return
+        }
+    }
+    if diff.is_empty() {
+        ch.send(
+            Msg.ReviewDone(
+                report: some("Nothing to review: {req.target.label()} has no changes."),
+                error: none,
+            ),
+        )
+        return
+    }
+    let reviewer = match b.reviewer() {
+        ok(t) => t
+        err(e) => {
+            ch.send(Msg.ReviewDone(report: none, error: some(e.message())))
+            return
+        }
+    }
+    let ctx = tool.ToolContext {
+        cwd: b.cwd,
+        abort: ab,
+        session_id: b.session_id,
+        routing_id: b.session_id,
+    }
+    match review.run(
+        reviewer,
+        ctx,
+        diff,
+        req.extra,
+        req.model or b.review_model(),
+        fn(t) => b.agent_cfg.redactor.apply(t),
+    ) {
+        ok(r)  => ch.send(Msg.ReviewDone(report: some(review.render_markdown(r)), error: none))
+        err(e) => ch.send(Msg.ReviewDone(report: none, error: some(e.message())))
     }
 }
 
@@ -551,7 +611,7 @@ impl Ui {
         }
         if let some(en) = self.entry {
             hint = ""
-            if en.kind == provider.EntryKind.ApiKey {
+            if en.kind.is_key() {
                 ph = "paste the API key"
             } else {
                 ph = "base URL"
@@ -650,6 +710,7 @@ impl Ui {
                 self.after_idle()
             }
             ShellDone(cmd, send, output, failed) => self.on_shell_done(cmd, send, output, failed)
+            ReviewDone(report, error)            => self.on_review_done(report, error)
         }
     }
 
@@ -834,6 +895,13 @@ impl Ui {
 
     fn on_done(self, o: events.Outcome) {
         self.running = false
+        self.notifier.turn_done(
+            self.agent.session_id(),
+            self.b.cwd,
+            self.agent.messages(),
+            o,
+            int((time.now() - self.run_started) * 1000.0),
+        )
         self.branch = sources.git_branch(self.b.cwd)
         self.aborting = false
         // steering that arrived too late for this run is sent as the next message
@@ -1092,7 +1160,10 @@ impl Ui {
             match task.select([self.ch], timeout: 0.1) {
                 some((_, some(m))) => {
                     match m {
-                        Agent(_) | Done(_) | CompactDone(_) | ShellDone(_, _, _, _) => self.handle(
+                        Agent(_) | Done(_) | CompactDone(_) | ShellDone(_, _, _, _) | ReviewDone(
+                            _,
+                            _,
+                        ) => self.handle(
                             m,
                         )
                         Ask(_, reply) => reply.send(ask.Answer.Dismissed)
@@ -1558,6 +1629,7 @@ impl Ui {
         self.commit_items(transcript.push_user(self.live, shown, time.now()))
         self.running = true
         self.live.running = true
+        self.run_started = time.now()
         let _ = go run_agent(self.agent, prompt, images, self.ch)
     }
 
@@ -1567,6 +1639,29 @@ impl Ui {
             return false
         }
         return true
+    }
+
+    /// `/usage`: tokens and estimated cost of this session, from its usage entries (so a resumed
+    /// session counts what it had before); without a session file, this run's token counters.
+    fn show_usage(self) {
+        let rep = usage.Report.new()
+        if !self.session_path.is_empty() && fs.exists(self.session_path) {
+            usage.scan_file(rep, self.session_path, none, self.b.cfg.pricing)
+        }
+        if rep.total.turns == 0 {
+            self.notice(
+                transcript.Level.Dim,
+                "tokens this run: {self.tok_in} in, {self.tok_out} out, {self.cache_read} cache read",
+            )
+            return
+        }
+        let items: List[transcript.Item] = []
+        for l in usage.render(rep).split("\n") {
+            if !l.is_empty() {
+                items.push(transcript.Item.Banner(text: l))
+            }
+        }
+        self.commit_items(items)
     }
 
     /// Runs a slash command; `false` when `name` is not one (the text is then a prompt).
@@ -1588,6 +1683,7 @@ impl Ui {
                 }
                 self.commit_items(items)
             }
+            "usage" => self.show_usage()
             "todo" => {
                 if self.live.todos.is_empty() {
                     self.notice(transcript.Level.Dim, "no todos")
@@ -1635,6 +1731,11 @@ impl Ui {
             "fork" => {
                 if self.need_idle("/fork") {
                     self.fork_session()
+                }
+            }
+            "review" => {
+                if self.need_idle("/review") {
+                    self.start_review(args)
                 }
             }
             "compact" => {
@@ -2033,7 +2134,8 @@ impl Ui {
             return
         }
         if key.starts_with("compaction.") || key == "context_window" {
-            match config.load(self.b.home) {
+            match config.load(self.b.home)
+                .and_then(fn(c) => cli_app.with_role_flags(c, args.list())) {
                 ok(c) => {
                     self.b.cfg = c
                     let primary = self.model_ref or self.b.models[0]
@@ -2247,7 +2349,7 @@ impl Ui {
             return false
         }
         if let some(en) = self.entry {
-            if en.kind == provider.EntryKind.ApiKey {
+            if en.kind.is_key() {
                 return true
             }
         }
@@ -2277,6 +2379,12 @@ impl Ui {
                 self.ed.text().graphemes().len(),
                 self.env_in_use(en.id),
             )
+            AddKey => provider.key_header(
+                en.id,
+                self.ed.text().graphemes().len(),
+                self.env_in_use(en.id),
+                true,
+            )
             BaseUrl => {
                 let spec = self.b.registry.get(en.id)
                 let url = if let some(sp) = spec {
@@ -2301,12 +2409,13 @@ impl Ui {
         let spec = self.b.registry.get(id) or return
         let source = self.b.registry.key_source(spec)
         let saved = keystore.get(keystore.path_in(self.b.home), id).is_some()
+        let keys = self.b.registry.keys_for(spec).len()
         self.action_id = id
         self.menu = some(
             commands.Menu.new(
                 commands.MenuKind.Choice,
-                provider.actions_title(spec, source),
-                provider.actions(spec, source, self.is_custom(id), saved),
+                provider.actions_title(spec, source, keys),
+                provider.actions(spec, source, self.is_custom(id), saved, keys),
             ),
         )
     }
@@ -2316,6 +2425,8 @@ impl Ui {
             self.pick_provider(id)
         } else if value == provider.ACT_SET_KEY {
             self.start_entry(provider.EntryKind.ApiKey, id)
+        } else if value == provider.ACT_ADD_KEY {
+            self.start_entry(provider.EntryKind.AddKey, id)
         } else if value == provider.ACT_REMOVE_KEY {
             self.remove_saved_key(id)
         } else if value == provider.ACT_EDIT_URL {
@@ -2330,7 +2441,7 @@ impl Ui {
         self.menu = none
         self.entry_draft = self.ed.text()
         self.ed.clear()
-        self.ed.set_masked(kind == provider.EntryKind.ApiKey)
+        self.ed.set_masked(kind.is_key())
     }
 
     /// Ends a key or URL entry: the buffer is emptied (and unmasked, its kill buffer dropped)
@@ -2355,7 +2466,7 @@ impl Ui {
         self.end_entry()
         self.notice(
             transcript.Level.Dim,
-            if en.kind == provider.EntryKind.ApiKey {
+            if en.kind.is_key() {
                 "set API key: cancelled"
             } else {
                 "edit base URL: cancelled"
@@ -2367,6 +2478,7 @@ impl Ui {
         let en = self.entry or return
         match en.kind {
             ApiKey  => self.save_key(en.id, text)
+            AddKey  => self.add_key(en.id, text)
             BaseUrl => self.save_url(en.id, text)
         }
     }
@@ -2396,6 +2508,7 @@ impl Ui {
                 return
             }
         }
+        self.b.agent_cfg.redactor.add(key)
         self.refresh_provider(id)
         self.key_seq += 1
         let seq = self.key_seq
@@ -2405,6 +2518,34 @@ impl Ui {
             let none_probe = providers.KeyProbe { status: 0, models: 0, public: false, error: "" }
             let (_, text) = provider.key_check_message(id, none_probe, some(name))
             self.notice(transcript.Level.Warn, text)
+            return
+        }
+        let spec = self.b.registry.get(id) or return
+        let _ = go key_check_job(spec, key, seq, self.ch)
+    }
+
+    /// Adds the typed key to the ones saved for `id` (they rotate when one hits a limit) and
+    /// tests it like `save_key`. Only the count is shown, never a key.
+    fn add_key(self, id: str, text: str) {
+        let key = text.trim()
+        if let some(e) = provider.check_key(key) {
+            self.notice(transcript.Level.Error, e)
+            return
+        }
+        self.end_entry()
+        let n = match keystore.add(keystore.path_in(self.b.home), id, key) {
+            ok(n) => n
+            err(e) => {
+                self.notice(transcript.Level.Error, "key not saved: {e}")
+                return
+            }
+        }
+        self.b.agent_cfg.redactor.add(key)
+        self.refresh_provider(id)
+        self.notice(transcript.Level.Dim, provider.key_added_message(id, n))
+        self.key_seq += 1
+        let seq = self.key_seq
+        if self.env_in_use(id).is_some() {
             return
         }
         let spec = self.b.registry.get(id) or return
@@ -2599,6 +2740,7 @@ impl Ui {
         if !f.api_key.is_empty() {
             match keystore.set(keystore.path_in(self.b.home), f.id, f.api_key) {
                 ok(_) => {
+                    self.b.agent_cfg.redactor.add(f.api_key)
                     self.b.registry.refresh_key(f.id)
                     self.notice(
                         transcript.Level.Dim,
@@ -3026,6 +3168,31 @@ impl Ui {
         let _ = go shell_job(self.b.cwd, cmd, send, ab, self.ch)
     }
 
+    fn start_review(self, args: str) {
+        let words = args.split(" ").filter(fn(w) => !w.is_empty())
+        self.busy = "review"
+        self.busy_label = "reviewing"
+        self.busy_start = time.now()
+        let ab = abort.Abort.new()
+        self.shell_abort = some(ab)
+        let _ = go review_job(self.b, words, ab, self.ch)
+    }
+
+    fn on_review_done(self, report: str?, error: str?) {
+        self.busy = ""
+        self.shell_abort = none
+        if let some(e) = error {
+            if e.starts_with("[aborted]") {
+                self.notice(transcript.Level.Dim, "review aborted")
+            } else if !self.aborting {
+                self.notice(transcript.Level.Error, "review failed: {e}")
+            }
+        } else if let some(r) = report {
+            self.commit_items([transcript.Item.Assistant(text: r, skip: 0)])
+        }
+        self.after_idle()
+    }
+
     fn on_shell_done(self, cmd: str, send: bool, output: str, failed: bool) {
         self.busy = ""
         self.branch = sources.git_branch(self.b.cwd)
@@ -3105,6 +3272,7 @@ fn run(b: cli_app.Built, ch: Channel[Msg]) -> int {
     // nothing may write to stderr while the screen is in use: catalog warnings become notices
     let warn_ch = ch.clone()
     b.registry.set_warn_sink(fn(m: str) { warn_ch.send(Msg.Warn(text: m)) })
+    b.registry.set_notice_sink(fn(m: str) { warn_ch.send(Msg.Warn(text: m)) })
     let ui = Ui {
         b: b,
         agent: b.agent,
@@ -3123,6 +3291,11 @@ fn run(b: cli_app.Built, ch: Channel[Msg]) -> int {
         home_dir: platform.user_home(),
         branch: sources.git_branch(b.cwd),
         session_path: b.session_path,
+        notifier: notify.Notifier.new(
+            b.cfg.notify,
+            fn(l) { notify.debug_log(b.home, l) },
+            config.env_policy(b.cfg),
+        ),
     }
     defer {
         ui.scr.clear_live()

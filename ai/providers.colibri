@@ -6,6 +6,7 @@ import http
 import io
 import json
 import os
+import time
 import ai.errors
 import ai.keystore
 import util.jsonx
@@ -278,6 +279,28 @@ pub enum KeySource {
     None
 }
 
+/// Highest `NAME_n` suffix looked up for extra keys in the environment.
+const MAX_ENV_KEYS = 20
+
+/// Seconds a key cools down after its first failure when the provider names no `Retry-After`.
+pub const COOLDOWN_BASE = 30.0
+
+/// Longest a key cools down.
+pub const COOLDOWN_MAX = 900.0
+
+/// How long a key that failed for the `strikes`-th time in a row stays out: `retry_after` (or
+/// `COOLDOWN_BASE` when 0) doubled for every earlier failure, never more than `COOLDOWN_MAX`.
+pub fn cooldown_secs(retry_after: float, strikes: int) -> float {
+    let base = if retry_after > 0.0 { retry_after } else { COOLDOWN_BASE }
+    let mut d = base
+    let mut i = 1
+    while i < strikes && d < COOLDOWN_MAX {
+        d = d * 2.0
+        i += 1
+    }
+    return if d > COOLDOWN_MAX { COOLDOWN_MAX } else { d }
+}
+
 /// A candidate key and where it came from.
 pub struct SourcedKey {
     pub key: str
@@ -310,8 +333,17 @@ pub fn sourced_keys_in(
                 add_key(out, k.trim(), KeySource.Env(name))
             }
         }
+        // `NAME_2`, `NAME_3`, ... hold further keys of the same provider
+        for i in 2..MAX_ENV_KEYS + 1 {
+            let extra = "{name}_{i}"
+            let k = lookup(extra) or break
+            if k.trim().is_empty() {
+                break
+            }
+            add_key(out, k.trim(), KeySource.Env(extra))
+        }
     }
-    if let some(k) = keystore.get(store, spec.id) {
+    for k in keystore.get_all(store, spec.id) {
         add_key(out, k, KeySource.Mora)
     }
     if !spec.auth_file.is_empty() && !home.is_empty() {
@@ -633,6 +665,16 @@ pub class Registry {
     warn_sink: (fn(str))? = none
     /// Path of mora's key store (`<MORA_HOME>/auth.json`); empty: none.
     key_store: str = ""
+    /// Keys (`provider|key`) that are cooling down, with the time they come back.
+    cooling: Map[str, float] = Map[str, float]()
+    /// Consecutive failures per key (`provider|key`), for the backoff.
+    strikes: Map[str, int] = Map[str, int]()
+    /// Keys the provider refused (401/403); out for the rest of the run.
+    disabled: Map[str, bool] = Map[str, bool]()
+    /// Where `-v` notices (key rotation) go; `none` prints nothing.
+    notice_sink: (fn(str))? = none
+    /// The clock (seconds); replaced in tests.
+    clock: (fn() -> float)? = none
 }
 
 impl Registry {
@@ -726,9 +768,92 @@ impl Registry {
         return all
     }
 
-    /// Remembers `key` as the working one for `provider` for the rest of the run.
+    /// Remembers `key` as the working one for `provider` for the rest of the run (and forgets
+    /// its failures).
     pub fn remember_key(self, provider: str, key: str) {
         self.working[provider] = key
+        self.strikes.remove("{provider}|{key}")
+    }
+
+    /// Sends the key-rotation notices (`-v`) to `f`.
+    pub fn set_notice_sink(self, f: fn(str)) {
+        self.notice_sink = some(f)
+    }
+
+    /// Replaces the clock (tests).
+    pub fn set_clock(self, f: fn() -> float) {
+        self.clock = some(f)
+    }
+
+    fn now(self) -> float {
+        if let some(c) = self.clock {
+            return c()
+        }
+        return time.now()
+    }
+
+    /// A line for `-v` (no key material: callers pass masked keys only).
+    pub fn notice(self, m: str) {
+        if let some(f) = self.notice_sink {
+            f(m)
+        }
+    }
+
+    /// Whether `key` of `provider` may be used now: not disabled and not cooling down.
+    pub fn key_usable(self, provider: str, key: str) -> bool {
+        let id = "{provider}|{key}"
+        if self.disabled.contains_key(id) {
+            return false
+        }
+        if let some(t) = self.cooling.get(id) {
+            if t > self.now() {
+                return false
+            }
+        }
+        return true
+    }
+
+    /// Takes `key` out for `cooldown_secs(retry_after, strikes)`; returns those seconds.
+    pub fn cool_key(self, provider: str, key: str, retry_after: float) -> float {
+        let id = "{provider}|{key}"
+        // a key already cooling (a concurrent subagent failed with it too) gets no second strike
+        let until = self.cooling.get(id) or 0.0
+        if until > self.now() {
+            return until - self.now()
+        }
+        let n = (self.strikes.get(id) or 0) + 1
+        self.strikes[id] = n
+        let d = cooldown_secs(retry_after, n)
+        self.cooling[id] = self.now() + d
+        return d
+    }
+
+    /// Takes `key` out for the rest of the run (the provider refused it).
+    pub fn disable_key(self, provider: str, key: str) {
+        self.disabled["{provider}|{key}"] = true
+    }
+
+    /// Seconds until the first key of `spec` is usable again (0 when one is now; a large number
+    /// when all are disabled).
+    pub fn wait_for_key(self, spec: ProviderSpec) -> float {
+        let mut best = 1.0e9
+        let now = self.now()
+        for k in self.resolve(spec) {
+            if self.disabled.contains_key("{spec.id}|{k}") {
+                continue
+            }
+            let t = self.cooling.get("{spec.id}|{k}") or 0.0
+            let w = if t > now { t - now } else { 0.0 }
+            if w < best {
+                best = w
+            }
+        }
+        return best
+    }
+
+    /// The keys of `spec` that can be used now, the one that worked last first.
+    pub fn usable_keys_for(self, spec: ProviderSpec) -> List[str] {
+        return self.keys_for(spec).filter(fn(k) => self.key_usable(spec.id, k))
     }
 
     /// The catalog of `spec`, fetched at most once per run.

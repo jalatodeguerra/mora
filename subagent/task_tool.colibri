@@ -11,6 +11,8 @@ import agent.compaction
 import agent.hooks
 import agent.loop
 import agent.provider
+import agent.structured
+import agent.roles
 import agent.tool
 import agent.vision
 import ai.types
@@ -19,6 +21,8 @@ import subagent.sessions
 import subagent.worktree
 import tools.support
 import util.jsonx
+import util.redact
+import ai.usage
 
 /// Appended to every child's system prompt.
 pub const CHILD_NOTE = "You are a subagent. You were given one self-contained task by another agent, who cannot see your tool calls. Do the task, then reply with a complete, concise report: your final message is the only thing the other agent receives."
@@ -53,6 +57,12 @@ pub struct TaskConfig {
     pub memories: str = ""
     /// The parent's vision settings, given to every child.
     pub vision: vision.Settings = vision.Settings {}
+    /// The parent's redactor, shared by every child.
+    pub redactor: redact.Redactor = redact.Redactor.new()
+    pub pricing: Map[str, usage.Price] = Map[str, usage.Price]()
+    /// The model roles (see `agent.roles`): `model: smol` of an agent file or of a call names one,
+    /// and children that name no model use the `smol` role when it is set.
+    pub roles: Map[str, str] = Map[str, str]()
 }
 
 /// The tool. `depth` is the nesting level of the agent that owns this instance (0 at the top).
@@ -67,6 +77,17 @@ pub class TaskTool {
 impl TaskTool {
     /// The top-level instance.
     pub fn new(cfg: TaskConfig) -> TaskTool => TaskTool { cfg: cfg, gate: worktree.Gate.new() }
+
+    /// A copy that knows only the agent types `defs` and gives its children the hooks `hooks`
+    /// makes (`/review`: a read-only reviewer under the plan permission mode).
+    pub fn with_agents(self, defs: List[agents.AgentDef], make: fn() -> hooks.Hooks?) -> TaskTool {
+        return TaskTool {
+            cfg: TaskConfig { agents: defs, make_hooks: make, ..self.cfg },
+            depth: self.depth,
+            counter: self.counter,
+            gate: self.gate,
+        }
+    }
 
     fn find_agent(self, name: str) -> agents.AgentDef? {
         return self.cfg.agents.find(fn(a) => a.name == name)
@@ -108,10 +129,21 @@ impl TaskTool {
         return out
     }
 
+    /// Whether `spec` names a role that is not set (then an agent file's choice is ignored).
+    fn role_unset(self, spec: str) -> bool {
+        for part in spec.split(",") {
+            if roles.is_role(part) && !self.cfg.roles.contains_key(part.trim()) {
+                return true
+            }
+        }
+        return false
+    }
+
     /// Resolves a `provider/model[,fallback...]` list; a bare id uses the parent's provider.
     pub fn resolve_models(self, spec: str) -> Result[List[types.ModelRef]] {
         let out: List[types.ModelRef] = []
-        for part in spec.split(",") {
+        let expanded = roles.expand(self.cfg.roles, spec)?
+        for part in expanded.split(",") {
             let p = part.trim()
             if p.is_empty() {
                 continue
@@ -194,6 +226,11 @@ impl tool.Tool for TaskTool {
                     "Model override: provider/model, or a model id on the current provider",
                 ),
                 support.opt(
+                    "output_schema",
+                    "object",
+                    "A JSON Schema object. When given, the subagent must end with a single JSON value that matches it (it is told so and gets one retry); the result is that JSON text. On failure the result says so and lists the errors.",
+                ),
+                support.opt(
                     "isolation",
                     "string",
                     "\"none\" (default: share the working directory) or \"worktree\": run in a new git worktree on its own branch (needs a git repository). Use worktree when the subagent edits files, especially several in parallel; the result names the branch, path and diff. Nothing is merged for you. The child starts from HEAD, so your uncommitted edits are not visible to it (commit first if it needs them), and it must use paths relative to its working directory.",
@@ -221,8 +258,23 @@ impl tool.Tool for TaskTool {
                 "Unknown agent type `{agent_name}`. Available:\n{self.catalog()}",
             )
         }
-        let model_spec = jsonx.get_str(args, "model") or (def.model or "")
+        let schema: json.Value? = match args.get("output_schema") {
+            some(v) => if v.is_null() {
+                def.output_schema
+            } else if v.kind() == "map" {
+                some(v)
+            } else {
+                return fail("`output_schema` must be a JSON Schema object.")
+            }
+            none => def.output_schema
+        }
+        let call_model = jsonx.get_str(args, "model") or ""
+        let model_spec = if call_model.trim().is_empty() { def.model or "" } else { call_model }
         let models = if model_spec.trim().is_empty() {
+            // no model named: the `smol` role, else the parent's models
+            roles.chain(self.cfg.roles, roles.SMOL) or self.cfg.models
+        } else if call_model.trim().is_empty() && self.role_unset(model_spec) {
+            // an agent file says `model: smol` but this machine has no such role: inherit
             self.cfg.models
         } else {
             match self.resolve_models(model_spec) {
@@ -288,6 +340,8 @@ impl tool.Tool for TaskTool {
                 compaction: self.cfg.compaction,
                 memories: self.cfg.memories,
                 vision: self.cfg.vision,
+                redactor: self.cfg.redactor,
+                pricing: self.cfg.pricing,
                 // its file changes belong to the parent's turn (not in an isolated worktree)
                 checkpoints: false,
                 before_write: if child_cwd == ctx.cwd { ctx.before_write } else { fn(p) {} },
@@ -307,7 +361,25 @@ impl tool.Tool for TaskTool {
                 }
             }
         }
-        let outcome = child.run(task_text(def, wt, prompt))
+        let first = task_text(def, wt, prompt)
+        let mut outcome = events.Outcome {
+            text: "",
+            stop: types.StopReason.Stop,
+            usage: types.Usage {},
+            steps: 0,
+        }
+        let mut structured_value: json.Value? = none
+        let mut structured_errors: List[str] = []
+        if let some(sch) = schema {
+            // the instruction goes into the user turn: the system prompt stays as the parent's
+            let r = structured.drive(fn(m) => child.run(m), first, sch)
+            outcome = r.outcome
+            outcome.usage = r.usage
+            structured_value = r.value
+            structured_errors = r.errors
+        } else {
+            outcome = child.run(first)
+        }
         ctx.add_usage(outcome.usage)
         let u = outcome.usage
         let mut tree = ""
@@ -321,6 +393,29 @@ impl tool.Tool for TaskTool {
             "(the subagent produced no output)"
         } else {
             outcome.text
+        }
+        if schema.is_some() {
+            if let some(v) = structured_value {
+                // exactly the JSON, so a caller can parse the result
+                // (the worktree report is the note: the model gets it, a parser does not)
+                return ok(
+                    tool.ToolResult {
+                        content: v.to_json() or "null",
+                        note: tree.trim(),
+                    },
+                )
+            }
+            let reason = if outcome.stop == types.StopReason.Stop {
+                "its final answer did not match the output_schema:\n{structured_errors.map(fn(e) => "- {e}").join("\n")}\nLast answer: {text}"
+            } else {
+                "{structured_errors.join("; ")}\n{text}"
+            }
+            let head = if outcome.stop == types.StopReason.Aborted {
+                "[aborted]"
+            } else {
+                "Subagent failed: {reason}"
+            }
+            return fail("{head}\n{note}{tree}")
         }
         return match outcome.stop {
             Aborted => fail("[aborted]\n{note}{tree}")

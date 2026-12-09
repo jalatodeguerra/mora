@@ -16,6 +16,7 @@ import tools.write
 import util.abort
 import util.jsonx
 import util.platform
+import util.redact
 
 fn args(pairs: List[(str, json.Value)]) -> json.Value {
     let o = jsonx.obj()
@@ -275,4 +276,61 @@ test "read falls back to text for a fake image and reports a missing one as an e
     assert(r.content.contains("just text"))
     let m = read.ReadTool {}.run(args([("path", s("none.png"))]), ctx(dir)).expect("run")
     assert(m.is_error)
+}
+
+fn masking_ctx(cwd: str) -> tool.ToolContext {
+    let rd = redact.Redactor.with_values(["hunter2hunter2"])
+    return tool.ToolContext { cwd: cwd, abort: abort.Abort.new(), redact: fn(t) => rd.apply(t) }
+}
+
+test "write and edit put redacted secrets back and refuse ones they cannot restore" {
+    let dir = sandbox()
+    defer fs.remove_tree(dir)
+    fs.write("{dir}/c.txt", "name=a\npassword=hunter2hunter2\nz=1\n").expect("w")
+    // the model saw `password=[REDACTED]` and writes the file back with another change
+    let w = write.WriteTool {}
+    let res = w.run(
+        args([("path", s("c.txt")), ("content", s("name=b\npassword=[REDACTED]\nz=1\n"))]),
+        masking_ctx(dir),
+    )
+        .expect("write")
+    assert(!res.is_error)
+    assert_eq(fs.read("{dir}/c.txt").expect("r"), "name=b\npassword=hunter2hunter2\nz=1\n")
+    // a new line with the mask has nothing to restore from
+    let bad = w.run(
+        args([("path", s("c.txt")), ("content", s("token=[REDACTED]\n"))]),
+        masking_ctx(dir),
+    )
+        .expect("write")
+    assert(bad.is_error)
+    assert(bad.content.contains("unchanged"))
+    assert_eq(fs.read("{dir}/c.txt").expect("r"), "name=b\npassword=hunter2hunter2\nz=1\n")
+    // edit: new_string carries the masked line
+    let e = edit.EditTool {}
+    let ok1 = e.run(
+        args(
+            [
+                ("path", s("c.txt")),
+                ("old_string", s("name=b\npassword=hunter2hunter2")),
+                ("new_string", s("name=c\npassword=[REDACTED]")),
+            ],
+        ),
+        masking_ctx(dir),
+    )
+        .expect("edit")
+    assert(!ok1.is_error)
+    assert_eq(fs.read("{dir}/c.txt").expect("r"), "name=c\npassword=hunter2hunter2\nz=1\n")
+    let bad2 = e.run(
+        args(
+            [
+                ("path", s("c.txt")),
+                ("old_string", s("z=1")),
+                ("new_string", s("z=[REDACTED]")),
+            ],
+        ),
+        masking_ctx(dir),
+    )
+        .expect("edit")
+    assert(bad2.is_error)
+    assert_eq(fs.read("{dir}/c.txt").expect("r"), "name=c\npassword=hunter2hunter2\nz=1\n")
 }

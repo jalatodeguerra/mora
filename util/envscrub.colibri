@@ -1,0 +1,398 @@
+/// Keeps secrets out of the environment of the programs mora starts for the model: the `bash`
+/// tool (foreground and background commands) and MCP stdio servers.
+///
+/// A variable is scrubbed when its name contains KEY, TOKEN, SECRET, PASSWORD, PASSWD, CREDENTIAL
+/// or SESSION, ends in `_AUTH`, starts with the prefix of a known provider (`AWS_`, `OPENAI_`,
+/// `ANTHROPIC_`, `OPENROUTER_`, `OPENCODE_`, `BRAVE_`, `EXA_`, ...) or is one of a few exact names
+/// (`GITHUB_TOKEN`, `NPM_TOKEN`, ...); the comparison ignores case. `PATH`, `HOME`, `TERM`,
+/// `SSH_AUTH_SOCK`, `XDG_*`, `GIT_CONFIG_*` and `MORA_*` are never scrubbed.
+///
+/// `config.json`: `"env": {"scrub": false, "allow": ["NAME", "PREFIX_*"]}`. `allow` keeps the
+/// listed variables (an exact name or a prefix ending in `*`); `scrub: false` turns the whole
+/// thing off.
+///
+/// mora's own process keeps its environment (it needs the provider keys); the variables are
+/// removed from the child: on Unix with `env -u NAME ... program`, on Windows by setting them to
+/// the empty string (there is no per-program removal in `process`).
+import fs
+import json
+import os
+import util.platform
+
+/// The `env` section of the config.
+pub struct Policy {
+    pub enabled: bool = true
+    pub allow: List[str] = []
+}
+
+/// Names that match a secret pattern but are not secrets.
+const KEEP = [
+    "PATH",
+    "HOME",
+    "TERM",
+    "SSH_AUTH_SOCK",
+    "DBUS_SESSION_BUS_ADDRESS",
+    "SESSIONNAME",
+    "TERM_SESSION_ID",
+    "GPG_AGENT_INFO",
+    "KEYBOARD",
+]
+
+/// Prefixes of names that are never scrubbed.
+const KEEP_PREFIXES = ["XDG_", "GIT_CONFIG_", "MORA_", "LC_"]
+
+/// Substrings that mark a secret.
+const MARKERS = ["KEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL", "SESSION"]
+
+/// Prefixes of the variable families of known providers and services.
+const SECRET_PREFIXES = [
+    "AWS_",
+    "OPENAI_",
+    "ANTHROPIC_",
+    "OPENROUTER_",
+    "OPENCODE_",
+    "BRAVE_",
+    "EXA_",
+    "AZURE_",
+    "GEMINI_",
+    "GROQ_",
+    "MISTRAL_",
+    "DEEPSEEK_",
+    "COMMAND_CODE_",
+    "COMMANDCODE_",
+]
+
+/// Exact names that carry secrets without matching a marker.
+const SECRET_NAMES = ["GITHUB_TOKEN", "GH_TOKEN", "NPM_TOKEN", "DATABASE_URL"]
+
+/// Reads the `env` section (`none`: the defaults).
+pub fn parse(v: json.Value?) -> Result[Policy] {
+    let mut p = Policy {}
+    let sec = v or return ok(p)
+    if sec.kind() != "map" {
+        return err("`env` must be an object")
+    }
+    if let some(b) = sec.get("scrub") {
+        p.enabled = b.as_bool() or return err("`env.scrub` must be true or false")
+    }
+    if let some(items) = sec.get("allow") {
+        let list = items.as_list() or return err("`env.allow` must be a list of names")
+        for it in list {
+            let s = it.as_str() or return err("`env.allow` must be a list of names")
+            p.allow.push(s)
+        }
+    }
+    return ok(p)
+}
+
+/// Whether the name looks like a secret (before the allow list).
+pub fn is_secret_name(name: str) -> bool {
+    let n = name.to_upper()
+    if KEEP.contains(n) {
+        return false
+    }
+    for k in KEEP_PREFIXES {
+        if n.starts_with(k) {
+            return false
+        }
+    }
+    if SECRET_NAMES.contains(n) || n.ends_with("_AUTH") {
+        return true
+    }
+    for k in SECRET_PREFIXES {
+        if n.starts_with(k) {
+            return true
+        }
+    }
+    for m in MARKERS {
+        if n.contains(m) {
+            return true
+        }
+    }
+    return false
+}
+
+/// Whether the allow list names `name`: an exact name, or a prefix ending in `*`.
+pub fn is_allowed(name: str, allow: List[str]) -> bool {
+    let n = name.to_upper()
+    for a in allow {
+        let pat = a.trim().to_upper()
+        if pat.is_empty() {
+            continue
+        }
+        if pat.ends_with("*") {
+            if n.starts_with(pat[0..pat.len() - 1]) {
+                return true
+            }
+        } else if n == pat {
+            return true
+        }
+    }
+    return false
+}
+
+/// The names among `names` that are removed from a child's environment, sorted.
+pub fn scrubbed(names: List[str], p: Policy) -> List[str] {
+    let out: List[str] = []
+    if !p.enabled {
+        return out
+    }
+    for n in names {
+        if is_secret_name(n) && !is_allowed(n, p.allow) {
+            out.push(n)
+        }
+    }
+    return out.sorted()
+}
+
+/// `scrubbed` for the environment of this process, without the names in `keep` (variables the
+/// caller sets itself for the child).
+pub fn current(p: Policy, keep: List[str] = []) -> List[str] {
+    let out: List[str] = []
+    for n in scrubbed(os.vars().keys(), p) {
+        if !keep.contains(n) {
+            out.push(n)
+        }
+    }
+    return out
+}
+
+/// Name words that make a variable's value a secret for the redactor (the provider-prefix
+/// families like `AWS_REGION` or `ANTHROPIC_BASE_URL` are scrubbed from children but hold
+/// ordinary values, so they are not masked in text).
+const REDACT_MARKERS = ["KEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL", "AUTH"]
+
+/// Whether the value of variable `name` is worth masking in text: the name has a marker word
+/// (or is `DATABASE_URL`) and the value is at least 8 characters, not all digits, not
+/// low-entropy (fewer than 6 distinct characters) and not a path or a URL without credentials.
+pub fn worth_masking(name: str, value: str) -> bool {
+    let n = name.to_upper()
+    if KEEP.contains(n) || !is_secret_name(n) {
+        return false
+    }
+    let mut marked = n == "DATABASE_URL"
+    for m in REDACT_MARKERS {
+        if n.contains(m) {
+            marked = true
+        }
+    }
+    if !marked {
+        return false
+    }
+    let v = value.trim()
+    if v.len() < 8 {
+        return false
+    }
+    let chars = v.chars().map(fn(c) => "{c}")
+    if chars.all(fn(c) => c >= "0" && c <= "9") {
+        return false
+    }
+    let distinct: List[str] = []
+    for c in chars {
+        if !distinct.contains(c) {
+            distinct.push(c)
+        }
+    }
+    if distinct.len() < 6 {
+        return false
+    }
+    if v.starts_with("/") || v.starts_with("~") || v.starts_with("./") || v.starts_with("../") {
+        return false
+    }
+    if v.contains("://") {
+        let rest = v[v.find("://").expect("found") + 3..v.len()]
+        let host_end = rest.find("/") or rest.len()
+        if !rest[0..host_end].contains("@") {
+            return false
+        }
+    }
+    return true
+}
+
+/// The values of this process's variables that the redactor should mask (see `worth_masking`),
+/// also those the allow list lets through.
+pub fn secret_values() -> List[str] {
+    let out: List[str] = []
+    let vars = os.vars()
+    for n in vars.keys() {
+        let v = (vars.get(n) or "").trim()
+        if worth_masking(n, v) && !out.contains(v) {
+            out.push(v)
+        }
+    }
+    return out
+}
+
+/// Applies the policy to a child about to start: returns the program and arguments to run, and
+/// sets `env` entries on Windows. `env` is the extra environment the caller already put in
+/// `opts.env`; those names are never removed.
+pub fn apply(
+    program: str,
+    args: List[str],
+    env: Map[str, str],
+    p: Policy,
+) -> (str, List[str]) {
+    let names = current(p, env.keys())
+    return apply_names(program, args, env, names, platform.is_windows())
+}
+
+/// `apply` with the names to remove given, and the platform.
+pub fn apply_names(
+    program: str,
+    args: List[str],
+    env: Map[str, str],
+    names: List[str],
+    windows: bool,
+) -> (str, List[str]) {
+    if windows {
+        for n in names {
+            env[n] = ""
+        }
+        return (program, args)
+    }
+    return wrap(program, args, names, Map[str, str]())
+}
+
+/// The absolute path of `env` (`/usr/bin/env`, else `/bin/env`): a `PATH` the project controls
+/// cannot substitute another program for it.
+pub fn env_program() -> str {
+    for p in ["/usr/bin/env", "/bin/env"] {
+        if fs.exists(p) {
+            return p
+        }
+    }
+    return "env"
+}
+
+/// `env -u NAME ... -- KEY=VALUE ... program args`: runs `program` without the variables in
+/// `names` and with `set` added. Names `env` cannot take (a leading `-`, an `=`) are skipped.
+/// Returns `program` and `args` unchanged when there is nothing to remove or set.
+pub fn wrap(
+    program: str,
+    args: List[str],
+    names: List[str],
+    set: Map[str, str],
+) -> (str, List[str]) {
+    let out: List[str] = []
+    for n in names {
+        // `env` reads a leading `-` as an option, `=` as an assignment: such names cannot be
+        // removed this way and are very unlikely
+        if n.starts_with("-") || n.contains("=") || n.is_empty() {
+            continue
+        }
+        out.push("-u")
+        out.push(n)
+    }
+    let keys = set.keys().sorted()
+    if out.is_empty() && keys.is_empty() {
+        return (program, args)
+    }
+    out.push("--")
+    for k in keys {
+        out.push("{k}={set[k]}")
+    }
+    out.push(program)
+    for a in args {
+        out.push(a)
+    }
+    return (env_program(), out)
+}
+
+test "secret names: patterns, known families, exact names, case" {
+    for n in [
+        "OPENAI_API_KEY",
+        "my_token",
+        "DB_PASSWORD",
+        "DB_PASSWD",
+        "X_SECRET_Y",
+        "GOOGLE_APPLICATION_CREDENTIALS",
+        "AWS_REGION",
+        "ANTHROPIC_BASE_URL",
+        "OPENROUTER_X",
+        "OPENCODE_Y",
+        "BRAVE_Z",
+        "EXA_Q",
+        "GITHUB_TOKEN",
+        "GH_TOKEN",
+        "NPM_TOKEN",
+        "SOME_AUTH",
+        "login_session",
+    ] {
+        assert(is_secret_name(n), n)
+    }
+    for n in [
+        "PATH",
+        "HOME",
+        "TERM",
+        "SSH_AUTH_SOCK",
+        "XDG_SESSION_ID",
+        "GIT_CONFIG_KEY_0",
+        "GIT_CONFIG_COUNT",
+        "MORA_HOME",
+        "LANG",
+        "USER",
+        "SHELL",
+        "EDITOR",
+    ] {
+        assert(!is_secret_name(n), n)
+    }
+}
+
+test "worth_masking: marker names with secret-looking values only" {
+    assert(worth_masking("OPENAI_API_KEY", "sk-abc123XYZ789qwerty"))
+    assert(worth_masking("DATABASE_URL", "postgres://u:pw1234@db:5432/x"))
+    assert(!worth_masking("DATABASE_URL", "postgres://db:5432/x"))
+    assert(!worth_masking("AWS_REGION", "eu-central-1"))
+    assert(!worth_masking("ANTHROPIC_BASE_URL", "https://proxy.example.com/v1"))
+    assert(!worth_masking("MY_TOKEN", "12345678901"))
+    assert(!worth_masking("MY_TOKEN", "short"))
+    assert(!worth_masking("MY_TOKEN", "aaaaaaaabbbbbbbb"))
+    assert(!worth_masking("MY_TOKEN", "/var/run/secrets/token"))
+    assert(!worth_masking("SSH_AUTH_SOCK", "/tmp/ssh-XXXX/agent.1234"))
+    assert(!worth_masking("EDITOR", "vim-with-long-name"))
+}
+
+test "allow list: exact names and prefixes, case-insensitive" {
+    assert(is_allowed("GH_TOKEN", ["gh_token"]))
+    assert(is_allowed("AWS_REGION", ["AWS_*"]))
+    assert(!is_allowed("AWS_REGION", ["AWSX_*"]))
+    assert(!is_allowed("NPM_TOKEN", ["GH_TOKEN"]))
+    let p = Policy { allow: ["AWS_REGION", "MY_*"] }
+    let got = scrubbed(["AWS_REGION", "AWS_SECRET_ACCESS_KEY", "MY_TOKEN", "PATH"], p)
+    assert_eq(got, ["AWS_SECRET_ACCESS_KEY"])
+}
+
+test "scrub: false disables, and the config section is parsed" {
+    let off = parse(some(json.parse(r#"{"scrub":false}"#).expect("json"))).expect("policy")
+    assert(!off.enabled)
+    assert(scrubbed(["GH_TOKEN"], off).is_empty())
+    let on = parse(some(json.parse(r#"{"allow":["A","B_*"]}"#).expect("json"))).expect("policy")
+    assert(on.enabled)
+    assert_eq(on.allow, ["A", "B_*"])
+    assert(parse(none).expect("default").enabled)
+    assert(parse(some(json.parse(r#"{"allow":[1]}"#).expect("json"))).is_err())
+    assert(parse(some(json.parse(r#"{"scrub":"no"}"#).expect("json"))).is_err())
+}
+
+test "apply_names wraps with env -u on Unix and blanks on Windows" {
+    let env = Map[str, str]()
+    let (prog, args) = apply_names("sh", ["-c", "echo"], env, ["A_TOKEN", "B_KEY"], false)
+    assert(prog.ends_with("/env"))
+    assert_eq(args, ["-u", "A_TOKEN", "-u", "B_KEY", "--", "sh", "-c", "echo"])
+    assert(env.is_empty())
+    let (p2, a2) = apply_names("sh", ["-c"], env, ["A_TOKEN"], true)
+    assert_eq(p2, "sh")
+    assert_eq(a2, ["-c"])
+    assert_eq(env["A_TOKEN"], "")
+    let (p3, _) = apply_names("sh", [], Map[str, str](), [], false)
+    assert_eq(p3, "sh")
+    let set = Map[str, str]()
+    set["GIT_CONFIG_COUNT"] = "1"
+    set["GIT_CONFIG_KEY_0"] = "a.b"
+    let (p4, a4) = wrap("sh", ["-c", "x y"], ["K_TOKEN"], set)
+    assert(p4.starts_with("/"))
+    assert_eq(
+        a4,
+        ["-u", "K_TOKEN", "--", "GIT_CONFIG_COUNT=1", "GIT_CONFIG_KEY_0=a.b", "sh", "-c", "x y"],
+    )
+}

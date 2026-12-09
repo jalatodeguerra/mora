@@ -240,6 +240,69 @@ test "agent types restrict tools, set the prompt and the model" {
     assert(r3.content.contains("[subagent t3 (general)"))
 }
 
+fn with_roles(c: task_tool.TaskConfig, pairs: List[(str, str)]) -> task_tool.TaskConfig {
+    let m = Map[str, str]()
+    for (k, v) in pairs {
+        m[k] = v
+    }
+    return task_tool.TaskConfig { roles: m, ..c }
+}
+
+test "roles: an agent file's `model: smol` resolves, and children default to smol" {
+    let b = simple_brain()
+    let evs: List[events.Event] = []
+    let cheap = agents.AgentDef {
+        name: "cheap",
+        description: "c",
+        model: some("smol"),
+        prompt: "p",
+    }
+    let strong = agents.AgentDef {
+        name: "strong",
+        description: "s",
+        model: some("slow"),
+        prompt: "p",
+    }
+    let tt = task_tool.TaskTool.new(
+        with_roles(
+            config(b, evs, defs: [agents.general(), cheap, strong]),
+            [("smol", "r/small,r/small2"), ("slow", "r/big")],
+        ),
+    )
+    assert(!tt.run(args("x", [("agent", "cheap")]), ctx()).expect("run").is_error)
+    assert_eq(b.requests[0].model.to_str(), "r/small")
+    assert(!tt.run(args("x", [("agent", "strong")]), ctx()).expect("run").is_error)
+    assert_eq(b.requests[1].model.to_str(), "r/big")
+    // no model named: the smol role, not the parent's model
+    assert(!tt.run(args("x"), ctx()).expect("run").is_error)
+    assert_eq(b.requests[2].model.to_str(), "r/small")
+    // an explicit model argument beats the role; a role name works there too
+    assert(!tt.run(args("x", [("model", "a/b")]), ctx()).expect("run").is_error)
+    assert_eq(b.requests[3].model.to_str(), "a/b")
+    assert(!tt.run(args("x", [("model", "slow")]), ctx()).expect("run").is_error)
+    assert_eq(b.requests[4].model.to_str(), "r/big")
+}
+
+test "roles: an unset role inherits for an agent file, and is an error for a call" {
+    let b = simple_brain()
+    let evs: List[events.Event] = []
+    let cheap = agents.AgentDef {
+        name: "cheap",
+        description: "c",
+        model: some("smol"),
+        prompt: "p",
+    }
+    let tt = task_tool.TaskTool.new(config(b, evs, defs: [agents.general(), cheap]))
+    assert(!tt.run(args("x", [("agent", "cheap")]), ctx()).expect("run").is_error)
+    assert_eq(b.requests[0].model.to_str(), "p/parent-model")
+    let r = tt.run(args("x", [("model", "slow")]), ctx()).expect("run")
+    assert(r.is_error)
+    assert(r.content.contains("role `slow` is not set"))
+    // without roles children keep using the parent's models
+    assert(!tt.run(args("x"), ctx()).expect("run").is_error)
+    assert_eq(b.requests[1].model.to_str(), "p/parent-model")
+}
+
 test "bad input becomes an error result" {
     let b = simple_brain()
     let tt = task_tool.TaskTool.new(config(b, []))
@@ -541,4 +604,70 @@ test "every subagent gets its own hooks instance" {
     assert(made[0].binds.all(fn(t) => t == 0))
     assert(made[1].binds.all(fn(t) => t == 1))
     assert(!made[0].binds.is_empty() && !made[1].binds.is_empty())
+}
+
+fn schema_args(prompt: str) -> json.Value {
+    let o = jsonx.obj()
+    o.str("prompt", prompt)
+    o.val(
+        "output_schema",
+        json.parse(r#"{"type":"object","properties":{"n":{"type":"integer"}},"required":["n"]}"#)
+            .expect("schema"),
+    )
+    return o.build()
+}
+
+test "output_schema: the child is told the schema, retried once, and the result is the JSON" {
+    let b = Brain {
+        answer: fn(req, ab) {
+            // first answer is wrong, the follow-up gets it right
+            if req.messages.len() == 1 {
+                return say(r#"{"n":"seven"}"#)
+            }
+            return say("```json\n{{\"n\": 7}}\n```")
+        },
+    }
+    let tt = task_tool.TaskTool.new(config(b, []))
+    let r = tt.run(schema_args("count"), ctx()).expect("ran")
+    assert(!r.is_error)
+    assert_eq(r.content, r#"{"n":7}"#)
+    assert_eq(b.requests.len(), 2)
+    // the schema is in the user turn, the system prompt is untouched
+    assert(first_user(b.requests[0]).contains("# Required output format"))
+    assert_eq(b.requests[0].system, "BASE with 4 tools")
+    let mut follow = ""
+    for m in b.requests[1].messages {
+        if let User(text, _) = m {
+            follow = text
+        }
+    }
+    assert(follow.contains("$.n: expected integer, got string"))
+}
+
+test "output_schema: a child that keeps answering wrongly makes the task fail with the errors" {
+    let b = Brain { answer: fn(req, ab) => say("nothing useful") }
+    let tt = task_tool.TaskTool.new(config(b, []))
+    let r = tt.run(schema_args("count"), ctx()).expect("ran")
+    assert(r.is_error)
+    assert(r.content.contains("did not match the output_schema"))
+    assert(r.content.contains("no valid JSON value"))
+    assert_eq(b.requests.len(), 2)
+}
+
+test "output_schema: an agent definition can carry the schema, a bad argument is refused" {
+    let b = Brain { answer: fn(req, ab) => say(r#"{"ok":true}"#) }
+    let def = agents.parse(
+        "---\nname: typed\ndescription: d\noutput_schema: {{\"type\":\"object\",\"required\":[\"ok\"]}}\n---\nbody",
+        "typed",
+        "x",
+    )
+        .expect("def")
+    let tt = task_tool.TaskTool.new(config(b, [], defs: [agents.general(), def]))
+    let r = tt.run(args("go", [("agent", "typed")]), ctx()).expect("ran")
+    assert(!r.is_error)
+    assert_eq(r.content, r#"{"ok":true}"#)
+    let o = jsonx.obj()
+    o.str("prompt", "x")
+    o.str("output_schema", "not an object")
+    assert(tt.run(o.build(), ctx()).expect("ran").is_error)
 }

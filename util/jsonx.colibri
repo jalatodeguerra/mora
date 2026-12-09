@@ -145,6 +145,23 @@ fn encode_into(v: json.Value, sb: StrBuilder) {
     }
 }
 
+/// `v` with `f` applied to every string value (keys stay), numbers and the rest untouched.
+pub fn map_strings(v: json.Value, f: fn(str) -> str) -> json.Value {
+    return match v.kind() {
+        "string" => json.Value.str(f(v.as_str() or ""))
+        "list"   => json.Value.list((v.as_list() or []).map(fn(x) => map_strings(x, f)))
+        "map" => {
+            let out = Map[str, json.Value]()
+            let m = v.as_map() or Map[str, json.Value]()
+            for k in m.keys() {
+                out[k] = map_strings(m.get(k) or json.Value.null(), f)
+            }
+            json.Value.map(out)
+        }
+        _ => v
+    }
+}
+
 /// String field of an object.
 pub fn get_str(v: json.Value, key: str) -> str? => v.get(key)?.as_str()
 

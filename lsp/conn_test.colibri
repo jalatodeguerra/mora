@@ -227,6 +227,27 @@ test "a server that cannot start, and a server that dies, are reported" {
     assert(r.err().expect("err").message().contains("initialize failed"))
 }
 
+test "a language server does not inherit secrets of mora's environment" {
+    let dir = sandbox()
+    defer fs.remove_tree(dir)
+    os.set_env("LSPSCRUB_API_KEY", "lsp-secret-value-123")
+    defer os.unset_env("LSPSCRUB_API_KEY")
+    let spec = conn.StartSpec {
+        name: "env",
+        command: "python3",
+        args: [
+            "-I",
+            "-c",
+            "import os; open(os.environ['OUT'], 'w').write('[' + os.environ.get('LSPSCRUB_API_KEY', '') + ']')",
+        ],
+        root: dir,
+        startup_timeout: ready(),
+    }
+    spec.env["OUT"] = "{dir}/env.txt"
+    let _ = conn.Connection.connect(spec)
+    assert_eq(fs.read("{dir}/env.txt").expect("out"), "[]")
+}
+
 test "language ids follow the extension" {
     assert_eq(conn.language_id_for("/x/a.rs"), "rust")
     assert_eq(conn.language_id_for("C:\\x\\A.TSX"), "typescriptreact")

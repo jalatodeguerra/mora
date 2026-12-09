@@ -30,10 +30,14 @@ impl tool.Tool for WriteTool {
         let p = support.arg_str(args, "path") or |r| {
             return ok(r)
         }
-        let content = support.arg_str(args, "content") or |r| {
+        let raw = support.arg_str(args, "content") or |r| {
             return ok(r)
         }
         let full = support.resolve(ctx.cwd, p)
+        let content = match support.restore_masked(fs.read(full) or "", raw, ctx.redact) {
+            ok(t)  => t
+            err(m) => return ok(tool.ToolResult.error("Cannot write `{p}`: {m}"))
+        }
         if let some(dir) = path.parent(full) {
             if !dir.is_empty() {
                 fs.create_dir(dir) or |e| {

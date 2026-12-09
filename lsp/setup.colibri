@@ -7,6 +7,7 @@ import lsp.lsptool
 import lsp.manager
 import lsp.posthook
 import lsp.servers
+import util.envscrub
 
 /// What `install` produced.
 pub struct Installed {
@@ -25,6 +26,7 @@ pub fn install(
     cwd: str,
     disabled: bool,
     inner: hooks.Hooks,
+    env_policy: envscrub.Policy = envscrub.Policy {},
 ) -> Result[Installed, str] {
     let settings = match raw {
         some(v) => servers.parse_settings(v).map_err(fn(e) => "config.json: {e}")?
@@ -34,6 +36,7 @@ pub fn install(
         return ok(Installed { manager: none, hooks: inner })
     }
     let mgr = manager.Manager.new(settings, cwd)
+    mgr.env_policy = env_policy
     if mgr.available_servers().is_empty() {
         return ok(Installed { manager: none, hooks: inner })
     }

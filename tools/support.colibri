@@ -7,6 +7,7 @@ import str
 import agent.tool
 import util.jsonx
 import util.platform
+import util.redact
 
 /// A model-supplied path in the form mora joins and compares: `/` separators, and on Windows a
 /// drive-relative `E:f` taken as `E:/f` (models mean the drive's root). Colibri's `path` module
@@ -220,3 +221,52 @@ test "resolve paths against cwd" {
     assert_eq(resolve("/w", "/etc/x"), "/etc/x")
     assert_eq(resolve("/w/sub", "../x"), "/w/x")
 }
+
+/// Puts back the secrets the model could not see. Results of `read` are masked (`[REDACTED]`),
+/// so a model that rewrites a file may send the mask back. A line of `new` with the mask is
+/// replaced by the line of `original` it stands for (the original line whose redacted form is
+/// that line), or kept if `original` has it as it is. A masked line that matches no original line
+/// is refused: the error tells the model to leave those lines unchanged. `redact` is the masking
+/// function of the session (`ToolContext.redact`).
+pub fn restore_masked(original: str, new: str, redact: fn(str) -> str) -> Result[str, str] {
+    if !new.contains(redact_mask()) {
+        return ok(new)
+    }
+    if redact(original) == new {
+        return ok(original)
+    }
+    let orig_lines = original.split("\n")
+    let known = Map[str, str]()
+    let present = Map[str, bool]()
+    for l in orig_lines {
+        present[l] = true
+        let masked = redact(l)
+        if masked != l && known.get(masked) == none {
+            known[masked] = l
+        }
+    }
+    let out: List[str] = []
+    let mut bad = 0
+    let mut first = ""
+    for l in new.split("\n") {
+        if !l.contains(redact_mask()) || present.get(l) != none {
+            out.push(l)
+        } else if let some(o) = known.get(l) {
+            out.push(o)
+        } else {
+            bad += 1
+            if first.is_empty() {
+                first = l.trim()
+            }
+            out.push(l)
+        }
+    }
+    if bad > 0 {
+        return err(
+            "{bad} line(s) contain {redact_mask()} (for example `{first}`). That is how secrets are shown to you; the real value is not available, so it cannot be written. Leave those lines unchanged (do not include them in the edit) or write a placeholder that is not {redact_mask()}.",
+        )
+    }
+    return ok(out.join("\n"))
+}
+
+fn redact_mask() -> str => redact.MASK

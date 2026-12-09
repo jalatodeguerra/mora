@@ -107,6 +107,11 @@ fn with_server(body: fn(str)) {
     let router = httpd.Router()
     router.get("/page", fn(req) => ok(httpd.html(200, PAGE)))
     router.get("/redir", fn(req) => ok(httpd.redirect(302, "/page")))
+    router.get(
+        "/to-meta",
+        fn(req) => ok(httpd.redirect(302, "http://169.254.169.254/latest/meta-data")),
+    )
+    router.get("/to-local", fn(req) => ok(httpd.redirect(302, "http://localhost:9/x")))
     router.get("/text", fn(req) => ok(httpd.text(200, "plain body")))
     router.get(
         "/json",
@@ -135,7 +140,9 @@ fn with_server(body: fn(str)) {
 
 fn call_tool(args: str, ab: abort.Abort) -> tool.ToolResult {
     let ctx = tool.ToolContext { cwd: ".", abort: ab }
-    return web_fetch.WebFetchTool {}.run(json.parse(args).expect("json"), ctx).expect("runs")
+    return web_fetch.WebFetchTool { allow_private: true }
+        .run(json.parse(args).expect("json"), ctx)
+        .expect("runs")
 }
 
 fn url_args(u: str) -> str => "\{\"url\":\"{u}\"\}"
@@ -239,6 +246,62 @@ test "every redirect hop is checked with the guard" {
             assert((blocked.err().expect("e")).message().contains("a deny rule covers"))
             assert_eq(seen.len(), 1)
             assert(seen[0].contains("/"))
+        },
+    )
+}
+
+test "private and metadata addresses are refused by default, also after a redirect hop" {
+    // the tool itself
+    let ctx = tool.ToolContext { cwd: ".", abort: abort.Abort.new() }
+    let strict = web_fetch.WebFetchTool {}
+    for u in [
+        "http://127.0.0.1:9/",
+        "http://169.254.169.254/latest/meta-data",
+        "http://localhost/",
+        "http://[::1]/",
+        "http://10.1.2.3/",
+        "http://2130706433/",
+        "http://metadata.google.internal/",
+    ] {
+        let r = strict.run(json.parse(url_args(u)).expect("json"), ctx).expect("runs")
+        assert(r.is_error, u)
+        assert(r.content.contains("web_fetch.allow_private"), u)
+    }
+    with_server(
+        fn(base) {
+            // the first URL here is a private one on purpose; only the hops are checked in `fetch`
+            let guard = web_fetch.guard_with(false, fn(u) => none)
+            let meta = web_fetch.fetch("{base}/to-meta", 5.0, 1000, guard)
+            assert(meta.is_err())
+            assert(meta.err().expect("err").message().contains("was not followed"))
+            let local = web_fetch.fetch("{base}/to-local", 5.0, 1000, guard)
+            assert(local.is_err())
+            assert(local.err().expect("err").message().contains("loopback"))
+            // allowed: the hop is attempted (and fails to connect, which is a different error)
+            let open = web_fetch.fetch(
+                "{base}/to-local",
+                5.0,
+                1000,
+                web_fetch.guard_with(true, fn(u) => none),
+            )
+            assert(!open.err().expect("err").message().contains("was not followed"))
+        },
+    )
+}
+
+test "allow_private lets a local server through; configure sets it" {
+    with_server(
+        fn(base) {
+            let ctx = tool.ToolContext { cwd: ".", abort: abort.Abort.new() }
+            let blocked = web_fetch.WebFetchTool {}
+                .run(json.parse(url_args("{base}/text")).expect("json"), ctx)
+                .expect("runs")
+            assert(blocked.is_error)
+            let tools = web_fetch.configure([web_fetch.WebFetchTool {}], true)
+            let ok_res = tools[0]
+                .run(json.parse(url_args("{base}/text")).expect("json"), ctx)
+                .expect("runs")
+            assert(!ok_res.is_error)
         },
     )
 }

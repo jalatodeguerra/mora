@@ -1,0 +1,479 @@
+/// Code review: `/review` in the interactive UI and `mora review`.
+///
+/// The diff of the chosen target is computed with git, then a read-only reviewer subagent (the
+/// `task` machinery with an `output_schema`, see `agent.structured`) reads the changes and the code
+/// around them and answers with findings graded P0..P3 and a verdict.
+import fs
+import json
+import agent.tool
+import subagent.agents
+import subagent.worktree
+import util.jsonx
+
+/// Name of the built-in reviewer agent type.
+pub const AGENT = "reviewer"
+
+/// Diffs over this many bytes are not given to the reviewer: it gets the file list and the stat,
+/// and reads the files itself.
+pub const MAX_DIFF_BYTES = 200000
+
+/// The bundled reviewer prompt (the system prompt of the reviewer agent). `~/.mora/review.md`
+/// or, in a trusted project, `.mora/review.md` replaces it.
+pub const REVIEW_PROMPT = r#"You are a meticulous code reviewer. You review a change someone else wrote and report the problems that matter. You cannot modify files: you only read.
+
+Focus on:
+- Correctness: logic errors, wrong conditions, off-by-one, missing cases, broken edge cases, unhandled errors, races and resource leaks.
+- Security: injection, unsafe input handling, secrets, authorization gaps, unsafe file or process use.
+- Broken behaviour: changes that break existing callers, contracts, tests, configuration or data formats; missing updates to code that depends on what changed.
+
+Do not report style, naming, formatting, or preference unless the user's extra instructions ask for it. Do not report problems the change did not introduce. Do not pad the review: no findings is a valid result.
+
+Method: read the diff, then open the changed files and the code that calls or is called by the changed code (read, grep, find, ls; read-only commands in bash such as `git log`, `git show`, `git blame`). Verify a suspicion in the code before you report it. Run tests only if that is read-only and quick.
+
+Every finding needs evidence: the file and line in the new code where the problem is, and a body that explains what goes wrong, under which condition, and what to do about it. Priorities:
+- P0: drop everything. Data loss, a security hole, a crash on the main path, a build that cannot work.
+- P1: a bug that will hit users in normal use.
+- P2: a bug in less common cases, or a real risk.
+- P3: a minor problem worth fixing, still a real defect.
+
+Verdict: "correct" when the change has no P0 or P1 findings and would work as intended; otherwise "needs changes". Put a one or two sentence summary of the change and your judgment in `summary`."#
+
+/// What to review.
+pub enum Target {
+    /// Staged, unstaged and untracked changes against HEAD.
+    Uncommitted
+    /// The changes of HEAD since it left this branch (diff against the merge base).
+    Base(branch: str)
+    /// One commit.
+    Commit(sha: str)
+}
+
+impl Target {
+    /// A one-line description for the reviewer and the user.
+    pub fn label(self) -> str {
+        return match self {
+            Uncommitted  => "uncommitted changes (staged, unstaged and untracked, against HEAD)"
+            Base(branch) => "the changes since the merge base with `{branch}`"
+            Commit(sha)  => "commit {sha}"
+        }
+    }
+}
+
+/// A parsed `/review` or `mora review` command line.
+pub struct Request {
+    pub target: Target = Target.Uncommitted
+    /// Extra instructions after `--`, or the free words of the command line.
+    pub extra: str = ""
+    pub json: bool = false
+    pub model: str? = none
+}
+
+/// Parses `[--base <branch>] [--commit <sha>] [--json] [--model <m>] [-- extra instructions]`; a
+/// bare word is a commit-ish target (`mora review HEAD~1`) unless `--` was seen.
+pub fn parse_request(words: List[str]) -> Result[Request] {
+    let mut r = Request {}
+    let mut i = 0
+    let mut explicit = false
+    while i < words.len() {
+        let w = words[i]
+        if w == "--" {
+            r.extra = words[i + 1..words.len()].join(" ")
+            break
+        }
+        if w == "--base" || w == "--commit" || w == "--model" {
+            let v = words.get(i + 1) or return err("{w} needs a value")
+            if w == "--base" {
+                r.target = Target.Base(v)
+            } else if w == "--commit" {
+                r.target = Target.Commit(v)
+            } else {
+                r.model = some(v)
+            }
+            explicit = true
+            i += 2
+            continue
+        }
+        if w == "--json" {
+            r.json = true
+        } else if w.starts_with("--base=") {
+            r.target = Target.Base(w[7..w.len()])
+            explicit = true
+        } else if w.starts_with("--commit=") {
+            r.target = Target.Commit(w[9..w.len()])
+            explicit = true
+        } else if w.starts_with("--model=") {
+            r.model = some(w[8..w.len()])
+        } else if w.starts_with("-") {
+            return err(
+                "unknown option `{w}` (use --base <branch>, --commit <sha>, --json, -- <instructions>)",
+            )
+        } else if !explicit {
+            r.target = Target.Commit(w)
+            explicit = true
+        } else {
+            return err("unexpected argument `{w}`")
+        }
+        i += 1
+    }
+    return ok(r)
+}
+
+/// What git says about the target.
+pub struct Diff {
+    pub target: Target
+    /// The unified diff (empty when it was too large to include).
+    pub text: str = ""
+    pub stat: str = ""
+    pub files: List[str] = []
+    /// Over `MAX_DIFF_BYTES`: `text` is empty and the reviewer reads the files itself.
+    pub too_large: bool = false
+    /// The git command that shows the whole diff (for the reviewer to run in pieces).
+    pub command: str = ""
+}
+
+impl Diff {
+    pub fn is_empty(self) -> bool => self.files.is_empty() && self.text.trim().is_empty()
+}
+
+/// The hash of git's empty tree: the base of a repository with no commit yet.
+const EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+
+fn run_git(cwd: str, args: List[str]) -> Result[str] {
+    let g = worktree.git(cwd, args).map_err(
+        fn(e) => error("cannot run git ({e.message()}); /review needs git"),
+    )?
+    if !g.success() {
+        return err("git {args.join(" ")} failed: {if g.err.is_empty() { g.out } else { g.err }}")
+    }
+    return ok(g.out)
+}
+
+/// Whether a file name looks like one that holds secrets (`.env*`, `*.pem`, `*.key`,
+/// `credentials*`, `id_rsa*` and the other ssh keys, `auth.json`, `.netrc`, `.npmrc`): untracked
+/// files like that are not shown to the reviewer, which sends them to a model.
+pub fn secret_file(rel: str) -> bool {
+    let name = (rel.split("/").last() or rel).to_lower()
+    if name.starts_with(".env") || name.starts_with("credentials") || name.starts_with("id_rsa") {
+        return true
+    }
+    if name.starts_with("id_ed25519")
+        || name.starts_with("id_ecdsa")
+        || name.starts_with("id_dsa") {
+        return true
+    }
+    return name.ends_with(".pem")
+        || name.ends_with(".key")
+        || name == "auth.json"
+        || name == ".netrc"
+        || name == ".npmrc"
+}
+
+fn lines_of(s: str) -> List[str] => s.lines().filter(fn(l) => !l.trim().is_empty())
+
+/// Computes the diff of `target` in the repository containing `cwd`. Untracked files that look
+/// like secrets (`secret_file`) or that `hidden` (given the absolute path: a `Read` deny rule)
+/// covers are left out.
+pub fn build_diff(
+    cwd: str,
+    target: Target,
+    hidden: fn(str) -> bool = fn(p) => false,
+) -> Result[Diff] {
+    let inside = worktree.git(cwd, ["rev-parse", "--is-inside-work-tree"]) or |e| {
+        return err("cannot run git ({e.message()}); /review needs git")
+    }
+    if !inside.success() {
+        return err("`{cwd}` is not inside a git repository")
+    }
+    let mut d = Diff { target: target }
+    match target {
+        Uncommitted => {
+            let has_head = worktree.git(cwd, ["rev-parse", "--verify", "-q", "HEAD"]) or |e| {
+                return err("cannot run git: {e.message()}")
+            }
+            let base = if has_head.success() { "HEAD" } else { EMPTY_TREE }
+            d.command = "git diff {base}"
+            d.stat = run_git(cwd, ["diff", base, "--stat"])?
+            d.files = lines_of(run_git(cwd, ["diff", base, "--name-only"])?)
+            let untracked = lines_of(
+                run_git(cwd, ["ls-files", "--others", "--exclude-standard"])?,
+            ).filter(fn(u) => !secret_file(u) && !hidden("{cwd}/{u}"))
+            for u in untracked {
+                d.files.push(u)
+            }
+            if !untracked.is_empty() {
+                d.stat = "{d.stat}\nuntracked files (new):\n{untracked.map(fn(u) => "  {u}").join("\n")}".trim()
+                d.command = "{d.command}   (plus the untracked files, which `git diff` does not show: read them)"
+            }
+            let tracked = run_git(cwd, ["diff", base])?
+            let parts: List[str] = [tracked]
+            let mut size = tracked.len()
+            if size <= MAX_DIFF_BYTES {
+                for u in untracked {
+                    // `git diff --no-index` exits 1 when the files differ
+                    let g = worktree.git(
+                        cwd,
+                        ["diff", "--no-index", "--", "/dev/null", u],
+                    ) or continue
+                    if g.out.is_empty() {
+                        continue
+                    }
+                    size += g.out.len()
+                    parts.push(g.out)
+                    if size > MAX_DIFF_BYTES {
+                        break
+                    }
+                }
+            }
+            if size > MAX_DIFF_BYTES {
+                d.too_large = true
+            } else {
+                d.text = parts.filter(fn(p) => !p.is_empty()).join("\n")
+            }
+        }
+        Base(branch) => {
+            let mb = run_git(cwd, ["merge-base", "HEAD", branch])?
+            d.command = "git diff {mb} HEAD"
+            d.stat = run_git(cwd, ["diff", mb, "HEAD", "--stat"])?
+            d.files = lines_of(run_git(cwd, ["diff", mb, "HEAD", "--name-only"])?)
+            let text = run_git(cwd, ["diff", mb, "HEAD"])?
+            if text.len() > MAX_DIFF_BYTES {
+                d.too_large = true
+            } else {
+                d.text = text
+            }
+        }
+        Commit(sha) => {
+            run_git(cwd, ["rev-parse", "--verify", "-q", "{sha}^{{commit}}"]) or |e| {
+                return err("`{sha}` is not a commit ({e.message()})")
+            }
+            d.command = "git show {sha}"
+            d.stat = run_git(cwd, ["show", "--stat", "--format=%h %s%n%n%b", sha])?
+            d.files = lines_of(run_git(cwd, ["show", "--name-only", "--format=", sha])?)
+            let text = run_git(cwd, ["show", "--format=%h %s%n%n%b", sha])?
+            if text.len() > MAX_DIFF_BYTES {
+                d.too_large = true
+            } else {
+                d.text = text
+            }
+        }
+    }
+    return ok(d)
+}
+
+/// The reviewer's task (the user turn of the child): what to review, the extra instructions and
+/// the diff (or, when it is too large, how to get it).
+pub fn task_prompt(d: Diff, extra: str) -> str {
+    let sb = StrBuilder()
+    sb.push("Review {d.target.label()}.\n\n")
+    if !extra.trim().is_empty() {
+        sb.push("Extra instructions from the user:\n{extra.trim()}\n\n")
+    }
+    if d.too_large {
+        sb.push(
+            "The diff is too large to include ({MAX_DIFF_BYTES} bytes at most are inlined). Changed files:\n{d.files.map(fn(f) => "- {f}").join("\n")}\n\nDiff stat:\n```\n{d.stat}\n```\n\nRead the changed files yourself, and run `{d.command}` (with `-- <path>` to limit it to one file) to see what changed in each.\n",
+        )
+    } else {
+        sb.push(
+            "Changed files:\n{d.files.map(fn(f) => "- {f}").join("\n")}\n\nDiff stat:\n```\n{d.stat}\n```\n\nDiff:\n```diff\n{d.text}\n```\n",
+        )
+    }
+    return sb.to_str()
+}
+
+/// The JSON Schema of the reviewer's answer.
+pub fn output_schema() -> json.Value {
+    let text = r#"{
+  "type": "object",
+  "properties": {
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "priority": {"type": "string", "enum": ["P0", "P1", "P2", "P3"]},
+          "title": {"type": "string", "minLength": 1},
+          "file": {"type": "string", "minLength": 1},
+          "line": {"type": "integer", "minimum": 1},
+          "body": {"type": "string", "minLength": 1}
+        },
+        "required": ["priority", "title", "file", "line", "body"]
+      }
+    },
+    "verdict": {"type": "string", "enum": ["correct", "needs changes"]},
+    "summary": {"type": "string"}
+  },
+  "required": ["findings", "verdict", "summary"]
+}"#
+    return json.parse(text).expect("the review schema is valid JSON")
+}
+
+/// The reviewer's prompt: `~/.mora/review.md` (`home`), or `<cwd>/.mora/review.md` when the project
+/// is trusted, else the bundled one. Returns the prompt and where it came from.
+pub fn load_prompt(home: str, cwd: str, project_trusted: bool) -> (str, str) {
+    let candidates: List[str] = []
+    if project_trusted {
+        candidates.push("{cwd}/.mora/review.md")
+    }
+    candidates.push("{home}/review.md")
+    for f in candidates {
+        if fs.is_file(f) {
+            if let ok(t) = fs.read(f) {
+                if !t.trim().is_empty() {
+                    return (t.trim(), f)
+                }
+            }
+        }
+    }
+    return (REVIEW_PROMPT, "built-in")
+}
+
+/// The reviewer agent type: read-only tools (`bash` runs under the plan permission mode; see the
+/// caller), the given prompt.
+pub fn reviewer_agent(prompt: str, source: str) -> agents.AgentDef {
+    return agents.AgentDef {
+        name: AGENT,
+        description: "Read-only code reviewer",
+        tools: ["read", "grep", "find", "ls", "bash"],
+        prompt: prompt,
+        source: source,
+    }
+}
+
+/// One finding.
+pub struct Finding {
+    pub priority: str
+    pub title: str
+    pub file: str
+    pub line: int
+    pub body: str
+}
+
+/// A finished review.
+pub struct Report {
+    pub findings: List[Finding] = []
+    pub verdict: str = "correct"
+    pub summary: str = ""
+    pub value: json.Value
+}
+
+fn rank(p: str) -> int {
+    return match p {
+        "P0" => 0
+        "P1" => 1
+        "P2" => 2
+        _    => 3
+    }
+}
+
+/// Reads a validated answer into a `Report`, findings sorted by priority (then file and line).
+pub fn parse_report(v: json.Value) -> Report {
+    let items: List[Finding] = []
+    for f in jsonx.get_list(v, "findings") or [] {
+        items.push(
+            Finding {
+                priority: jsonx.get_str(f, "priority") or "P3",
+                title: jsonx.get_str(f, "title") or "",
+                file: jsonx.get_str(f, "file") or "",
+                line: jsonx.get_int(f, "line") or 0,
+                body: jsonx.get_str(f, "body") or "",
+            },
+        )
+    }
+    items.sort_by(
+        fn(a, b) {
+            if rank(a.priority) != rank(b.priority) {
+                return rank(a.priority) - rank(b.priority)
+            }
+            if a.file != b.file {
+                return if a.file < b.file { -1 } else { 1 }
+            }
+            return a.line - b.line
+        },
+    )
+    return Report {
+        findings: items,
+        verdict: jsonx.get_str(v, "verdict") or "needs changes",
+        summary: jsonx.get_str(v, "summary") or "",
+        value: v,
+    }
+}
+
+/// The report as text: findings by priority with `file:line`, then the verdict.
+pub fn render_text(r: Report) -> str {
+    let sb = StrBuilder()
+    if r.findings.is_empty() {
+        sb.push("No findings.\n")
+    }
+    for f in r.findings {
+        sb.push("[{f.priority}] {f.title}\n    {f.file}:{f.line}\n")
+        for l in f.body.lines() {
+            sb.push("    {l}\n")
+        }
+        sb.push("\n")
+    }
+    sb.push("Verdict: {r.verdict}\n")
+    if !r.summary.trim().is_empty() {
+        sb.push("{r.summary.trim()}\n")
+    }
+    return sb.to_str()
+}
+
+/// The report as markdown for the interactive UI: findings by priority with `file:line`.
+pub fn render_markdown(r: Report) -> str {
+    let sb = StrBuilder()
+    sb.push("**Review: {r.verdict}**\n\n")
+    if !r.summary.trim().is_empty() {
+        sb.push("{r.summary.trim()}\n\n")
+    }
+    if r.findings.is_empty() {
+        sb.push("No findings.\n")
+    }
+    for f in r.findings {
+        sb.push("**[{f.priority}] {f.title}** `{f.file}:{f.line}`\n\n{f.body.trim()}\n\n")
+    }
+    return sb.to_str().trim()
+}
+
+/// The report as JSON with the findings sorted: `{findings, verdict, summary}`.
+pub fn render_json(r: Report) -> str {
+    let list: List[json.Value] = []
+    for f in r.findings {
+        let o = jsonx.obj()
+        o.str("priority", f.priority)
+        o.str("title", f.title)
+        o.str("file", f.file)
+        o.int("line", f.line)
+        o.str("body", f.body)
+        list.push(o.build())
+    }
+    let o = jsonx.obj()
+    o.list("findings", list)
+    o.str("verdict", r.verdict)
+    o.str("summary", r.summary)
+    return jsonx.stable_encode(o.build())
+}
+
+/// Runs the review through the `task` tool (`task` must know the `reviewer` agent). `model`
+/// overrides the model (`provider/model`).
+pub fn run(
+    task: tool.Tool,
+    ctx: tool.ToolContext,
+    d: Diff,
+    extra: str,
+    model: str?,
+    redact: fn(str) -> str = fn(t) => t,
+) -> Result[Report] {
+    let o = jsonx.obj()
+    o.str("prompt", redact(task_prompt(d, extra)))
+    o.str("agent", AGENT)
+    o.str("description", "review")
+    o.val("output_schema", output_schema())
+    o.str_opt("model", model)
+    let r = task.run(o.build(), ctx)?
+    if r.is_error {
+        return err(r.content)
+    }
+    let v = json.parse(r.content)
+        .map_err(fn(e) => error("the reviewer's answer is not JSON: {e.message()}"))?
+    return ok(parse_report(v))
+}

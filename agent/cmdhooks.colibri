@@ -8,6 +8,7 @@ import agent.hookrun
 import agent.hooks
 import agent.tool
 import util.abort
+import util.envscrub
 import util.jsonx
 
 /// The hooks of one session: for the agent, and a reduced set for its subagents.
@@ -30,6 +31,7 @@ pub fn install(
     enabled: bool,
     include_project: bool,
     notify: fn(str),
+    env_policy: envscrub.Policy = envscrub.Policy {},
 ) -> Installed {
     if !enabled {
         return Installed {
@@ -49,8 +51,13 @@ pub fn install(
         }
     }
     return Installed {
-        hooks: CmdHooks.new(cfg, cwd, notify),
-        child_hooks: fn() => CmdHooks.new(cfg.only(["PreToolUse", "PostToolUse"]), cwd, notify),
+        hooks: CmdHooks.new(cfg, cwd, notify, env_policy),
+        child_hooks: fn() => CmdHooks.new(
+            cfg.only(["PreToolUse", "PostToolUse"]),
+            cwd,
+            notify,
+            env_policy,
+        ),
         warnings: cfg.warnings,
         events: cfg.events.len(),
     }
@@ -63,6 +70,8 @@ pub class CmdHooks {
     pub project_dir: str
     /// Where non-blocking problems go (a hook that failed, timed out, or wrote a message).
     pub notify: fn(str)
+    /// Which variables of mora's environment the hook commands do not inherit.
+    pub env_policy: envscrub.Policy = envscrub.Policy {}
     session: hooks.Session
     /// `additionalContext` of PreToolUse hooks by tool call id, appended to the tool's result.
     pending: Map[str, List[str]] = Map[str, List[str]]()
@@ -70,8 +79,14 @@ pub class CmdHooks {
 
 impl CmdHooks {
     /// Hooks for `config`, run in `project_dir` until `bind` says which session they serve.
-    pub fn new(config: hookcfg.Config, project_dir: str, notify: fn(str)) -> CmdHooks {
+    pub fn new(
+        config: hookcfg.Config,
+        project_dir: str,
+        notify: fn(str),
+        env_policy: envscrub.Policy = envscrub.Policy {},
+    ) -> CmdHooks {
         return CmdHooks {
+            env_policy: env_policy,
             config: config,
             project_dir: project_dir,
             notify: notify,
@@ -106,6 +121,7 @@ impl CmdHooks {
                 self.session.cwd,
                 self.project_dir,
                 self.session.abort,
+                self.env_policy,
             )
             verdict.absorb(hookrun.interpret(event, h, ran))
         }

@@ -1,0 +1,214 @@
+/// Model roles: named slots that features pick their model from. `default` is the main model,
+/// `smol` the cheap one (subagents, compaction summaries, the permission judge), `slow` the strong
+/// one (planner), `vision` the image describer and `commit` is kept for commit messages.
+///
+/// Roles live in the `models` section of `config.json` (`{"smol": "p/m", "slow": "p/a,p/b"}`; a
+/// value is a model id or a fallback chain, as a comma separated string or a list) and in
+/// `--role NAME=provider/model` flags, which win. Anywhere a model setting takes a model, a role
+/// name stands for its chain: an explicit feature setting beats the role, and the role beats the
+/// built-in behaviour.
+import json
+import ai.types
+
+pub const DEFAULT = "default"
+pub const SMOL = "smol"
+pub const SLOW = "slow"
+pub const VISION = "vision"
+pub const COMMIT = "commit"
+
+/// The role names, in the order they are shown.
+pub fn names() -> List[str] => [DEFAULT, SMOL, SLOW, VISION, COMMIT]
+
+/// Whether `s` is a role name.
+pub fn is_role(s: str) -> bool => names().contains(s.trim())
+
+fn known_list() -> str => names().join(", ")
+
+/// Checks `chain` (`provider/model[,provider/model...]`); the chain, trimmed, on success.
+pub fn check_chain(chain: str) -> Result[str] {
+    let parts: List[str] = []
+    for p in chain.split(",") {
+        let t = p.trim()
+        if t.is_empty() {
+            continue
+        }
+        types.ModelRef.parse(t)?
+        parts.push(t)
+    }
+    if parts.is_empty() {
+        return err("no model given")
+    }
+    return ok(parts.join(","))
+}
+
+/// The roles of the `models` section of a config (`none`: no section): role -> chain text. Values
+/// are strings or lists of strings; unknown role names and bad models are errors.
+pub fn parse_section(v: json.Value?) -> Result[Map[str, str]] {
+    let out = Map[str, str]()
+    let sec = v or return ok(out)
+    if sec.kind() != "map" {
+        return err("`models` must be an object of role -> model")
+    }
+    for k in sec.keys() {
+        if !is_role(k) {
+            return err("unknown role `{k}` in `models` (use {known_list()})")
+        }
+        let x = sec.get(k) or continue
+        let mut text = ""
+        if let some(s) = x.as_str() {
+            text = s
+        } else if let some(l) = x.as_list() {
+            let items: List[str] = []
+            for it in l {
+                items.push(it.as_str() or return err("`models.{k}` must list strings"))
+            }
+            text = items.join(",")
+        } else {
+            return err("`models.{k}` must be a model or a list of models")
+        }
+        out[k] = check_chain(text).map_err(fn(e) => error("`models.{k}`: {e.message()}"))?
+    }
+    return ok(out)
+}
+
+/// `NAME=provider/model[,fallback]` of a `--role` flag as (role, chain).
+pub fn parse_flag(spec: str) -> Result[(str, str)] {
+    let (name, chain) = spec.split_once("=") or {
+        return err("--role needs NAME=provider/model (roles: {known_list()})")
+    }
+    let n = name.trim()
+    if !is_role(n) {
+        return err("--role: unknown role `{n}` (use {known_list()})")
+    }
+    let c = check_chain(chain).map_err(fn(e) => error("--role {n}: {e.message()}"))?
+    return ok((n, c))
+}
+
+/// The `--role NAME=...` / `--role=NAME=...` values of `argv`, in order (the flag can repeat; it
+/// stops at `--`). `--smol X` and `--slow X` are shorthands for `--role smol=X` / `--role slow=X`.
+pub fn flag_values(argv: List[str]) -> List[str] {
+    let out: List[str] = []
+    let mut i = 0
+    while i < argv.len() {
+        let a = argv[i]
+        if a == "--" {
+            break
+        }
+        if a == "--role" || a == "--smol" || a == "--slow" {
+            if i + 1 < argv.len() {
+                out.push(if a == "--role" { argv[i + 1] } else { "{a[2..a.len()]}={argv[i + 1]}" })
+            }
+            i += 1
+        } else if a.starts_with("--role=") {
+            out.push(a["--role=".len()..a.len()])
+        } else if a.starts_with("--smol=") || a.starts_with("--slow=") {
+            out.push("{a[2..6]}={a[7..a.len()]}")
+        }
+        i += 1
+    }
+    return out
+}
+
+/// The roles in effect: those of the config, replaced by the `--role` values `flags`.
+pub fn effective(cfg: Map[str, str], flags: List[str]) -> Result[Map[str, str]] {
+    let out = Map[str, str]()
+    for (k, v) in cfg {
+        out[k] = v
+    }
+    for f in flags {
+        let (n, c) = parse_flag(f)?
+        out[n] = c
+    }
+    return ok(out)
+}
+
+/// `spec` with every role name replaced by its chain (`smol,p/x` is `p/small,p/x`). A name of a
+/// role that is not set is an error (the message says how to set it).
+pub fn expand(roles: Map[str, str], spec: str) -> Result[str] {
+    let parts: List[str] = []
+    for p in spec.split(",") {
+        let t = p.trim()
+        if t.is_empty() {
+            continue
+        }
+        if is_role(t) {
+            let chain = roles.get(t) or {
+                return err(
+                    "role `{t}` is not set (add it to `models` in config.json or pass --role {t}=provider/model)",
+                )
+            }
+            parts.push(chain)
+        } else {
+            parts.push(t)
+        }
+    }
+    return ok(parts.join(","))
+}
+
+/// The chain of role `name`, parsed; `none` when it is not set.
+pub fn chain(roles: Map[str, str], name: str) -> List[types.ModelRef]? {
+    let text = roles.get(name)?
+    let out: List[types.ModelRef] = []
+    for p in text.split(",") {
+        if let ok(m) = types.ModelRef.parse(p.trim()) {
+            out.push(m)
+        }
+    }
+    if out.is_empty() {
+        return none
+    }
+    return some(out)
+}
+
+test "the models section: strings, lists, unknown roles and bad models" {
+    let v = json.parse(r#"{"smol":"a/b","slow":["a/big","c/d"],"commit":" a/c "}"#).expect("p")
+    let r = parse_section(some(v)).expect("ok")
+    assert_eq(r["smol"], "a/b")
+    assert_eq(r["slow"], "a/big,c/d")
+    assert_eq(r["commit"], "a/c")
+    assert(parse_section(none).expect("ok").is_empty())
+    let bad = json.parse(r#"{"tiny":"a/b"}"#).expect("p")
+    assert(parse_section(some(bad)).err().expect("err").message().contains("unknown role"))
+    let bad2 = json.parse(r#"{"smol":"nomodel"}"#).expect("p")
+    assert(parse_section(some(bad2)).is_err())
+    let bad3 = json.parse(r#"{"smol":3}"#).expect("p")
+    assert(parse_section(some(bad3)).is_err())
+}
+
+test "role flags: repeated, = form, shorthands and override of the config" {
+    let argv = [
+        "-p",
+        "x",
+        "--role",
+        "smol=a/b",
+        "--slow",
+        "c/d",
+        "--role=commit=e/f",
+        "--smol=g/h",
+        "--",
+        "--role",
+        "z",
+    ]
+    assert_eq(flag_values(argv), ["smol=a/b", "slow=c/d", "commit=e/f", "smol=g/h"])
+    let cfg = Map[str, str]()
+    cfg["smol"] = "old/x"
+    cfg["slow"] = "old/y"
+    let r = effective(cfg, flag_values(argv)).expect("ok")
+    assert_eq(r["smol"], "g/h")
+    assert_eq(r["slow"], "c/d")
+    assert_eq(r["commit"], "e/f")
+    assert(effective(cfg, ["nope=a/b"]).is_err())
+    assert(effective(cfg, ["smol"]).is_err())
+    assert(effective(cfg, ["smol=bad"]).is_err())
+}
+
+test "expand replaces role names inside chains and refuses an unset role" {
+    let roles = Map[str, str]()
+    roles["smol"] = "p/small,p/small2"
+    assert_eq(expand(roles, "smol").expect("ok"), "p/small,p/small2")
+    assert_eq(expand(roles, "x/y, smol").expect("ok"), "x/y,p/small,p/small2")
+    assert_eq(expand(roles, "x/y").expect("ok"), "x/y")
+    assert(expand(roles, "slow").err().expect("err").message().contains("--role slow="))
+    assert_eq(chain(roles, "smol").expect("c").len(), 2)
+    assert(chain(roles, "slow").is_none())
+}

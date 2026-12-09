@@ -11,6 +11,7 @@ import ai.types
 import mcp.config
 import mcp.jsonrpc
 import util.abort
+import util.envscrub
 import util.jsonx
 import util.proc
 
@@ -65,7 +66,10 @@ fn describe(e: Error) -> str => e.message()
 
 impl Client {
     /// Starts the transport and performs the `initialize` handshake.
-    pub fn connect(cfg: config.ServerConfig) -> Result[Client] {
+    pub fn connect(
+        cfg: config.ServerConfig,
+        env_policy: envscrub.Policy = envscrub.Policy {},
+    ) -> Result[Client] {
         let c = Client { name: cfg.name, cfg: cfg }
         match cfg.transport {
             Stdio(command, args, env, cwd) => {
@@ -74,7 +78,9 @@ impl Client {
                 opts.piped = true
                 opts.cwd = cwd
                 opts.env = env
-                let child = process.spawn_with(command, args, opts).map_err(
+                // secrets of this process are not handed on, except what the entry sets itself
+                let (program, spawn_args) = envscrub.apply(command, args, opts.env, env_policy)
+                let child = process.spawn_with(program, spawn_args, opts).map_err(
                     fn(e) => error("cannot start `{command}`: {describe(e)}"),
                 )?
                 c.child = some(child)

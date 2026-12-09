@@ -6,6 +6,7 @@ import process
 import str
 import time
 import tools.sandbox
+import util.envscrub
 import util.platform
 import util.proc
 
@@ -113,7 +114,9 @@ impl Job {
         for (k, v) in launch.env {
             opts.env[k] = v
         }
-        let child = match process.spawn_with(launch.program, launch.args, opts) {
+        // secrets of this process stay out of the command's environment (what is set above stays)
+        let (program, spawn_args) = envscrub.apply(launch.program, launch.args, opts.env, sb.env)
+        let child = match process.spawn_with(program, spawn_args, opts) {
             ok(c) => c
             err(e) => {
                 let _ = sb.release(launch.lease)

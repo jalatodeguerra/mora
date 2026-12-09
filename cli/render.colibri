@@ -16,6 +16,9 @@ pub struct Style {
     /// Orchestrator mode: a turn's text is not the answer (a review may follow), so it goes to
     /// stderr, shown only with `-v`; stdout gets the run's final text once, at the end.
     pub final_only: bool = false
+    /// Structured output (`--output-schema`): model text never goes to stdout (it is shown on
+    /// stderr with `-v`); the caller prints the validated JSON itself.
+    pub no_text: bool = false
 }
 
 /// `s` cut to at most `max` bytes (including the `...` marker) on a character boundary.
@@ -379,7 +382,7 @@ impl Renderer {
         match ev {
             TurnStart(_) => self.turn_text_started = false
             TextDelta(t) => {
-                if self.style.final_only {
+                if self.style.final_only || self.style.no_text {
                     if self.style.verbose {
                         for l in self.sub_lines("text", "[text]", t, false) {
                             self.eline(l)
@@ -454,13 +457,13 @@ impl Renderer {
             )
             Subagent(task_id, agent, inner) => self.show_subagent(task_id, agent, inner)
             AgentEnd(out) => {
-                if self.style.final_only {
+                if self.style.final_only || self.style.no_text {
                     if self.style.verbose {
                         for l in self.sub_lines("text", "[text]", "", true) {
                             self.eline(l)
                         }
                     }
-                    if !out.text.is_empty() {
+                    if !out.text.is_empty() && !self.style.no_text {
                         io.write(self.text_chunk(out.text))
                     }
                 }

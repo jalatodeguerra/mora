@@ -118,7 +118,14 @@ pub fn check_model(model: str) -> str? {
 /// What a one-line input of the provider menu is for.
 pub enum EntryKind {
     ApiKey
+    /// One more key next to the ones the provider has (rotation).
+    AddKey
     BaseUrl
+}
+
+impl EntryKind {
+    /// Whether what is typed is a key (drawn as dots).
+    pub fn is_key(self) -> bool => self == EntryKind.ApiKey || self == EntryKind.AddKey
 }
 
 /// An input of the provider menu in progress (`Set API key…`, `Edit base URL…`).
@@ -310,16 +317,21 @@ pub fn key_label(spec: providers.ProviderSpec, source: providers.KeySource) -> s
     }
 }
 
+/// ` · 3 keys` when a provider has several keys (they rotate on rate limits), else empty. Only a
+/// count, never a key.
+pub fn keys_suffix(n: int) -> str => if n > 1 { " · {n} keys" } else { "" }
+
 /// One row of the provider picker.
 pub fn provider_row(
     spec: providers.ProviderSpec,
     source: providers.KeySource,
+    keys: int = 0,
 ) -> commands.MenuItem {
     let url = if spec.openai_base.is_empty() { spec.anthropic_base } else { spec.openai_base }
     return commands.MenuItem {
         value: spec.id,
         label: spec.id,
-        desc: "{key_label(spec, source)}  {wires_of(spec)}  {short_url(url, 36)}",
+        desc: "{key_label(spec, source)}{keys_suffix(keys)}  {wires_of(spec)}  {short_url(url, 36)}",
     }
 }
 
@@ -331,7 +343,7 @@ pub fn provider_rows_with(
     let out: List[commands.MenuItem] = []
     for id in reg.ids() {
         let spec = reg.get(id) or continue
-        out.push(provider_row(spec, source_of(spec)))
+        out.push(provider_row(spec, source_of(spec), reg.keys_for(spec).len()))
     }
     out.push(commands.MenuItem { value: ADD_ROW, label: "+ Add a custom provider…" })
     return out
@@ -346,6 +358,7 @@ pub fn provider_rows(reg: providers.Registry) -> List[commands.MenuItem] {
 pub const ACT_PREFIX = "act:"
 pub const ACT_MODELS = "act:models"
 pub const ACT_SET_KEY = "act:setkey"
+pub const ACT_ADD_KEY = "act:addkey"
 pub const ACT_REMOVE_KEY = "act:rmkey"
 pub const ACT_EDIT_URL = "act:editurl"
 pub const ACT_REMOVE_PROVIDER = "act:rmprov"
@@ -357,6 +370,7 @@ pub fn actions(
     source: providers.KeySource,
     custom: bool,
     saved: bool,
+    keys: int = 0,
 ) -> List[commands.MenuItem] {
     let out = [
         commands.MenuItem {
@@ -367,9 +381,18 @@ pub fn actions(
         commands.MenuItem {
             value: ACT_SET_KEY,
             label: if saved { "Replace API key…" } else { "Set API key…" },
-            desc: key_label(spec, source),
+            desc: "{key_label(spec, source)}{keys_suffix(keys)}",
         },
     ]
+    if keys > 0 {
+        out.push(
+            commands.MenuItem {
+                value: ACT_ADD_KEY,
+                label: "Add another key…",
+                desc: "kept next to the others; used when one hits a rate limit or quota",
+            },
+        )
+    }
     if saved {
         out.push(
             commands.MenuItem {
@@ -399,22 +422,30 @@ pub fn actions(
 }
 
 /// The title of the action menu of `spec`.
-pub fn actions_title(spec: providers.ProviderSpec, source: providers.KeySource) -> str {
-    return "{spec.id}: {key_label(spec, source)}"
+pub fn actions_title(
+    spec: providers.ProviderSpec,
+    source: providers.KeySource,
+    keys: int = 0,
+) -> str {
+    return "{spec.id}: {key_label(spec, source)}{keys_suffix(keys)}"
 }
 
 /// The line above the editor while a key is typed: the id, how many characters so far (never
 /// the characters), and a warning when an environment variable would win over the key.
-pub fn key_header(id: str, typed: int, env: str?) -> str {
+pub fn key_header(id: str, typed: int, env: str?, adding: bool = false) -> str {
     let count = if typed == 0 { "" } else { " · {keystore.dots(typed.min(8))} ({typed} chars)" }
     let note = if let some(name) = env { "  (${name} is set and takes precedence)" } else { "" }
-    return "API key for {id}{count}  Enter saves · Esc cancels{note}"
+    let what = if adding { "another API key for" } else { "API key for" }
+    return "{what} {id}{count}  Enter saves · Esc cancels{note}"
 }
 
 /// The line above the editor while a new base URL is typed.
 pub fn url_header(id: str, current: str) -> str {
     return "base URL for {id} (now {current})  Enter saves · Esc cancels"
 }
+
+/// `added key 2 for openrouter` (a count, never the key).
+pub fn key_added_message(id: str, n: int) -> str => "added key {n} for {id}"
 
 /// `key saved for openrouter · 312 models`.
 pub fn key_saved_message(id: str, models: int) -> str {
@@ -817,4 +848,23 @@ test "url_host and the warnings of a changed base URL" {
     assert_eq(key_url_warnings("p", "https://a.com", "http://localhost:1/v1").len(), 1)
     assert_eq(key_url_warnings("p", "http://127.0.0.1:1", "http://[::1]:2").len(), 1)
     assert_eq(key_url_warnings("p", "http://127.0.0.1:1", "http://127.0.0.1:2"), [])
+}
+
+test "several keys show as a count, never as keys" {
+    let spec = providers.opencode_go()
+    assert_eq(keys_suffix(0), "")
+    assert_eq(keys_suffix(1), "")
+    assert_eq(keys_suffix(3), " · 3 keys")
+    assert(provider_row(spec, providers.KeySource.Mora, 3).desc.contains("3 keys"))
+    assert(!provider_row(spec, providers.KeySource.Mora, 1).desc.contains("keys"))
+    assert(actions_title(spec, providers.KeySource.Mora, 2).contains("2 keys"))
+    let none_yet = actions(spec, providers.KeySource.None, false, false, 0).map(fn(m) => m.value)
+    assert(!none_yet.contains(ACT_ADD_KEY))
+    let has = actions(spec, providers.KeySource.Mora, false, true, 1).map(fn(m) => m.value)
+    assert(has.contains(ACT_ADD_KEY))
+    assert(key_header("p", 3, none, true).starts_with("another API key for p"))
+    assert(!key_header("p", 12, none, true).contains("sk"))
+    assert_eq(key_added_message("p", 2), "added key 2 for p")
+    assert(EntryKind.AddKey.is_key())
+    assert(!EntryKind.BaseUrl.is_key())
 }

@@ -8,6 +8,11 @@ pub struct ApiError {
     pub message: str
     pub retryable: bool
     pub context_overflow: bool
+    /// Seconds the provider asked to wait (`Retry-After`), 0 when it said nothing.
+    pub retry_after: float = 0.0
+    /// Do not retry this model: every key of its provider is cooling down or disabled, so the
+    /// next model of the chain is tried at once.
+    pub skip_model: bool = false
 }
 
 impl Show for ApiError {
@@ -99,6 +104,81 @@ pub fn from_http(status: int, body: str) -> ApiError {
     }
 }
 
+/// Seconds of a `Retry-After` header value: whole or fractional seconds; 0 for anything else
+/// (an HTTP date, junk, a negative number).
+pub fn parse_retry_after(v: str) -> float {
+    let t = v.trim()
+    if t.is_empty() {
+        return 0.0
+    }
+    for c in t.graphemes() {
+        if !"0123456789.".contains(c) {
+            return 0.0
+        }
+    }
+    return str.parse_float(t).ok() or 0.0
+}
+
+/// `from_http` that also reads `Retry-After` from the (lower-case) response `headers`.
+pub fn from_http_headers(status: int, body: str, headers: Map[str, str]) -> ApiError {
+    let e = from_http(status, body)
+    let ra = parse_retry_after(headers.get("retry-after") or "")
+    return ApiError { retry_after: ra, ..e }
+}
+
+const QUOTA_MARKERS = [
+    "quota",
+    "insufficient",
+    "credit",
+    "billing",
+    "balance",
+    "usage limit",
+    "rate limit",
+    "rate_limit",
+]
+
+/// What a 403 body says when the key itself is bad (other 403s are ordinary errors: a model or
+/// region the key may not use, a policy block).
+const REJECT_MARKERS = ["invalid api key", "invalid_api_key", "unauthorized", "authentication"]
+
+/// The failure says the API key itself was refused: a 401, or a 403 whose message clearly says
+/// the key is invalid or unauthorized. The key is disabled for the run.
+pub fn key_rejected(e: ApiError) -> bool {
+    if e.status == 401 {
+        return true
+    }
+    if e.status != 403 {
+        return false
+    }
+    let low = e.message.to_lower()
+    for m in REJECT_MARKERS {
+        if low.contains(m) {
+            return true
+        }
+    }
+    return false
+}
+
+/// The failure says the key is out of capacity (429, 402, or a 4xx that talks about quota or
+/// credit): the key cools down and another one is tried.
+pub fn key_exhausted(e: ApiError) -> bool {
+    if e.context_overflow || e.status == 401 || e.status == 403 {
+        return false
+    }
+    if e.status == 429 || e.status == 402 {
+        return true
+    }
+    if e.status >= 400 && e.status < 500 {
+        let low = e.message.to_lower()
+        for m in QUOTA_MARKERS {
+            if low.contains(m) {
+                return true
+            }
+        }
+    }
+    return false
+}
+
 /// A transport-level failure (connect, DNS, TLS, reset, timeout): always retryable.
 pub fn from_transport(message: str) -> ApiError {
     return ApiError { status: 0, message: message, retryable: true, context_overflow: false }
@@ -136,6 +216,7 @@ pub fn extract_message(body: str, status: int) -> str {
 }
 
 import json
+import str
 import util.text
 
 fn json_parse(text: str) -> Result[str] {
@@ -170,6 +251,42 @@ test "http errors are classified" {
     assert(from_transport("connection reset").retryable)
     assert(from_stream("Overloaded", "overloaded_error").retryable)
     assert(!from_stream("bad request", "invalid_request_error").retryable)
+}
+
+test "retry-after and key failure classification" {
+    assert_eq(parse_retry_after("12"), 12.0)
+    assert_eq(parse_retry_after(" 1.5 "), 1.5)
+    assert_eq(parse_retry_after("Wed, 21 Oct 2015 07:28:00 GMT"), 0.0)
+    assert_eq(parse_retry_after("-3"), 0.0)
+    assert_eq(parse_retry_after(""), 0.0)
+    let h = Map[str, str]()
+    h["retry-after"] = "7"
+    let e = from_http_headers(429, "slow down", h)
+    assert_eq(e.retry_after, 7.0)
+    assert(e.retryable)
+    assert(key_exhausted(e))
+    assert(key_exhausted(from_http(402, "pay")))
+    assert(
+        key_exhausted(from_http(400, r#"{"error":{"message":"You exceeded your current quota"}}"#)),
+    )
+    assert(!key_exhausted(from_http(400, "bad json")))
+    assert(!key_exhausted(from_http(500, "quota")))
+    assert(!key_exhausted(from_http(401, "no")))
+    assert(key_rejected(from_http(401, "no")))
+    assert(!key_rejected(from_http(403, "no")))
+    assert(
+        !key_rejected(
+            from_http(403, r#"{"error":{"message":"model not available in your region"}}"#),
+        ),
+    )
+    assert(key_rejected(from_http(403, r#"{"error":{"message":"Invalid API key provided"}}"#)))
+    assert(
+        key_rejected(
+            from_http(403, r#"{"error":{"message":"authentication failed"}}"#),
+        ),
+    )
+    assert(key_rejected(from_http(403, "Unauthorized")))
+    assert(!key_rejected(from_http(429, "no")))
 }
 
 test "a provider refusing images gets a clear message" {

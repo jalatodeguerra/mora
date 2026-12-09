@@ -1,0 +1,318 @@
+import fs
+import json
+import process
+import agent.provider
+import agent.tool
+import ai.request
+import ai.types
+import subagent.review
+import subagent.task_tool
+import subagent.worktree
+import util.abort
+import util.jsonx
+
+class Brain {
+    answer: fn(request.Request) -> types.AssistantMessage
+    requests: List[request.Request] = []
+}
+
+impl provider.ModelBackend for Brain {
+    fn stream(
+        self,
+        req: request.Request,
+        ab: abort.Abort,
+        on_event: fn(types.StreamEvent),
+    ) -> Result[types.AssistantMessage] {
+        self.requests.push(req)
+        let f = self.answer
+        return ok(f(req))
+    }
+}
+
+fn say(text: str) -> types.AssistantMessage {
+    return types.AssistantMessage {
+        text: text,
+        stop: types.StopReason.Stop,
+        usage: types.Usage { input: 1, output: 1 },
+    }
+}
+
+class Dummy {
+    label: str
+}
+
+impl tool.Tool for Dummy {
+    fn name(self) -> str => self.label
+
+    fn description(self) -> str => "dummy"
+
+    fn schema(self) -> json.Value => jsonx.empty_obj()
+
+    fn run(self, args: json.Value, ctx: tool.ToolContext) -> Result[tool.ToolResult] {
+        return ok(tool.ToolResult.text("ran"))
+    }
+}
+
+fn have_git() -> bool {
+    if process.run("git", ["--version"]).is_err() {
+        print("SKIPPED: git is not on PATH")
+        return false
+    }
+    return true
+}
+
+fn make_repo() -> str {
+    let dir = fs.make_temp_dir("mora-review-").expect("tmp")
+    for a in [
+        ["init", "-q", "-b", "main"],
+        ["config", "user.email", "t@example.com"],
+        ["config", "user.name", "T"],
+        ["config", "commit.gpgsign", "false"],
+    ] {
+        git(dir, a)
+    }
+    fs.write("{dir}/a.txt", "one\n").expect("write")
+    git(dir, ["add", "-A"])
+    git(dir, ["commit", "-q", "-m", "init"])
+    return dir
+}
+
+fn git(dir: str, a: List[str]) -> str {
+    let g = worktree.git(dir, a).expect("git")
+    assert(g.success(), "git {a.join(" ")}: {g.err}")
+    return g.out
+}
+
+test "parse_request: targets, extra instructions and options" {
+    let r = review.parse_request([]).expect("empty")
+    assert(r.target == review.Target.Uncommitted)
+    assert(!r.json)
+    let b = review.parse_request(["--base", "main", "--json", "--", "look", "at", "auth"])
+        .expect("base")
+    assert(b.target == review.Target.Base("main"))
+    assert(b.json)
+    assert_eq(b.extra, "look at auth")
+    let c = review.parse_request(["--commit=abc123", "--model", "p/m"]).expect("commit")
+    assert(c.target == review.Target.Commit("abc123"))
+    assert_eq(c.model, some("p/m"))
+    assert(review.parse_request(["HEAD~1"]).expect("bare").target == review.Target.Commit("HEAD~1"))
+    assert(review.parse_request(["--base"]).is_err())
+    assert(review.parse_request(["--wat"]).is_err())
+    assert(review.parse_request(["--", "--base", "x"]).expect("after --").extra == "--base x")
+}
+
+test "uncommitted: staged, unstaged and untracked changes against HEAD" {
+    if !have_git() {
+        return
+    }
+    let dir = make_repo()
+    defer fs.remove_tree(dir)
+    fs.write("{dir}/a.txt", "one\ntwo\n").expect("write")
+    fs.write("{dir}/staged.txt", "staged\n").expect("write")
+    git(dir, ["add", "staged.txt"])
+    fs.write("{dir}/new.txt", "brand new\n").expect("write")
+    let d = review.build_diff(dir, review.Target.Uncommitted).expect("diff")
+    assert(!d.too_large)
+    assert(d.text.contains("+two"), d.text)
+    assert(d.text.contains("+staged"), d.text)
+    assert(d.text.contains("+brand new"), d.text)
+    assert(
+        d.files.contains("a.txt") && d.files.contains("staged.txt") && d.files.contains("new.txt"),
+    )
+    assert(d.stat.contains("new.txt"))
+    let p = review.task_prompt(d, "focus on auth")
+    assert(p.contains("Extra instructions from the user:\nfocus on auth"))
+    assert(p.contains("+brand new"))
+}
+
+test "a clean tree gives an empty diff" {
+    if !have_git() {
+        return
+    }
+    let dir = make_repo()
+    defer fs.remove_tree(dir)
+    assert(review.build_diff(dir, review.Target.Uncommitted).expect("diff").is_empty())
+}
+
+test "base: diff against the merge base; commit: one commit; bad targets are errors" {
+    if !have_git() {
+        return
+    }
+    let dir = make_repo()
+    defer fs.remove_tree(dir)
+    git(dir, ["checkout", "-q", "-b", "feature"])
+    fs.write("{dir}/f.txt", "feature work\n").expect("write")
+    git(dir, ["add", "-A"])
+    git(dir, ["commit", "-q", "-m", "add f"])
+    // main moves on: its change is not part of the review
+    git(dir, ["checkout", "-q", "main"])
+    fs.write("{dir}/m.txt", "main work\n").expect("write")
+    git(dir, ["add", "-A"])
+    git(dir, ["commit", "-q", "-m", "add m"])
+    git(dir, ["checkout", "-q", "feature"])
+    let b = review.build_diff(dir, review.Target.Base("main")).expect("base")
+    assert(b.text.contains("+feature work"), b.text)
+    assert(!b.text.contains("main work"))
+    assert_eq(b.files, ["f.txt"])
+    let c = review.build_diff(dir, review.Target.Commit("HEAD")).expect("commit")
+    assert(c.text.contains("add f") && c.text.contains("+feature work"), c.text)
+    assert_eq(c.files, ["f.txt"])
+    assert(review.build_diff(dir, review.Target.Commit("nosuchthing")).is_err())
+    assert(review.build_diff(dir, review.Target.Base("nosuchbranch")).is_err())
+    let plain = fs.make_temp_dir("mora-nogit-").expect("tmp")
+    defer fs.remove_tree(plain)
+    assert(review.build_diff(plain, review.Target.Uncommitted).is_err())
+}
+
+test "a diff over the limit becomes a file list and a command" {
+    if !have_git() {
+        return
+    }
+    let dir = make_repo()
+    defer fs.remove_tree(dir)
+    let big = StrBuilder()
+    for i in 0..12000 {
+        big.push("line number {i} of the big file\n")
+    }
+    fs.write("{dir}/big.txt", big.to_str()).expect("write")
+    let d = review.build_diff(dir, review.Target.Uncommitted).expect("diff")
+    assert(d.too_large)
+    assert(d.text.is_empty())
+    assert_eq(d.files, ["big.txt"])
+    let p = review.task_prompt(d, "")
+    assert(p.contains("too large"))
+    assert(p.contains("- big.txt"))
+    assert(p.contains("git diff HEAD"))
+    assert(!p.contains("line number 5 of"))
+}
+
+test "report: sorted by priority, rendered as text and JSON" {
+    let v = json.parse(
+        r#"{"findings":[{"priority":"P2","title":"minor","file":"b.c","line":3,"body":"b"},{"priority":"P0","title":"crash","file":"z.c","line":9,"body":"x\ny"},{"priority":"P0","title":"leak","file":"a.c","line":4,"body":"c"}],"verdict":"needs changes","summary":"Bad."}"#,
+    )
+        .expect("json")
+    let r = review.parse_report(v)
+    assert_eq(r.findings.map(fn(f) => f.title), ["leak", "crash", "minor"])
+    let t = review.render_text(r)
+    assert(t.contains("[P0] leak\n    a.c:4\n    c\n"), t)
+    assert(t.contains("    x\n    y\n"))
+    assert(t.ends_with("Verdict: needs changes\nBad.\n"), t)
+    let md = review.render_markdown(r)
+    assert(md.starts_with("**Review: needs changes**\n\nBad."), md)
+    assert(md.contains("**[P0] leak** `a.c:4`"), md)
+    let j = json.parse(review.render_json(r)).expect("json")
+    assert_eq(jsonx.get_str(j, "verdict"), some("needs changes"))
+    assert_eq(
+        jsonx.get_str(j.get("findings").expect("f").at(0).expect("first"), "title"),
+        some("leak"),
+    )
+    assert(
+        review.render_text(
+            review.parse_report(
+                json.parse(r#"{"findings":[],"verdict":"correct","summary":""}"#).expect("j"),
+            ),
+        )
+            .starts_with("No findings."),
+    )
+}
+
+test "prompt override: user file, project file only when trusted" {
+    let home = fs.make_temp_dir("mora-rh-").expect("tmp")
+    let cwd = fs.make_temp_dir("mora-rc-").expect("tmp")
+    defer fs.remove_tree(home)
+    defer fs.remove_tree(cwd)
+    assert_eq(review.load_prompt(home, cwd, true).1, "built-in")
+    fs.write("{home}/review.md", "USER PROMPT\n").expect("write")
+    assert_eq(review.load_prompt(home, cwd, false).0, "USER PROMPT")
+    fs.create_dir("{cwd}/.mora").expect("dir")
+    fs.write("{cwd}/.mora/review.md", "PROJECT PROMPT").expect("write")
+    assert_eq(review.load_prompt(home, cwd, false).0, "USER PROMPT")
+    assert_eq(review.load_prompt(home, cwd, true).0, "PROJECT PROMPT")
+}
+
+test "run: the reviewer is read-only, held to the findings schema, and retried once" {
+    let b = Brain {
+        answer: fn(req) {
+            if req.messages.len() == 1 {
+                return say(r#"{"verdict":"maybe"}"#)
+            }
+            return say(
+                r#"{"findings":[{"priority":"P1","title":"bug","file":"a.txt","line":2,"body":"broken"}],"verdict":"needs changes","summary":"s"}"#,
+            )
+        },
+    }
+    let tt = task_tool.TaskTool.new(
+        task_tool.TaskConfig {
+            backend: b,
+            models: [types.ModelRef.parse("p/m").expect("model")],
+            tools: [
+                Dummy { label: "read" },
+                Dummy { label: "write" },
+                Dummy { label: "edit" },
+                Dummy { label: "bash" },
+                Dummy { label: "grep" },
+            ],
+            base_system: fn(ts) => "BASE",
+            agents: [review.reviewer_agent("REVIEW PROMPT", "built-in")],
+            retry_base_delay: 0.0,
+        },
+    )
+    let d = review.Diff {
+        target: review.Target.Uncommitted,
+        text: "+x",
+        files: ["a.txt"],
+        stat: "1",
+    }
+    let cx = tool.ToolContext { cwd: "/w", abort: abort.Abort.new(), session_id: "s" }
+    let r = review.run(tt, cx, d, "be strict", none).expect("review")
+    assert_eq(r.verdict, "needs changes")
+    assert_eq(r.findings.len(), 1)
+    assert_eq(r.findings[0].line, 2)
+    assert_eq(b.requests.len(), 2)
+    let names = b.requests[0].tools.map(fn(t) => t.name)
+    assert_eq(names, ["read", "bash", "grep"])
+    assert(b.requests[0].system.starts_with("REVIEW PROMPT"))
+}
+
+test "untracked secret files and files a Read rule hides are not shown to the reviewer" {
+    if !have_git() {
+        return
+    }
+    let dir = make_repo()
+    defer fs.remove_tree(dir)
+    fs.write("{dir}/new.txt", "brand new\n").expect("write")
+    fs.write("{dir}/.env", "TOKEN=topsecretvalue\n").expect("write")
+    fs.write("{dir}/server.pem", "pemsecretvalue\n").expect("write")
+    fs.write("{dir}/hidden.txt", "hiddenvalue\n").expect("write")
+    let d = review.build_diff(
+        dir,
+        review.Target.Uncommitted,
+        fn(p) => p.ends_with("hidden.txt"),
+    )
+        .expect("diff")
+    assert(d.text.contains("+brand new"))
+    for leaked in [
+        "topsecretvalue",
+        "pemsecretvalue",
+        "hiddenvalue",
+        ".env",
+        "server.pem",
+        "hidden.txt",
+    ] {
+        assert(!d.text.contains(leaked), leaked)
+        assert(!d.stat.contains(leaked), leaked)
+        assert(!d.files.contains(leaked), leaked)
+    }
+    for n in [
+        ".env",
+        ".env.local",
+        "k/id_rsa",
+        "a/b.key",
+        "credentials.json",
+        "auth.json",
+        "x.PEM",
+    ] {
+        assert(review.secret_file(n), n)
+    }
+    assert(!review.secret_file("src/keyboard.rs"))
+}

@@ -25,6 +25,7 @@ $ colibri run . -- -p "And now add docs" --continue              # resume the la
 $ colibri run . -- -p "..." --json                               # events as JSON lines
 $ colibri run . -- models opencode-go                            # list a provider's models (--all adds embedding models, -v names)
 $ colibri run . -- models command-code                          # ids differ per provider: check before using one
+$ colibri run . -- usage --since 7d                             # tokens and estimated cost by model and by day (--json for JSON)
 $ colibri build . -o mora && ./mora -p "..."                      # one executable
 ```
 
@@ -49,6 +50,7 @@ $ colibri build . -o mora && ./mora -p "..."                      # one executab
 | `--keep-recent-tokens N` | recent tokens kept verbatim when compacting (default 20000) |
 | `--no-compact` | never compact |
 | `--no-mcp` | do not connect to MCP servers |
+| `--since SPAN` | with `usage`: only turns of the last span (`7d`, `12h`, `30m`, `2w`) |
 | `--trust-project` | trust the project (its MCP servers load; remembered, like `mora trust`) |
 | `--no-lsp` | no language servers: no `lsp` tool, no diagnostics after edits |
 | `--no-rules` | do not load stream rules (`.mora/rules`) |
@@ -59,6 +61,8 @@ $ colibri build . -o mora && ./mora -p "..."                      # one executab
 | `--advisor P/M`, `--advisor-every turn\|tool_batch` | second model that reviews turns and injects guidance (also `advisor` in `config.json`) |
 | `--vision-model P/M` | model that describes images for models that cannot see them (also `vision.model` in `config.json`; see Images) |
 | `--orchestrator`, `--planner P/M[,..]`, `--executor P/M[,..]`, `--no-orchestrator` | planner/executor mode: a strong model plans and reviews, a cheap one edits (also `orchestrator` in `config.json`; `--planner`/`--executor` imply `--orchestrator`; a missing one is `--model`) |
+| `--output-schema FILE` | print mode: the final answer must be one JSON value matching this JSON Schema file (see [Structured results](#structured-results)) |
+| `--review-model P/M[,..]` | model of `mora review` and `/review` (see [Review](#review); also `review.model` in `config.json`) |
 | `--subagent-depth N` | levels of subagents the `task` tool allows (default 1; 0 removes the tool) |
 | `--base-url URL --wire openai\|anthropic --api-key-env VAR` | define the `--model` provider as any compatible endpoint (local servers, mocks) |
 
@@ -176,8 +180,10 @@ Context files, in this order: `$MORA_HOME/AGENTS.md`, `~/.claude/CLAUDE.md`, the
 ancestor down to the working directory (the walk up stops at the git root or `/`) one file per directory:
 `AGENTS.md`, else `CLAUDE.md`. Duplicates (same path or same text) are included once.
 
-Prompt templates are markdown files in `<cwd>/.mora/prompts`, `.claude/commands`, `.opencode/command(s)`,
-then `$MORA_HOME/prompts` and the same dirs in `$HOME` (project first, first name wins; no subdirectories).
+Prompt templates are markdown files in `$MORA_HOME/prompts` and `.claude/commands`, `.opencode/command(s)` in
+`$HOME`, then (only when the project is [trusted](#project-trust)) in `<cwd>/.mora/prompts`, `.claude/commands`,
+`.opencode/command(s)` (user first, first name wins, so a project cannot shadow a template of yours; no
+subdirectories). This holds in the TUI, print mode and ACP.
 `mora -p "/review src/a.rs"` expands the template `review.md` (`$ARGUMENTS`/`$@` all arguments, `$1`..`$9`
 words, quotes group; a template without placeholders gets the arguments appended) and sends the result;
 an unknown `/name` is sent unchanged. `mora config` lists everything that was discovered.
@@ -197,7 +203,9 @@ an unknown `/name` is sent unchanged. `mora config` lists everything that was di
 }
 ```
 
-Other sections: `web_search` (see [web_search tool](#web_search-tool)), `sandbox` (see [Sandbox](#sandbox)), `lsp`, `advisor`, `vision`,
+Other sections: `web_search` (see [web_search tool](#web_search-tool)), `web_fetch` (`allow_private`, see [web_fetch tool](#web_fetch-tool)),
+`sandbox` (see [Sandbox](#sandbox)), `env` (see [Secrets in child processes](#secrets-in-child-processes-and-redaction)), `notify`
+and `pricing` (see [Notify and usage](#notify-and-usage)), `lsp`, `models` (see [Model roles](#model-roles)), `advisor`, `review` (`{"model": "p/m"}`, see [Review](#review)), `vision`,
 `orchestrator`, `compaction`, `permissions` (see [Permissions](#permissions)).
 
 `/provider` in the interactive UI edits this file for you: pick a provider and a model (saved as
@@ -207,7 +215,7 @@ provider of `config.json`. Other keys of the file are kept as they are; the file
 with 2-space indentation, and an invalid file is never overwritten.
 
 `/settings` is an interactive panel over the same file, grouped under Model, Agent, Compaction, Advisor, Orchestrator, Vision,
-Interface and Info. Every row is edited in place with an inline control: toggles `[on]`, choices
+Roles, Interface and Info. Every row is edited in place with an inline control: toggles `[on]`, choices
 `‹ hashline ›`, numbers `‹ 16384 ›` and models `name ▸`. Up/Down select; Left/Right change the value
 (toggles flip, choices cycle, numbers step: reserve and keep-recent tokens by 1024, the context window
 through 8k, 16k, 32k, 64k, 128k, 200k, 256k, 400k and 1M; Shift/Alt+arrow or PageUp/PageDown step ten
@@ -239,6 +247,35 @@ Sessions are JSONL files at `$MORA_HOME/sessions/<cwd-slug>/<timestamp>_<id>.jso
 (`type`, `version`, `id`, `cwd`, `created`; a fork adds `parent_session` and `parent_entry`) and one
 line per message with `id` and `parent_id`. Besides messages a file can hold `compaction` entries and
 `custom` entries (see below); both carry a `data` object.
+
+### Model roles
+
+Instead of naming a model for every feature, name a few roles once. The `models` section of
+`config.json` maps a role to a model id or a fallback chain (a comma separated string or a list):
+
+```json
+{"models": {"default": "p/main", "smol": "p/cheap", "slow": ["p/strong", "p/strong-fallback"],
+            "vision": "p/eyes", "commit": "p/cheap"}}
+```
+
+| role | used for |
+| --- | --- |
+| `default` | the main model (`/model`, `--model`, `default_model` keep meaning this role; `default_model` wins over `models.default`) |
+| `smol` | the cheap model: `task` subagents that name no model, compaction summaries, and the ACP permission judge when no advisor is set |
+| `slow` | the strong model: the orchestrator's planner |
+| `vision` | the image describer (see [vision model](#models-that-cannot-see-images-vision-model)) |
+| `commit` | reserved for commit messages (mora writes none yet; the role is only stored) |
+
+An explicit feature setting wins over the role (`--advisor`/`advisor.model`, `--vision-model`/`vision.model`,
+`--planner`/`orchestrator.planner`, `--model`, an agent file's `model:`, the `model` argument of `task`);
+without one the role is used; without the role nothing changes. A role never switches a feature on: the
+advisor still needs `advisor.model` (which may be a role name: `--advisor slow`). Anywhere a model is
+taken, a role name stands for its chain (`"executor": "smol,p/backup"`). Agent files can say
+`model: smol` or `model: slow`; on a machine where that role is unset the agent inherits the parent's
+model. `--role NAME=provider/model[,fallback]` (repeatable) overrides the file for one run, and `--smol X` /
+`--slow X` are shorthands for `--role smol=X` / `--role slow=X`. `/settings` lists the roles under Roles
+(`smol`, `slow`, `vision`, `commit`; each applies at the next start); the Model row is the default role.
+The advisor, the judge and the vision model are single models: a chain gives its first entry.
 
 ### Session tree, undo and checkpoints
 
@@ -323,7 +360,7 @@ in `config.json`; "+ Add a custom provider…" runs a form, Esc cancels it; `/pr
 providers of `config.json`), `/settings` (interactive panel of the settings saved in `config.json`: Up/Down select,
 Left/Right change, Enter edits or picks, Space toggles, `r` resets, Esc closes), `/new`,
 `/resume` (sessions of this directory, newest first), `/undo`, `/retry`, `/rewind`, `/fork` (see
-Session tree, undo and checkpoints), `/compact [focus]`, `/permissions` (mode and rules with their source; Enter removes a session rule), `/todo`, `/copy` (last
+Session tree, undo and checkpoints), `/compact [focus]`, `/review [target] [-- instructions]` (see [Review](#review)), `/permissions` (mode and rules with their source; Enter removes a session rule), `/todo`, `/usage` (tokens and estimated cost of this session), `/copy` (last
 answer to the clipboard through OSC 52), `/hotkeys`, `/quit` (`/exit`). Prompt templates appear as
 `/name` and skills as `/skill:name`. `@path` completes files of the project (`.gitignore`
 respected). `!cmd` runs a shell command with the bash tool, shows the output and adds it to the
@@ -685,6 +722,75 @@ default). Turn it on in `$MORA_HOME/config.json` or per run with `--sandbox` (`-
 - Not sandboxed: MCP servers, LSP servers, hooks and the TUI's `!command` shell escape. Tools like `git`
   or package managers that write to `$HOME` (caches, credentials) need an `allow_write` entry.
 
+### Secrets in child processes and redaction
+
+**Scrubbing.** `bash` commands (foreground and background jobs) and MCP stdio servers do not
+inherit environment variables that look like secrets: names containing `KEY`, `TOKEN`, `SECRET`,
+`PASSWORD`, `PASSWD`, `CREDENTIAL` or `SESSION`, ending in `_AUTH`, starting with `AWS_`, `OPENAI_`,
+`ANTHROPIC_`, `OPENROUTER_`, `OPENCODE_`, `BRAVE_`, `EXA_`, `AZURE_`, `GEMINI_`, `GROQ_`, `MISTRAL_`,
+`DEEPSEEK_`, `COMMAND_CODE_`, or equal to `GITHUB_TOKEN`, `GH_TOKEN`, `NPM_TOKEN`, `DATABASE_URL`
+(case-insensitive). `PATH`, `HOME`, `TERM`, `SSH_AUTH_SOCK`, `XDG_*`, `GIT_CONFIG_*` and `MORA_*` are never
+touched (the sandbox treats sockets separately), and the git settings the bash tool adds stay.
+MCP servers get exactly what their own `env` entry sets, whatever the names. Command hooks, LSP servers and
+the `notify` program are scrubbed the same way (a hook that needs a token gets it through `env.allow`). On
+Unix the child is started through `/usr/bin/env -u NAME ...` (absolute path, `/bin/env` as fallback); on
+Windows the variables are set to the empty string. With ACP, a `bash` command that the client runs in its own
+terminal (`terminal/create`) is wrapped the same way and gets the git hardening (`GIT_CONFIG_*`) both in the
+wrapper and in the `env` field; the client's environment may differ from mora's, so only the names mora sees
+are scrubbed there (best effort). **Limit:** without the sandbox a child can still read
+`/proc/$PPID/environ` (its parent is mora, whose environment keeps the keys); the bubblewrap sandbox hides it.
+
+```json
+{"env": {"allow": ["AWS_REGION", "GH_TOKEN", "MY_PREFIX_*"], "scrub": true}}
+```
+
+`allow` keeps the listed variables (an exact name, or a prefix ending in `*`); `"scrub": false`
+turns scrubbing off.
+
+**Redaction.** `[REDACTED]` replaces (1) the secrets mora knows: provider keys from `auth.json` (every key
+of a provider and OAuth access/refresh tokens), the environment and the OpenCode store, keys added in the UI
+with `/provider` (known at once), and the values of environment variables whose name has `KEY`, `TOKEN`,
+`SECRET`, `PASSWORD`, `PASSWD`, `CREDENTIAL` or `AUTH` (also those `env.allow` lets through), unless the
+value is shorter than 8 characters, all digits, has fewer than 6 distinct characters or is a path or a URL
+without credentials (so `AWS_REGION` or `ANTHROPIC_BASE_URL` are scrubbed from children but not masked in
+text); (2) text shaped like keys: `sk-...`, `ghp_`/`gho_`/`ghu_`/`ghs_`/`ghr_...`,
+`github_pat_...`, `xoxb-`/`xoxa-`/`xoxp-`/`xoxr-`/`xoxs-...`, `AKIA` + 16 characters and
+`-----BEGIN ... PRIVATE KEY-----` blocks. It applies to tool results and tool errors (before the model
+and the UI see them, also streamed `bash` progress), to provider errors and retry notices, to the text
+of ACP `resource_link` attachments and of the `/review` prompt, and to every string of the session file
+(masked in the JSON value before it is encoded, so numbers and values with quotes stay intact)
+(`util/redact.colibri`). A secret the program transforms (base64, split over lines) is not recognised.
+
+Because the model only ever sees `[REDACTED]` for a secret in a file it read, `write`, `edit` and
+`hashline_edit` put the real value back: a line that contains the mask is replaced by the original line it
+stands for. A masked line that matches no original line is refused with an error that tells the model to
+leave those lines unchanged.
+
+### Notify and usage
+
+`"notify": ["program", "arg", ...]` in `config.json` runs the program when a turn ends (print mode
+and the interactive UI; not for subagents, not for an aborted run) with one extra last argument, a JSON string:
+`{"type": "agent-turn-complete", "session_id", "cwd", "last_assistant_message" (cut at 2000
+characters), "input_messages" (user messages in the session), "usage": {input, output, cache_read,
+cache_write} (of this run, subagents included), "duration_ms"}`. It is fire and forget (own coroutine,
+output discarded, ended after 30 s); failures are written to `$MORA_HOME/debug.log` and never to the
+screen. Print mode waits up to 5 s for it before exiting. `config.json` is the user's own file (there
+is no project-level config), so there is nothing to gate by project trust; `mora acp` does not notify.
+
+Every model call appends a `custom` entry `usage` to the session file: `{model, input, output,
+cache_read, cache_write, cost?}`. `cost` (dollars) is there when `pricing` names the model, a table
+of dollars per million tokens (there are no built-in prices):
+
+```json
+{"pricing": {"opencode-go/glm-5.4": {"input": 0.6, "output": 2.2, "cache_read": 0.11, "cache_write": 0}}}
+```
+
+`mora usage [--since 7d] [--json]` sums every session file under `$MORA_HOME/sessions` (subagent
+sessions included, copied entries of forks once) by model and by day; entries without a stored cost
+are priced from the current table. `/usage` in the interactive UI shows the current session. The
+advisor, planner and vision models' own calls are not in these entries; the summary calls of compaction are. Exporting traces over OTLP is
+not done.
+
 ### Parallel tools
 
 When the model returns several tool calls they run concurrently (coroutines), with Pi's semantics:
@@ -733,12 +839,27 @@ the draft comes back afterwards). The question and the answer are committed to t
 ### web_fetch tool
 
 `web_fetch {url, max_chars?, timeout?}` GETs an http(s) URL (other schemes are refused), follows up
-to 10 redirects (each hop is checked against the permission rules), reads at most 5 MB and gives the model readable text: HTML is converted to markdown
+to 10 redirects (each hop is checked against the permission rules and the private-address rule below), reads at most 5 MB and gives the model readable text: HTML is converted to markdown
 in pure Colibri (`tools/html.colibri`: script/style/nav/head/svg dropped, headings, links, lists,
 `pre` blocks, inline code, emphasis, images, simple tables, entities decoded, whitespace collapsed),
 plain text, JSON, XML and markdown pass through, other types are an error. Output is cut at
 `max_chars` (default 20000, max 200000) with a note saying how much was dropped. Default timeout 30 s
 (max 120); the abort handle cancels the request.
+
+**Private addresses are refused.** A URL whose host is `localhost`, `*.localhost`,
+`ip6-localhost`, `ip6-loopback`, `metadata.google.internal`, the machine's own host name (from `$HOSTNAME`,
+`$COMPUTERNAME` or `/etc/hostname`; also `NAME.local`) or an IP literal in a loopback (`127/8`, `::1`), private
+(`10/8`, `172.16/12`, `192.168/16`, `fc00::/7`), link-local (`169.254/16`, which includes the cloud metadata
+address `169.254.169.254`, and `fe80::/10`), carrier-grade NAT (`100.64/10`), `192.0.0.0/24`, benchmarking
+(`198.18/15`), multicast/reserved (`224.0.0.0/4` and above, so also `255.255.255.255`; `ff00::/8`) or
+unspecified (`0.0.0.0`, `::`) range is not fetched, also when a redirect leads there (`http://2130706433/`,
+`127.1`, `0x7f.0.0.1`, `::ffff:127.0.0.1`, `::ffff:0:127.0.0.1` and 6to4 `2002:7f00:1::` are caught too). A URL
+that cannot be parsed is refused (fail closed). `"web_fetch": {"allow_private": true}` in `config.json` lifts
+the rule (local dev servers). **Limit:** the check is on the text of the URL: Colibri has no DNS
+call that resolves without connecting, so a public name whose record points at a private address
+(and DNS rebinding) is not caught; use the sandbox network switch or a firewall when that matters.
+`web_search` only talks to fixed provider URLs (they are not configurable), so it has no such
+setting.
 
 ### web_search tool
 
@@ -1016,9 +1137,13 @@ name: reviewer
 description: Reviews a diff for bugs. Use after finishing a change.
 tools: read, grep, find, ls, mcp__files__*
 model: opencode-go/deepseek-v4.1-flash
+output_schema: {"type":"object","properties":{"bugs":{"type":"array"}},"required":["bugs"]}   # optional, one line
 ---
 You are a careful code reviewer. Report concrete bugs with file and line.
 ```
+
+`output_schema` (a one-line JSON object in the file, or the `task` call's `output_schema` parameter, which wins) holds the
+child to a JSON Schema: see [Structured results](#structured-results).
 
 ### Worktree isolation
 
@@ -1030,7 +1155,7 @@ directory is added to `.git/info/exclude` (no tracked file changes). The child's
 directory as the working directory (the parent's offset inside the repo is kept). When the child ends
 mora commits anything it left uncommitted onto the branch (`mora task <id>: <description>`) and the
 tool result reports the branch, path, base commit, whether it had to commit, and `git diff --stat`.
-Nothing is merged for you. A child that changed nothing leaves nothing behind: worktree and branch are
+Nothing is merged for you. (With an `output_schema` the report is a note after the JSON, see Structured results.) A child that changed nothing leaves nothing behind: worktree and branch are
 removed. Concurrent tasks get separate worktrees (creation is serialized, git's lock files race
 otherwise). Outside a git repository (or in one without commits) the call is an error result that
 says isolation needs git.
@@ -1040,6 +1165,58 @@ says isolation needs git.
 (`inherit` = parent's), and the body replaces the default system prompt. A `model` argument of the
 `task` call overrides all of that.
 
+## Structured results
+
+`mora -p "..." --output-schema schema.json` makes the final answer a JSON value that matches the schema
+(Codex `--output-schema`). The schema file is read relative to `--cwd`. The instruction and the schema are
+appended to the **user turn** (the system prompt does not change, so the prompt cache stays warm). When
+the turn ends mora takes the JSON from the answer (bare, in a ```json fence, or the outermost `{...}`),
+validates it, and on a mismatch sends one follow-up listing the errors (`$.findings[0].priority: must be
+one of ...`) and retries once. stdout then holds only the JSON; with `--json` the event stream ends with
+`{"type":"structured_output","valid":true,"value":...}` (`"valid":false` plus `"errors"` on failure). If
+it still does not match, mora exits 1 with the errors on stderr. The model's raw text is not printed
+(`-v` shows it on stderr).
+
+The validator (`agent/structured.colibri`; Colibri's std `json` writes schemas but has no validator)
+supports `type` (also as an array), `properties`, `required`, `additionalProperties` (false or a
+schema), `items`, `enum`, `const`, `minItems`, `maxItems`, `minLength`, `maxLength`, `minimum`,
+`maximum`, `anyOf`, `oneOf`, `allOf` and local `$ref` into `$defs`; other keywords are ignored. Checking stops at
+a depth of 64 (`schema too deep or recursive`), and a schema whose `$ref`s lead back to themselves without
+looking at any input (`a -> allOf [a]`) is rejected when it is read.
+
+The same holds for subagents: `task {prompt, output_schema: {...}}` (or `output_schema:` in an agent
+file's frontmatter) makes the child end with matching JSON (one retry); the tool result is exactly that
+JSON text (also with `isolation: "worktree"`: the worktree report then travels as a separate note that the
+model sees after the JSON, so the result stays parseable), and on failure an error result that lists the
+validation errors and the last answer.
+
+ACP: `session/prompt` accepts `_meta.outputSchema` (a JSON Schema object); the response's
+`_meta["mora.structuredOutput"]` is `{"valid":true,"value":...}` or `{"valid":false,"errors":[...]}`.
+
+## Review
+
+`/review [target] [-- extra instructions]` in the interactive UI and `mora review [target] [--json]
+[-- extra instructions]` review code changes with a read-only reviewer subagent (the `task` machinery
+with an `output_schema`). Targets: none = uncommitted changes (staged, unstaged and untracked, against
+HEAD); `--base BRANCH` = the changes since the merge base with that branch; `--commit SHA` (or
+`mora review SHA`). The diff is computed with git and put in the reviewer's task; over about 200 KB it
+gets the file list and `git diff --stat` instead and reads the files itself. The reviewer has `read`,
+`grep`, `find`, `ls` and `bash` under the `plan` permission mode (reads and read-only commands only; no
+`write`/`edit`). It reports findings `{priority P0..P3, title, file, line, body}`, a verdict (`correct` /
+`needs changes`) and a summary. The `/review` transcript shows the findings by priority with
+`file:line`; `mora review` prints readable text, or the JSON (`{findings, verdict, summary}`, sorted)
+with `--json`. Tool activity is on stderr. The exit code is 0 whatever the findings (1 if the run itself
+failed, 130 if interrupted).
+
+Untracked files that look like secrets (`.env*`, `*.pem`, `*.key`, `credentials*`, `id_rsa*` and the other ssh
+keys, `auth.json`, `.netrc`, `.npmrc`) or that a `Read` deny rule covers are left out of the diff, and the
+reviewer's task text goes through the secret redactor.
+
+Model: `--review-model`, else `review.model` in `config.json`, else the advisor model if one is
+configured, else the model chain the session is using now (not the `smol` role). The bundled prompt (focus on correctness, security and broken
+behaviour, evidence required, no style nits) can be replaced by `~/.mora/review.md` or, in a trusted
+project (see [Project trust](#project-trust)), `./.mora/review.md` (the project file wins).
+
 ## ACP server (`mora acp`)
 
 `mora acp` speaks the [Agent Client Protocol](https://agentclientprotocol.com) as the *agent* over
@@ -1048,16 +1225,19 @@ other flags go before `acp` (`mora --model p/m --no-session acp`); logs go to st
 
 | ACP | mora |
 | --- | --- |
-| `initialize` | protocol version 1; `loadSession`, `sessionCapabilities` (`resume`, `close`), `promptCapabilities` (`image`, `embeddedContext`), `mcpCapabilities.http`; no auth methods (`authenticate` is a no-op) |
+| `initialize` | protocol version 1; `loadSession`, `sessionCapabilities` (`list`, `resume`, `close`), `promptCapabilities` (`image`, `embeddedContext`; `audio` is not offered), `mcpCapabilities.http`; no auth methods (`authenticate` is a no-op) |
 | `session/new {cwd, mcpServers}` | a session in `cwd` with the built-in tools, mora's own `mcp.json` servers plus the client's (stdio and http), the `task` tool; session files as usual |
 | `session/resume` | reopens the stored session like `session/load`, but sends no replay (the client keeps its own history); the context is back for the next prompt |
-| `session/set_config_option` | `configId: "model"`, `value: "provider/model"` (any model of a known provider; `-32602` otherwise): the session's following model calls use it, without fallbacks. `session/new`, `session/load` and `session/resume` list the option in `configOptions` (category `model`, a select; the current model is always among its values) |
+| `session/list {cwd?, cursor?}` | the stored sessions, newest first: `sessionId`, `cwd`, `title` (the first user message, 100 bytes at most), `updatedAt` (ISO 8601, time of the last entry). `cwd` filters (absolute path; without it only sessions of the directory `mora acp` started in and of the `cwd`s of sessions opened on this connection are listed); 20 per page, `nextCursor` is opaque and goes back as `cursor`. Sessions without a user message yet are left out; with `--no-session` the list is empty |
+| `session/set_config_option` | `configId: "model"`, `value: "provider/model"` (any model of a known provider; `-32602` otherwise): the session's following model calls use it, without fallbacks. `configId: "mode"` takes a [permission mode](#permissions) id (same as `session/set_mode`, and sends `current_mode_update`); `configId: "advisor"` (`on` / `off`) exists only when an advisor is configured and switches it for the session. mora has no thinking/effort level and no model roles yet, so there are no options for them. `session/new`, `session/load` and `session/resume` list the options in `configOptions` (selects; categories `model` and `mode`; the current model is always among the model values) |
 | `session/load` | reopens the stored session, replays it as `session/update`s (user, thought and message chunks, tool calls with their results), then continues with its context |
-| `session/prompt` | runs the agent; text, `resource_link` and embedded `resource` blocks become the prompt; streams `agent_message_chunk`, `agent_thought_chunk`, `tool_call` (kind `read`/`edit`/`execute`/`search`/`fetch`/`think`/`other`, title, `pending`), `tool_call_update` (`in_progress`, `completed`/`failed` with content; `write` and `edit` carry a `diff`) and `plan` (from the `todo` tool); stop reasons `end_turn`, `max_turn_requests` (`--max-steps`), `max_tokens`, `cancelled`; a failing model call is a JSON-RPC error |
+| `session/prompt` | runs the agent; text, `image` (base64 `data` + `mimeType`; PNG, JPEG, GIF or WebP, same size limit as `read`, at most 20 per prompt, wired to the model like TUI attachments including the vision fallback), embedded text `resource` blocks (context in the user message) and `resource_link` blocks (a `file://` link to a text file inside the session's `cwd` is read when it is at most 200 KB, no path component below `cwd` is a symlink and the permission rules allow reading it without asking (`.env`, `.mora/auth` and other protected files never); the text is redacted; any other link stays a reference) become the prompt; `audio` blocks are noted as omitted; a prompt whose first block is text starting with `/name args` expands the [prompt template](#context-files-and-prompt-templates) (or `/skill:name`) as the TUI does; streams `agent_message_chunk`, `agent_thought_chunk`, `tool_call` (kind `read`/`edit`/`execute`/`search`/`fetch`/`think`/`other`, title, `pending`), `tool_call_update` (`in_progress`, `completed`/`failed` with content; `write` and `edit` carry a `diff`) and `plan` (from the `todo` tool); `usage_update` after every turn (`used` = tokens in the context, `size` = the context window; no `cost`, mora does not price tokens); stop reasons `end_turn`, `max_turn_requests` (`--max-steps`), `max_tokens`, `cancelled`; a failing model call is a JSON-RPC error |
 | `session/cancel` | aborts the stream and running tools, releases pending permission requests, the turn ends `cancelled` |
 | `session/set_mode` | the [permission modes](#permissions): `default`, `accept_edits`, `plan`, `bypass` (`smart` with an advisor); `ask` = `default` and `auto` = `bypass` |
 | `session/request_permission` | sent for every call the permission rules send to "ask" (edits, commands, new domains, MCP tools; allow once / always, reject once / always; *always* adds a session rule for the suggested rule); a reject or a cancelled outcome denies the call and the model is told. Also applies to subagents' calls |
 | `ask_user` questions | see below: `_mora/ask_user` (opt-in), ACP `elicitation/create`, or `session/request_permission` (opt-in) |
+| `available_commands_update` | sent after the answer of `session/new` / `session/load` / `session/resume`: the prompt templates (`name`, their description, an `input.hint`) and the skills as `skill:<name>` (`--no-skills` leaves skills out); nothing is sent when there are none |
+| `terminal/create`, `terminal/wait_for_exit`, `terminal/output`, `terminal/kill`, `terminal/release` | used for a foreground `bash` call when the client advertises `clientCapabilities.terminal`: the terminal is embedded in the tool call (`content: [{type: "terminal", terminalId}]`, on the first update and again on the final one) so the editor shows live output, the exit code and output go to the model as usual, `timeout` and `session/cancel` kill it, and it is released after the final update. The permission rules still decide before anything runs. A killed terminal that does not report its exit within 5 s is given up on and released. **The sandbox cannot confine a process the client starts**, so with the bash sandbox active (or refusing) `bash` stays local; so do `background=true` jobs (`bash_output` / `bash_kill` are local), non-POSIX shells and a client that answers `terminal/create` with "method not found" (a real refusal is reported to the model) |
 | `fs/read_text_file`, `fs/write_text_file` | used for `read` and `write` when the client advertises them (editor buffers win over disk); on a client error mora falls back to the local file |
 
 #### Questions of the model (`ask_user`)
@@ -1089,7 +1269,7 @@ Tool call ids are `t<turn>:<call id>` (unique per session, since models reuse ca
 calls add the task path, `t<turn>:<task>:<call id>`, and their titles are prefixed `[agent]`; their
 text is not streamed. Paths in titles, locations, diffs and `fs/*` requests are absolute and in the
 platform's native form (`E:\proj\a.txt` on Windows). The text of `read` results shown to the client has
-the hashline anchors (`12:a3f|`) removed; the model still gets them. Not implemented: terminals (`bash` runs locally), `session/list`, audio in prompts, slash commands, other config options than the model.
+the hashline anchors (`12:a3f|`) removed; the model still gets them. Not implemented: audio in prompts, `session/delete`, `additionalDirectories`, `plan_update` (mora sends the plain `plan` update), thinking/effort and model-role config options (mora has neither), `cost` in `usage_update`.
 
 A session gets the same setup as the CLI: memory tools and the Memories prompt section (`--no-memory`),
 the `lsp` tool and diagnostics appended to edit results (`--no-lsp`, `lsp` in `config.json`), stream rules
@@ -1097,7 +1277,6 @@ the `lsp` tool and diagnostics appended to edit results (`--no-lsp`, `lsp` in `c
 prompt, then the LSP hook, and a denial or stop from any wins. Rule and advisor events
 (`RuleTriggered`, `Advice`) are sent as `agent_thought_chunk`s (`[rule name]`, `[advisor] ...`); advisor
 failures and subagents' rule/advisor events are not sent. Subagents get the memory and `lsp` tools too.
-Not carried over: prompt templates (`/name`).
 
 Stdin is read with `io.read_line`, which suspends only the reading coroutine (Colibri #210), so cancel and
 answers arrive while a turn runs, on every platform.
@@ -1105,7 +1284,8 @@ answers arrive while a turn runs, on every platform.
 Tests: `acp/proto_test.colibri` (mapping), `acp/server_test.colibri` (the server in-process with a scripted model, a
 `Channel` as the transport) and `tests/fixtures/acp_client.py`, a real
 ACP client that spawns `mora acp` against the e2e mock provider (initialize, turns, permissions, cancel, load,
-client fs, MCP); `acp/client_test.colibri` and `tests/e2e/run.sh` both run it.
+client fs, terminals (the fake client runs the commands itself), `session/list`, commands, MCP); `acp/client_test.colibri` and
+`tests/e2e/run.sh` both run it.
 
 ## Providers
 
@@ -1131,6 +1311,23 @@ folder and the empty temporary file before the key is written, and again on the 
 `<user>` is `%USERDOMAIN%\%USERNAME%` (just `%USERNAME%` without a domain). If `USERNAME` is unset or
 `icacls` fails, the key is not saved.
 
+**Several keys per provider (rotation).** A provider can have more than one key: `PROVIDER_API_KEY`
+plus `PROVIDER_API_KEY_2`, `_3`, ... in the environment (for `opencode-go`: `OPENCODE_API_KEY`,
+`OPENCODE_API_KEY_2`), and in `<MORA_HOME>/auth.json` a list: `{"openrouter": {"type": "api", "key": "k1",
+"keys": ["k1", "k2"]}}` (`"key"` may also itself be a list). The old single-key entry still works, and
+saving one key writes the old shape. The first usable key is used until it fails, so the provider's prompt
+cache stays warm. On HTTP 429, 402 or a quota/credit error the key cools down (the `Retry-After` header, else
+30 s, doubling for every failure in a row, at most 15 min) and the same request is repeated with the next
+key (a failure of a key that is already cooling, from a concurrent subagent, adds no strike); on 401, or a
+403 whose message says the key is invalid or unauthorized, the key is disabled for the rest of the run (other
+403s are ordinary errors). When every key is out, the model chain moves on to its next model at once; on the
+last model the run waits until the first key is back (at most 60 s at a time, abortable) and asks again, as
+a single-key setup does. Providers with a single key behave as before (their 429s are retried with
+back-off). State is per process. `-v` prints a line per rotation (`mora: key …abcd of p out of quota
+(HTTP 429), cooling down 30s; rotating to key …wxyz`), showing the last four characters only; in the
+interactive UI the line is shown as a warning. `/provider` shows `· N keys` and offers `Add another key…`
+next to `Set API key…` (typed hidden, saved to `auth.json`; keys are never displayed in full).
+
 ### Windows
 
 mora runs natively on Windows. The `bash` tool picks its shell like this: `$MORA_SHELL` (or `shell` in
@@ -1153,23 +1350,23 @@ context overflow is detected, everything else is final.
 
 ```
 main.colibri            entry point
-cli/                    app.colibri (flags, wiring), attach.colibri (image attachments), config.colibri, permcfg.colibri (permission settings), prompt.colibri, render.colibri
+cli/                    app.colibri (flags, wiring), notify.colibri (`notify` program), secrets.colibri (known secrets for redaction), attach.colibri (image attachments), config.colibri, permcfg.colibri (permission settings), prompt.colibri, render.colibri
 tui/                    interactive UI: app (event loop), question (the ask_user panel), commands (slash/menus/queue/footer), sources, transcript (events to items), markdown, editor, screen (inline renderer), ansi, text, history
 ai/                     provider layer (imports only util): types, request, sse, wire_openai,
                         wire_anthropic, image (image files), parser (interface), providers (specs/registry/keys/wire choice),
-                        errors, stream (the entry point: prepare + stream)
+                        errors, usage (pricing, per-turn usage entries, `mora usage` totals), stream (the entry point: prepare + stream)
 mcp/                    MCP client: jsonrpc (framing, SSE, result flattening), config, client (stdio + HTTP),
                         tools (McpTool, connect_all)
-subagent/               the task tool: agents (types, discovery), sessions (linked child sessions), worktree (git isolation), task_tool
+subagent/               the task tool: agents (types, discovery), sessions (linked child sessions), worktree (git isolation), task_tool, review (/review: diff targets, reviewer, report)
 acp/                    ACP server: proto (wire format and mapping), server (sessions, permissions, client fs); cli/acp_cmd wires it
 agent/                  the loop: tool (Tool interface), hooks, hookcfg/hookrun/cmdhooks (command hooks from hooks.json), permissions/permbash/permpath/permhooks (permission rules), store (SessionStore, MemoryStore),
                         events, provider (ModelBackend interface), loop (Agent), compaction, todo, ask (Asker interface),
-                        rules (stream rules), advisor, vision (images for text-only models), checkpoint (file checkpoints), rewind (undo / rewind types)
+                        rules (stream rules), structured (JSON Schema validator and the validate-and-retry driver), advisor, vision (images for text-only models), checkpoint (file checkpoints), rewind (undo / rewind types)
 memory/                 store.colibri: the memory JSONL files, search, prompt section
 tools/                  read write edit hashline bash (jobs, bash_jobs: background commands; sandbox: bwrap/Seatbelt) grep find ls todo ask_user web_fetch web_search look_at_image html, support (schemas, globs), all
 resources/              frontmatter, skills, context (AGENTS.md/CLAUDE.md), templates (slash commands), trust (project trust store and gate)
 session/                jsonl.colibri: SessionStore on JSONL files (branches, fork); rewind_test.colibri: undo/fork tests
-util/                   abort (cancellation), jsonx (deterministic JSON)
+util/                   abort (cancellation), jsonx (deterministic JSON), envscrub (child environment), redact (secret masking), netguard (private-address check)
 tests/e2e/              run.sh + mock_server.py: the real CLI against a mock provider
 tests/fixtures/         mcp_server.py (a tiny MCP server) and acp_client.py (an ACP test client) used by the tests
 *_test.colibri          unit tests next to the code

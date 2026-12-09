@@ -3,9 +3,14 @@ import args
 import io
 import os
 import rand
+import time
 import str
+import fs
+import json
+import path
 import term
 import agent.advisor
+import agent.roles
 import agent.vision
 import tools.look_at_image
 import agent.ask
@@ -20,19 +25,23 @@ import agent.permissions
 import agent.loop
 import agent.provider
 import agent.rules
+import agent.structured
 import agent.tool
 import agent.store
 import ai.keystore
 import ai.providers
+import ai.usage
 import ai.types
 import lsp.setup
 import cli.acp_cmd
 import cli.attach
 import cli.config
 import cli.listing
+import cli.notify
 import cli.permcfg
 import cli.prompt
 import cli.render
+import cli.secrets
 import resources.context
 import resources.skills
 import resources.templates
@@ -43,13 +52,19 @@ import mcp.config as mcp_config
 import mcp.tools as mcp_tools
 import session.jsonl
 import subagent.agents
+import subagent.review
 import subagent.task_tool
 import tools.all
 import tools.ask_user
 import tools.memory as memtools
 import tools.sandbox
+import tools.web_fetch
 import tools.web_search
+import util.abort
+import util.jsonx
+import util.envscrub
 import util.platform
+import util.redact
 
 /// Model run in print mode when nothing else is configured: see `config.DEFAULT_MODEL`.
 pub const MAX_STEPS_DEFAULT = 50
@@ -58,7 +73,7 @@ pub const MAX_STEPS_DEFAULT = 50
 pub fn make_parser() -> args.Parser {
     let p = args.parser(
         "mora",
-        about: "A minimal coding agent. Usage: mora [-p PROMPT | PROMPT...] | mora models [PROVIDER] | mora acp",
+        about: "A minimal coding agent. Usage: mora [-p PROMPT | PROMPT...] | mora models [PROVIDER] | mora review [TARGET] [-- INSTRUCTIONS] | mora acp",
     )
     p.option("prompt", short: "p", help: "Prompt to run in print mode")
     p.option(
@@ -99,7 +114,8 @@ pub fn make_parser() -> args.Parser {
         help: "With --continue: copy the latest session into a new one and continue there",
     )
     p.flag("no-session", help: "Do not write a session file")
-    p.flag("json", help: "Print events as JSON lines")
+    p.flag("json", help: "Print events as JSON lines (with `usage`: the totals as JSON)")
+    p.option("since", help: "With `usage`: only turns of the last span, e.g. 7d, 12h, 2w")
     p.flag("verbose", short: "v", help: "Show thinking, usage and session details on stderr")
     p.option(
         "edit-mode",
@@ -157,6 +173,15 @@ pub fn make_parser() -> args.Parser {
         "vision-model",
         help: "provider/model that describes images for models that cannot see them (config.json: vision.model)",
     )
+    p.option(
+        "role",
+        help: "NAME=provider/model[,fallback]: model of a role (default, smol, slow, vision, commit); repeat for several (config.json: models)",
+    )
+    p.option(
+        "smol",
+        help: "Shorthand for --role smol=...: the cheap model (subagents, compaction summaries)",
+    )
+    p.option("slow", help: "Shorthand for --role slow=...: the strong model (orchestrator planner)")
     p.option("advisor-every", help: "When the advisor looks: turn (default) or tool_batch")
     p.flag(
         "orchestrator",
@@ -171,6 +196,19 @@ pub fn make_parser() -> args.Parser {
         "executor",
         help: "provider/model[,fallback] of the orchestrator's executor (implies --orchestrator; default: --model)",
     )
+    p.option(
+        "output-schema",
+        help: "Print mode: JSON Schema file; the final answer must be one JSON value matching it (validated, one retry) and only that JSON is printed",
+    )
+    p.option(
+        "review-model",
+        help: "provider/model[,fallback] for `mora review` and /review (config.json: review.model; default: the advisor model, else --model)",
+    )
+    p.option(
+        "base",
+        help: "With `review`: review the changes since the merge base with this branch",
+    )
+    p.option("commit", help: "With `review`: review this commit")
     p.flag("all", help: "With `models`: also list embedding models")
     p.flag("version", help: "Print the version")
     return p
@@ -193,6 +231,13 @@ pub fn parse_models(spec: str) -> Result[List[types.ModelRef]] {
         return err("no model given")
     }
     return ok(out)
+}
+
+/// `cfg` with the roles of the `--role` / `--smol` / `--slow` flags in `argv` laid over the
+/// `models` section of the config file.
+pub fn with_role_flags(cfg: config.Config, argv: List[str]) -> Result[config.Config] {
+    let merged = roles.effective(cfg.roles, roles.flag_values(argv))?
+    return ok(config.Config { roles: merged, ..cfg })
 }
 
 fn list_models(reg: providers.Registry, name: str, show_all: bool, verbose: bool) -> int {
@@ -250,6 +295,26 @@ test "models listing hides embeddings unless --all and shows names with -v" {
     assert(format_models("p", ms, false, true).contains("    GLM 5.4\n"))
 }
 
+/// `mora usage [--since 7d] [--json]`: tokens and estimated cost by model and by day, summed over
+/// the usage entries of every session file under the mora home.
+fn usage_command(home: str, cfg: config.Config, since: str?, as_json: bool) -> int {
+    let mut limit: float? = none
+    if let some(span) = since {
+        let secs = match usage.parse_span(span) {
+            ok(s)  => s
+            err(e) => return fail("--since: {e.message()}")
+        }
+        limit = some(time.now() - secs)
+    }
+    let rep = usage.scan_home(home, limit, cfg.pricing)
+    if as_json {
+        io.write("{usage.to_json(rep)}\n")
+    } else {
+        io.write(usage.render(rep))
+    }
+    return 0
+}
+
 /// What a front end needs to call `build`: the parsed command line and everything resolved from
 /// it and from the configuration so far.
 pub struct Wiring {
@@ -284,7 +349,7 @@ pub fn run(front: fn(Wiring) -> int) -> int {
         return 0
     }
     let home = jsonl.mora_home()
-    let cfg = match config.load(home) {
+    let cfg = match config.load(home).and_then(fn(c) => with_role_flags(c, args.list())) {
         ok(c)  => c
         err(e) => return fail("{e}")
     }
@@ -295,12 +360,19 @@ pub fn run(front: fn(Wiring) -> int) -> int {
     }
     let reg = providers.Registry.new()
     reg.set_key_store(keystore.path_in(home))
+    if parsed.flag("verbose") {
+        // key rotations (masked keys only) on stderr
+        reg.set_notice_sink(fn(m: str) { io.eprintln(m) })
+    }
     for s in cfg.providers {
         reg.add(s)
     }
     let model_spec = parsed.option("model")
-        or (os.env("MORA_MODEL") or (cfg.default_model or config.DEFAULT_MODEL))
-    let models = match parse_models(model_spec) {
+        or (
+            os.env("MORA_MODEL")
+                or (cfg.default_model or (cfg.roles.get(roles.DEFAULT) or config.DEFAULT_MODEL))
+        )
+    let models = match roles.expand(cfg.roles, model_spec).and_then(fn(m) => parse_models(m)) {
         ok(m)  => m
         err(e) => return fail("{e}")
     }
@@ -336,6 +408,9 @@ pub fn run(front: fn(Wiring) -> int) -> int {
             return fail("cannot save the trust decision: {e}")
         }
     }
+    if is_subcommand(positional, parsed.option("prompt"), "usage", 1) {
+        return usage_command(home, cfg, parsed.option("since"), parsed.flag("json"))
+    }
     let edit_mode = parsed.option("edit-mode")
         or (os.env("MORA_EDIT_MODE") or (cfg.edit_mode or "hashline"))
     let sandbox_settings = match sandbox.parse_settings(
@@ -347,12 +422,17 @@ pub fn run(front: fn(Wiring) -> int) -> int {
         err(e) => return fail("{e}")
     }
     let sb = sandbox.start(sandbox_settings)
+    sb.env = config.env_policy(cfg)
     defer sb.close()
+    let redactor = secrets.redactor(reg, home)
     if !sb.notice.is_empty() {
         io.eprintln("mora: warning: {sb.notice}")
     }
     let tool_list = match all.tools_with(edit_mode, sb) {
-        ok(t)  => web_search.configure(t, cfg.web_search)
+        ok(t) => web_fetch.configure(
+            web_search.configure(t, cfg.web_search),
+            cfg.web_fetch_allow_private,
+        )
         err(e) => return fail("{e}")
     }
     if is_subcommand(positional, parsed.option("prompt"), "config", 99)
@@ -406,6 +486,7 @@ pub fn run(front: fn(Wiring) -> int) -> int {
                 web_search: cfg.web_search,
                 sandbox: sb,
                 advisor: advisor_cfg,
+                roles: cfg.roles,
                 vision: match vision_settings(parsed, cfg, reg) {
                     ok(v)  => v
                     err(e) => return fail("{e}")
@@ -413,8 +494,26 @@ pub fn run(front: fn(Wiring) -> int) -> int {
                 orchestrator: orch,
                 argv: args.list(),
                 permission_mode: parsed.option("permission-mode"),
+                redactor: redactor,
+                pricing: cfg.pricing,
             },
         )
+    }
+
+    if is_subcommand(
+        words_before_dashes(positional, args.list()),
+        parsed.option("prompt"),
+        "review",
+        2,
+    ) {
+        return run_review(parsed, home, cfg, reg, models, tool_list)
+    }
+    let schema: json.Value? = match parsed.option("output-schema") {
+        some(f) => match load_schema(f, parsed.option("cwd") or (os.cwd() or ".")) {
+            ok(v)  => some(v)
+            err(e) => return fail("--output-schema: {e.message()}")
+        }
+        none => none
     }
 
     let prompt_text = match parsed.option("prompt") {
@@ -458,6 +557,7 @@ pub fn run(front: fn(Wiring) -> int) -> int {
             json: parsed.flag("json"),
             verbose: parsed.flag("verbose"),
             final_only: orchestrated,
+            no_text: schema.is_some(),
         },
     )
     let built = match build(
@@ -480,10 +580,49 @@ pub fn run(front: fn(Wiring) -> int) -> int {
     // Ctrl-C aborts the run (kills the stream and any running command) instead of the process.
     let interrupts = os.interrupted()
     let watcher = go watch_interrupts(interrupts, agent)
-    let outcome = agent.run_with_images(final_prompt, images)
+    let notifier = notify.Notifier.new(
+        cfg.notify,
+        fn(l) { notify.debug_log(home, l) },
+        config.env_policy(cfg),
+    )
+    let started = time.now()
+    let mut structured_failed = false
+    let outcome = if let some(sch) = schema {
+        let sent = [0]
+        let r = structured.drive(
+            fn(m) {
+                sent[0] += 1
+                return agent.run_with_images(m, if sent[0] == 1 { images } else { [] })
+            },
+            final_prompt,
+            sch,
+        )
+        let mut out = r.outcome
+        out.usage = r.usage
+        if out.stop == types.StopReason.Stop {
+            structured_failed = r.value.is_none()
+            report_structured(r, parsed.flag("json"))
+        }
+        out
+    } else {
+        agent.run_with_images(final_prompt, images)
+    }
     watcher.cancel()
+    notifier.turn_done(
+        built.session_id,
+        built.cwd,
+        agent.messages(),
+        outcome,
+        int((time.now() - started) * 1000.0),
+    )
     agent.end("exit")
     built.close()
+    // the process ends next: give the program a moment to finish
+    notifier.drain(5.0)
+    notifier.close()
+    if structured_failed {
+        return 1
+    }
 
     return match outcome.stop {
         Aborted => 130
@@ -497,6 +636,186 @@ pub fn run(front: fn(Wiring) -> int) -> int {
             }
             0
         }
+    }
+}
+
+/// Reads the `--output-schema` file (relative to `cwd`).
+fn load_schema(file: str, cwd: str) -> Result[json.Value] {
+    let p = if path.is_absolute(file) { file } else { path.join(cwd, file) }
+    let text = fs.read(p).map_err(fn(e) => error("cannot read {p}: {e.message()}"))?
+    return structured.parse_schema(text).map_err(fn(e) => error("{p}: {e.message()}"))
+}
+
+/// Prints the outcome of a structured run: the JSON on stdout (in `--json` mode a final
+/// `structured_output` event), or the errors on stderr.
+fn report_structured(r: structured.Result2, json_events: bool) {
+    let o = jsonx.obj()
+    o.str("type", "structured_output")
+    if let some(v) = r.value {
+        if json_events {
+            o.bool("valid", true)
+            o.val("value", v)
+            io.write("{jsonx.stable_encode(o.build())}\n")
+        } else {
+            io.write("{v.to_json() or "null"}\n")
+        }
+        return
+    }
+    if json_events {
+        o.bool("valid", false)
+        o.list("errors", r.errors.map(fn(e) => json.Value.str(e)))
+        io.write("{jsonx.stable_encode(o.build())}\n")
+    }
+    io.eprintln("mora: the final answer does not match the output schema:")
+    for e in r.errors {
+        io.eprintln("  {e}")
+    }
+}
+
+/// `mora review [TARGET] [--base B | --commit SHA] [--json] [-- INSTRUCTIONS]`: a read-only
+/// reviewer subagent reads the diff and reports findings by priority and a verdict.
+fn run_review(
+    parsed: args.Parsed,
+    home: str,
+    cfg: config.Config,
+    reg: providers.Registry,
+    models: List[types.ModelRef],
+    tool_list: List[tool.Tool],
+) -> int {
+    let cwd = parsed.option("cwd") or (os.cwd() or ".")
+    let positional = words_before_dashes(parsed.positionals(), args.list())
+    let words: List[str] = []
+    if let some(b) = parsed.option("base") {
+        words.push("--base")
+        words.push(b)
+    } else if let some(c) = parsed.option("commit") {
+        words.push("--commit")
+        words.push(c)
+    } else if positional.len() > 1 {
+        words.push(positional[1])
+    }
+    // instructions: what follows `--` on the command line
+    let argv = args.list()
+    let mut extra = ""
+    for i in 0..argv.len() {
+        if argv[i] == "--" {
+            extra = argv[i + 1..argv.len()].join(" ")
+            break
+        }
+    }
+    let req = match review.parse_request(words) {
+        ok(r)  => r
+        err(e) => return fail("review: {e.message()}")
+    }
+    let denied = match permcfg.build_engine(home, cwd, args.list(), none) {
+        ok(b)  => some(b.engine)
+        err(_) => none
+    }
+    let diff = match review.build_diff(
+        cwd,
+        req.target,
+        fn(p) => match denied {
+            some(e) => e.read_denied(p)
+            none    => false
+        },
+    ) {
+        ok(d)  => d
+        err(e) => return fail("review: {e.message()}")
+    }
+    let as_json = parsed.flag("json")
+    if diff.is_empty() {
+        let empty = review.Report {
+            summary: "Nothing to review: {req.target.label()} has no changes.",
+            value: jsonx.empty_obj(),
+        }
+        io.write(if as_json { "{review.render_json(empty)}\n" } else { review.render_text(empty) })
+        return 0
+    }
+    let renderer = render.Renderer.new(
+        render.Style { json: false, verbose: parsed.flag("verbose"), no_text: true },
+    )
+    let built = match build(
+        parsed,
+        home,
+        cfg,
+        reg,
+        models,
+        tool_list,
+        fn(e) { renderer.show(e) },
+        false,
+        none,
+    ) {
+        ok(b)  => b
+        err(e) => return fail("{e}")
+    }
+    defer built.close()
+    let reviewer = match built.reviewer() {
+        ok(t)  => t
+        err(e) => return fail("review: {e.message()}")
+    }
+    let ab = abort.Abort.new()
+    let interrupts = os.interrupted()
+    let watcher = go watch_abort(interrupts, ab)
+    let ctx = tool.ToolContext {
+        cwd: cwd,
+        abort: ab,
+        session_id: built.session_id,
+        routing_id: built.session_id,
+    }
+    let result = review.run(
+        reviewer,
+        ctx,
+        diff,
+        extra,
+        built.review_model(),
+        fn(t) => built.agent_cfg.redactor.apply(t),
+    )
+    watcher.cancel()
+    if ab.is_aborted() {
+        return 130
+    }
+    return match result {
+        ok(rep) => {
+            io.write(if as_json { "{review.render_json(rep)}\n" } else { review.render_text(rep) })
+            0
+        }
+        err(e) => fail("review failed: {e.message()}")
+    }
+}
+
+/// The positional words that come before a `--` on the command line (the ones after it are
+/// instructions, as in `mora review -- check the auth code`).
+pub fn words_before_dashes(positional: List[str], argv: List[str]) -> List[str] {
+    let mut after = 0
+    let mut seen = false
+    for a in argv {
+        if seen {
+            after += 1
+        } else if a == "--" {
+            seen = true
+        }
+    }
+    if after >= positional.len() {
+        return []
+    }
+    return positional[0..positional.len() - after]
+}
+
+test "words_before_dashes drops the words after --" {
+    assert_eq(
+        words_before_dashes(["review", "a", "b"], ["mora", "review", "--", "a", "b"]),
+        ["review"],
+    )
+    assert_eq(
+        words_before_dashes(["review", "HEAD"], ["mora", "review", "HEAD"]),
+        ["review", "HEAD"],
+    )
+    assert_eq(words_before_dashes(["x"], ["mora", "--", "x"]), [])
+}
+
+fn watch_abort(ch: Channel[str], ab: abort.Abort) {
+    for _ in ch {
+        ab.abort()
     }
 }
 
@@ -523,6 +842,8 @@ pub class Built {
     /// The permission rules and mode of the session (the UI changes the mode and the rules).
     pub engine: permissions.Engine
     mcp_clients: List[mcp_client.Client]
+    /// The `task` tool (none with `--subagent-depth 0`): `/review` derives its reviewer from it.
+    task: task_tool.TaskTool?
     /// MCP servers started for this session, and project servers the trust gate kept out.
     pub mcp_started: int
     pub mcp_blocked: int
@@ -547,6 +868,42 @@ impl Built {
             n += t.stop_background()
         }
         return n
+    }
+
+    /// The `task` tool as the reviewer sees it: only the read-only `reviewer` agent type, whose
+    /// prompt is the bundled one or the user's / trusted project's `review.md`, and whose `bash`
+    /// runs under the plan permission mode (reads and read-only commands only).
+    pub fn reviewer(self) -> Result[task_tool.TaskTool] {
+        let tt = self.task or return err(
+            "subagents are off (--subagent-depth 0): review needs them",
+        )
+        let (prompt, source) = review.load_prompt(
+            self.home,
+            self.cwd,
+            trust.project_trusted(self.home, self.cwd),
+        )
+        let b = permcfg.build_engine(self.home, self.cwd, args.list(), some("plan"))?
+        let ph = permhooks.PermissionHooks.new(
+            b.engine,
+            none,
+            none,
+            fn(r) => ok("(session)"),
+            "",
+            fn(m) { io.eprintln(m) },
+        )
+        return ok(tt.with_agents([review.reviewer_agent(prompt, source)], fn() => some(ph.child())))
+    }
+
+    /// The reviewer's model: `--review-model`, `review.model`, the advisor model, else the
+    /// parent's current model chain (not the `smol` role a `task` child would default to).
+    pub fn review_model(self) -> str? {
+        let set = self.parsed.option("review-model")
+            or (self.cfg.review_model or (self.parsed.option("advisor") or self.cfg.advisor_model))
+        if set.is_some() {
+            return set
+        }
+        let chain = self.agent.models().map(fn(m) => m.to_str())
+        return if chain.is_empty() { none } else { some(chain.join(",")) }
     }
 
     /// New compaction settings for the agent and for the agents of `/new` and `/resume`.
@@ -605,6 +962,7 @@ pub fn build(
         os.set_env(providers.SESSION_OVERRIDE_ENV, providers.project_routing_id(cwd))
     }
     let verbose = parsed.flag("verbose")
+    let redactor = secrets.redactor(reg, home)
     let files = prompt.load_context_files(home, cwd)
     let found_skills: List[skills.Skill] = if parsed.flag("no-skills") {
         []
@@ -657,7 +1015,12 @@ pub fn build(
         memory_section = memstore.prompt_hint()
         memory_notes = memstore.notes_block(memstore.load_all(mp), MEMORY_PROMPT_TOKENS)
     }
-    let templates_found = templates.discover(home, context.user_home(), cwd)
+    let templates_found = templates.discover(
+        home,
+        context.user_home(),
+        cwd,
+        trust.project_trusted(home, cwd),
+    )
 
     // Providers such as OpenCode Go reject requests without a session id, so a run without a
     // session file still gets one random id, used for the whole run (subagents derive from it).
@@ -682,7 +1045,14 @@ pub fn build(
     }
 
     let settings = compaction_settings(parsed, cfg, window_model(cfg, models, orch))?
-    let lsp_setup = setup.install(tool_list, cfg.lsp, cwd, parsed.flag("no-lsp"), hooks.NoHooks {})?
+    let lsp_setup = setup.install(
+        tool_list,
+        cfg.lsp,
+        cwd,
+        parsed.flag("no-lsp"),
+        hooks.NoHooks {},
+        config.env_policy(cfg),
+    )?
     let cmd_hooks = cmdhooks.install(
         home,
         cwd,
@@ -693,6 +1063,7 @@ pub fn build(
                 io.eprintln(m)
             }
         },
+        config.env_policy(cfg),
     )
     for w in cmd_hooks.warnings {
         io.eprintln("mora: warning: hooks: {w}")
@@ -738,7 +1109,7 @@ pub fn build(
         io.eprintln(perms.notice)
     }
     let agent_hooks = hooks.Chain { items: [cmd_hooks.hooks, perms.hooks, lsp_setup.hooks] }
-    let (mcp_clients, mcp_blocked) = add_ecosystem_tools(
+    let (mcp_clients, mcp_blocked, task_found) = add_ecosystem_tools(
         tool_list,
         parsed,
         home,
@@ -756,6 +1127,10 @@ pub fn build(
             items: [cmd_hooks.child_hooks(), perms.hooks.child(), lsp_setup.hooks],
         },
         vision_cfg,
+        config.env_policy(cfg),
+        redactor,
+        cfg.pricing,
+        cfg.roles,
     )
     // after the `task` tool took its copy of the tool list: subagents cannot ask the user
     if let some(a) = asker {
@@ -785,6 +1160,8 @@ pub fn build(
         vision: vision_cfg,
         orchestrator: orch,
         memories: memory_notes,
+        redactor: redactor,
+        pricing: cfg.pricing,
     }
     let agent = loop.Agent.new(agent_cfg)
     let built = Built {
@@ -804,6 +1181,7 @@ pub fn build(
         agent_cfg: agent_cfg,
         engine: perms.engine,
         mcp_clients: mcp_clients,
+        task: task_found,
         mcp_started: mcp_clients.len(),
         mcp_blocked: mcp_blocked,
         lsp_setup: lsp_setup,
@@ -828,8 +1206,10 @@ pub const MEMORY_PROMPT_TOKENS = acp_cmd.MEMORY_PROMPT_TOKENS
 
 /// The advisor from `--advisor` / `--advisor-every`, then `config.json`; none when no model is named.
 pub fn advisor_settings(parsed: args.Parsed, cfg: config.Config) -> Result[advisor.Settings?] {
-    let spec = parsed.option("advisor") or cfg.advisor_model or return ok(none)
-    let model = types.ModelRef.parse(spec).map_err(fn(e) => error("--advisor: {e.message()}"))?
+    let raw = parsed.option("advisor") or cfg.advisor_model or return ok(none)
+    // the advisor is one model: the first of a role's chain
+    let spec = roles.expand(cfg.roles, raw)?
+    let model = parse_models(spec).map_err(fn(e) => error("--advisor: {e.message()}"))?[0]
     let every_name = parsed.option("advisor-every") or (cfg.advisor_every or "turn")
     let every = advisor.Every.parse(every_name) or {
         return err("unknown advisor schedule `{every_name}` (use turn or tool_batch)")
@@ -846,10 +1226,15 @@ pub fn vision_settings(
     cfg: config.Config,
     reg: providers.Registry,
 ) -> Result[vision.Settings] {
-    let model = match parsed.option("vision-model") or cfg.vision_model {
-        some(spec) => some(
-            types.ModelRef.parse(spec).map_err(fn(e) => error("--vision-model: {e.message()}"))?,
-        )
+    // `--vision-model`, then `vision.model`, then the `vision` role
+    let model = match parsed.option("vision-model")
+        or (cfg.vision_model or cfg.roles.get(roles.VISION)) {
+        some(raw) => {
+            let spec = roles.expand(cfg.roles, raw)?
+            some(
+                parse_models(spec).map_err(fn(e) => error("--vision-model: {e.message()}"))?[0],
+            )
+        }
         none => none
     }
     return ok(
@@ -881,17 +1266,20 @@ pub fn orchestrator_settings(
     if !on {
         return ok(none)
     }
-    let planner = match planner_spec or cfg.orchestrator_planner {
-        some(spec) => parse_models(spec).map_err(
-            fn(e) => error("orchestrator planner: {e.message()}"),
-        )?
-        none => models
+    // planner: `--planner`, `orchestrator.planner`, the `slow` role, then the main chain
+    let planner = match planner_spec or (cfg.orchestrator_planner or cfg.roles.get(roles.SLOW)) {
+        some(spec) => roles
+            .expand(cfg.roles, spec)
+            .and_then(fn(t) => parse_models(t))
+            .map_err(fn(e) => error("orchestrator planner: {e.message()}"))?
+        none       => models
     }
     let executor = match executor_spec or cfg.orchestrator_executor {
-        some(spec) => parse_models(spec).map_err(
-            fn(e) => error("orchestrator executor: {e.message()}"),
-        )?
-        none => models
+        some(spec) => roles
+            .expand(cfg.roles, spec)
+            .and_then(fn(t) => parse_models(t))
+            .map_err(fn(e) => error("orchestrator executor: {e.message()}"))?
+        none       => models
     }
     let base = orchestrator.Settings { planner: planner, executor: executor }
     return ok(
@@ -953,6 +1341,8 @@ pub fn compaction_settings(
         compaction.Settings {
             enabled: cfg.compaction_enabled && !parsed.flag("no-compact"),
             context_window: window,
+            // the `smol` role writes the summaries when it is set
+            models: roles.chain(cfg.roles, roles.SMOL) or [],
             reserve_tokens: int_flag(parsed, "reserve-tokens")?
                 or (cfg.reserve_tokens or base.reserve_tokens),
             keep_recent_tokens: int_flag(parsed, "keep-recent-tokens")?
@@ -1022,7 +1412,11 @@ fn add_ecosystem_tools(
     memory_notes: str,
     child_hooks: fn() -> hooks.Hooks,
     vision_cfg: vision.Settings,
-) -> (List[mcp_client.Client], int) {
+    env_policy: envscrub.Policy,
+    redactor: redact.Redactor,
+    pricing: Map[str, usage.Price],
+    role_map: Map[str, str],
+) -> (List[mcp_client.Client], int, task_tool.TaskTool?) {
     let clients: List[mcp_client.Client] = []
     let mut blocked = 0
     if !parsed.flag("no-mcp") {
@@ -1032,7 +1426,7 @@ fn add_ecosystem_tools(
             io.eprintln("mora: warning: {w}")
         }
         if !loaded.servers.is_empty() {
-            let conn = mcp_tools.connect_all(loaded.servers)
+            let conn = mcp_tools.connect_all(loaded.servers, env_policy)
             for w in conn.warnings {
                 io.eprintln("mora: warning: {w}")
             }
@@ -1050,35 +1444,39 @@ fn add_ecosystem_tools(
         }
     }
     let depth = parsed.int_option("subagent-depth") or 1
+    let mut task: task_tool.TaskTool? = none
     if depth > 0 {
         let found = agents.discover(home, platform.user_home(), cwd)
         for w in found.warnings {
             io.eprintln("mora: warning: {w}")
         }
         let base = tool_list.clone()
-        tool_list.push(
-            task_tool.TaskTool.new(
-                task_tool.TaskConfig {
-                    backend: backend,
-                    models: models,
-                    tools: base,
-                    base_system: fn(
-                        ts,
-                    ) => "{prompt.build_with(ts, cwd, files, found_skills)}{memory_section}",
-                    agents: found.agents,
-                    on_event: on_event,
-                    make_hooks: fn() => some(child_hooks()),
-                    home: if parsed.flag("no-session") { none } else { some(home) },
-                    max_depth: depth,
-                    max_steps: parsed.int_option("max-steps") or MAX_STEPS_DEFAULT,
-                    compaction: settings,
-                    memories: memory_notes,
-                    vision: vision_cfg,
-                },
-            ),
+        let tt = task_tool.TaskTool.new(
+            task_tool.TaskConfig {
+                backend: backend,
+                models: models,
+                tools: base,
+                base_system: fn(
+                    ts,
+                ) => "{prompt.build_with(ts, cwd, files, found_skills)}{memory_section}",
+                agents: found.agents,
+                on_event: on_event,
+                make_hooks: fn() => some(child_hooks()),
+                home: if parsed.flag("no-session") { none } else { some(home) },
+                max_depth: depth,
+                max_steps: parsed.int_option("max-steps") or MAX_STEPS_DEFAULT,
+                compaction: settings,
+                memories: memory_notes,
+                vision: vision_cfg,
+                redactor: redactor,
+                pricing: pricing,
+                roles: role_map,
+            },
         )
+        task = some(tt)
+        tool_list.push(tt)
     }
-    return (clients, blocked)
+    return (clients, blocked, task)
 }
 
 fn watch_interrupts(ch: Channel[str], agent: loop.Agent) {
@@ -1242,4 +1640,70 @@ test "subcommands are recognised only as the first word, without -p" {
     assert(is_subcommand(["models", "openai", "x"], none, "models", 99))
     assert(!is_subcommand(["models"], some("p"), "models", 99))
     assert(!is_subcommand([], none, "acp", 99))
+}
+
+fn cfg_with_roles(json_text: str) -> config.Config {
+    return config.parse(json_text).expect("parses")
+}
+
+test "roles: a feature setting beats the role, the role beats the built-in behaviour" {
+    let p = make_parser()
+    let none_given = p.parse(["mora"]).expect("parses")
+    let cfg = cfg_with_roles(
+        r#"{"models":{"slow":"r/big","smol":"r/small","vision":"r/eyes"},"advisor":{"model":"a/own"},"vision":{"model":"v/own"}}"#,
+    )
+    let main = parse_models("m/main").expect("parses")
+    // advisor.model and vision.model win over the roles
+    assert_eq(advisor_settings(none_given, cfg).expect("ok").expect("some").model.to_str(), "a/own")
+    let vcfg = vision_settings(none_given, cfg, providers.Registry.new()).expect("ok")
+    assert_eq(vcfg.model.expect("some").to_str(), "v/own")
+    // without them: the advisor stays off (a role never switches it on), vision uses its role
+    let bare = cfg_with_roles(r#"{"models":{"slow":"r/big","vision":"r/eyes"}}"#)
+    assert(advisor_settings(none_given, bare).expect("ok").is_none())
+    let v2 = vision_settings(none_given, bare, providers.Registry.new()).expect("ok")
+    assert_eq(v2.model.expect("some").to_str(), "r/eyes")
+    // `--advisor slow` names the role
+    let via = p.parse(["mora", "--advisor", "slow"]).expect("parses")
+    assert_eq(advisor_settings(via, bare).expect("ok").expect("some").model.to_str(), "r/big")
+    let unset = p.parse(["mora", "--advisor", "smol"]).expect("parses")
+    assert(advisor_settings(unset, bare).err().expect("err").message().contains("role `smol`"))
+    // the orchestrator: --planner > orchestrator.planner > slow role > the main chain
+    let on = p.parse(["mora", "--orchestrator"]).expect("parses")
+    let o1 = orchestrator_settings(on, bare, main).expect("ok").expect("some")
+    assert_eq(o1.planner.map(fn(m) => m.to_str()), ["r/big"])
+    assert_eq(o1.executor.map(fn(m) => m.to_str()), ["m/main"])
+    let explicit = cfg_with_roles(
+        r#"{"models":{"slow":"r/big"},"orchestrator":{"planner":"o/own"}}"#,
+    )
+    let o2 = orchestrator_settings(on, explicit, main).expect("ok").expect("some")
+    assert_eq(o2.planner.map(fn(m) => m.to_str()), ["o/own"])
+    let flag = p.parse(["mora", "--planner", "f/flag"]).expect("parses")
+    let o3 = orchestrator_settings(flag, explicit, main).expect("ok").expect("some")
+    assert_eq(o3.planner.map(fn(m) => m.to_str()), ["f/flag"])
+    let o4 = orchestrator_settings(on, config.Config {}, main).expect("ok").expect("some")
+    assert_eq(o4.planner.map(fn(m) => m.to_str()), ["m/main"])
+    // role names are accepted in the orchestrator settings too
+    let named = cfg_with_roles(
+        r#"{"models":{"slow":"r/big","smol":"r/small"},"orchestrator":{"executor":"smol,x/y"}}"#,
+    )
+    let o5 = orchestrator_settings(on, named, main).expect("ok").expect("some")
+    assert_eq(o5.executor.map(fn(m) => m.to_str()), ["r/small", "x/y"])
+}
+
+test "roles: smol writes the compaction summaries, --role flags beat the config" {
+    let p = make_parser()
+    let parsed = p.parse(["mora"]).expect("parses")
+    let primary = types.ModelRef.parse("m/main").expect("m")
+    let cfg = cfg_with_roles(r#"{"models":{"smol":"r/small"}}"#)
+    let s = compaction_settings(parsed, cfg, primary).expect("ok")
+    assert_eq(s.models.map(fn(m) => m.to_str()), ["r/small"])
+    assert(compaction_settings(parsed, config.Config {}, primary).expect("ok").models.is_empty())
+    let argv = ["mora", "--role", "smol=f/flag", "--slow", "f/slow", "--role=default=f/main"]
+    let merged = with_role_flags(cfg, argv).expect("ok")
+    assert_eq(merged.roles["smol"], "f/flag")
+    assert_eq(merged.roles["slow"], "f/slow")
+    assert_eq(merged.roles["default"], "f/main")
+    assert(with_role_flags(cfg, ["mora", "--role", "tiny=a/b"]).is_err())
+    let s2 = compaction_settings(parsed, merged, primary).expect("ok")
+    assert_eq(s2.models.map(fn(m) => m.to_str()), ["f/flag"])
 }

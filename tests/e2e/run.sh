@@ -107,7 +107,7 @@ assert end["usage"]["input"]==60+150 and end["usage"]["cache_read"]==40, end["us
 echo "== sessions and --continue"
 mora -p "Read hello.txt" --model mock/default >/dev/null 2>&1
 SESSION="$(ls "$MORA_HOME"/sessions/*/*.jsonl | head -1)"
-[ "$(wc -l < "$SESSION")" = 5 ] && ok "session file: header + 4 messages" || bad "session lines: $(wc -l < "$SESSION")"
+[ "$(grep -c '"type":"message"' "$SESSION")" = 4 ] && [ "$(wc -l < "$SESSION")" = 7 ] && ok "session file: header + 4 messages + 2 usage entries" || bad "session lines: $(wc -l < "$SESSION")"
 head -1 "$SESSION" | "${PY[@]}" -c 'import json,sys; h=json.loads(sys.stdin.read()); assert h["type"]=="session" and h["version"]==1 and h["cwd"]' \
   && ok "session header" || bad "session header"
 sleep 1.1
@@ -195,6 +195,10 @@ mora -p "Read hello.txt" --model mock/default --no-session --no-skills >/dev/nul
 contains "$(req_query 'posts[0]["body"]["messages"][0]["content"]')" "available_skills" && bad "--no-skills hides skills" || ok "--no-skills hides skills"
 : > "$WORK/requests.jsonl"
 mora -p "/greet bob" --model mock/default --no-session >/dev/null 2>&1
+[ "$(req_query 'posts[0]["body"]["messages"][-1]["content"]')" = "/greet bob" ] && ok "project templates are not used in an untrusted project" || bad "untrusted template: $(req_query 'posts[0]["body"]["messages"][-1]["content"]')"
+: > "$WORK/requests.jsonl"
+export MORA_TRUST_ALL=1
+mora -p "/greet bob" --model mock/default --no-session >/dev/null 2>&1
 [ "$(req_query 'posts[0]["body"]["messages"][-1]["content"]')" = "Say hi to bob about bob" ] && ok "slash command expands \$1 and \$ARGUMENTS" || bad "template expansion: $(req_query 'posts[0]["body"]["messages"][-1]["content"]')"
 : > "$WORK/requests.jsonl"
 mora -p "/nosuch thing" --model mock/default --no-session >/dev/null 2>&1
@@ -209,6 +213,7 @@ OUT="$(mora config 2>&1 | tr '\\' '/')"
 contains "$OUT" "/greet" && contains "$OUT" "/sum" && contains "$OUT" "demo" && contains "$OUT" "$PROJ/CLAUDE.md" && ok "mora config lists resources" || bad "mora config: $OUT"
 mora -p hi --edit-mode bogus >/dev/null 2>"$WORK/err6"; RC=$?
 [ "$RC" = 1 ] && contains "$(cat "$WORK/err6")" "unknown edit mode" && ok "bad --edit-mode is rejected" || bad "bad edit mode (rc $RC)"
+unset MORA_TRUST_ALL
 rm -rf "$PROJ/.mora" "$PROJ/.claude" "$PROJ/CLAUDE.md"
 
 echo "== stream rules (TTSR)"
@@ -486,6 +491,116 @@ contains "$(last_tool_msg)" "hello from mora" && ok "project hooks do not run wi
 MORA_TRUST_ALL=1 mora -p "Read hello.txt and tell me what it says" --model mock/default --no-session --no-hooks >/dev/null 2>&1
 contains "$(last_tool_msg)" "hello from mora" && ok "--no-hooks" || bad "--no-hooks"
 rm -rf "$PROJ/.mora"
+
+echo "== structured output (--output-schema)"
+cat > "$WORK/schema.json" <<'JSON'
+{"type": "object", "properties": {"answer": {"type": "integer"}}, "required": ["answer"], "additionalProperties": false}
+JSON
+mkdir -p "$WORK" && : > "$WORK/requests.jsonl"
+OUT="$(mora -p "what is the answer" --model mock/schema-retry --no-session --output-schema "$WORK/schema.json" 2>"$WORK/err_s1")"
+[ "$OUT" = '{"answer":42}' ] && ok "--output-schema prints only the validated JSON (after one retry)" || bad "output-schema stdout: $OUT / $(cat "$WORK/err_s1")"
+[ "$(req_query 'len(posts)')" = "2" ] && contains "$(req_query 'json.dumps(posts[-2]["body"]["messages"][-1]["content"])')" "Required output format" && ok "the schema went into the user turn" || bad "schema instruction"
+OUT="$(mora -p "what is the answer" --model mock/schema-retry --no-session --output-schema "$WORK/schema.json" --json 2>/dev/null | tail -1)"
+contains "$OUT" '"type":"structured_output"' && contains "$OUT" '"valid":true' && contains "$OUT" '"answer":42' && ok "--json ends with a structured_output event" || bad "structured_output event: $OUT"
+OUT="$(mora -p "x" --model mock/schema-bad --no-session --output-schema "$WORK/schema.json" 2>"$WORK/err_s2")"; RC=$?
+[ "$RC" = 1 ] && [ -z "$OUT" ] && contains "$(cat "$WORK/err_s2")" "does not match the output schema" && ok "a final mismatch exits 1 with the errors on stderr" || bad "schema failure: rc=$RC out=$OUT err=$(cat "$WORK/err_s2")"
+mora -p "x" --model mock/schema-retry --no-session --output-schema "$WORK/missing.json" >/dev/null 2>"$WORK/err_s3"; RC=$?
+[ "$RC" = 1 ] && contains "$(cat "$WORK/err_s3")" "--output-schema" && ok "an unreadable schema file is an error" || bad "missing schema file"
+
+echo "== review (mora review)"
+if command -v git >/dev/null 2>&1; then
+  REVPROJ="$WORK/revproj"
+  mkdir -p "$REVPROJ"
+  rgit() { git -C "$REVPROJ" -c user.email=t@example.com -c user.name=T -c commit.gpgsign=false "$@"; }
+  rgit init -q
+  printf 'def div(a, b):\n    return a / b\n' > "$REVPROJ/calc.py"
+  rgit add -A && rgit commit -q -m init
+  printf 'def div(a, b):\n    return a / b\n\ndef mul(a, b):\n    return a * b\n' > "$REVPROJ/calc.py"
+  rmora() { "$COLIBRI" run "$ROOT" -- --cwd "$REVPROJ" --base-url "$BASE" --api-key-env MOCK_KEY --no-lsp --no-memory --no-session "$@"; }
+  : > "$WORK/requests.jsonl"
+  OUT="$(rmora review --model mock/default --review-model mock/reviewmock 2>"$WORK/err_r1")"; RC=$?
+  [ "$RC" = 0 ] && contains "$OUT" "[P0] Division by zero" && contains "$OUT" "calc.py:2" && contains "$OUT" "Verdict: needs changes" && ok "mora review prints findings and a verdict" || bad "review: rc=$RC out=$OUT err=$(cat "$WORK/err_r1")"
+  FIRST="${OUT%%\[P2\]*}"
+  contains "$FIRST" "[P0]" && ok "findings are sorted by priority (P0 before P2)" || bad "review order: $OUT"
+  [ "$(req_query 'sorted(set(r["body"]["model"] for r in posts))')" = "['reviewmock']" ] && ok "--review-model picks the reviewer's model" || bad "review model: $(req_query 'sorted(set(r["body"]["model"] for r in posts))')"
+  contains "$(req_query 'json.dumps(posts[0]["body"]["messages"][-1]["content"])')" "+def mul" && ok "the reviewer was given the diff" || bad "review diff not in the prompt"
+  [ "$(req_query 'sorted(t["function"]["name"] for t in posts[0]["body"]["tools"])')" = "['bash', 'find', 'grep', 'ls', 'read']" ] && ok "the reviewer has read-only tools" || bad "reviewer tools: $(req_query 'sorted(t["function"]["name"] for t in posts[0]["body"]["tools"])')"
+  OUT="$(rmora review --json --model mock/default --review-model mock/reviewmock -- focus on crashes 2>/dev/null)"; RC=$?
+  [ "$RC" = 0 ] && contains "$OUT" '"verdict":"needs changes"' && contains "$(req_query 'json.dumps(posts[-2]["body"]["messages"][-1]["content"])')" "focus on crashes" && ok "mora review --json prints JSON; instructions after -- reach the reviewer" || bad "review --json: rc=$RC out=$OUT"
+  rgit add -A && rgit commit -q -m "add mul"
+  OUT="$(rmora review --model mock/default 2>/dev/null)"
+  contains "$OUT" "Nothing to review" && ok "a clean tree has nothing to review" || bad "clean review: $OUT"
+  OUT="$(rmora review --commit HEAD --model mock/default --review-model mock/reviewmock 2>/dev/null)"
+  contains "$OUT" "[P0] Division by zero" && ok "mora review --commit" || bad "review --commit: $OUT"
+  rmora review --commit nosuchcommit >/dev/null 2>"$WORK/err_r2"; RC=$?
+  [ "$RC" = 1 ] && contains "$(cat "$WORK/err_r2")" "not a commit" && ok "a bad review target is an error" || bad "review bad target: rc=$RC $(cat "$WORK/err_r2")"
+else
+  echo "  skip (git not found)"
+fi
+
+echo "== secret hygiene: env scrubbing, redaction"
+export E2E_API_KEY="e2e-api-key-value-1" E2E_PLAIN="plain-value"
+OUT="$(mora -p "go" --model mock/envdump --no-session --permission-mode bypass 2>/dev/null)"
+[ "$OUT" = "bash said: [][plain-value][]" ] && ok "bash children do not inherit *KEY* variables (other variables stay)" || bad "env scrub: $OUT"
+SCRUBHOME="$WORK/scrubhome"; mkdir -p "$SCRUBHOME"
+echo '{"env": {"allow": ["E2E_API_*"]}}' > "$SCRUBHOME/config.json"
+OUT="$(MORA_HOME="$SCRUBHOME" mora -p "go" --model mock/envdump --no-session --permission-mode bypass 2>/dev/null)"
+[ "$OUT" = "bash said: [][plain-value][[REDACTED]]" ] && ok "env.allow lets a variable through (its value is still redacted in the result)" || bad "env allow: $OUT"
+echo '{"env": {"scrub": false}}' > "$SCRUBHOME/config.json"
+OUT="$(MORA_HOME="$SCRUBHOME" mora -p "go" --model mock/envdump --no-session --permission-mode bypass 2>/dev/null)"
+[ "$OUT" = "bash said: [[REDACTED]][plain-value][[REDACTED]]" ] && ok "env.scrub=false passes everything (values still redacted in the result)" || bad "env scrub off: $OUT"
+echo '{"env": {"scrub": "no"}}' > "$SCRUBHOME/config.json"
+MORA_HOME="$SCRUBHOME" mora -p "go" --model mock/envdump --no-session >/dev/null 2>"$WORK/err_env"; RC=$?
+[ "$RC" = 1 ] && contains "$(cat "$WORK/err_env")" "env.scrub" && ok "a bad env section is a config error" || bad "bad env section (rc $RC)"
+rm -f "$SCRUBHOME/config.json"
+mora -p "go" --model mock/leak --permission-mode bypass >/dev/null 2>&1
+contains "$(last_tool_msg)" "key=[REDACTED] gh=[REDACTED]" && ok "tool results are redacted before the model sees them" || bad "redaction: $(last_tool_msg)"
+SESSION_FILE="$(ls -t "$MORA_HOME"/sessions/*/*.jsonl | head -1)"
+if grep -q "ghp_abcdefghij" "$SESSION_FILE" || grep -q "key=secret-key" "$SESSION_FILE"; then bad "the session file holds a secret"; else ok "the session file holds no secret"; fi
+contains "$(cat "$SESSION_FILE")" "[REDACTED]" && ok "the session file has the redaction marks" || bad "session marks"
+
+echo "== usage: session entries, mora usage, pricing"
+USEHOME="$WORK/usehome"; mkdir -p "$USEHOME"
+echo '{"pricing": {"mock/default": {"input": 1.0, "output": 2.0, "cache_read": 0.5}}}' > "$USEHOME/config.json"
+MORA_HOME="$USEHOME" mora -p "Read hello.txt and tell me what it says" --model mock/default >/dev/null 2>&1
+USE_FILE="$(ls -t "$USEHOME"/sessions/*/*.jsonl | head -1)"
+[ "$(grep -c '"custom_type":"usage"' "$USE_FILE")" = 2 ] && ok "one usage entry per model call in the session file" || bad "usage entries: $(grep -c custom_type "$USE_FILE")"
+contains "$(cat "$USE_FILE")" '"model":"mock/default"' && ok "the usage entry names the model" || bad "usage model"
+OUT="$(MORA_HOME="$USEHOME" mora usage --json 2>&1)"
+[ "$("${PY[@]}" -c 'import json,sys; d=json.loads(sys.argv[1]); print(d["total"]["turns"], d["by_model"]["mock/default"]["input"] > 0, d["total"]["cost"] > 0)' "$OUT")" = "2 True True" ] && ok "mora usage --json totals turns, tokens and cost" || bad "usage json: $OUT"
+OUT="$(MORA_HOME="$USEHOME" mora usage 2>&1)"
+contains "$OUT" "mock/default" && contains "$OUT" "day" && ok "mora usage prints a table by model and by day" || bad "usage table: $OUT"
+OUT="$(MORA_HOME="$USEHOME" mora usage --since 1h --json 2>&1)"
+contains "$OUT" '"turns":2' && ok "--since keeps recent turns" || bad "since: $OUT"
+OUT="$(MORA_HOME="$WORK/emptyhome" mora usage 2>&1)"
+contains "$OUT" "No usage recorded" && ok "no sessions: says so" || bad "empty usage: $OUT"
+mora usage --since bogus >/dev/null 2>"$WORK/err_since"; RC=$?
+[ "$RC" = 1 ] && contains "$(cat "$WORK/err_since")" "--since" && ok "a bad --since is an error" || bad "bad since (rc $RC)"
+
+echo "== notify: program called at the end of the turn"
+NOTEHOME="$WORK/notehome"; mkdir -p "$NOTEHOME"
+cat > "$WORK/notify.sh" <<NOTE
+#!/bin/sh
+printf '%s' "\$1" > "$WORK/notify_arg.txt"
+NOTE
+echo "{\"notify\": [\"sh\", \"$WORK/notify.sh\"]}" > "$NOTEHOME/config.json"
+MORA_HOME="$NOTEHOME" mora -p "Read hello.txt and tell me what it says" --model mock/default >/dev/null 2>&1
+NOTE_ARG="$(cat "$WORK/notify_arg.txt" 2>/dev/null)"
+[ "$("${PY[@]}" -c 'import json,sys; d=json.loads(sys.argv[1]); print(d["type"], d["cwd"] == sys.argv[2], d["input_messages"], d["usage"]["input"] > 0, "hello from mora" in d["last_assistant_message"], bool(d["session_id"]), d["duration_ms"] >= 0)' "$NOTE_ARG" "$PROJ")" = "agent-turn-complete True 1 True True True True" ] && ok "notify gets the turn summary as JSON in the last argument" || bad "notify payload: $NOTE_ARG"
+echo '{"notify": ["/nonexistent/notify-prog"]}' > "$NOTEHOME/config.json"
+OUT="$(MORA_HOME="$NOTEHOME" mora -p "hi" --model mock/plain --no-session 2>"$WORK/err_notify")"; RC=$?
+[ "$RC" = 0 ] && ! contains "$(cat "$WORK/err_notify")" "notify" && { contains "$(cat "$NOTEHOME/debug.log")" "cannot start" || contains "$(cat "$NOTEHOME/debug.log")" "exited with"; } && ok "a failing notify program never reaches the screen, only debug.log" || bad "notify failure (rc $RC): $(cat "$WORK/err_notify")"
+
+echo "== model roles and key rotation"
+OUT="$(mora -p "Read hello.txt and tell me what it says" --role default=mock/default --no-session 2>/dev/null)"
+contains "$OUT" "hello from mora" && ok "--role default=... picks the main model" || bad "--role default: $OUT"
+[ "$(req_query 'posts[-1]["body"]["model"]')" = "default" ] && ok "the role's model id reaches the provider" || bad "role model id"
+mora -p "hi" --role tiny=mock/default --no-session >/dev/null 2>"$WORK/err_role"
+[ "$?" != 0 ] && contains "$(cat "$WORK/err_role")" "unknown role" && ok "an unknown role is refused" || bad "unknown role: $(cat "$WORK/err_role")"
+mora -p "hi" --model smol --no-session >/dev/null 2>"$WORK/err_role2"
+[ "$?" != 0 ] && contains "$(cat "$WORK/err_role2")" "role \`smol\` is not set" && ok "an unset role is named in the error" || bad "unset role: $(cat "$WORK/err_role2")"
+OUT="$(MOCK_KEY_2=second-key mora -p "Read hello.txt and tell me what it says" --model mock/default --no-session -v 2>"$WORK/err_rot")"
+contains "$OUT" "hello from mora" && ! contains "$(cat "$WORK/err_rot")" "secret-key" && ok "extra key variables work and no key is printed with -v" || bad "extra keys: $(cat "$WORK/err_rot")"
 
 echo
 echo "e2e: $PASS passed, $FAIL failed"
