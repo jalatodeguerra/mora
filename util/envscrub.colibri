@@ -157,17 +157,66 @@ pub fn current(p: Policy, keep: List[str] = []) -> List[str] {
     return out
 }
 
-/// The values of this process's secret-named variables that are long enough to be worth matching
-/// (at least 8 characters), also those the allow list lets through.
+/// Name words that make a variable's value a secret for the redactor (the provider-prefix
+/// families like `AWS_REGION` or `ANTHROPIC_BASE_URL` are scrubbed from children but hold
+/// ordinary values, so they are not masked in text).
+const REDACT_MARKERS = ["KEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL", "AUTH"]
+
+/// Whether the value of variable `name` is worth masking in text: the name has a marker word
+/// (or is `DATABASE_URL`) and the value is at least 8 characters, not all digits, not
+/// low-entropy (fewer than 6 distinct characters) and not a path or a URL without credentials.
+pub fn worth_masking(name: str, value: str) -> bool {
+    let n = name.to_upper()
+    if KEEP.contains(n) || !is_secret_name(n) {
+        return false
+    }
+    let mut marked = n == "DATABASE_URL"
+    for m in REDACT_MARKERS {
+        if n.contains(m) {
+            marked = true
+        }
+    }
+    if !marked {
+        return false
+    }
+    let v = value.trim()
+    if v.len() < 8 {
+        return false
+    }
+    let chars = v.chars().map(fn(c) => "{c}")
+    if chars.all(fn(c) => c >= "0" && c <= "9") {
+        return false
+    }
+    let distinct: List[str] = []
+    for c in chars {
+        if !distinct.contains(c) {
+            distinct.push(c)
+        }
+    }
+    if distinct.len() < 6 {
+        return false
+    }
+    if v.starts_with("/") || v.starts_with("~") || v.starts_with("./") || v.starts_with("../") {
+        return false
+    }
+    if v.contains("://") {
+        let rest = v[v.find("://").expect("found") + 3..v.len()]
+        let host_end = rest.find("/") or rest.len()
+        if !rest[0..host_end].contains("@") {
+            return false
+        }
+    }
+    return true
+}
+
+/// The values of this process's variables that the redactor should mask (see `worth_masking`),
+/// also those the allow list lets through.
 pub fn secret_values() -> List[str] {
     let out: List[str] = []
     let vars = os.vars()
     for n in vars.keys() {
-        if !is_secret_name(n) {
-            continue
-        }
         let v = (vars.get(n) or "").trim()
-        if v.len() >= 8 && !out.contains(v) {
+        if worth_masking(n, v) && !out.contains(v) {
             out.push(v)
         }
     }
@@ -287,6 +336,20 @@ test "secret names: patterns, known families, exact names, case" {
     ] {
         assert(!is_secret_name(n), n)
     }
+}
+
+test "worth_masking: marker names with secret-looking values only" {
+    assert(worth_masking("OPENAI_API_KEY", "sk-abc123XYZ789qwerty"))
+    assert(worth_masking("DATABASE_URL", "postgres://u:pw1234@db:5432/x"))
+    assert(!worth_masking("DATABASE_URL", "postgres://db:5432/x"))
+    assert(!worth_masking("AWS_REGION", "eu-central-1"))
+    assert(!worth_masking("ANTHROPIC_BASE_URL", "https://proxy.example.com/v1"))
+    assert(!worth_masking("MY_TOKEN", "12345678901"))
+    assert(!worth_masking("MY_TOKEN", "short"))
+    assert(!worth_masking("MY_TOKEN", "aaaaaaaabbbbbbbb"))
+    assert(!worth_masking("MY_TOKEN", "/var/run/secrets/token"))
+    assert(!worth_masking("SSH_AUTH_SOCK", "/tmp/ssh-XXXX/agent.1234"))
+    assert(!worth_masking("EDITOR", "vim-with-long-name"))
 }
 
 test "allow list: exact names and prefixes, case-insensitive" {

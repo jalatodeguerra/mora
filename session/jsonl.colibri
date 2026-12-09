@@ -201,9 +201,10 @@ impl store.SessionStore for JsonlStore {
         } else {
             o.val("data", entry.data)
         }
-        // masked in the encoded line: the masks are plain text, and key shapes have no characters
-        // that JSON escapes
-        let line = "{self.redactor.apply(jsonx.stable_encode(o.build()))}\n"
+        // masked in the strings of the value tree, before encoding: a secret with a quote or a
+        // backslash is still found, and numbers cannot be touched
+        let masked = jsonx.map_strings(o.build(), fn(t) => self.redactor.apply(t))
+        let line = "{jsonx.stable_encode(masked)}\n"
         if self.started {
             fs.append(self.path, line)?
             return ok(id)

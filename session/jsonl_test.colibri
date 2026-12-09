@@ -3,6 +3,7 @@ import json
 import agent.compaction
 import agent.store
 import agent.testkit
+import util.jsonx
 import util.redact
 import ai.types
 import session.jsonl
@@ -190,4 +191,26 @@ test "the session file never holds known secrets or key shapes, and still loads"
     assert(entries.len() >= 4)
     // the per-turn usage entries are in the file too
     assert(entries.any(fn(e) => testkit.is_usage(e)))
+}
+
+test "masking works inside the value tree: quotes and backslashes in a secret, numbers intact" {
+    let home = fs.make_temp_dir("mora-home-").expect("tmp")
+    defer fs.remove_tree(home)
+    let s = jsonl.JsonlStore.create(home, "/work/proj").expect("create")
+    let secret = "pa\"ss\\word-0123456789"
+    s.set_redactor(redact.Redactor.with_values([secret]))
+    let o = jsonx.obj()
+    o.int("count", 12345678)
+    o.str("text", "the pass is {secret}!")
+    let _ = s.append(
+        store.Entry { id: "", parent_id: none, kind: store.KIND_CUSTOM, data: o.build() },
+    )
+        .expect("append")
+    let _ = s.flush()
+    let text = fs.read(s.path).expect("read")
+    assert(!text.contains("0123456789"))
+    assert(text.contains("12345678"))
+    let back = s.load().expect("load")
+    assert_eq(jsonx.get_str(back[0].data, "text"), some("the pass is [REDACTED]!"))
+    assert_eq(jsonx.get_int(back[0].data, "count"), some(12345678))
 }
