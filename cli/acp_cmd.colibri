@@ -82,10 +82,9 @@ pub struct Options {
     /// Masks secrets (see `util.redact`); patterns only by default.
     pub redactor: redact.Redactor = redact.Redactor.new()
     pub pricing: Map[str, usage.Price] = Map[str, usage.Price]()
+    /// `memory.max_chars`: characters of saved notes injected per scope.
+    pub memory_max_chars: int = memstore.DEFAULT_MAX_CHARS
 }
-
-/// Token budget of the saved notes block of a session.
-pub const MEMORY_PROMPT_TOKENS = 400
 
 /// The line source of the transport: the next line of stdin. `io.read_line` suspends only the
 /// calling coroutine, so the server keeps reading `session/cancel` while a prompt runs.
@@ -114,8 +113,10 @@ fn build_session(o: Options, a: server.BuildArgs) -> server.Built {
         for t in memtools.tools_for(mp) {
             tool_list.push(t)
         }
+        // no `session_search` in ACP: the bots of a shared cwd would read each other's (and
+        // every other project's) conversations
         memory_section = memstore.prompt_hint()
-        memory_notes = memstore.notes_block(memstore.load_all(mp), MEMORY_PROMPT_TOKENS)
+        memory_notes = memstore.notes_block(memstore.load_all(mp), o.memory_max_chars)
     }
     let lsp_setup = match setup.install(
         tool_list,

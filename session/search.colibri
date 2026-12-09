@@ -1,0 +1,279 @@
+/// Search over past session files: what the user said and what the assistant answered (tool
+/// calls and tool results are not searched). Used by the `session_search` tool, `mora sessions
+/// search` and `/resume <words>`. No index: the files of the project (or of every project) are
+/// read and scanned, newest first.
+///
+/// A session matches when every query word occurs in it (case-insensitive, parts of words
+/// count). Matches are ranked by how often the words occur, then by recency.
+import fs
+import json
+import session.jsonl
+import util.jsonx
+import util.text
+
+/// Session files scanned at most (the newest ones).
+pub const MAX_FILES = 400
+
+/// Snippets kept per session.
+pub const MAX_SNIPPETS = 3
+
+/// Characters around a match shown in a snippet.
+const SNIPPET_BEFORE = 60
+const SNIPPET_AFTER = 120
+
+/// A session that matches.
+pub struct Hit {
+    pub id: str
+    pub path: str
+    /// Working directory from the session header.
+    pub cwd: str
+    /// `2026-12-08 15:30`, from the file name.
+    pub date: str
+    /// The first real user message, on one line (cut at 100 characters).
+    pub title: str
+    pub score: int
+    pub snippets: List[str]
+}
+
+/// The words of a query, lower-case; quotes around words are dropped.
+pub fn terms(query: str) -> List[str] {
+    let out: List[str] = []
+    for w in query.to_lower().split(" ") {
+        let t = w.trim().trim_matches("\"").trim_matches("'")
+        if !t.is_empty() && !out.contains(t) {
+            out.push(t)
+        }
+    }
+    return out
+}
+
+/// Occurrences of `needle` in `hay` (both lower-case), not overlapping.
+fn count_in(hay: str, needle: str) -> int {
+    let mut n = 0
+    let mut from = 0
+    while from < hay.len() {
+        let at = text.find_near(hay, needle, from) or break
+        n += 1
+        from = at + needle.len()
+    }
+    return n
+}
+
+/// What one session file contributes: its searchable messages as `(role, text)`.
+pub fn messages_of(contents: str) -> List[(str, str)] {
+    let out: List[(str, str)] = []
+    for line in contents.lines() {
+        if !line.contains("\"type\":\"message\"") {
+            continue
+        }
+        let v = json.parse(line) or continue
+        let m = v.get("message") or continue
+        let role = jsonx.get_str(m, "role") or ""
+        if role != "user" && role != "assistant" {
+            continue
+        }
+        let t = jsonx.get_str(m, "text") or (jsonx.get_str(m, "content") or "")
+        let trimmed = t.trim()
+        if trimmed.is_empty() || trimmed.starts_with("<system-reminder>") {
+            continue
+        }
+        // the summary a compaction leaves is not something anyone said
+        if trimmed.starts_with("[Summary of the earlier conversation") {
+            continue
+        }
+        out.push((role, t))
+    }
+    return out
+}
+
+/// A window of `t` around byte `at`, on one line.
+fn snippet(t: str, at: int, role: str) -> str {
+    let from = text.floor_boundary(t, if at > SNIPPET_BEFORE { at - SNIPPET_BEFORE } else { 0 })
+    let to = text.floor_boundary(t, at + SNIPPET_AFTER)
+    let body = t[from..to].replace("\r", " ").replace("\n", " ").trim()
+    let pre = if from > 0 { "..." } else { "" }
+    let post = if to < t.len() { "..." } else { "" }
+    return "{role}: {pre}{body}{post}"
+}
+
+/// Scans the messages of one session for `words`: `(score, snippets)`, score 0 when some word
+/// is missing. Snippets come from the messages containing the most words.
+pub fn scan(msgs: List[(str, str)], words: List[str]) -> (int, List[str]) {
+    if words.is_empty() {
+        return (0, [])
+    }
+    let found = Set[str]()
+    let mut score = 0
+    // (words in the message, snippet): the best messages give the snippets
+    let cands: List[(int, str)] = []
+    for (role, t) in msgs {
+        let low = t.to_lower()
+        let mut here = 0
+        let mut first = -1
+        for w in words {
+            let n = count_in(low, w)
+            if n > 0 {
+                found.add(w)
+                score += n
+                here += 1
+                let at = text.find_near(low, w, 0) or 0
+                if first < 0 || at < first {
+                    first = at
+                }
+            }
+        }
+        if here > 0 {
+            // positions of the lower-cased copy are the original's unless lower-casing changed a
+            // character's width
+            let src = if low.len() == t.len() { t } else { low }
+            cands.push((here, snippet(src, first, role)))
+        }
+    }
+    if found.len() < words.len() {
+        return (0, [])
+    }
+    let best = cands.sorted_by(fn(a, b) => b.0.cmp(a.0))
+    let snips: List[str] = []
+    for c in best {
+        if snips.len() >= MAX_SNIPPETS {
+            break
+        }
+        snips.push(c.1)
+    }
+    return (score, snips)
+}
+
+/// `2026-12-08 15:30` from `20261208T153045_ab12cd34.jsonl`; the name itself when it does not
+/// look so.
+pub fn date_of(file_name: str) -> str {
+    let base = file_name.split("_")[0]
+    if base.len() < 13 || !base.contains("T") {
+        return file_name
+    }
+    let d = base.get(0..8) or return file_name
+    let t = base.get(9..13) or return file_name
+    return "{d.get(0..4) or ""}-{d.get(4..6) or ""}-{d.get(6..8) or ""} {t.get(0..2) or ""}:{t.get(2..4) or ""}"
+}
+
+/// The session files to scan, newest first: `(path, file name)`.
+fn files_of(home: str, cwd: str, all: bool) -> List[(str, str)] {
+    let dirs: List[str] = []
+    let root = "{home}/sessions"
+    if all {
+        for d in fs.list(root) or [] {
+            if fs.is_dir("{root}/{d}") {
+                dirs.push("{root}/{d}")
+            }
+        }
+    } else {
+        dirs.push("{root}/{jsonl.cwd_slug(cwd)}")
+    }
+    let out: List[(str, str)] = []
+    for dir in dirs {
+        for n in fs.list(dir) or [] {
+            if n.ends_with(".jsonl") {
+                out.push(("{dir}/{n}", n))
+            }
+        }
+    }
+    // file names start with the timestamp
+    let sorted = out.sorted_by(fn(a, b) => b.1.cmp(a.1))
+    return sorted.iter().take(MAX_FILES).to_list()
+}
+
+/// The sessions of `cwd` (every project when `all`) that match `query`, best first, at most
+/// `limit`. `skip` is a session file left out (the one that is open).
+pub fn search(
+    home: str,
+    cwd: str,
+    query: str,
+    all: bool,
+    limit: int,
+    skip: str = "",
+) -> List[Hit] {
+    let words = terms(query)
+    let hits: List[Hit] = []
+    if words.is_empty() {
+        return hits
+    }
+    for (path, name) in files_of(home, cwd, all) {
+        if path == skip {
+            continue
+        }
+        let contents = fs.read(path) or continue
+        let msgs = messages_of(contents)
+        let (score, snips) = scan(msgs, words)
+        if score == 0 {
+            continue
+        }
+        let header = json.parse(contents.lines().first() or "") or jsonx.empty_obj()
+        let mut title = ""
+        for (role, t) in msgs {
+            if role == "user" {
+                title = t.replace("\n", " ").trim()
+                break
+            }
+        }
+        hits.push(
+            Hit {
+                id: jsonx.get_str(header, "id") or name,
+                path: path,
+                cwd: jsonx.get_str(header, "cwd") or "",
+                date: date_of(name),
+                title: if title.len() > 100 {
+                    "{text.truncate_bytes(title, 100)}..."
+                } else {
+                    title
+                },
+                score: score,
+                snippets: snips,
+            },
+        )
+    }
+    let ranked = hits.sorted_by(
+        fn(a, b) => if a.score != b.score {
+            b.score.cmp(a.score)
+        } else if a.date != b.date {
+            b.date.cmp(a.date)
+        } else {
+            a.id.cmp(b.id)
+        },
+    )
+    return ranked.iter().take(limit).to_list()
+}
+
+/// The hits as text for the model or the terminal.
+pub fn render(hits: List[Hit], show_cwd: bool) -> str {
+    if hits.is_empty() {
+        return "No matching sessions."
+    }
+    let sb = StrBuilder()
+    for h in hits {
+        sb.push("{h.id}  {h.date}  {h.title}")
+        if show_cwd && !h.cwd.is_empty() {
+            sb.push("  ({h.cwd})")
+        }
+        sb.push("\n")
+        for s in h.snippets {
+            sb.push("    {s}\n")
+        }
+    }
+    return sb.to_str()
+}
+
+/// The hits as a JSON array.
+pub fn to_json(hits: List[Hit]) -> str {
+    let items: List[json.Value] = []
+    for h in hits {
+        let o = jsonx.obj()
+        o.str("id", h.id)
+        o.str("path", h.path)
+        o.str("cwd", h.cwd)
+        o.str("date", h.date)
+        o.str("title", h.title)
+        o.int("score", h.score)
+        o.list("snippets", h.snippets.map(fn(s) => json.Value.str(s)))
+        items.push(o.build())
+    }
+    return jsonx.stable_encode(json.Value.list(items))
+}

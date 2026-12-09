@@ -34,6 +34,11 @@ pub class Panel {
     pub typing: bool = false
     /// The whole question is shown (key `e`), not its first `MAX_QUESTION_ROWS` lines.
     pub expanded: bool = false
+    /// A text shown under the question with its line breaks (a skill the user is asked to
+    /// approve): `e` shows it, PageUp / PageDown scroll it.
+    pub detail: str = ""
+    /// First line of the detail shown.
+    pub qtop: int = 0
 }
 
 impl Panel {
@@ -114,6 +119,14 @@ impl Panel {
                 self.sel = (self.sel + 1) % n
                 return Step.Idle
             }
+            .PageUp => {
+                self.qtop = (self.qtop - 5).max(0)
+                return Step.Idle
+            }
+            .PageDown => {
+                self.qtop += 5
+                return Step.Idle
+            }
             .Enter => {
                 if self.is_multi() {
                     if self.other_checked() {
@@ -128,6 +141,7 @@ impl Panel {
                 let s = "{c}"
                 if s == "e" {
                     self.expanded = !self.expanded
+                    self.qtop = 0
                     return Step.Idle
                 }
                 if s == " " && self.is_multi() {
@@ -240,6 +254,42 @@ impl Panel {
         }
         if !has_options {
             return out
+        }
+        if !self.detail.is_empty() {
+            let dl = textutil.display_safe(self.detail).split("\n")
+            if self.expanded {
+                // two rows stay for the options
+                let room = (max - out.len() - 2).max(1)
+                let top = self.qtop.min((dl.len() - room).max(0))
+                let end = (top + room).min(dl.len())
+                for i in top..end {
+                    if i == end - 1 && end < dl.len() {
+                        out.push(
+                            viewkit.fit(
+                                viewkit.paint(
+                                    st,
+                                    viewkit.Tone.Dim,
+                                    "  … {dl.len() - i} more lines (PgDn scrolls)",
+                                ),
+                                w,
+                            ),
+                        )
+                    } else {
+                        out.push(viewkit.fit("  │ {dl[i]}", w))
+                    }
+                }
+            } else {
+                out.push(
+                    viewkit.fit(
+                        viewkit.paint(
+                            st,
+                            viewkit.Tone.Dim,
+                            "  e reads the text ({dl.len()} lines)",
+                        ),
+                        w,
+                    ),
+                )
+            }
         }
         let mut label_w = 0
         for o in self.q.options {
@@ -465,5 +515,57 @@ test "a permission question: options with descriptions, the last row says No, an
     assert_eq(picked(p2.submit_text("use the docker target")), ([], some("use the docker target")))
     for r in p.render(40, st) {
         assert(viewkit.width(r) <= 40)
+    }
+}
+
+/// The review panel of the learning loop: one checkbox per proposed change (`labels`, with
+/// `whys` as descriptions). Memory changes start checked, so Enter accepts them and Space drops
+/// one; a row with `unchecked[i]` (a skill: it is instructions that every later session
+/// follows) starts unchecked and has to be selected on purpose. `detail` (a skill's text) is
+/// part of the question: `e` expands it and PageUp / PageDown scroll it.
+pub fn review_panel(
+    labels: List[str],
+    whys: List[str],
+    unchecked: List[bool] = [],
+    detail: str = "",
+) -> Panel {
+    let opts: List[ask.Choice] = []
+    for i in 0..labels.len() {
+        opts.push(ask.Choice { label: labels[i], description: whys.get(i) or "" })
+    }
+    let p = Panel.new(
+        ask.Question {
+            header: "memory review",
+            text: "mora noticed things worth keeping. Space toggles an item, Enter applies the selected ones, Esc dismisses all.",
+            kind: ask.Kind.Multi,
+            options: opts,
+        },
+    )
+    p.detail = detail
+    for i in 0..opts.len() {
+        p.checked[i] = !(unchecked.get(i) or false)
+    }
+    return p
+}
+
+test "review panel: skills start unchecked, memory rows checked, the detail is expandable" {
+    let st = viewkit.Style { color: false }
+    let body = (0..30).map(fn(i) => "step {i}").join("\n")
+    let p = review_panel(["add (project): x", "skill s: d"], ["", ""], [false, true], body)
+    assert_eq(p.picked(), ["add (project): x"])
+    assert(!p.render(60, st, 12).join("\n").strip_ansi().contains("step 20"))
+    assert(p.render(60, st, 12).join("\n").strip_ansi().contains("e reads the text (30 lines)"))
+    let _ = p.key(ch('e'))
+    assert(p.expanded)
+    let one = p.render(60, st, 12).join("\n").strip_ansi()
+    assert(one.contains("step 0"))
+    assert(!one.contains("step 25"))
+    let _ = p.key(k(.PageDown))
+    let _ = p.key(k(.PageDown))
+    let two = p.render(60, st, 12).join("\n").strip_ansi()
+    assert(two.contains("step 10"))
+    assert(!two.contains("step 0\n"))
+    for r in p.render(60, st, 12) {
+        assert(viewkit.width(r) <= 60)
     }
 }

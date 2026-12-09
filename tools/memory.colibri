@@ -79,7 +79,7 @@ impl tool.Tool for SaveTool {
         }
         let scope = jsonx.get_str(args, "scope") or mem.PROJECT
         let pinned = jsonx.get_bool(args, "pinned") or false
-        let m = match mem.save(
+        let (m, updated) = match mem.save_ex(
             self.paths,
             content,
             tag_list(args),
@@ -88,6 +88,13 @@ impl tool.Tool for SaveTool {
         ) {
             ok(m)  => m
             err(e) => return ok(tool.ToolResult.error("Cannot save: {e.message()}"))
+        }
+        if updated {
+            return ok(
+                tool.ToolResult.text(
+                    "Updated {m.scope} memory {m.id} (it was almost the same as this note).",
+                ),
+            )
         }
         return ok(tool.ToolResult.text("Saved {m.scope} memory {m.id}."))
     }
@@ -122,6 +129,8 @@ impl tool.Tool for SearchTool {
         if hits.is_empty() {
             return ok(tool.ToolResult.text("No matching memories."))
         }
+        // what a search returns counts as used (stamped in a separate file; the notes are not rewritten)
+        let _ = mem.touch(self.paths, hits.map(fn(h) => h.memory.id))
         let lines = hits.map(
             fn(
                 h,

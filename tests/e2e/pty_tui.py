@@ -24,14 +24,14 @@ def check(name, cond, extra=""):
     print(("  ok   " if cond else "  FAIL ") + name + ("" if cond else " " + extra))
 
 
-def start(extra_args, env_extra=None):
+def start(extra_args, env_extra=None, memory=False):
     pid, fd = pty.fork()
     if pid == 0:
         env = dict(os.environ, MOCK_KEY="secret-key", TERM="xterm-256color")
         env.update(env_extra or {})
         argv = [colibri, "run", root, "--", "--cwd", proj, "--base-url", base,
                 "--api-key-env", "MOCK_KEY", "--edit-mode", "replace", "--no-lsp",
-                "--no-memory"] + extra_args
+                ] + ([] if memory else ["--no-memory"]) + extra_args
         os.execvpe(colibri, argv, env)
     fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
     return pid, fd
@@ -1257,6 +1257,106 @@ for how in ("ctrl+z", "kill -TSTP"):
     t.send("\x04")
     code = t.finish()
     check(how + ": mora exits cleanly afterwards", code == 0, str(code))
+
+
+# ---- learning loop: /exit reflects, the review panel applies or dismisses ----
+import shutil
+import tempfile
+
+for how in ("accept", "dismiss", "nosave"):
+    lhome = tempfile.mkdtemp(prefix="mora-learn-")
+    with open(lhome + "/config.json", "w") as f:
+        f.write('{"memory": {"reflect": "suggest"}}')
+    shutil.rmtree(proj + "/.mora", ignore_errors=True)
+    t = Term(*start(["--model", "mock/default", "--no-session"], {"MORA_HOME": lhome}, memory=True))
+    t.wait_for("coding agent")
+    t.pump(0.3)
+    t.send("Read hello.txt and tell me what it says\r")
+    check("reflect %s: the run finishes" % how, t.wait_for("hello from mora"))
+    t.pump(0.5)
+    t.send("/exit\r")
+    check("reflect %s: /exit shows the review panel" % how, t.wait_for("memory review"))
+    t.pump(0.5)
+    shown = t.buf.decode(errors="replace")
+    check("reflect %s: the panel lists the note and the skill" % how,
+          "E2E learned fact" in shown and "e2e-skill" in shown, shown[-600:])
+    check("reflect %s: nothing is written before approval" % how,
+          not os.path.exists(proj + "/.mora/memory.jsonl"))
+    if how == "dismiss":
+        t.send("\x1b")
+    else:
+        # the skill row starts unchecked: select it on purpose (Down, Space), then Enter
+        t.send("\x1b[B")
+        t.send(" ")
+        t.pump(0.3)
+        t.send("\r")
+        check("reflect %s: a selected skill asks where to save it, with the skill text" % how,
+              t.wait_for("Save the skill"), t.buf.decode(errors="replace")[-600:])
+        shown = t.buf.decode(errors="replace")
+        check("reflect %s: Do not save is offered last" % how, "Do not save" in shown)
+        # Enter takes the highlighted default (Do not save); 1 is an explicit choice of Global
+        t.send("1" if how == "accept" else "\r")
+    code = t.finish()
+    check("reflect %s: mora exits cleanly" % how, code == 0, str(code))
+    mem_file = proj + "/.mora/memory.jsonl"
+    skill = lhome + "/skills/e2e-skill/SKILL.md"
+    if how == "accept":
+        check("reflect accept: the note is saved", os.path.exists(mem_file) and "E2E learned fact" in open(mem_file).read())
+        check("reflect accept: the skill is saved only after the explicit choice", os.path.exists(skill))
+    elif how == "nosave":
+        check("reflect nosave: the note is saved, the skill is not (the default is Do not save)",
+              os.path.exists(mem_file) and not os.path.exists(skill))
+    else:
+        check("reflect dismiss: nothing is saved", not os.path.exists(mem_file) and not os.path.exists(skill))
+    shutil.rmtree(lhome, ignore_errors=True)
+    shutil.rmtree(proj + "/.mora", ignore_errors=True)
+
+# --- scenario: /agents, the on-demand subagent panel (list, transcript, steer, kill) ---------
+pid, fd = start(["--model", "mock/slowtask", "--no-session"])
+t = Term(pid, fd)
+t.wait_for("coding agent")
+t.pump(0.3)
+t.send("delegate")
+time.sleep(0.2)
+t.send("\r")
+check("/agents: the live area shows the running subagent", wait_plain(t, "slow research", 30), tail(t))
+t.send("/agents")
+time.sleep(0.3)
+t.send("\r")
+check("/agents: the panel lists the running subagent", wait_plain(t, "agents  1 running, 0 finished", 10), tail(t))
+t.pump(0.5)
+txt = "\n".join(screen_of(t).rows)
+check("/agents: row shows state, agent, task and model", "running" in txt and "general" in txt and "slow research" in txt and "slowtask" in txt, txt)
+check("/agents: the composer and the panel are on screen together", "Esc close" in txt, txt)
+t.send("s")
+t.pump(0.3)
+t.send("focus on the tests")
+time.sleep(0.2)
+t.send("\r")
+check("/agents: steering reaches the child", wait_plain(t, "steering t1", 10), tail(t))
+t.send("\r")
+t.pump(0.5)
+txt = "\n".join(screen_of(t).rows)
+check("/agents: Enter shows the read-only transcript with the task and the steer line",
+      "research the thing slowly" in txt and "steer: focus on the tests" in txt and "digging" in txt, txt)
+t.send("\x1b")
+t.pump(0.3)
+t.send("k")
+check("/agents: k asks to confirm first", wait_plain(t, "press k again", 10), tail(t))
+t.send("k")
+check("/agents: k again kills the child", wait_plain(t, "killing t1", 10), tail(t))
+check("/agents: the row turns cancelled", wait_plain(t, "cancelled", 10), tail(t))
+t.pump(0.4)
+txt = "\n".join(screen_of(t).rows)
+check("/agents: counts move to finished", "0 running, 1 finished" in txt, txt)
+t.send("\x1b")
+check("/agents: the parent continues with the cancelled result", wait_plain(t, "task said: Error: cancelled by the user", 20), tail(t))
+t.pump(0.4)
+txt = "\n".join(screen_of(t).rows)
+check("/agents: Esc closed the panel", "Esc close" not in txt, txt)
+t.send("\x03")
+t.send("\x04")
+t.finish()
 
 
 sys.exit(0 if all(RESULTS) else 1)

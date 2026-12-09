@@ -8,7 +8,10 @@ import ai.providers
 import agent.rewind
 import resources.skills
 import resources.templates
+import agent.store as agent_store
+import ai.types
 import session.jsonl
+import session.search as session_search
 import tui.commands
 import util.jsonx
 
@@ -230,6 +233,25 @@ pub fn session_items(
     return out
 }
 
+/// `/resume <words>` rows: the sessions of `cwd` whose messages contain every word, best match
+/// first (`value` is the file path, `label` the title, `desc` the date and the first snippet).
+pub fn search_items(
+    home: str,
+    cwd: str,
+    query: str,
+    current_path: str,
+    limit: int,
+) -> List[commands.MenuItem] {
+    let hits = session_search.search(home, cwd, query, false, limit, current_path)
+    return hits.map(
+        fn(h) => commands.MenuItem {
+            value: h.path,
+            label: h.title,
+            desc: "{h.date}  {h.snippets.first() or ""}",
+        },
+    )
+}
+
 /// `/rewind` rows: the user messages of a branch as `turns` gives them (newest first); `value` is
 /// the entry id, `label` the text on one line.
 pub fn rewind_items(turns: List[rewind.Turn]) -> List[commands.MenuItem] {
@@ -388,4 +410,31 @@ test "git_branch follows .git folders, worktree gitdir files, parents and missin
     assert_eq(git_branch("{dir}/w"), "wt")
     fs.create_dir("{dir}/none").expect("d")
     assert_eq(git_branch("{dir}/none/x"), "")
+}
+
+test "resume search rows come from the sessions that mention every word" {
+    let home = fs.make_temp_dir("mora-src-").expect("tmp")
+    defer fs.remove_tree(home)
+    for (q, a) in [("fix the parser", "done, parser fixed"), ("style the page", "css done")] {
+        let st = jsonl.JsonlStore.create(home, "/w/p").expect("create")
+        let _ = st.append(
+            agent_store.Entry { id: "", parent_id: none, message: types.Message.user(q) },
+        )
+            .expect("a")
+        let _ = st.append(
+            agent_store.Entry {
+                id: "",
+                parent_id: none,
+                message: types.Message.Assistant(msg: types.AssistantMessage { text: a }),
+            },
+        )
+            .expect("b")
+    }
+    let rows = search_items(home, "/w/p", "parser", "", 10)
+    assert_eq(rows.len(), 1)
+    assert_eq(rows[0].label, "fix the parser")
+    assert(rows[0].desc.contains("parser"))
+    assert(rows[0].value.ends_with(".jsonl"))
+    assert(search_items(home, "/w/p", "parser css", "", 10).is_empty())
+    assert(search_items(home, "/w/p", "parser", rows[0].value, 10).is_empty())
 }

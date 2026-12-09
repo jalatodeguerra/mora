@@ -24,6 +24,7 @@ import agent.permhooks
 import agent.permissions
 import agent.loop
 import agent.provider
+import agent.reflect
 import agent.rules
 import agent.structured
 import agent.tool
@@ -52,11 +53,15 @@ import mcp.config as mcp_config
 import mcp.tools as mcp_tools
 import session.jsonl
 import subagent.agents
+import subagent.registry
 import subagent.review
 import subagent.task_tool
 import tools.all
 import tools.ask_user
 import tools.memory as memtools
+import cli.learn
+import session.search as session_search
+import tools.session_search as session_tool
 import tools.sandbox
 import tools.web_fetch
 import tools.web_search
@@ -209,7 +214,10 @@ pub fn make_parser() -> args.Parser {
         help: "With `review`: review the changes since the merge base with this branch",
     )
     p.option("commit", help: "With `review`: review this commit")
-    p.flag("all", help: "With `models`: also list embedding models")
+    p.flag(
+        "all",
+        help: "With `models`: also list embedding models; with `sessions search`: every project",
+    )
     p.flag("version", help: "Print the version")
     return p
 }
@@ -315,6 +323,32 @@ fn usage_command(home: str, cfg: config.Config, since: str?, as_json: bool) -> i
     return 0
 }
 
+/// `mora sessions search <words> [--all] [--json]`: the sessions of this project (every project
+/// with `--all`) whose messages contain every word.
+fn sessions_command(
+    home: str,
+    redactor: redact.Redactor,
+    cwd: str,
+    positional: List[str],
+    all: bool,
+    as_json: bool,
+) -> int {
+    if positional.get(1) != some("search") || positional.len() < 3 {
+        return fail("usage: mora sessions search <words...> [--all] [--json]")
+    }
+    let query = positional[2..positional.len()].join(" ")
+    let hits = session_search.search(home, cwd, query, all, 20)
+    // what was said in old sessions may include secrets: the output is masked like what the
+    // model sees
+    if as_json {
+        io.write("{redactor.apply(session_search.to_json(hits))}\n")
+    } else {
+        io.write(redactor.apply(session_search.render(hits, all)))
+        io.write("\n")
+    }
+    return 0
+}
+
 /// What a front end needs to call `build`: the parsed command line and everything resolved from
 /// it and from the configuration so far.
 pub struct Wiring {
@@ -411,6 +445,17 @@ pub fn run(front: fn(Wiring) -> int) -> int {
     if is_subcommand(positional, parsed.option("prompt"), "usage", 1) {
         return usage_command(home, cfg, parsed.option("since"), parsed.flag("json"))
     }
+    if is_subcommand(positional, parsed.option("prompt"), "sessions", 99) {
+        let dir = parsed.option("cwd") or (os.cwd() or ".")
+        return sessions_command(
+            home,
+            secrets.redactor(reg, home),
+            dir,
+            positional,
+            parsed.flag("all"),
+            parsed.flag("json"),
+        )
+    }
     let edit_mode = parsed.option("edit-mode")
         or (os.env("MORA_EDIT_MODE") or (cfg.edit_mode or "hashline"))
     let sandbox_settings = match sandbox.parse_settings(
@@ -496,6 +541,7 @@ pub fn run(front: fn(Wiring) -> int) -> int {
                 permission_mode: parsed.option("permission-mode"),
                 redactor: redactor,
                 pricing: cfg.pricing,
+                memory_max_chars: cfg.memory_max_chars or memstore.DEFAULT_MAX_CHARS,
             },
         )
     }
@@ -615,6 +661,24 @@ pub fn run(front: fn(Wiring) -> int) -> int {
         outcome,
         int((time.now() - started) * 1000.0),
     )
+    // the learning loop is off in print mode unless `memory.reflect` is set; it only applies
+    // changes with the separate opt-in `memory.reflect_print: "auto"`
+    let reflect_mode = reflect.print_mode(cfg.memory_reflect, cfg.memory_reflect_print)
+    if reflect_mode != reflect.OFF
+        && !parsed.flag("no-memory")
+        && outcome.stop == types.StopReason.Stop {
+        let env = learn.Env {
+            home: home,
+            cwd: built.cwd,
+            backend: built.agent_cfg.backend,
+            roles: cfg.roles,
+            redactor: built.agent_cfg.redactor,
+            session_id: built.session_id,
+        }
+        for l in learn.headless(env, reflect_mode, agent) {
+            io.eprintln(l)
+        }
+    }
     agent.end("exit")
     built.close()
     // the process ends next: give the program a moment to finish
@@ -870,6 +934,12 @@ impl Built {
         return n
     }
 
+    /// The registry of running subagents (none with `--subagent-depth 0`).
+    pub fn controls(self) -> registry.Controls? {
+        let tt = self.task or return none
+        return some(tt.controls())
+    }
+
     /// The `task` tool as the reviewer sees it: only the read-only `reviewer` agent type, whose
     /// prompt is the bundled one or the user's / trusted project's `review.md`, and whose `bash`
     /// runs under the plan permission mode (reads and read-only commands only).
@@ -1012,8 +1082,12 @@ pub fn build(
         for t in memtools.tools_for(mp) {
             tool_list.push(t)
         }
+        tool_list.push(session_tool.SessionSearchTool { home: home })
         memory_section = memstore.prompt_hint()
-        memory_notes = memstore.notes_block(memstore.load_all(mp), MEMORY_PROMPT_TOKENS)
+        memory_notes = memstore.notes_block(
+            memstore.load_all(mp),
+            cfg.memory_max_chars or memstore.DEFAULT_MAX_CHARS,
+        )
     }
     let templates_found = templates.discover(
         home,
@@ -1200,9 +1274,6 @@ pub fn build(
     }
     return ok(built)
 }
-
-/// Token budget of the saved notes block of a session.
-pub const MEMORY_PROMPT_TOKENS = acp_cmd.MEMORY_PROMPT_TOKENS
 
 /// The advisor from `--advisor` / `--advisor-every`, then `config.json`; none when no model is named.
 pub fn advisor_settings(parsed: args.Parsed, cfg: config.Config) -> Result[advisor.Settings?] {

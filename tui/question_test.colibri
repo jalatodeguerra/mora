@@ -1,0 +1,32 @@
+import term
+import tui.question
+
+fn key(code: term.KeyCode) -> term.Key {
+    return term.Key { code: code, shift: false, alt: false, ctrl: false }
+}
+
+test "the review panel starts with everything checked; Space drops an item; Enter applies the rest" {
+    let p = question.review_panel(["add (project): a", "forget [x1]: b"], ["why a", ""])
+    assert_eq(p.picked(), ["add (project): a", "forget [x1]: b"])
+    let _ = p.key(key(.Down))
+    let _ = p.key(key(.Char(' ')))
+    assert_eq(p.picked(), ["add (project): a"])
+    match p.key(key(.Enter)) {
+        Done(a) => {
+            match a {
+                Picked(labels, other) => {
+                    assert_eq(labels, ["add (project): a"])
+                    assert(other.is_none())
+                }
+                _ => assert(false)
+            }
+        }
+        _ => assert(false)
+    }
+    // Esc dismisses everything
+    let q = question.review_panel(["only"], [])
+    match q.key(key(.Esc)) {
+        Dismiss => {}
+        _       => assert(false)
+    }
+}

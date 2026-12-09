@@ -12,6 +12,7 @@ import time
 import agent.ask
 import agent.events
 import agent.loop
+import agent.reflect
 import agent.rewind
 import agent.store
 import agent.tool
@@ -23,11 +24,16 @@ import ai.usage
 import cli.app as cli_app
 import cli.attach
 import cli.config
+import cli.learn
 import cli.notify
+import memory.store as memstore
+import resources.skills as skilldirs
 import resources.templates
+import resources.trust
 import subagent.review
 import session.jsonl
 import tools.bash
+import tui.agents
 import tui.ansi
 import tui.banner
 import tui.commands
@@ -38,6 +44,7 @@ import str
 import tui.picker
 import tui.provider
 import tui.question
+import tui.route
 import tui.screen
 import tui.settings
 import tui.sources
@@ -86,6 +93,16 @@ pub enum Msg {
     Warn(text: str)
     /// The `ask_user` tool asks; the answer goes back through `reply`.
     Ask(q: ask.Question, reply: Channel[ask.Answer])
+    /// The user has been idle for a while after a run: time to reflect on it.
+    ReflectIdle
+    /// Reflection number `seq` ended: the proposal, or `error`.
+    ReflectDone(
+        proposal: reflect.Proposal?,
+        error: str?,
+        usage: types.Usage,
+        model: str,
+        seq: int,
+    )
 }
 
 /// What the `ask_user` tool calls (in the agent's coroutine): it hands the question to the UI
@@ -193,6 +210,8 @@ class Ui {
     /// The question of the model on screen, where its answer goes, and what the editor held
     /// before it (given back afterwards).
     asking: question.Panel? = none
+    /// `/agents`: the subagent panel (state of every child of this session, open or not).
+    hub: agents.Hub = agents.Hub.new()
     /// The run was aborted and has not reported back yet: questions that arrive are skipped.
     aborting: bool = false
     ask_reply: Channel[ask.Answer]? = none
@@ -230,7 +249,34 @@ class Ui {
     resizing: bool = false
     /// The next frame repaints the whole screen from `history`.
     repaint: bool = false
+    /// The learning loop (`memory.reflect`): `off`, `suggest` or `auto`.
+    reflect_mode: str = "off"
+    /// Number of messages when the conversation was last reflected on.
+    reflected_len: int = 0
+    /// When the idle reflection is due (0: none scheduled).
+    reflect_due: float = 0.0
+    reflecting: bool = false
+    reflect_seq: int = 0
+    reflect_abort: abort.Abort? = none
+    /// The mode the running reflection was started with (`/reflect` suggests even when off).
+    reflect_run_mode: str = "suggest"
+    /// `/exit` was typed: leave once the reflection (and its review) is done.
+    exiting: bool = false
+    /// Proposed changes waiting for the user to be free, and the review panel showing them.
+    pending_review: List[reflect.Item] = []
+    /// A reflection that finished while a run was going: handled when the run is over.
+    deferred_reflection: reflect.Proposal? = none
+    review: question.Panel? = none
+    review_items: List[reflect.Item] = []
+    /// The skill whose location is being asked (the second step of the review).
+    review_skill: reflect.Item? = none
+    review_draft: str = ""
+    /// The running reflection was asked for with `/reflect` (so "nothing to keep" is reported).
+    reflect_manual: bool = false
 }
+
+/// Seconds after a run ends before the user counts as idle and the reflection starts.
+const REFLECT_IDLE = 45.0
 
 /// Committed items kept for repaints.
 const HISTORY_CAP = 300
@@ -278,12 +324,50 @@ fn ticker(ui: Ui) {
             ui.tick_pending = true
             ui.ch.send(Msg.Tick)
         }
+        if ui.reflect_due > 0.0 && time.now() >= ui.reflect_due {
+            ui.reflect_due = 0.0
+            ui.ch.send(Msg.ReflectIdle)
+        }
     }
 }
 
 fn settle_after(seq: int, ch: Channel[Msg]) {
     wait(RESIZE_SETTLE)
     ch.send(Msg.Settled(seq: seq))
+}
+
+/// The reflection call, off the UI's coroutine.
+fn reflect_job(
+    rf: reflect.Reflector,
+    msgs: List[types.Message],
+    existing: List[memstore.Memory],
+    seq: int,
+    ch: Channel[Msg],
+) {
+    match reflect.reflect(rf, msgs, existing) {
+        ok(o) => {
+            ch.send(
+                Msg.ReflectDone(
+                    proposal: some(o.proposal.clone()),
+                    error: none,
+                    usage: o.usage,
+                    model: o.model,
+                    seq: seq,
+                ),
+            )
+        }
+        err(e) => {
+            ch.send(
+                Msg.ReflectDone(
+                    proposal: none,
+                    error: some(e.message()),
+                    usage: types.Usage {},
+                    model: "",
+                    seq: seq,
+                ),
+            )
+        }
+    }
 }
 
 fn compact_job(agent: loop.Agent, focus: str, ch: Channel[Msg]) {
@@ -464,6 +548,7 @@ impl Ui {
             || (!self.hint.is_empty() && self.hint_until > 0.0)
             || !self.pend_key.is_empty()
             || !self.saved_key.is_empty()
+            || self.hub.open
     }
 
     fn notice(self, level: transcript.Level, text: str) {
@@ -502,7 +587,7 @@ impl Ui {
             cwd: commands.short_cwd(self.b.cwd, self.home_dir),
             branch: self.branch,
             model: self.model_name,
-            waiting: self.asking.is_some(),
+            waiting: self.asking.is_some() || self.review.is_some(),
             frame: self.frame,
             ctx_tokens: self.ctx_tokens,
             ctx_window: self.ctx_window,
@@ -599,6 +684,19 @@ impl Ui {
             ph = if p.typing { p.placeholder() } else { "Answer the question above" }
             hint = ""
         }
+        if let some(p) = self.review {
+            let room = self.h - lines.len() - below.len() - 4
+            for l in p.render(self.w, self.st, room) {
+                below.push(l)
+            }
+            ph = "Review the proposed changes above"
+            hint = ""
+        }
+        if route.hub_visible(self.asking.is_some(), self.review.is_some(), self.hub.open)
+            && !self.hub.steer_key.is_empty() {
+            ph = "message for {self.hub.steer_key}"
+            hint = ""
+        }
         self.ed.set_masked(self.secret_input())
         if let some(f) = self.form {
             ph = f.placeholder()
@@ -654,6 +752,15 @@ impl Ui {
                 lines.push(l)
             }
         }
+        if route.hub_visible(self.asking.is_some(), self.review.is_some(), self.hub.open) {
+            if let some(c) = self.b.controls() {
+                self.hub.sync(c, now)
+            }
+            let room = self.h - lines.len() - below.len() - view.lines.len() - 1
+            for l in self.hub.render(self.w, room, self.st, self.frame, now) {
+                lines.push(l)
+            }
+        }
         for l in below {
             lines.push(l)
         }
@@ -695,6 +802,10 @@ impl Ui {
             }
             Warn(text)    => self.on_warn(text)
             Ask(q, reply) => self.open_question(q, reply)
+            ReflectIdle   => self.on_reflect_idle()
+            ReflectDone(proposal, error, usage, model, seq) => {
+                self.on_reflect_done(proposal, error, usage, model, seq)
+            }
             ProviderModels(id, items, windows, error, added) => {
                 self.on_provider_models(id, items, windows, error, added)
             }
@@ -716,7 +827,15 @@ impl Ui {
 
     fn on_term(self, ev: term.Event) {
         match ev {
-            Key(k) => self.on_key(k)
+            Key(k) => {
+                if self.reflect_due > 0.0 {
+                    self.reflect_due = time.now() + REFLECT_IDLE
+                }
+                self.on_key(k)
+                // what was in the way of the review (a menu, a form, the /agents panel) may
+                // have closed with this key
+                self.retry_review()
+            }
             Paste(t) => {
                 // dropping an image file into the terminal pastes its path
                 if let some(p) = attach.pasted_image_path(self.b.cwd, t) {
@@ -791,8 +910,8 @@ impl Ui {
         }
         return external.refusal(
             external.Owner {
-                asking: self.asking.is_some(),
-                panel: self.panel_visible(),
+                asking: self.asking.is_some() || self.review.is_some(),
+                panel: self.panel_visible() || self.hub.open,
                 picker: picker,
                 secret: self.secret_input(),
                 input: self.set_input || self.entry.is_some() || self.form.is_some(),
@@ -857,6 +976,10 @@ impl Ui {
         let now = time.now()
         let items = transcript.apply(self.live, ev, now)
         self.commit_items(items)
+        self.hub.feed(ev, now, self.b.controls())
+        if let some(c) = self.b.controls() {
+            self.hub.sync(c, now)
+        }
         match ev {
             SteeringInjected(texts) => {
                 for s in self.q.delivered(texts.len()) {
@@ -918,6 +1041,9 @@ impl Ui {
         if o.stop == types.StopReason.Aborted {
             return
         }
+        if self.wants_reflection(false) {
+            self.reflect_due = time.now() + REFLECT_IDLE
+        }
         self.after_idle()
     }
 
@@ -925,6 +1051,19 @@ impl Ui {
     fn after_idle(self) {
         if self.quit || self.running || !self.busy.is_empty() {
             return
+        }
+        if let some(p) = self.deferred_reflection {
+            self.deferred_reflection = none
+            self.handle_proposal(p)
+            if self.quit {
+                return
+            }
+        }
+        if !self.pending_review.is_empty() && self.q.follow.is_empty() {
+            self.open_review()
+            if self.review.is_some() {
+                return
+            }
         }
         if let some(next) = self.q.pop_follow() {
             self.start_run(next, next)
@@ -944,9 +1083,20 @@ impl Ui {
                 return
             }
         }
-        if self.asking.is_some() {
-            self.on_question_key(k)
-            return
+        match route.key_target(self.asking.is_some(), self.review.is_some(), self.hub.open) {
+            Question => {
+                self.on_question_key(k)
+                return
+            }
+            Review => {
+                self.on_review_key(k)
+                return
+            }
+            Hub => {
+                self.on_agents_key(k)
+                return
+            }
+            Editor => {}
         }
         if self.on_menu_key(k) {
             return
@@ -979,6 +1129,9 @@ impl Ui {
             Abort => {
                 if self.running || !self.busy.is_empty() {
                     self.abort_run()
+                } else if self.exiting {
+                    self.cancel_reflection()
+                    self.quit = true
                 }
             }
             CtrlC => self.ctrl_c()
@@ -1082,6 +1235,11 @@ impl Ui {
     }
 
     fn ctrl_c(self) {
+        if self.exiting {
+            self.cancel_reflection()
+            self.quit = true
+            return
+        }
         if self.set_input {
             self.cancel_setting_input()
             return
@@ -1146,6 +1304,7 @@ impl Ui {
         // a stepped number still waiting for its debounce is written before quitting
         self.flush_pending()
         self.aborting = true
+        self.cancel_reflection()
         self.finish_question(ask.Answer.Dismissed)
         self.q.follow = []
         let _ = self.agent.take_steering()
@@ -1626,6 +1785,7 @@ impl Ui {
 
     fn start_run(self, shown: str, prompt: str, images: List[types.Image] = []) {
         self.aborting = false
+        self.reflect_due = 0.0
         self.commit_items(transcript.push_user(self.live, shown, time.now()))
         self.running = true
         self.live.running = true
@@ -1667,8 +1827,15 @@ impl Ui {
     /// Runs a slash command; `false` when `name` is not one (the text is then a prompt).
     fn run_command(self, name: str, args: str, raw: str) -> bool {
         match name {
-            "quit" | "exit" => self.quit = true
-            "permissions"   => self.open_permissions_menu()
+            "quit" | "exit" => self.request_exit()
+            "reflect" => {
+                if self.b.parsed.flag("no-memory") {
+                    self.set_hint("/reflect: memory is off (--no-memory)", 2.5)
+                } else if self.need_idle("/reflect") {
+                    self.start_reflection(true, false)
+                }
+            }
+            "permissions" => self.open_permissions_menu()
             "editor" => {
                 if let some(why) = self.editor_refusal() {
                     self.set_hint(why, 2.5)
@@ -1710,7 +1877,7 @@ impl Ui {
             }
             "resume" => {
                 if self.need_idle("/resume") {
-                    self.open_session_menu()
+                    self.open_session_menu(args)
                 }
             }
             "undo" => {
@@ -1761,6 +1928,7 @@ impl Ui {
                 }
             }
             "provider" => self.provider_command(args)
+            "agents"   => self.open_agents()
             "settings" => {
                 if self.need_idle("/settings") {
                     self.open_settings()
@@ -1823,12 +1991,74 @@ impl Ui {
         }
     }
 
+    // ---- /agents ----
+
+    /// Opens the subagent panel (also while a run is going: that is when it is useful).
+    fn open_agents(self) {
+        self.ed.clear()
+        self.menu = none
+        self.hub.show()
+    }
+
+    fn close_agents(self) {
+        self.hub.close()
+        self.ed.clear()
+    }
+
+    fn on_agents_key(self, k: term.Key) {
+        if k.ctrl && k.code == .Char('d') {
+            self.quit = true
+            return
+        }
+        if k.ctrl && k.code == .Char('c') {
+            if !self.hub.steer_key.is_empty() {
+                self.hub.cancel_steer()
+                self.ed.clear()
+            } else {
+                self.close_agents()
+            }
+            return
+        }
+        if !self.hub.steer_key.is_empty() {
+            // a one-line input: the composer takes the keys until Enter or Esc
+            if k.code == .Esc {
+                self.hub.cancel_steer()
+                self.ed.clear()
+                return
+            }
+            match self.ed.handle_key(k) {
+                Submit | SubmitAlt => {
+                    let step = self.hub.submit_steer(self.ed.submit_text())
+                    self.ed.clear()
+                    self.agents_step(step)
+                }
+                _ => {}
+            }
+            return
+        }
+        self.agents_step(self.hub.key(k))
+    }
+
+    fn agents_step(self, step: agents.Step) {
+        match step {
+            Close       => self.close_agents()
+            AskSteer(_) => self.ed.clear()
+            Idle        => {}
+            _ => {
+                if let some(c) = self.b.controls() {
+                    self.hub.msg = self.hub.act(step, c)
+                }
+            }
+        }
+    }
+
     // ---- /settings ----
 
     /// The panel has the keys.
     fn panel_visible(self) -> bool {
         return self.settings_open
             && self.asking.is_none()
+            && self.review.is_none()
             && self.menu.is_none()
             && self.set_key.is_empty()
     }
@@ -2335,6 +2565,325 @@ impl Ui {
                 )
                 return false
             }
+        }
+    }
+
+    // ---- the learning loop ----
+
+    /// Whether a reflection makes sense now: the conversation changed since the last one and was
+    /// worth it (`force`, for `/reflect`: it has at least one user turn).
+    fn wants_reflection(self, force: bool) -> bool {
+        if self.b.parsed.flag("no-memory") {
+            return false
+        }
+        if self.reflect_mode == reflect.OFF && !force {
+            return false
+        }
+        let msgs = self.agent.messages()
+        if msgs.len() == self.reflected_len {
+            return false
+        }
+        return if force { reflect.user_turns(msgs) >= 1 } else { reflect.worth_reflecting(msgs) }
+    }
+
+    fn learn_env(self) -> learn.Env {
+        return learn.Env {
+            home: self.b.home,
+            cwd: self.b.cwd,
+            backend: self.b.agent_cfg.backend,
+            roles: self.b.cfg.roles,
+            redactor: self.b.agent_cfg.redactor,
+            session_id: self.agent.session_id(),
+        }
+    }
+
+    /// Starts a reflection in the background (`exit`: the user is leaving, so the result is
+    /// handled and then mora quits).
+    fn start_reflection(self, force: bool, exit: bool) {
+        if self.reflecting {
+            return
+        }
+        if !self.wants_reflection(force) {
+            if force {
+                self.notice(transcript.Level.Dim, "nothing new to reflect on")
+            }
+            if exit {
+                self.quit = true
+            }
+            return
+        }
+        let msgs = self.agent.messages()
+        self.reflect_manual = force
+        self.reflect_run_mode = if self.reflect_mode == reflect.OFF {
+            reflect.SUGGEST
+        } else {
+            self.reflect_mode
+        }
+        self.reflecting = true
+        self.reflect_seq += 1
+        self.reflected_len = msgs.len()
+        let ab = abort.Abort.new()
+        self.reflect_abort = some(ab)
+        let rf = learn.reflector(self.learn_env(), self.agent.models(), ab)
+        let existing = memstore.load_all(memstore.paths(self.b.home, self.b.cwd))
+        self.set_hint(
+            if exit {
+                "reflecting on the session before exit (Esc skips)"
+            } else {
+                "reflecting on the session"
+            },
+            if exit { 120.0 } else { 15.0 },
+        )
+        let _ = go reflect_job(rf, msgs.clone(), existing, self.reflect_seq, self.ch.clone())
+    }
+
+    /// Drops a running reflection; its result is ignored when it arrives.
+    fn cancel_reflection(self) {
+        if let some(a) = self.reflect_abort {
+            a.abort()
+        }
+        self.reflect_abort = none
+        self.reflecting = false
+        self.reflect_seq += 1
+        self.reflect_due = 0.0
+    }
+
+    /// `/exit`: reflects first when the learning loop is on and the session had something to
+    /// learn from; otherwise leaves at once.
+    fn request_exit(self) {
+        if self.running || !self.busy.is_empty() || self.exiting {
+            self.quit = true
+            return
+        }
+        if self.reflecting {
+            self.exiting = true
+            self.set_hint("reflecting on the session before exit (Esc skips)", 120.0)
+            return
+        }
+        if !self.wants_reflection(false) {
+            self.quit = true
+            return
+        }
+        self.exiting = true
+        self.start_reflection(false, true)
+    }
+
+    /// The user has been quiet since the last run: reflect, unless something is in the way.
+    fn on_reflect_idle(self) {
+        if !self.wants_reflection(false) || self.reflecting {
+            return
+        }
+        let free = !self.running
+            && self.busy.is_empty()
+            && self.asking.is_none()
+            && self.review.is_none()
+            && !self.hub.open
+            && self.menu.is_none()
+            && !self.settings_open
+            && self.ed.is_empty()
+        if !free {
+            self.reflect_due = time.now() + REFLECT_IDLE
+            return
+        }
+        self.start_reflection(false, false)
+    }
+
+    fn on_reflect_done(
+        self,
+        proposal: reflect.Proposal?,
+        error: str?,
+        usage: types.Usage,
+        model: str,
+        seq: int,
+    ) {
+        if seq != self.reflect_seq {
+            return
+        }
+        self.reflecting = false
+        self.reflect_abort = none
+        self.hint = ""
+        if usage.total() > 0 {
+            self.agent.record_external_usage(model, usage)
+        }
+        if let some(e) = error {
+            self.notice(transcript.Level.Warn, "memory reflection failed: {e}")
+            if self.exiting {
+                self.quit = true
+            }
+            return
+        }
+        let p = proposal or reflect.Proposal {}
+        if self.running || !self.busy.is_empty() {
+            // never apply or open anything in the middle of a run: wait for `after_idle`
+            self.deferred_reflection = some(p)
+            return
+        }
+        self.handle_proposal(p)
+    }
+
+    /// Applies what `auto` mode may apply by itself (only new notes for this project, and only
+    /// in a trusted project: the conversation can hold text a tool or a web page wrote) and
+    /// queues the rest for the review panel.
+    fn handle_proposal(self, p: reflect.Proposal) {
+        let mut items = p.items
+        if !p.is_empty() && self.reflect_run_mode == reflect.AUTO {
+            let trusted = trust.project_trusted(self.b.home, self.b.cwd)
+            let (safe, rest) = reflect.split_auto(p.memory_items(), trusted)
+            for l in reflect.apply_memories(memstore.paths(self.b.home, self.b.cwd), safe) {
+                self.notice(transcript.Level.Dim, "memory: {l}")
+            }
+            items = rest
+            if let some(sk) = p.skill() {
+                items.push(sk)
+            }
+        }
+        if items.is_empty() {
+            if self.reflect_manual && p.is_empty() {
+                self.notice(transcript.Level.Dim, "memory: nothing new worth keeping")
+            }
+            if self.exiting {
+                self.quit = true
+            }
+            return
+        }
+        self.pending_review = items
+        self.open_review()
+    }
+
+    /// What is in the way of the review panel now.
+    fn review_busy(self) -> route.Busy {
+        return route.Busy {
+            running: self.running,
+            job: !self.busy.is_empty(),
+            asking: self.asking.is_some(),
+            review: self.review.is_some(),
+            hub: self.hub.open,
+            menu: self.menu.is_some(),
+            settings: self.settings_open,
+            entry: self.entry.is_some(),
+            form: self.form.is_some(),
+        }
+    }
+
+    /// Opens the review when it is waiting and what was in the way (a menu, a form, the
+    /// `/agents` panel) has closed.
+    fn retry_review(self) {
+        if route.review_may_open(self.review_busy(), !self.pending_review.is_empty()) {
+            self.open_review()
+        }
+    }
+
+    /// Shows the proposed changes as a checklist (everything selected) when nothing else has
+    /// the screen; otherwise they wait for `after_idle`.
+    fn open_review(self) {
+        if !route.review_may_open(self.review_busy(), !self.pending_review.is_empty()) {
+            return
+        }
+        let items = self.pending_review
+        self.pending_review = []
+        self.review_items = items
+        // a skill is instructions that every later session follows: it starts unchecked and its
+        // text is one key away
+        let skill = items.filter(fn(i) => i.kind == "skill").first()
+        let panel = question.review_panel(
+            items.map(fn(i) => i.label()),
+            items.map(fn(i) => i.why),
+            items.map(fn(i) => i.kind == "skill"),
+            if let some(sk) = skill { sk.body } else { "" },
+        )
+        self.review_draft = self.ed.text()
+        self.ed.clear()
+        self.menu = none
+        self.review = some(panel)
+    }
+
+    fn on_review_key(self, k: term.Key) {
+        let p = self.review or return
+        if k.ctrl && k.code == .Char('d') {
+            self.quit = true
+            return
+        }
+        if k.ctrl && k.code == .Char('c') {
+            self.end_review()
+            return
+        }
+        match p.key(k) {
+            Done(a) => {
+                if let some(sk) = self.review_skill {
+                    self.finish_skill_location(sk, a)
+                } else {
+                    self.finish_review(p)
+                }
+            }
+            Dismiss => self.end_review()
+            _       => {}
+        }
+    }
+
+    /// The checked items are applied; a skill asks where it goes (when the project is trusted).
+    fn finish_review(self, p: question.Panel) {
+        let chosen: List[reflect.Item] = []
+        for i in 0..self.review_items.len() {
+            if p.checked[i] {
+                chosen.push(self.review_items[i])
+            }
+        }
+        let mems = chosen.filter(fn(i) => i.is_memory())
+        if !mems.is_empty() {
+            for l in reflect.apply_memories(memstore.paths(self.b.home, self.b.cwd), mems) {
+                self.notice(transcript.Level.Dim, "memory: {l}")
+            }
+        }
+        for i in chosen {
+            if i.kind != "skill" {
+                continue
+            }
+            // saving a skill is always a separate, explicit choice, whether or not the project
+            // is trusted; "Do not save" is highlighted
+            let dirs = skilldirs.skill_dirs(self.b.home, platform.user_home(), self.b.cwd)
+            let q = reflect.skill_question(
+                i,
+                reflect.existing_skills(dirs, i.name),
+                trust.project_trusted(self.b.home, self.b.cwd),
+            )
+            let panel = question.Panel.new(q)
+            panel.sel = q.options.len() - 1
+            panel.detail = i.body
+            self.review_skill = some(i)
+            self.review = some(panel)
+            return
+        }
+        self.end_review()
+    }
+
+    fn finish_skill_location(self, sk: reflect.Item, a: ask.Answer) {
+        let pick = reflect.skill_pick(a)
+        if pick == reflect.SAVE_GLOBAL {
+            self.save_skill(sk, reflect.user_skills_dir(self.b.home))
+        } else if pick == reflect.SAVE_PROJECT {
+            self.save_skill(sk, reflect.project_skills_dir(self.b.cwd))
+        } else {
+            self.notice(transcript.Level.Dim, "skill `{sk.name}` not saved")
+        }
+        self.end_review()
+    }
+
+    fn save_skill(self, sk: reflect.Item, dir: str) {
+        match reflect.write_skill(dir, sk) {
+            ok(f)  => self.notice(transcript.Level.Dim, "skill saved: {f}")
+            err(e) => self.notice(transcript.Level.Warn, "skill not saved: {e.message()}")
+        }
+    }
+
+    /// Closes the review panel and gives the editor its text back.
+    fn end_review(self) {
+        self.review = none
+        self.review_skill = none
+        self.review_items = []
+        self.ed.set_text(self.review_draft)
+        self.review_draft = ""
+        if self.exiting {
+            self.quit = true
         }
     }
 
@@ -2963,8 +3512,14 @@ impl Ui {
     fn reset_conversation(self) {
         let keep = self.live.show_thinking
         self.live = transcript.Live.new()
+        self.hub.clear()
         self.live.show_thinking = keep
         self.last_answer = ""
+        self.reflected_len = 0
+        self.cancel_reflection()
+        // proposals about the conversation that is gone must not show up in the new one
+        self.pending_review = []
+        self.deferred_reflection = none
         self.tok_in = 0
         self.tok_out = 0
         self.cache_read = 0
@@ -2972,15 +3527,37 @@ impl Ui {
         self.refresh_ctx()
     }
 
-    fn open_session_menu(self) {
-        let rows = sources.session_items(self.b.home, self.b.cwd, self.session_path, 40)
+    /// `/resume`: the sessions of this directory, newest first; with `query` the ones whose
+    /// messages contain every word of it (best match first).
+    fn open_session_menu(self, query: str = "") {
+        let q = query.trim()
+        let rows = if q.is_empty() {
+            sources.session_items(self.b.home, self.b.cwd, self.session_path, 40)
+        } else {
+            sources.search_items(self.b.home, self.b.cwd, q, self.session_path, 40)
+        }
         if rows.is_empty() {
-            self.notice(transcript.Level.Dim, "no earlier sessions in this directory")
+            self.notice(
+                transcript.Level.Dim,
+                if q.is_empty() {
+                    "no earlier sessions in this directory"
+                } else {
+                    "no earlier session mentions `{q}`"
+                },
+            )
             return
         }
         self.ed.clear()
         self.menu = some(
-            commands.Menu.new(commands.MenuKind.Session, "resume a session (type to filter)", rows),
+            commands.Menu.new(
+                commands.MenuKind.Session,
+                if q.is_empty() {
+                    "resume a session (type to filter)"
+                } else {
+                    "sessions mentioning `{q}` (type to filter)"
+                },
+                rows,
+            ),
         )
     }
 
@@ -3291,6 +3868,11 @@ fn run(b: cli_app.Built, ch: Channel[Msg]) -> int {
         home_dir: platform.user_home(),
         branch: sources.git_branch(b.cwd),
         session_path: b.session_path,
+        reflect_mode: if b.parsed.flag("no-memory") {
+            reflect.OFF
+        } else {
+            reflect.effective_mode(b.cfg.memory_reflect, true)
+        },
         notifier: notify.Notifier.new(
             b.cfg.notify,
             fn(l) { notify.debug_log(b.home, l) },

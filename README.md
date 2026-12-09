@@ -57,7 +57,7 @@ $ colibri build . -o mora && ./mora -p "..."                      # one executab
 | `--no-hooks` | do not run lifecycle hooks (see Lifecycle hooks) |
 | `--permission-mode MODE` | `default`, `accept_edits`, `plan`, `bypass` or `smart` (see [Permissions](#permissions); also `permissions.mode` in `config.json`) |
 | `--allow RULE`, `--deny RULE` | add a permission rule, e.g. `--allow 'Bash(npm test *)'`; repeatable |
-| `--no-memory` | no memory tools and no Memories section in the system prompt |
+| `--no-memory` | no memory tools, no Memories hint, no saved notes, no reflection (see [Learning loop](#learning-loop)) |
 | `--advisor P/M`, `--advisor-every turn\|tool_batch` | second model that reviews turns and injects guidance (also `advisor` in `config.json`) |
 | `--vision-model P/M` | model that describes images for models that cannot see them (also `vision.model` in `config.json`; see Images) |
 | `--orchestrator`, `--planner P/M[,..]`, `--executor P/M[,..]`, `--no-orchestrator` | planner/executor mode: a strong model plans and reviews, a cheap one edits (also `orchestrator` in `config.json`; `--planner`/`--executor` imply `--orchestrator`; a missing one is `--model`) |
@@ -243,7 +243,8 @@ Context windows and compaction can also be set in `config.json`: `"context_windo
 `"compaction": {"enabled": true, "reserve_tokens": 16384, "keep_recent_tokens": 20000}`. Flags win over
 the file.
 
-Sessions are JSONL files at `$MORA_HOME/sessions/<cwd-slug>/<timestamp>_<id>.jsonl`: a header line
+Sessions are JSONL files at `$MORA_HOME/sessions/<cwd-slug>/<timestamp>_<id>.jsonl` (search them with
+`mora sessions search`, see [Learning loop](#learning-loop)): a header line
 (`type`, `version`, `id`, `cwd`, `created`; a fork adds `parent_session` and `parent_entry`) and one
 line per message with `id` and `parent_id`. Besides messages a file can hold `compaction` entries and
 `custom` entries (see below); both carry a `data` object.
@@ -359,12 +360,30 @@ providers with wire, base URL and key status, then of its models; the choice is 
 in `config.json`; "+ Add a custom provider…" runs a form, Esc cancels it; `/provider remove ID` for
 providers of `config.json`), `/settings` (interactive panel of the settings saved in `config.json`: Up/Down select,
 Left/Right change, Enter edits or picks, Space toggles, `r` resets, Esc closes), `/new`,
-`/resume` (sessions of this directory, newest first), `/undo`, `/retry`, `/rewind`, `/fork` (see
-Session tree, undo and checkpoints), `/compact [focus]`, `/review [target] [-- instructions]` (see [Review](#review)), `/permissions` (mode and rules with their source; Enter removes a session rule), `/todo`, `/usage` (tokens and estimated cost of this session), `/copy` (last
+`/resume [words]` (sessions of this directory, newest first; with words, those that mention them), `/reflect` (review what mora could remember; see [Learning loop](#learning-loop)), `/undo`, `/retry`, `/rewind`, `/fork` (see
+Session tree, undo and checkpoints), `/compact [focus]`, `/review [target] [-- instructions]` (see [Review](#review)), `/permissions` (mode and rules with their source; Enter removes a session rule), `/agents` (the subagents of this session, see below), `/todo`, `/usage` (tokens and estimated cost of this session), `/copy` (last
 answer to the clipboard through OSC 52), `/hotkeys`, `/quit` (`/exit`). Prompt templates appear as
 `/name` and skills as `/skill:name`. `@path` completes files of the project (`.gitignore`
 respected). `!cmd` runs a shell command with the bash tool, shows the output and adds it to the
 conversation (it is sent with your next message); `!!cmd` only shows it.
+
+**`/agents`** opens an on-demand panel over the `task` subagents of this session (it works while a run is
+going, which is when it is useful; nothing is pinned above the composer, and there is no key binding for
+it). Rows: running first, then finished, most recent first, with the state (running, done, failed,
+cancelled), agent type, task description, model, elapsed time, model calls (steps), tokens in/out and, for
+an isolated child, its worktree path; parallel `task` calls all show, and the rows update live. Up/Down,
+PageUp/PageDown, Home/End select; **Enter** opens the read-only transcript of the child (its task, text,
+tool calls with their results and your steering lines; kept from its events in a buffer of the last 400
+entries, not read from its session file), scrolled with the same keys and following the end until you scroll
+up; **`k`** kills only that child after a confirmation (press `k` again, or `y`; any other key cancels), and
+its `task` call returns "cancelled by the user" and the parent goes on, but only when the child really ended
+aborted (a child that finished before the kill took effect keeps its own result);
+**`s`** steers it with a one-line message that reaches the child before its next model call, like steering
+the parent (a child that is already past its last steering check answers "too late: tN already finished");
+Esc goes back, then closes. A row whose child disappeared without an end event reads `cancelled`. The list
+starts empty again after `/new` and `/resume`. A question of the model or the memory review panel hides the
+panel while it is open, and the review does not open while the panel is (it waits and opens when the panel
+closes).
 
 `NO_COLOR` is respected. On Windows (Windows Terminal or any console with virtual-terminal input)
 Shift+Enter is usually not distinguishable from Enter: use **Ctrl+J** for a newline.
@@ -559,11 +578,80 @@ thought chunk. Planner tokens are part of `Outcome.usage` and reported as `Outco
 Three tools keep notes across sessions: `memory_save {content, tags?, scope?, pinned?}`,
 `memory_search {query, limit?}` (ranked by word overlap: exact word 3, tag 2, part of a word 1, whole phrase
 +4, pinned +1; newest first among equals; default 5 results, max 20) and `memory_forget {id}`. Notes are
-JSONL lines (`id`, `ts`, `scope`, `content`, `tags`, `pinned`) in `<project>/.mora/memory.jsonl` (scope
-`project`, the default) and `$MORA_HOME/memory.jsonl` (scope `global`). At session start the system prompt
-gets a short `# Memories` section: a hint that `memory_search` exists and the pinned, then newest, notes
-that fit in about 400 tokens (built once, so the prompt stays cache-stable). `--no-memory` removes the
-tools and the section. Subagents get the tools and the section too.
+JSONL lines (`id`, `ts`, `scope`, `content`, `tags`, `pinned`, `used`) in `<project>/.mora/memory.jsonl`
+(scope `project`, the default) and `$MORA_HOME/memory.jsonl` (scope `global`). The system prompt gets only
+a static `# Memories` hint that `memory_search` exists; the notes themselves are a `<system-reminder>`
+message built once at session start (so the system prompt and the tool list stay cache-stable). Per scope,
+at most `memory.max_chars` characters (default 2000, about 500 tokens per scope, so up to about 1000 tokens
+with both scopes, added to every session's first message; raise it if you keep many notes, or lower it) are
+injected: pinned notes first, then the most recently used or updated; the rest is counted ("N older
+memories not shown (use memory_search)"). `memory_search` is read-only: it stamps the notes it returns as
+used in `$MORA_HOME/memory-used.json` (keyed by project path and note id, written best-effort), not in the
+notes file, so what is useful stays in the block. `memory_save` does not pile up near-duplicates: when the
+text equals an existing note of the same scope (ignoring case and punctuation), or one contains the other
+on word boundaries, is at least 80% as long and neither has a negation word (not, never, no, avoid,
+don't, ...) that the other lacks, that note is updated instead (the longer text wins, tags are merged);
+so "run npm test" and "do not run npm test" stay two notes. Rewrites of a notes file (update, forget,
+dedupe, append) take a lock file next to it (`memory.jsonl.lock`, stale after 10 s), re-read the file inside
+the lock and replace it through a temporary file, so two sessions do not lose each other's notes.
+`--no-memory` removes the tools, the hint and the notes. Subagents get the
+tools and the hint too.
+
+### Learning loop
+
+mora can learn from its own sessions, in the spirit of Hermes Agent (background review that saves
+memories and drafts skills, bounded memory, session search) and OMP (retain / recall / reflect).
+
+**Reflection.** After a run, a cheap model (the `smol` role, else the current model) reads a compact
+account of the conversation (what you said, the answers, failed tool calls; at most about 20 000
+characters, secrets masked by the redactor) together with the existing notes, and proposes as JSON
+(`agent/structured`): notes to add (scope `project` or `global`, at most 300 characters, with a reason),
+notes to update or forget (by id), and at most one skill draft (name, description, body) when a
+multi-step procedure repeated or you corrected the approach. The prompt asks for durable facts only,
+nothing derivable from the repository, no secrets; proposed text is redacted again before anything is
+written. The call is a user message, so no system prompt changes, and its tokens go into the usage
+ledger (`mora usage`, `/usage`). It never runs in subagents, and not for trivial runs (fewer than two
+user turns and no tool calls) or when nothing changed since the session's last reflection.
+
+`config.json`: `"memory": {"reflect": "off" | "suggest" | "auto", "reflect_print": "off" | "suggest" | "auto", "max_chars": 2000}`.
+
+| `memory.reflect` | what happens |
+| --- | --- |
+| `suggest` (default in the TUI) | a review panel lists the proposals, all selected. Up/Down and Space toggle, Enter applies the selected ones, Esc dismisses. A skill asks where to go: `~/.mora/skills/<name>/SKILL.md`, or (in a trusted project) `.mora/skills/<name>/SKILL.md` |
+| `auto` | only a **new note for this project** is applied at once (a notice lists it), and only in a **trusted** project (`mora trust`). Everything else (global notes, updates, forgets, a skill) goes to the review panel, because the conversation can hold text an attacker wrote (a tool result, a web page); in an untrusted project nothing is applied automatically |
+| `off` (default in print mode and ACP) | nothing |
+
+The review panel starts memory changes checked and **skills unchecked**. Selecting a skill and pressing
+Enter opens a second step that shows the skill's text (a one-key expand with `e`, PageUp/PageDown scroll)
+and asks where to save it: `~/.mora/skills/<name>/SKILL.md`, or in a trusted project `.mora/skills/<name>/SKILL.md`.
+"Do not save" is the highlighted default, also in an untrusted project; nothing is saved without an
+explicit choice. When a skill of the same name already exists in any directory mora loads skills from, the
+question names it (the same name would shadow it or be shadowed) and the options say so. Proposals about a
+conversation that was replaced by `/new` or `/resume` are dropped, and a reflection that finishes during a
+run waits until the run is over.
+
+In the TUI the reflection starts when you have been idle for 45 seconds after a run, on `/exit` (mora
+asks before leaving; Esc skips it) and on `/reflect` (also with `memory.reflect` off, and for a short
+session). Print mode reflects after the run only when `memory.reflect` is set explicitly, and then only
+prints the proposals on stderr (`auto` counts as `suggest` there). Applying in print mode needs the separate
+opt-in `memory.reflect_print: "auto"`, with the same limits as above (new project notes in a trusted
+project; the rest is listed on stderr as not applied, a skill is kept as a draft under
+`~/.mora/skills/_drafts/<name>/SKILL.md`, which mora does not load). `memory.reflect_print` also accepts
+`off` and `suggest`. ACP does not reflect. The conversation summary sent to the model keeps your messages
+plain and puts the assistant's text and failed tool output in fenced blocks marked as untrusted data, with
+`<` that could close a prompt tag neutralized; the prompt tells the model never to save instructions that
+come from tool output or files.
+An accepted note shows up in new sessions (the notes of the running session do not change).
+
+**Session search.** `session_search {query, all?, limit?}` searches the user messages and assistant
+answers (not tool output) of past sessions of this project, or of every project with `all`: every word
+must occur (case-insensitive), ranked by how often the words occur and then by recency, returning
+session id, date, title and snippets. It is read-only (available in plan mode and to the orchestrator's
+planner). `all: true` asks for approval (allow it with `session_search(all:true)`; denied in print mode
+like any other ask), since it reads the conversations of every project. ACP sessions do not have the tool
+(bots share a working directory). `mora sessions search <words> [--all] [--json]` prints the same (masked
+by the redactor like everything the model sees), and in the TUI `/resume
+<words>` opens the session picker with only the sessions that mention them (best first).
 
 ### Lifecycle hooks
 
@@ -1351,19 +1439,20 @@ context overflow is detected, everything else is final.
 ```
 main.colibri            entry point
 cli/                    app.colibri (flags, wiring), notify.colibri (`notify` program), secrets.colibri (known secrets for redaction), attach.colibri (image attachments), config.colibri, permcfg.colibri (permission settings), prompt.colibri, render.colibri
-tui/                    interactive UI: app (event loop), question (the ask_user panel), commands (slash/menus/queue/footer), sources, transcript (events to items), markdown, editor, screen (inline renderer), ansi, text, history
+tui/                    interactive UI: app (event loop), question (the ask_user panel), route (which panel owns keys and screen), agents (the /agents panel), commands (slash/menus/queue/footer), sources, transcript (events to items), markdown, editor, screen (inline renderer), ansi, text, history
 ai/                     provider layer (imports only util): types, request, sse, wire_openai,
                         wire_anthropic, image (image files), parser (interface), providers (specs/registry/keys/wire choice),
                         errors, usage (pricing, per-turn usage entries, `mora usage` totals), stream (the entry point: prepare + stream)
 mcp/                    MCP client: jsonrpc (framing, SSE, result flattening), config, client (stdio + HTTP),
                         tools (McpTool, connect_all)
-subagent/               the task tool: agents (types, discovery), sessions (linked child sessions), worktree (git isolation), task_tool, review (/review: diff targets, reviewer, report)
+subagent/               the task tool: agents (types, discovery), registry (kill/steer handles of running children), sessions (linked child sessions), worktree (git isolation), task_tool, review (/review: diff targets, reviewer, report)
 acp/                    ACP server: proto (wire format and mapping), server (sessions, permissions, client fs); cli/acp_cmd wires it
 agent/                  the loop: tool (Tool interface), hooks, hookcfg/hookrun/cmdhooks (command hooks from hooks.json), permissions/permbash/permpath/permhooks (permission rules), store (SessionStore, MemoryStore),
                         events, provider (ModelBackend interface), loop (Agent), compaction, todo, ask (Asker interface),
-                        rules (stream rules), structured (JSON Schema validator and the validate-and-retry driver), advisor, vision (images for text-only models), checkpoint (file checkpoints), rewind (undo / rewind types)
-memory/                 store.colibri: the memory JSONL files, search, prompt section
-tools/                  read write edit hashline bash (jobs, bash_jobs: background commands; sandbox: bwrap/Seatbelt) grep find ls todo ask_user web_fetch web_search look_at_image html, support (schemas, globs), all
+                        rules (stream rules), structured (JSON Schema validator and the validate-and-retry driver), reflect (the learning loop: post-run memory and skill proposals), advisor, vision (images for text-only models), checkpoint (file checkpoints), rewind (undo / rewind types)
+memory/                 store.colibri: the memory JSONL files, dedupe, search, injected notes block
+session/                jsonl (session files), search (past-session search)
+tools/                  read write edit hashline bash (jobs, bash_jobs: background commands; sandbox: bwrap/Seatbelt) grep find ls todo ask_user web_fetch web_search look_at_image session_search memory html, support (schemas, globs), all
 resources/              frontmatter, skills, context (AGENTS.md/CLAUDE.md), templates (slash commands), trust (project trust store and gate)
 session/                jsonl.colibri: SessionStore on JSONL files (branches, fork); rewind_test.colibri: undo/fork tests
 util/                   abort (cancellation), jsonx (deterministic JSON), envscrub (child environment), redact (secret masking), netguard (private-address check)

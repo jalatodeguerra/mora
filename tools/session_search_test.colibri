@@ -1,0 +1,46 @@
+import fs
+import json
+import agent.store
+import agent.tool
+import ai.types
+import session.jsonl
+import tools.session_search
+import util.abort
+
+fn run(t: tool.Tool, cwd: str, body: str) -> tool.ToolResult {
+    let ctx = tool.ToolContext { cwd: cwd, abort: abort.Abort.new() }
+    return t.run(json.parse(body).expect("json"), ctx).expect("runs")
+}
+
+fn seed(home: str, cwd: str, q: str, a: str) {
+    let s = jsonl.JsonlStore.create(home, cwd).expect("create")
+    let _ = s.append(store.Entry { id: "", parent_id: none, message: types.Message.user(q) })
+        .expect("append")
+    let _ = s.append(
+        store.Entry {
+            id: "",
+            parent_id: none,
+            message: types.Message.Assistant(msg: types.AssistantMessage { text: a }),
+        },
+    )
+        .expect("append")
+}
+
+test "session_search finds sessions of this project, all projects on request" {
+    let home = fs.make_temp_dir("mora-sst-").expect("tmp")
+    defer fs.remove_tree(home)
+    seed(home, "/w/a", "how do I deploy", "run ops/deploy.sh")
+    seed(home, "/w/b", "deploy question", "use kubectl")
+    let t = session_search.SessionSearchTool { home: home }
+    assert_eq(t.name(), "session_search")
+    assert(!t.sequential())
+    let mine = run(t, "/w/a", r#"{"query":"deploy"}"#)
+    assert(!mine.is_error)
+    assert(mine.content.contains("how do I deploy"))
+    assert(mine.content.contains("ops/deploy.sh"))
+    assert(!mine.content.contains("deploy question"))
+    let all = run(t, "/w/a", r#"{"query":"deploy","all":true}"#)
+    assert(all.content.contains("deploy question"))
+    assert_eq(run(t, "/w/a", r#"{"query":"nonexistentword"}"#).content, "No matching sessions.")
+    assert(run(t, "/w/a", "{{}}").is_error)
+}

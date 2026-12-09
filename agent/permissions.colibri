@@ -477,7 +477,7 @@ impl Engine {
             Fetch        => self.decide_fetch(call, c)
             Search       => self.decide_plain(call, c, true)
             Task         => self.decide_task(call, c)
-            Free         => self.decide_plain(call, c, true)
+            Free         => self.decide_free(call, c)
             FreeMutating => self.decide_memory(call, c)
             Other        => self.decide_other(call, c)
         }
@@ -510,6 +510,26 @@ impl Engine {
     fn decide_task(self, call: types.ToolCall, c: Call) -> Verdict {
         let worktree = (jsonx.get_str(c.args, "isolation") or "").to_lower() == "worktree"
         return self.decide_plain(call, c, !(worktree && self.mode.name() == "plan"))
+    }
+
+    /// The tools that need no approval, except `session_search` with `all: true`: it reads the
+    /// conversations of every project (which may hold what other projects must not see), so it
+    /// asks, unless a rule with a specifier, `session_search(all:true)`, allows it.
+    fn decide_free(self, call: types.ToolCall, c: Call) -> Verdict {
+        let v = self.decide_plain(call, c, true)
+        if let Allow = v {
+            let all = jsonx.get_bool(c.args, "all") or false
+            if call.name == "session_search" && all && self.mode.name() != "bypass" {
+                let allowed = self.first_rule(Kind.Allow, c, fn(r, s) => c.spec_matches(s))
+                if allowed.map(fn(r) => r.spec.is_some()) != some(true) {
+                    return Verdict.Ask(
+                        why: "this searches the past sessions of every project",
+                        suggestion: "session_search(all:true)",
+                    )
+                }
+            }
+        }
+        return v
     }
 
     /// `memory_save` and `memory_forget`: global memory is shown to every project, so saving to it
@@ -1248,10 +1268,12 @@ impl Call {
                 cat = Cat.Task
                 names = ["task", "Task", "Agent"]
             }
-            "todo" | "ask_user" | "memory_search" | "handoff" | "ask_planner" => cat = Cat.Free
-            "bash_output" | "bash_kill"                                       => cat = Cat.Free
-            "memory_save" | "memory_forget"                                   => cat = Cat.FreeMutating
-            _                                                                 => {}
+            "todo" | "ask_user" | "memory_search" | "session_search" | "handoff" | "ask_planner" => {
+                cat = Cat.Free
+            }
+            "bash_output" | "bash_kill"     => cat = Cat.Free
+            "memory_save" | "memory_forget" => cat = Cat.FreeMutating
+            _                               => {}
         }
         return Call {
             name: name,

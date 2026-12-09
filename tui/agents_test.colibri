@@ -1,0 +1,377 @@
+import term
+import agent.events
+import agent.tool
+import ai.types
+import subagent.registry
+import tui.agents
+import tui.viewkit
+
+const ST = viewkit.Style { color: false }
+
+fn sub(id: str, ev: events.Event) -> events.Event {
+    return events.Event.Subagent(task_id: id, agent: "general", event: ev)
+}
+
+fn call(id: str, name: str, args: str) -> types.ToolCall {
+    return types.ToolCall { id: id, name: name, arguments: args }
+}
+
+fn outcome(stop: types.StopReason) -> events.Outcome {
+    return events.Outcome {
+        text: "",
+        stop: stop,
+        usage: types.Usage { input: 0, output: 0 },
+        steps: 0,
+    }
+}
+
+fn end(id: str, stop: types.StopReason, t: float, h: agents.Hub, ctl: registry.Controls?) {
+    h.feed(sub(id, events.Event.AgentEnd(outcome: outcome(stop))), t, ctl)
+}
+
+fn start(id: str, t: float, h: agents.Hub, ctl: registry.Controls?) {
+    h.feed(sub(id, events.Event.AgentStart), t, ctl)
+}
+
+fn key(c: term.KeyCode) -> term.Key => term.Key { code: c, shift: false, alt: false, ctrl: false }
+
+fn ch(c: char) -> term.Key => key(term.KeyCode.Char(c))
+
+fn plain(ls: List[str]) -> List[str] => ls.map(fn(l) => l.strip_ansi())
+
+fn controls(log: List[str]) -> registry.Controls {
+    let c = registry.Controls.new()
+    for (id, desc) in [("t1", "scan the repo"), ("t2", "write tests"), ("t3", "fix lint")] {
+        c.add(
+            registry.Handle.new(
+                registry.Info {
+                    id: id,
+                    agent: "general",
+                    description: desc,
+                    model: "anthropic/claude-haiku",
+                    worktree: if id == "t2" { "/tmp/wt/t2" } else { "" },
+                    prompt: "do {desc}",
+                },
+                fn() { log.push("kill {id}") },
+                fn(t: str) -> bool {
+                    log.push("steer {id}: {t}")
+                    return true
+                },
+            ),
+        )
+    }
+    return c
+}
+
+test "running first, then finished, most recent first" {
+    let h = agents.Hub.new()
+    let ctl = controls([])
+    start("t1", 1.0, h, some(ctl))
+    start("t2", 2.0, h, some(ctl))
+    start("t3", 3.0, h, some(ctl))
+    end("t1", types.StopReason.Stop, 5.0, h, some(ctl))
+    end("t3", types.StopReason.Error, 6.0, h, some(ctl))
+    assert_eq(h.ordered().map(fn(r) => r.key), ["t2", "t3", "t1"])
+    assert_eq(h.running_count(), 1)
+    assert(h.find("t3").expect("t3").state == agents.State.Failed)
+    // parallel tasks all show
+    start("t4", 7.0, h, none)
+    assert_eq(h.ordered().map(fn(r) => r.key), ["t2", "t4", "t3", "t1"])
+}
+
+test "events fill steps, tokens, the transcript and the registry's details" {
+    let h = agents.Hub.new()
+    let ctl = controls([])
+    start("t2", 1.0, h, some(ctl))
+    let r = h.find("t2").expect("t2")
+    assert_eq(r.description, "write tests")
+    assert_eq(r.model, "anthropic/claude-haiku")
+    assert_eq(r.worktree, "/tmp/wt/t2")
+    h.feed(sub("t2", events.Event.TextDelta(text: "Looking ")), 1.1, some(ctl))
+    h.feed(sub("t2", events.Event.TextDelta(text: "around.")), 1.2, some(ctl))
+    let c = call("c1", "read", r#"{"path":"a.txt"}"#)
+    h.feed(sub("t2", events.Event.ToolStart(call: c)), 1.3, some(ctl))
+    let msg = types.AssistantMessage { text: "Looking around." }
+    h.feed(
+        sub("t2", events.Event.ToolEnd(call: c, result: tool.ToolResult.text("x\ny"))),
+        1.4,
+        some(ctl),
+    )
+    h.feed(
+        sub(
+            "t2",
+            events.Event.TurnEnd(msg: msg, usage: types.Usage { input: 1200, output: 80 }),
+        ),
+        1.5,
+        some(ctl),
+    )
+    h.feed(
+        sub(
+            "t2",
+            events.Event.TurnEnd(msg: msg, usage: types.Usage { input: 1300, output: 20 }),
+        ),
+        1.6,
+        some(ctl),
+    )
+    assert_eq(r.steps, 2)
+    assert_eq(r.tok_in, 2500)
+    assert_eq(r.tok_out, 100)
+    let lines = plain(agents.detail_lines(r, 60, ST))
+    assert_eq(lines[0], "▸ do write tests")
+    assert_eq(lines[1], "  Looking around.")
+    assert(lines[2].starts_with("  ✓ read a.txt"), lines[2])
+    // nested subagents get their own row, keyed by the path
+    h.feed(sub("t2", sub("t9", events.Event.AgentStart)), 2.0, some(ctl))
+    assert(h.find("t2/t9").is_some())
+}
+
+test "the transcript buffer is capped and keeps the task text" {
+    let h = agents.Hub.new()
+    start("t1", 0.0, h, some(controls([])))
+    for i in 0..(agents.ENTRY_CAP + 50) {
+        let c = call("c{i}", "bash", r#"{"command":"true"}"#)
+        h.feed(sub("t1", events.Event.ToolStart(call: c)), 1.0, none)
+        h.feed(
+            sub("t1", events.Event.ToolEnd(call: c, result: tool.ToolResult.text("ok"))),
+            1.0,
+            none,
+        )
+    }
+    let r = h.find("t1").expect("t1")
+    assert_eq(r.entries.len(), agents.ENTRY_CAP)
+    assert_eq(r.entries[0].kind, "task")
+}
+
+test "end states: done, failed with reason, cancelled after a kill" {
+    let h = agents.Hub.new()
+    let log: List[str] = []
+    let ctl = controls(log)
+    start("t1", 1.0, h, some(ctl))
+    start("t2", 1.0, h, some(ctl))
+    let mut o = outcome(types.StopReason.Error)
+    o.reason = some("boom")
+    h.feed(sub("t1", events.Event.AgentEnd(outcome: o)), 2.0, some(ctl))
+    assert_eq(h.find("t1").expect("t1").error, "boom")
+    let note = h.act(agents.Step.Kill(key: "t2"), ctl)
+    assert_eq(note, "killing t2")
+    end("t2", types.StopReason.Aborted, 3.0, h, some(ctl))
+    assert(h.find("t2").expect("t2").state == agents.State.Cancelled)
+    // a finished child cannot be killed again (the task tool removes it from the registry)
+    ctl.remove("t2")
+    assert_eq(h.act(agents.Step.Kill(key: "t2"), ctl), "t2 already ended")
+}
+
+test "kill and steer reach the child of the selected row" {
+    let log: List[str] = []
+    let ctl = controls(log)
+    let h = agents.Hub.new()
+    for id in ["t1", "t2", "t3"] {
+        start(id, 1.0, h, some(ctl))
+    }
+    h.show()
+    assert_eq(h.sel_key, "t1")
+    let _ = h.key(key(term.KeyCode.Down))
+    // s asks for a steering line for t2, the typed text goes to t2 only
+    let step = h.key(ch('s'))
+    assert(
+        match step {
+            AskSteer(k) => k == "t2"
+            _           => false
+        },
+    )
+    assert_eq(h.steer_key, "t2")
+    let sent = h.submit_steer("  use the cache  ")
+    assert_eq(h.act(sent, ctl), "steering t2")
+    // k kills the selected row
+    let first = h.key(ch('k'))
+    assert_eq(h.act(first, ctl), "")
+    assert(h.msg.contains("press k again"))
+    assert_eq(h.kill_key, "t2")
+    let kill = h.key(ch('k'))
+    assert_eq(h.act(kill, ctl), "killing t2")
+    assert_eq(log, ["steer t2: use the cache", "kill t2"])
+    // from the transcript view the keys act on that child
+    let _ = h.key(key(term.KeyCode.Up))
+    let _ = h.key(key(term.KeyCode.Enter))
+    let _ = h.key(ch('k'))
+    let k3 = h.key(ch('y'))
+    assert_eq(h.act(k3, ctl), "killing t1")
+    // empty steering sends nothing
+    let _ = h.key(ch('s'))
+    assert(
+        match h.submit_steer("   ") {
+            Idle => true
+            _    => false
+        },
+    )
+}
+
+test "a steering line for a child that is past its last steering check says too late" {
+    let c = registry.Controls.new()
+    c.add(
+        registry.Handle.new(
+            registry.Info { id: "t1", agent: "general", description: "d", model: "p/m" },
+            fn() {},
+            fn(t: str) -> bool => false,
+        ),
+    )
+    let h = agents.Hub.new()
+    start("t1", 1.0, h, some(c))
+    assert_eq(h.act(agents.Step.Send(key: "t1", text: "hurry"), c), "too late: t1 already finished")
+    assert(!h.find("t1").expect("t1").entries.any(fn(e) => e.kind == "steer"))
+}
+
+test "k asks first: another key cancels the confirmation, y on a fresh row does nothing" {
+    let log: List[str] = []
+    let ctl = controls(log)
+    let h = agents.Hub.new()
+    start("t1", 1.0, h, some(ctl))
+    start("t2", 1.0, h, some(ctl))
+    h.show()
+    let _ = h.key(ch('k'))
+    let _ = h.key(key(term.KeyCode.Down))
+    assert_eq(h.kill_key, "")
+    // the confirmation was for t1; a k now is a first k on t2
+    assert_eq(h.act(h.key(ch('k')), ctl), "")
+    assert_eq(h.kill_key, "t2")
+    assert_eq(h.act(h.key(ch('y')), ctl), "killing t2")
+    let h2 = agents.Hub.new()
+    start("t1", 1.0, h2, some(ctl))
+    h2.show()
+    assert_eq(h2.act(h2.key(ch('y')), ctl), "")
+    assert_eq(log, ["kill t2"])
+}
+
+test "a row whose handle vanished without an end event reads cancelled; a late end still wins" {
+    let ctl = controls([])
+    let h = agents.Hub.new()
+    start("t1", 1.0, h, some(ctl))
+    start("t2", 1.0, h, some(ctl))
+    ctl.remove("t2")
+    h.sync(ctl, 5.0)
+    assert(h.find("t1").expect("t1").running())
+    assert(h.find("t2").expect("t2").state == agents.State.Cancelled)
+    assert_eq(h.find("t2").expect("t2").ended, 5.0)
+    end("t2", types.StopReason.Stop, 6.0, h, some(ctl))
+    assert(h.find("t2").expect("t2").state == agents.State.Done)
+}
+
+test "the entry cap drops the oldest finished entry, never a running tool call" {
+    let h = agents.Hub.new()
+    start("t1", 1.0, h, none)
+    let r = h.find("t1").expect("t1")
+    r.entries.push(agents.Entry { kind: "tool", text: "bash a", id: "c0", status: 0 })
+    for i in 0..agents.ENTRY_CAP + 5 {
+        r.push(agents.Entry { kind: "text", text: "line {i}" })
+    }
+    assert_eq(r.entries.len(), agents.ENTRY_CAP)
+    assert(r.entries.any(fn(e) => e.id == "c0" && e.status == 0))
+    assert(!r.entries.any(fn(e) => e.text == "line 0"))
+    assert(r.entries.any(fn(e) => e.text == "line {agents.ENTRY_CAP + 4}"))
+}
+
+test "keys: Enter opens the transcript, Esc goes back, then closes" {
+    let h = agents.Hub.new()
+    start("t1", 1.0, h, none)
+    h.show()
+    assert(h.open)
+    let _ = h.key(key(term.KeyCode.Enter))
+    assert(h.mode == agents.Mode.Detail)
+    let _ = h.key(key(term.KeyCode.Esc))
+    assert(h.mode == agents.Mode.List)
+    assert(h.open)
+    let s = h.key(key(term.KeyCode.Esc))
+    assert(
+        match s {
+            Close => true
+            _     => false
+        },
+    )
+    // k on a finished child is refused with a note
+    end("t1", types.StopReason.Stop, 2.0, h, none)
+    let r = h.key(ch('k'))
+    assert(
+        match r {
+            Idle => true
+            _    => false
+        },
+    )
+    assert_eq(h.msg, "t1 is not running")
+}
+
+test "list view at a fixed width: header, rows, worktree line, hint" {
+    let h = agents.Hub.new()
+    let ctl = controls([])
+    start("t1", 0.0, h, some(ctl))
+    start("t2", 0.0, h, some(ctl))
+    h.feed(
+        sub(
+            "t1",
+            events.Event.TurnEnd(
+                msg: types.AssistantMessage {},
+                usage: types.Usage { input: 12400, output: 340 },
+            ),
+        ),
+        1.0,
+        some(ctl),
+    )
+    end("t1", types.StopReason.Stop, 12.0, h, some(ctl))
+    h.show()
+    let ls = plain(h.render(100, 20, ST, 0, 65.0))
+    for l in ls {
+        assert(viewkit.width(l) <= 100, l)
+    }
+    assert(ls[0].starts_with("╭"))
+    assert(ls[1].contains("agents  1 running, 1 finished"), ls[1])
+    assert(ls[2].contains("state") && ls[2].contains("task") && ls[2].contains("in/out"), ls[2])
+    // running first: t2, with its worktree line under it
+    assert(ls[3].contains("▌") && ls[3].contains("running") && ls[3].contains("write tests"), ls[3])
+    assert(ls[3].contains("claude-haiku") && ls[3].contains("1m05s"), ls[3])
+    assert(ls[4].contains("⎇ /tmp/wt/t2"), ls[4])
+    assert(ls[5].contains("done") && ls[5].contains("scan the repo"), ls[5])
+    assert(ls[5].contains("12s") && ls[5].contains("12.4k/340"), ls[5])
+    assert(ls[ls.len() - 2].contains("Enter transcript"), ls[ls.len() - 2])
+    assert(ls[ls.len() - 1].starts_with("╰"))
+    // narrow: the model column goes, the rows still fit
+    for w in [40, 60, 80] {
+        for l in plain(h.render(w, 20, ST, 0, 65.0)) {
+            assert(viewkit.width(l) <= w, "{w}: {l}")
+        }
+    }
+    // short rooms: the tight form
+    let tight = plain(h.render(80, 4, ST, 0, 65.0))
+    assert(tight.len() <= 4)
+    assert(tight[0].contains("agents"))
+    // empty
+    let e = agents.Hub.new()
+    e.show()
+    assert(plain(e.render(80, 12, ST, 0, 0.0)).join("\n").contains("no subagents"))
+}
+
+test "transcript view scrolls and follows the end until scrolled up" {
+    let h = agents.Hub.new()
+    start("t1", 0.0, h, some(controls([])))
+    for i in 0..30 {
+        let c = call("c{i}", "bash", "{{\"command\":\"echo {i}\"}}")
+        h.feed(sub("t1", events.Event.ToolStart(call: c)), 1.0, none)
+    }
+    h.show()
+    let _ = h.key(key(term.KeyCode.Enter))
+    let first = plain(h.render(80, 12, ST, 0, 5.0)).join("\n")
+    assert(first.contains("echo 29"), first)
+    assert(!first.contains("echo 1\n"), first)
+    assert(first.contains("↑"), first)
+    let _ = h.key(key(term.KeyCode.Home))
+    let top = plain(h.render(80, 12, ST, 0, 5.0)).join("\n")
+    assert(top.contains("▸ do scan the repo"), top)
+    assert(top.contains("↓"), top)
+    assert(!top.contains("echo 29"), top)
+    // new output does not move a view that was scrolled up
+    h.feed(sub("t1", events.Event.TextDelta(text: "late")), 6.0, none)
+    assert(plain(h.render(80, 12, ST, 0, 6.0)).join("\n").contains("▸ do scan the repo"))
+    let _ = h.key(key(term.KeyCode.End))
+    assert(plain(h.render(80, 12, ST, 0, 6.0)).join("\n").contains("late"))
+    for l in plain(h.render(50, 12, ST, 0, 6.0)) {
+        assert(viewkit.width(l) <= 50, l)
+    }
+}

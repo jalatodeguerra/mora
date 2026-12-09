@@ -671,3 +671,82 @@ test "output_schema: an agent definition can carry the schema, a bad argument is
     o.str("output_schema", "not an object")
     assert(tt.run(o.build(), ctx()).expect("ran").is_error)
 }
+
+test "the registry lists a running child; kill cancels only it and the task result says so" {
+    let b = Brain {
+        answer: fn(req, ab) {
+            let mut waited = 0.0
+            while !ab.is_aborted() && waited < 5.0 {
+                wait(0.02)
+                waited += 0.02
+            }
+            return types.AssistantMessage { text: "half", stop: types.StopReason.Aborted }
+        },
+    }
+    let tt = task_tool.TaskTool.new(config(b, []))
+    let c = tt.controls()
+    let h1 = go tt.run(args("one", [("description", "first")]), ctx())
+    let h2 = go tt.run(args("two", [("description", "second")]), ctx())
+    wait(0.1)
+    assert_eq(c.ids().len(), 2)
+    let info = c.get("t1").expect("t1").info
+    assert_eq(info.description, "first")
+    assert_eq(info.agent, "general")
+    assert_eq(info.model, "p/parent-model")
+    assert(c.kill("t1"))
+    let r1 = h1.join().expect("one")
+    assert(r1.is_error)
+    assert(r1.content.starts_with("cancelled by the user"), r1.content)
+    // the other child still runs; it is gone from the registry once done
+    assert_eq(c.ids(), ["t2"])
+    assert(!c.kill("t1"))
+    let _ = c.kill("t2")
+    let r2 = h2.join().expect("two")
+    assert(r2.content.starts_with("cancelled by the user"))
+    assert(c.ids().is_empty())
+}
+
+test "a kill that came too late for the child to stop leaves its result alone" {
+    let b = Brain {
+        answer: fn(req, ab) {
+            wait(0.3)
+            return types.AssistantMessage { text: "finished anyway" }
+        },
+    }
+    let tt = task_tool.TaskTool.new(config(b, []))
+    let c = tt.controls()
+    let h = go tt.run(args("one", []), ctx())
+    wait(0.1)
+    assert(c.kill("t1"))
+    let r = h.join().expect("one")
+    assert(!r.content.starts_with("cancelled by the user"), r.content)
+    assert(r.content.contains("finished anyway") || r.is_error)
+}
+
+test "steering a running child reaches its next model call" {
+    let seen: List[str] = []
+    let b = Brain {
+        answer: fn(req, ab) {
+            if req.messages.len() == 1 {
+                wait(0.2)
+                return types.AssistantMessage {
+                    tool_calls: [types.ToolCall { id: "r1", name: "read", arguments: "{{}}" }],
+                    stop: types.StopReason.ToolUse,
+                }
+            }
+            for m in req.messages {
+                if let User(text, _) = m {
+                    seen.push(text)
+                }
+            }
+            return say("ok")
+        },
+    }
+    let tt = task_tool.TaskTool.new(config(b, []))
+    let h = go tt.run(args("go"), ctx())
+    wait(0.05)
+    assert(tt.controls().steer("t1", "look at foo instead"))
+    let r = h.join().expect("run")
+    assert(!r.is_error)
+    assert(seen.any(fn(t) => t.contains("look at foo instead")), seen.join("|"))
+}

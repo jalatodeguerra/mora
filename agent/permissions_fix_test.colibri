@@ -334,6 +334,27 @@ test "P2: global memory, worktree tasks in plan mode, lsp rename" {
     assert_eq(decide(eng(permissions.Mode.AcceptEdits, ["Edit(src/**)"], []), rename), "allow")
 }
 
+test "session_search with all: true asks; the project's own sessions do not" {
+    let d = eng(permissions.Mode.Default, [], [])
+    let search = fn(all: str) => types.ToolCall {
+        id: "c",
+        name: "session_search",
+        arguments: "{{\"query\": \"deploy\", \"all\": {all}}}",
+    }
+    assert_eq(decide(d, search("true")), "ask")
+    assert_eq(decide(d, search("false")), "allow")
+    let plain = types.ToolCall {
+        id: "c",
+        name: "session_search",
+        arguments: "{{\"query\": \"x\"}}",
+    }
+    assert_eq(decide(d, plain), "allow")
+    let allowed = eng(permissions.Mode.Default, ["session_search(all:true)"], [])
+    assert_eq(decide(allowed, search("true")), "allow")
+    assert_eq(decide(eng(permissions.Mode.Plan, [], []), search("true")), "ask")
+    assert_eq(decide(eng(permissions.Mode.Bypass, [], []), search("true")), "allow")
+}
+
 test "P3: deny and ask rules see through quoting and paths" {
     let d = eng(permissions.Mode.Default, ["Bash(*)"], ["Bash(rm *)"])
     for cmd in [

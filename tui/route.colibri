@@ -1,0 +1,90 @@
+/// Which panel owns the keys and the screen when several want them: the question of the model
+/// and the review of the learning loop take precedence over the `/agents` panel, which in turn
+/// has the keys before the editor. Pure, so the order is tested without a terminal.
+
+/// Who gets a key.
+pub enum Target {
+    Question
+    Review
+    Hub
+    Editor
+}
+
+/// The owner of the keys.
+pub fn key_target(asking: bool, review: bool, hub_open: bool) -> Target {
+    if asking {
+        return Target.Question
+    }
+    if review {
+        return Target.Review
+    }
+    if hub_open {
+        return Target.Hub
+    }
+    return Target.Editor
+}
+
+/// Whether the `/agents` panel is drawn (and its steering placeholder is shown): never under a
+/// question or the review.
+pub fn hub_visible(asking: bool, review: bool, hub_open: bool) -> bool {
+    return hub_open && !asking && !review
+}
+
+/// What occupies the screen or the keys, for deciding whether the review may open.
+pub struct Busy {
+    pub running: bool = false
+    pub job: bool = false
+    pub asking: bool = false
+    pub review: bool = false
+    pub hub: bool = false
+    pub menu: bool = false
+    pub settings: bool = false
+    pub entry: bool = false
+    pub form: bool = false
+}
+
+impl Busy {
+    /// Whether anything is in the way.
+    pub fn any(self) -> bool {
+        return self.running
+            || self.job
+            || self.asking
+            || self.review
+            || self.hub
+            || self.menu
+            || self.settings
+            || self.entry
+            || self.form
+    }
+}
+
+/// Whether the review of proposed changes may open now.
+pub fn review_may_open(b: Busy, pending: bool) -> bool => pending && !b.any()
+
+test "keys: a question beats the review, the review beats the panel, the panel beats the editor" {
+    assert(key_target(true, true, true) == Target.Question)
+    assert(key_target(false, true, true) == Target.Review)
+    assert(key_target(false, false, true) == Target.Hub)
+    assert(key_target(false, false, false) == Target.Editor)
+    assert(key_target(true, false, false) == Target.Question)
+}
+
+test "the panel is hidden under a question or the review" {
+    assert(hub_visible(false, false, true))
+    assert(!hub_visible(true, false, true))
+    assert(!hub_visible(false, true, true))
+    assert(!hub_visible(false, false, false))
+}
+
+test "the review waits for every panel, menu and form, and only opens with something pending" {
+    assert(review_may_open(Busy {}, true))
+    assert(!review_may_open(Busy {}, false))
+    assert(!review_may_open(Busy { hub: true }, true))
+    assert(!review_may_open(Busy { menu: true }, true))
+    assert(!review_may_open(Busy { form: true }, true))
+    assert(!review_may_open(Busy { entry: true }, true))
+    assert(!review_may_open(Busy { settings: true }, true))
+    assert(!review_may_open(Busy { running: true }, true))
+    assert(!review_may_open(Busy { job: true }, true))
+    assert(!review_may_open(Busy { asking: true }, true))
+}
