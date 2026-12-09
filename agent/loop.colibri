@@ -161,6 +161,9 @@ pub class Agent {
     batch_failed: bool = false
     /// The SessionStart hooks have run for this agent.
     started: bool = false
+    /// The `source` the SessionStart hooks get (`clear` for an agent made by `/new`); empty: it is
+    /// `startup` for an empty history and `resume` otherwise.
+    start_source: str = ""
     /// File checkpoints of the turn in progress.
     cp: checkpoint.Checkpoints = checkpoint.Checkpoints.new("")
     /// Describes images for text-only models and caches the descriptions.
@@ -423,6 +426,11 @@ impl Agent {
         self.cfg.hooks.on_session_end(reason)
     }
 
+    /// Sets the SessionStart `source` of this agent's first run (`clear` after `/new`).
+    pub fn set_start_source(self, source: str) {
+        self.start_source = source
+    }
+
     /// Like `run`, with images attached to the prompt message.
     pub fn run_with_images(self, prompt: str, images: List[types.Image]) -> events.Outcome {
         self.prompt_images = images
@@ -600,6 +608,10 @@ impl Agent {
             // recorded after the compaction entry, so a resumed session rebuilds the same context
             let _ = self.record(pm)
         }
+        // the SessionStart hooks run again after a compaction (source `compact`)
+        if let some(ctx) = self.cfg.hooks.on_session_start("compact") {
+            let _ = self.record(types.Message.user(hook_reminder(ctx)))
+        }
         self.usage_from = self.history.len()
         self.files_read = done.read
         self.files_modified = done.modified
@@ -645,6 +657,14 @@ impl Agent {
         // images into the next run
         let images = self.prompt_images
         self.prompt_images = []
+        // decided before the memory notes are recorded: they would make a new session a `resume`
+        let source = if !self.start_source.is_empty() {
+            self.start_source
+        } else if self.history.is_empty() {
+            "startup"
+        } else {
+            "resume"
+        }
         if self.history.is_empty() && !self.cfg.memories.is_empty() {
             self.record(types.Message.user(self.cfg.memories)) or |e| {
                 return self.finish(st, types.StopReason.Error, some("cannot save message: {e}"))
@@ -652,7 +672,6 @@ impl Agent {
         }
         if !self.started {
             self.started = true
-            let source = if self.history.is_empty() { "startup" } else { "resume" }
             if let some(ctx) = self.cfg.hooks.on_session_start(source) {
                 self.record(types.Message.user(hook_reminder(ctx))) or |e| {
                     return self.finish(

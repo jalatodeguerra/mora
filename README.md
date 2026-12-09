@@ -543,7 +543,7 @@ Hooks work in print mode, the TUI and ACP; subagents run the tool hooks only.
 | `PostToolUse` | after a tool ran | the tool name |
 | `UserPromptSubmit` | the user's prompt, before it is recorded | (none) |
 | `Stop` | the model gave a final answer | (none) |
-| `SessionStart` | before the first run of a session (`startup` or `resume`) | the source |
+| `SessionStart` | before the first run of a session (`startup`, `resume`, `clear` after `/new`; again as `compact` after a compaction) | the source |
 | `SessionEnd` | print mode ends, TUI quits or `/new`, an ACP session closes | the reason |
 | `PreCompact` | before compaction (`manual` or `auto`) | the trigger |
 

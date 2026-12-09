@@ -13,8 +13,10 @@ import util.jsonx
 /// The hooks of one session: for the agent, and a reduced set for its subagents.
 pub struct Installed {
     pub hooks: hooks.Hooks
-    /// Only the tool hooks, with a separate instance so subagents do not rebind the agent's.
-    pub child_hooks: hooks.Hooks
+    /// Makes the hooks of one subagent: only the tool hooks, in an instance of its own, so
+    /// concurrent subagents (and the agent) do not rebind or share each other's session and
+    /// pending state.
+    pub child_hooks: fn() -> hooks.Hooks
     pub warnings: List[str]
     /// Number of configured events.
     pub events: int
@@ -32,7 +34,7 @@ pub fn install(
     if !enabled {
         return Installed {
             hooks: hooks.NoHooks {},
-            child_hooks: hooks.NoHooks {},
+            child_hooks: fn() => hooks.NoHooks {},
             warnings: [],
             events: 0,
         }
@@ -41,14 +43,14 @@ pub fn install(
     if cfg.is_empty() {
         return Installed {
             hooks: hooks.NoHooks {},
-            child_hooks: hooks.NoHooks {},
+            child_hooks: fn() => hooks.NoHooks {},
             warnings: cfg.warnings,
             events: 0,
         }
     }
     return Installed {
         hooks: CmdHooks.new(cfg, cwd, notify),
-        child_hooks: CmdHooks.new(cfg.only(["PreToolUse", "PostToolUse"]), cwd, notify),
+        child_hooks: fn() => CmdHooks.new(cfg.only(["PreToolUse", "PostToolUse"]), cwd, notify),
         warnings: cfg.warnings,
         events: cfg.events.len(),
     }

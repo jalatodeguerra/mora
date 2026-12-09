@@ -36,6 +36,9 @@ pub struct TaskConfig {
     /// Forwarded child events (wrapped in `Event.Subagent`) go here.
     pub on_event: fn(events.Event) = fn(e) {}
     pub hooks: hooks.Hooks = hooks.NoHooks {}
+    /// When it returns hooks, each child agent gets its own instance (`hooks` is the fallback
+    /// shared by all children).
+    pub make_hooks: fn() -> hooks.Hooks? = fn() => none
     /// Where child session files go (`none`: memory only).
     pub home: str? = none
     /// How many levels of subagents may exist: 1 means children cannot delegate again.
@@ -268,7 +271,7 @@ impl tool.Tool for TaskTool {
                 backend: self.cfg.backend,
                 store: st,
                 tools: tools,
-                hooks: self.cfg.hooks,
+                hooks: (self.cfg.make_hooks)() or self.cfg.hooks,
                 max_steps: some(self.cfg.max_steps),
                 on_event: forward,
                 cwd: child_cwd,

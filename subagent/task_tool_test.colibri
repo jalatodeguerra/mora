@@ -2,6 +2,7 @@ import fs
 import json
 import time
 import agent.events
+import agent.hooks
 import agent.loop
 import agent.orchestrator
 import agent.provider
@@ -508,4 +509,36 @@ test "in orchestrator mode subagents run on the executor models and cannot hand 
     assert_eq(child[0].model.to_str(), "p/exec")
     assert(!tool_names(child[0]).contains("handoff"))
     assert(!tool_names(child[0]).contains("ask_planner"))
+}
+
+/// Records which hook instance each child agent was given.
+class Tagged {
+    tag: int
+    binds: List[int]
+}
+
+impl hooks.Hooks for Tagged {
+    fn bind(self, session: hooks.Session) {
+        self.binds.push(self.tag)
+    }
+}
+
+test "every subagent gets its own hooks instance" {
+    let b = Brain { answer: fn(req, ab) => say("ok") }
+    let made: List[Tagged] = []
+    let mut cfg = config(b, [])
+    cfg.make_hooks = fn() {
+        let t = Tagged { tag: made.len(), binds: [] }
+        made.push(t)
+        return some(t)
+    }
+    let tt = task_tool.TaskTool.new(cfg)
+    let h1 = go tt.run(args("one"), ctx())
+    let h2 = go tt.run(args("two"), ctx())
+    let _ = h1.join().expect("one")
+    let _ = h2.join().expect("two")
+    assert_eq(made.len(), 2)
+    assert(made[0].binds.all(fn(t) => t == 0))
+    assert(made[1].binds.all(fn(t) => t == 1))
+    assert(!made[0].binds.is_empty() && !made[1].binds.is_empty())
 }
