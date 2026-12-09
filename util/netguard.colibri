@@ -7,6 +7,8 @@
 /// Limit: the check does not resolve DNS (Colibri has no resolver call that does not also
 /// connect), so a public name whose record points at a private address (and DNS rebinding) is not
 /// caught here; use the `sandbox` network switch or a firewall for that.
+import fs
+import os
 import str
 import url
 
@@ -23,8 +25,14 @@ pub fn blocked_host(host: str) -> str? {
     if let some(i) = h.find("%") {
         h = h[0..i]
     }
-    if h == "localhost" || h.ends_with(".localhost") {
+    if h == "localhost"
+        || h.ends_with(".localhost")
+        || h == "ip6-localhost"
+        || h == "ip6-loopback" {
         return some("`{host}` is a loopback name")
+    }
+    if own_name(h) {
+        return some("`{host}` is this machine")
     }
     if h == "metadata.google.internal" || h == "metadata" {
         return some("`{host}` is a cloud metadata endpoint")
@@ -38,9 +46,41 @@ pub fn blocked_host(host: str) -> str? {
     return none
 }
 
-/// `blocked_host` for the host of a URL; `none` when the URL does not parse.
+/// The names this machine goes by: `HOSTNAME`, `COMPUTERNAME` and `/etc/hostname` (Colibri has
+/// no hostname call).
+fn own_names() -> List[str] {
+    let out: List[str] = []
+    for n in [
+        os.env("HOSTNAME") or "",
+        os.env("COMPUTERNAME") or "",
+        fs.read("/etc/hostname").ok() or "",
+    ] {
+        let t = n.trim().to_lower()
+        if !t.is_empty() && !out.contains(t) {
+            out.push(t)
+        }
+    }
+    return out
+}
+
+/// Whether `h` (lower case) is the machine's own host name, alone or as `NAME.local`.
+fn own_name(h: str) -> bool {
+    for n in own_names() {
+        if h == n || h == "{n}.local" {
+            return true
+        }
+    }
+    return false
+}
+
+/// `blocked_host` for the host of a URL. Fails closed: a URL that does not parse, or has no
+/// host, is refused.
 pub fn blocked_url(u: str) -> str? {
-    let host = url.parse(u.trim()).map(fn(p) => p.host or "") or ""
+    let parsed = url.parse(u.trim()) or return some("the URL cannot be parsed")
+    let host = parsed.host or ""
+    if host.trim().is_empty() {
+        return some("the URL has no host")
+    }
     return blocked_host(host)
 }
 
@@ -148,6 +188,15 @@ fn v4_reason(o: List[int]) -> str? {
     if a == 100 && b >= 64 && b <= 127 {
         return some("carrier-grade NAT")
     }
+    if a == 192 && b == 0 && o[2] == 0 {
+        return some("IETF protocol assignment")
+    }
+    if a == 198 && (b == 18 || b == 19) {
+        return some("benchmarking")
+    }
+    if a >= 224 {
+        return some("multicast/reserved/broadcast")
+    }
     return none
 }
 
@@ -214,8 +263,21 @@ fn v6_reason(g: List[int]) -> str? {
     if zeros5 && g[5] == 0 && g[6] == 0 && g[7] == 1 {
         return some("loopback")
     }
-    // IPv4-mapped (::ffff:a.b.c.d), IPv4-compatible (::a.b.c.d) and NAT64 (64:ff9b::a.b.c.d)
+    // 6to4 (2002:AABB:CCDD::/48) carries its IPv4 address in the second and third group
+    if g[0] == 8194 {
+        let o6 = [g[1] / 256, g[1] % 256, g[2] / 256, g[2] % 256]
+        if let some(r) = v4_reason(o6) {
+            return some("{r} (6to4)")
+        }
+    }
+    if g[0] >= 65280 {
+        return some("multicast")
+    }
+    // IPv4-mapped (::ffff:a.b.c.d), IPv4-compatible (::a.b.c.d), IPv4-translated
+    // (::ffff:0:a.b.c.d) and NAT64 (64:ff9b::a.b.c.d)
+    let translated = g[0] == 0 && g[1] == 0 && g[2] == 0 && g[3] == 0 && g[4] == 65535 && g[5] == 0
     let embedded = (zeros5 && (g[5] == 65535 || g[5] == 0))
+        || translated
         || (g[0] == 100 && g[1] == 65435 && g[2] == 0 && g[3] == 0 && g[4] == 0 && g[5] == 0)
     if embedded {
         let o = [g[6] / 256, g[6] % 256, g[7] / 256, g[7] % 256]
@@ -321,5 +383,46 @@ test "urls" {
     assert(blocked_url("http://[::1]/").is_some())
     assert(blocked_url("https://user@169.254.169.254/latest/meta-data").is_some())
     assert(blocked_url("https://example.com/").is_none())
-    assert(blocked_url("not a url").is_none())
+    // fail closed: an unparsable URL, or one without a host, is refused
+    assert(blocked_url("not a url").is_some())
+    assert(blocked_url("").is_some())
+    assert(blocked_url("http:///path").is_some())
+}
+
+test "more special ranges, names and embedded addresses" {
+    for h in [
+        "ip6-localhost",
+        "ip6-loopback",
+        "192.0.0.1",
+        "198.18.0.1",
+        "198.19.255.255",
+        "224.0.0.1",
+        "239.255.255.250",
+        "255.255.255.255",
+        "ff02::1",
+        "ff00::",
+        "::ffff:0:127.0.0.1",
+        "::ffff:0:7f00:1",
+        "2002:7f00:1::1",
+        "2002:a00:1::",
+        "2002:c0a8:101::1",
+    ] {
+        assert(blocked_host(h).is_some(), h)
+    }
+    for h in [
+        "192.0.2.1",
+        "198.17.0.1",
+        "198.20.0.1",
+        "223.255.255.255",
+        "2002:808:808::1",
+        "::ffff:0:8.8.8.8",
+    ] {
+        assert(blocked_host(h).is_none(), h)
+    }
+    // the machine's myname name
+    let myname = os.env("HOSTNAME") or (fs.read("/etc/hostname").ok() or "")
+    if !myname.trim().is_empty() {
+        assert(blocked_host(myname.trim()).is_some(), myname)
+        assert(blocked_host("{myname.trim().to_upper()}.local").is_some(), myname)
+    }
 }
