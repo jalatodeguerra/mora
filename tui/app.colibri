@@ -302,7 +302,7 @@ fn review_job(b: cli_app.Built, words: List[str], ab: abort.Abort, ch: Channel[M
             return
         }
     }
-    let diff = match review.build_diff(b.cwd, req.target) {
+    let diff = match review.build_diff(b.cwd, req.target, fn(p) => b.engine.read_denied(p)) {
         ok(d) => d
         err(e) => {
             ch.send(Msg.ReviewDone(report: none, error: some(e.message())))
@@ -331,7 +331,14 @@ fn review_job(b: cli_app.Built, words: List[str], ab: abort.Abort, ch: Channel[M
         session_id: b.session_id,
         routing_id: b.session_id,
     }
-    match review.run(reviewer, ctx, diff, req.extra, req.model or b.review_model()) {
+    match review.run(
+        reviewer,
+        ctx,
+        diff,
+        req.extra,
+        req.model or b.review_model(),
+        fn(t) => b.agent_cfg.redactor.apply(t),
+    ) {
         ok(r)  => ch.send(Msg.ReviewDone(report: some(review.render_markdown(r)), error: none))
         err(e) => ch.send(Msg.ReviewDone(report: none, error: some(e.message())))
     }

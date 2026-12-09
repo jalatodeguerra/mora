@@ -703,7 +703,18 @@ fn run_review(
         ok(r)  => r
         err(e) => return fail("review: {e.message()}")
     }
-    let diff = match review.build_diff(cwd, req.target) {
+    let denied = match permcfg.build_engine(home, cwd, args.list(), none) {
+        ok(b)  => some(b.engine)
+        err(_) => none
+    }
+    let diff = match review.build_diff(
+        cwd,
+        req.target,
+        fn(p) => match denied {
+            some(e) => e.read_denied(p)
+            none    => false
+        },
+    ) {
         ok(d)  => d
         err(e) => return fail("review: {e.message()}")
     }
@@ -747,7 +758,14 @@ fn run_review(
         session_id: built.session_id,
         routing_id: built.session_id,
     }
-    let result = review.run(reviewer, ctx, diff, extra, built.review_model())
+    let result = review.run(
+        reviewer,
+        ctx,
+        diff,
+        extra,
+        built.review_model(),
+        fn(t) => built.agent_cfg.redactor.apply(t),
+    )
     watcher.cancel()
     if ab.is_aborted() {
         return 130
@@ -872,11 +890,16 @@ impl Built {
         return ok(tt.with_agents([review.reviewer_agent(prompt, source)], fn() => some(ph.child())))
     }
 
-    /// The reviewer's model: `--review-model`, `review.model`, the advisor model, else none (the
-    /// current model).
+    /// The reviewer's model: `--review-model`, `review.model`, the advisor model, else the
+    /// parent's current model chain (not the `smol` role a `task` child would default to).
     pub fn review_model(self) -> str? {
-        return self.parsed.option("review-model")
+        let set = self.parsed.option("review-model")
             or (self.cfg.review_model or (self.parsed.option("advisor") or self.cfg.advisor_model))
+        if set.is_some() {
+            return set
+        }
+        let chain = self.agent.models().map(fn(m) => m.to_str())
+        return if chain.is_empty() { none } else { some(chain.join(",")) }
     }
 
     /// New compaction settings for the agent and for the agents of `/new` and `/resume`.

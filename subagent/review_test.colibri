@@ -273,3 +273,46 @@ test "run: the reviewer is read-only, held to the findings schema, and retried o
     assert_eq(names, ["read", "bash", "grep"])
     assert(b.requests[0].system.starts_with("REVIEW PROMPT"))
 }
+
+test "untracked secret files and files a Read rule hides are not shown to the reviewer" {
+    if !have_git() {
+        return
+    }
+    let dir = make_repo()
+    defer fs.remove_tree(dir)
+    fs.write("{dir}/new.txt", "brand new\n").expect("write")
+    fs.write("{dir}/.env", "TOKEN=topsecretvalue\n").expect("write")
+    fs.write("{dir}/server.pem", "pemsecretvalue\n").expect("write")
+    fs.write("{dir}/hidden.txt", "hiddenvalue\n").expect("write")
+    let d = review.build_diff(
+        dir,
+        review.Target.Uncommitted,
+        fn(p) => p.ends_with("hidden.txt"),
+    )
+        .expect("diff")
+    assert(d.text.contains("+brand new"))
+    for leaked in [
+        "topsecretvalue",
+        "pemsecretvalue",
+        "hiddenvalue",
+        ".env",
+        "server.pem",
+        "hidden.txt",
+    ] {
+        assert(!d.text.contains(leaked), leaked)
+        assert(!d.stat.contains(leaked), leaked)
+        assert(!d.files.contains(leaked), leaked)
+    }
+    for n in [
+        ".env",
+        ".env.local",
+        "k/id_rsa",
+        "a/b.key",
+        "credentials.json",
+        "auth.json",
+        "x.PEM",
+    ] {
+        assert(review.secret_file(n), n)
+    }
+    assert(!review.secret_file("src/keyboard.rs"))
+}

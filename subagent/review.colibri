@@ -148,10 +148,36 @@ fn run_git(cwd: str, args: List[str]) -> Result[str] {
     return ok(g.out)
 }
 
+/// Whether a file name looks like one that holds secrets (`.env*`, `*.pem`, `*.key`,
+/// `credentials*`, `id_rsa*` and the other ssh keys, `auth.json`, `.netrc`, `.npmrc`): untracked
+/// files like that are not shown to the reviewer, which sends them to a model.
+pub fn secret_file(rel: str) -> bool {
+    let name = (rel.split("/").last() or rel).to_lower()
+    if name.starts_with(".env") || name.starts_with("credentials") || name.starts_with("id_rsa") {
+        return true
+    }
+    if name.starts_with("id_ed25519")
+        || name.starts_with("id_ecdsa")
+        || name.starts_with("id_dsa") {
+        return true
+    }
+    return name.ends_with(".pem")
+        || name.ends_with(".key")
+        || name == "auth.json"
+        || name == ".netrc"
+        || name == ".npmrc"
+}
+
 fn lines_of(s: str) -> List[str] => s.lines().filter(fn(l) => !l.trim().is_empty())
 
-/// Computes the diff of `target` in the repository containing `cwd`.
-pub fn build_diff(cwd: str, target: Target) -> Result[Diff] {
+/// Computes the diff of `target` in the repository containing `cwd`. Untracked files that look
+/// like secrets (`secret_file`) or that `hidden` (given the absolute path: a `Read` deny rule)
+/// covers are left out.
+pub fn build_diff(
+    cwd: str,
+    target: Target,
+    hidden: fn(str) -> bool = fn(p) => false,
+) -> Result[Diff] {
     let inside = worktree.git(cwd, ["rev-parse", "--is-inside-work-tree"]) or |e| {
         return err("cannot run git ({e.message()}); /review needs git")
     }
@@ -168,7 +194,9 @@ pub fn build_diff(cwd: str, target: Target) -> Result[Diff] {
             d.command = "git diff {base}"
             d.stat = run_git(cwd, ["diff", base, "--stat"])?
             d.files = lines_of(run_git(cwd, ["diff", base, "--name-only"])?)
-            let untracked = lines_of(run_git(cwd, ["ls-files", "--others", "--exclude-standard"])?)
+            let untracked = lines_of(
+                run_git(cwd, ["ls-files", "--others", "--exclude-standard"])?,
+            ).filter(fn(u) => !secret_file(u) && !hidden("{cwd}/{u}"))
             for u in untracked {
                 d.files.push(u)
             }
@@ -433,9 +461,10 @@ pub fn run(
     d: Diff,
     extra: str,
     model: str?,
+    redact: fn(str) -> str = fn(t) => t,
 ) -> Result[Report] {
     let o = jsonx.obj()
-    o.str("prompt", task_prompt(d, extra))
+    o.str("prompt", redact(task_prompt(d, extra)))
     o.str("agent", AGENT)
     o.str("description", "review")
     o.val("output_schema", output_schema())
