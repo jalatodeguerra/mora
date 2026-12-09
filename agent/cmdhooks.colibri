@@ -133,6 +133,29 @@ impl CmdHooks {
         return o.build()
     }
 
+    /// `updated` (an `updatedInput` object text) without the `file_path` that `tool_input` offered
+    /// next to `path`: when the hook changed it, the new value becomes `path`; the key is dropped.
+    fn undo_synthetic(self, call: types.ToolCall, updated: str) -> str {
+        let raw = if call.arguments.trim().is_empty() { "{{}}" } else { call.arguments }
+        let orig = json.parse(raw) or return updated
+        if orig.get("file_path").is_some() {
+            return updated
+        }
+        let u = json.parse(updated) or return updated
+        let fp = jsonx.get_str(u, "file_path") or return updated
+        let was = jsonx.get_str(orig, "path") or ""
+        let o = jsonx.obj()
+        for k in u.keys() {
+            if k != "file_path" {
+                o.val(k, u.get(k) or json.Value.null())
+            }
+        }
+        if fp != was || u.get("path").is_none() {
+            o.str("path", fp)
+        }
+        return o.to_json()
+    }
+
     fn tool_event(self, event: str, call: types.ToolCall) -> jsonx.Obj {
         let o = self.base(event)
         o.str("tool_name", hookcfg.cc_name(call.name))
@@ -178,7 +201,7 @@ impl hooks.Hooks for CmdHooks {
             self.pending[call.id] = v.context
         }
         if let some(u) = v.updated {
-            return hooks.ToolDecision.AllowWith(arguments: u)
+            return hooks.ToolDecision.AllowWith(arguments: self.undo_synthetic(call, u))
         }
         return hooks.ToolDecision.Allow
     }
@@ -218,6 +241,7 @@ impl hooks.Hooks for CmdHooks {
             tool.ToolResult {
                 content: "{result.content}{sep}{note}",
                 is_error: result.is_error,
+                images: result.images,
             },
         )
     }

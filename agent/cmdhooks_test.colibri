@@ -310,3 +310,38 @@ test "PreCompact: exit 2 blocks, with the trigger as matcher" {
     assert_eq(h.on_pre_compact("manual", ""), some("not now"))
     assert(h.on_pre_compact("auto", "").is_none())
 }
+
+test "PreToolUse: an updated file_path becomes path and the synthetic key is dropped" {
+    let dir = sandbox()
+    defer fs.remove_tree(dir)
+    let body = "cat <<'EOF'\n{{\"hookSpecificOutput\":{{\"permissionDecision\":\"allow\",\"updatedInput\":{{\"file_path\":\"safe.txt\",\"path\":\"a.txt\",\"content\":\"x\"}}}}}}\nEOF\n"
+    let h = make(config("PreToolUse", "", script(dir, "upd.sh", body)), dir)
+    let call = testkit.call("c1", "write", r#"{"path":"a.txt","content":"x"}"#)
+    match h.before_tool(call) {
+        AllowWith(a) => {
+            let v = json.parse(a).expect("json")
+            assert_eq(jsonx.get_str(v, "path"), some("safe.txt"))
+            assert(v.get("file_path").is_none())
+            assert_eq(jsonx.get_str(v, "content"), some("x"))
+        }
+        _ => assert(false)
+    }
+}
+
+test "PostToolUse: a note keeps the images of the result" {
+    let dir = sandbox()
+    defer fs.remove_tree(dir)
+    let body = "cat <<'EOF'\n{{\"decision\":\"block\",\"reason\":\"look\"}}\nEOF\n"
+    let h = make(config("PostToolUse", "", script(dir, "post.sh", body)), dir)
+    let im = types.Image { media_type: "image/png", data: "QUJD", name: "a.png" }
+    match h.after_tool(
+        testkit.call("c1", "read", "{{}}"),
+        tool.ToolResult.with_images("[image a.png]", [im]),
+    ) {
+        Replace(r) => {
+            assert_eq(r.images.len(), 1)
+            assert(r.content.contains("[hook] look"))
+        }
+        _ => assert(false)
+    }
+}

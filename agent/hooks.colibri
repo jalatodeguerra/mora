@@ -92,8 +92,10 @@ impl Hooks for NoHooks {}
 
 /// Several hooks run as one: LSP diagnostics, ACP permission prompts and user hooks can all be
 /// installed at once. Every hook is consulted, in order:
-/// - `before_tool`: the first `Deny` wins; the later hooks are still called (so each sees every
-///   call). An `AllowWith` changes the arguments the later hooks and the tool see.
+/// - `before_tool`: the first `Deny` wins and the later hooks are not called (a permission prompt
+///   must not ask about a call that was already refused). An `AllowWith` changes the arguments
+///   the later hooks and the tool see, so order the hooks that may rewrite a call (user command
+///   hooks) before the ones that approve it (permission prompts).
 /// - `on_prompt`, `on_stop`, `on_pre_compact`: the first block / continue wins, every hook is
 ///   called; contexts of `on_prompt` and `on_session_start` are joined.
 /// - `after_tool`: a `Replace` result is what the next hook receives; a `Stop` from any hook wins
@@ -110,17 +112,11 @@ impl Hooks for Chain {
         for h in self.items {
             match h.before_tool(current) {
                 Allow => {}
-                AllowWith(a) => match verdict {
-                    Deny(_) => {}
-                    _ => {
-                        verdict = ToolDecision.AllowWith(arguments: a)
-                        current = types.ToolCall { arguments: a, ..current }
-                    }
+                AllowWith(a) => {
+                    verdict = ToolDecision.AllowWith(arguments: a)
+                    current = types.ToolCall { arguments: a, ..current }
                 }
-                Deny(r) => match verdict {
-                    Deny(_) => {}
-                    _       => verdict = ToolDecision.Deny(reason: r)
-                }
+                Deny(r) => return ToolDecision.Deny(reason: r)
             }
         }
         return verdict
@@ -317,6 +313,33 @@ test "chain: AllowWith rewrites arguments for later hooks, a deny still wins" {
         Deny(r) => assert_eq(r, "no")
         _       => assert(false)
     }
+}
+
+class Count {
+    seen: List[str]
+}
+
+impl Hooks for Count {
+    fn before_tool(self, call: types.ToolCall) -> ToolDecision {
+        self.seen.push(call.arguments)
+        return ToolDecision.Allow
+    }
+}
+
+test "chain: a deny stops the later hooks from being asked" {
+    let call = types.ToolCall { id: "1", name: "bash", arguments: "a" }
+    let later = Count { seen: [] }
+    let chain = Chain { items: [DenyAll { reason: "no" }, later] }
+    match chain.before_tool(call) {
+        Deny(r) => assert_eq(r, "no")
+        _       => assert(false)
+    }
+    assert(later.seen.is_empty())
+    // a rewrite by an earlier hook is what the later hook (the permission prompt) sees
+    let after = Count { seen: [] }
+    let c2 = Chain { items: [Rewrite { to: "b" }, after] }
+    let _ = c2.before_tool(call)
+    assert_eq(after.seen, ["ab"])
 }
 
 class StopOnce {
