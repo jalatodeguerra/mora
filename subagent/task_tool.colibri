@@ -116,7 +116,8 @@ impl TaskTool {
                 continue
             }
             if def.tools.is_empty() || agents.allows(def.tools, t.name()) {
-                out.push(t)
+                // a tool with per-agent state (the Python kernel) gives the child its own
+                out.push(t.fresh() or t)
             }
         }
         let wants_task = def.tools.is_empty() || agents.allows(def.tools, "task")
@@ -315,6 +316,14 @@ impl tool.Tool for TaskTool {
             parent_forward(events.Event.Subagent(task_id: task_id, agent: def.name, event: e))
         }
         let tools = self.child_tools(def, forward)
+        // what the child owns (its own Python kernel) ends with it
+        defer {
+            for t in tools {
+                if t.owned() {
+                    t.close()
+                }
+            }
+        }
         let (st, location) = sessions.make_store(
             self.cfg.home,
             ctx.cwd,

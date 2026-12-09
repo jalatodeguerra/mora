@@ -62,6 +62,12 @@ pub class ToolContext {
     /// Masks secrets in a text (the session's redactor), so a tool that writes can tell what the
     /// model saw from the real file text.
     pub redact: fn(str) -> str = fn(s) => s
+    /// Runs another tool of the agent by name through the same pipeline a call of the model goes
+    /// through (command hooks, permissions, LSP hooks, redaction), and returns its result. The
+    /// `python` tool's `mora` module uses it. Outside an agent it refuses.
+    pub call_tool: fn(str, json.Value) -> ToolResult = fn(n, a) => ToolResult.error(
+        "calling tools from a tool is not available here",
+    )
 }
 
 /// A capability the model can call. `run` returns `err` only for failures the tool cannot
@@ -95,4 +101,11 @@ pub interface Tool {
     /// Stops what the tool runs in the background for the conversation that is being left
     /// (`/new`, `/resume`) and returns how many things it stopped; the tool stays usable.
     fn stop_background(self) -> int => 0
+
+    /// A new instance for a subagent when the tool holds per-agent state (the Python kernel), or
+    /// none when the child shares this one.
+    fn fresh(self) -> Tool? => none
+
+    /// `true` for an instance made by `fresh`: the subagent that got it closes it when it ends.
+    fn owned(self) -> bool => false
 }

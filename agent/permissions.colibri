@@ -171,6 +171,7 @@ fn canonical_tool(t: str) -> str {
         "web_fetch"          => "WebFetch"
         "web_search"         => "WebSearch"
         "task" | "Agent"     => "Task"
+        "python"             => "Python"
         "grep"               => "Grep"
         "find"               => "Glob"
         "ls"                 => "LS"
@@ -203,7 +204,8 @@ pub fn parse_rule(text: str, kind: Kind, source: str) -> Result[Rule] {
     if tool.starts_with("mcp__") && spec.is_some() {
         return err("permission rule `{t}`: MCP tools take no specifier")
     }
-    if spec == some("*") && (tool == "Bash" || tool == "bash") {
+    if spec == some("*")
+        && (tool == "Bash" || tool == "bash" || tool == "Python" || tool == "python") {
         spec = none
     }
     return ok(Rule { kind: kind, tool: canonical_tool(tool), spec: spec, raw: t, source: source })
@@ -472,6 +474,7 @@ impl Engine {
         let c = Call.of(call.name, args)
         return match c.cat {
             Bash         => self.decide_bash(call, c)
+            Python       => self.decide_other(call, c)
             Write        => self.decide_write(call, c)
             Read         => self.decide_read(call, c)
             Fetch        => self.decide_fetch(call, c)
@@ -1124,7 +1127,8 @@ impl Engine {
         let c = Call.of(call.name, args)
         let mut text = ""
         match c.cat {
-            Bash => text = c.command or ""
+            Bash   => text = c.command or ""
+            Python => text = jsonx.get_str(args, "code") or ""
             Write => {
                 if call.name == "write" {
                     text = "write {c.path or ""}\n{jsonx.get_str(args, "content") or ""}"
@@ -1154,6 +1158,10 @@ impl Engine {
         let c = Call.of(call.name, args)
         return match c.cat {
             Bash => c.command or ""
+            Python => {
+                let code = jsonx.get_str(args, "code") or ""
+                if code.trim().is_empty() { "(reset the Python session)" } else { code }
+            }
             Write => {
                 let p = c.path or ""
                 let note = match call.name {
@@ -1203,6 +1211,10 @@ fn verdict_rank(v: Verdict) -> int {
 /// How the engine looks at a tool.
 enum Cat {
     Bash
+    /// The `python` tool: arbitrary code, like a command that cannot be read as read-only. Asks
+    /// in the default modes (also `accept_edits`), is allowed in `bypass`, refused in `plan` and
+    /// print mode unless a `Python` rule allows it.
+    Python
     /// Writes a file (the `Edit` family).
     Write
     /// Reads paths.
@@ -1237,6 +1249,10 @@ impl Call {
         let mut names: List[str] = [name, hookcfg.cc_name(name)]
         match name {
             "bash" => cat = Cat.Bash
+            "python" => {
+                cat = Cat.Python
+                names = ["python", "Python"]
+            }
             "write" => {
                 cat = Cat.Write
                 names = ["write", "Write", "Edit"]
