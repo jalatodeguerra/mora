@@ -24,6 +24,7 @@ import tools.ask_user
 import tools.read
 import tools.todo
 import tools.write
+import util.platform
 import util.abort
 import util.jsonx
 
@@ -1759,10 +1760,13 @@ test "terminals: bash runs in the client's terminal, embedded in the tool call, 
     assert_eq(jsonx.get_str(cp, "cwd"), some(proto.native_path(dir)))
     assert(jsonx.get_int(cp, "outputByteLimit").is_some())
     // hardened like a local command: env wrapper with the git settings, also in `env`
+    // (Windows has no `env`: there the settings only travel in `env`)
     let targs = (jsonx.get_list(cp, "args") or []).map(fn(a) => a.as_str() or "")
-    assert(targs.any(fn(a) => a.starts_with("GIT_CONFIG_COUNT=")))
-    assert(targs.any(fn(a) => a == "safe.bareRepository" || a.starts_with("GIT_CONFIG_VALUE_")))
-    assert((jsonx.get_str(cp, "command") or "").ends_with("/env"))
+    if !platform.is_windows() {
+        assert(targs.any(fn(a) => a.starts_with("GIT_CONFIG_COUNT=")))
+        assert(targs.any(fn(a) => a == "safe.bareRepository" || a.starts_with("GIT_CONFIG_VALUE_")))
+        assert((jsonx.get_str(cp, "command") or "").ends_with("/env"))
+    }
     let tenv = (jsonx.get_list(cp, "env") or []).map(fn(e) => jsonx.get_str(e, "name") or "")
     assert(tenv.contains("GIT_CONFIG_COUNT"))
     answer(r, create, "\{\"terminalId\":\"term-1\"\}")
