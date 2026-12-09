@@ -20,6 +20,8 @@ import subagent.sessions
 import subagent.worktree
 import tools.support
 import util.jsonx
+import util.redact
+import ai.usage
 
 /// Appended to every child's system prompt.
 pub const CHILD_NOTE = "You are a subagent. You were given one self-contained task by another agent, who cannot see your tool calls. Do the task, then reply with a complete, concise report: your final message is the only thing the other agent receives."
@@ -54,6 +56,9 @@ pub struct TaskConfig {
     pub memories: str = ""
     /// The parent's vision settings, given to every child.
     pub vision: vision.Settings = vision.Settings {}
+    /// The parent's redactor, shared by every child.
+    pub redactor: redact.Redactor = redact.Redactor.new()
+    pub pricing: Map[str, usage.Price] = Map[str, usage.Price]()
 }
 
 /// The tool. `depth` is the nesting level of the agent that owns this instance (0 at the top).
@@ -315,6 +320,8 @@ impl tool.Tool for TaskTool {
                 compaction: self.cfg.compaction,
                 memories: self.cfg.memories,
                 vision: self.cfg.vision,
+                redactor: self.cfg.redactor,
+                pricing: self.cfg.pricing,
                 // its file changes belong to the parent's turn (not in an isolated worktree)
                 checkpoints: false,
                 before_write: if child_cwd == ctx.cwd { ctx.before_write } else { fn(p) {} },

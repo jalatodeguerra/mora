@@ -15,6 +15,8 @@ streaming SSE, plus GET /v1/models. The model name picks a behaviour:
            (which carries the LSP diagnostics when a language server is configured for .fx)
   acpwrite (openai wire) calls `write` (acp_out.txt), then quotes the tool result
   bashrun  (openai wire) calls `bash` (`echo flora-bash-ok`), then quotes the first line of the result
+  envdump  (openai wire) calls `bash` to print three environment variables, then quotes the result
+  leak     (openai wire) calls `bash` to print the provider key and a GitHub-token-shaped string
   plain*   (openai wire) one text answer without tools: "<model> answers (user messages: N)"; N counts
            the user messages of the request, so a test can tell whether a session kept its history
   wtwrite  (openai wire) like delegate, but the task runs with isolation "worktree" and the
@@ -222,7 +224,7 @@ class Handler(BaseHTTPRequestHandler):
             self.sse_start()
             self.emit_text(wire, [f"{model} answers (user messages: {users})"], usage=True)
             return self.sse_end()
-        if model in ("mcp", "delegate", "lspedit", "acpwrite", "wtwrite", "bashrun", "readimg", "envwrite", "rmroot", "gitpush"):
+        if model in ("mcp", "delegate", "lspedit", "acpwrite", "wtwrite", "bashrun", "readimg", "envwrite", "rmroot", "gitpush", "envdump", "leak"):
             return self.scripted(body, wire, model, tool_text)
         self.sse_start()
         if model == "hang":
@@ -248,7 +250,7 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 self.emit_named_call("write", json.dumps({"path": "sample.fx", "content": "ok line\nBAD line\n"}))
         elif tool_text is not None:
-            prefix = {"mcp": "mcp said: ", "acpwrite": "write finished: ", "bashrun": "bash said: ", "rmroot": "bash said: ", "gitpush": "bash said: ", "envwrite": "write finished: ", "readimg": "image said: "}.get(model, "delegate finished: ")
+            prefix = {"mcp": "mcp said: ", "acpwrite": "write finished: ", "bashrun": "bash said: ", "envdump": "bash said: ", "leak": "bash said: ", "rmroot": "bash said: ", "gitpush": "bash said: ", "envwrite": "write finished: ", "readimg": "image said: "}.get(model, "delegate finished: ")
             if model == "wtwrite" and "task" not in names:
                 self.emit_text(wire, ["child report"])
             else:
@@ -263,6 +265,10 @@ class Handler(BaseHTTPRequestHandler):
             self.emit_named_call("read", '{"path": "pic.png"}')
         elif model == "bashrun":
             self.emit_named_call("bash", '{"command": "echo flora-bash-ok"}')
+        elif model == "envdump":
+            self.emit_named_call("bash", '{"command": "echo \\"[${MOCK_KEY}][${E2E_PLAIN}][${E2E_API_KEY}]\\""}')
+        elif model == "leak":
+            self.emit_named_call("bash", '{"command": "echo key=secret-key gh=ghp_abcdefghijklmnopqrstuvwxyz0123456789"}')
         elif model == "acpwrite":
             self.emit_named_call("write", '{"path": "acp_out.txt", "content": "from acp\\n"}')
         elif model == "envwrite":

@@ -6,6 +6,7 @@ import url
 import agent.tool
 import tools.html
 import tools.support
+import util.netguard
 
 /// Default and maximum size of the returned text, in characters.
 pub const DEFAULT_MAX_CHARS = 20000
@@ -16,8 +17,43 @@ pub const MAX_TIMEOUT = 120
 /// The body is read up to this many bytes; the rest is dropped.
 pub const MAX_BODY_BYTES = 5000000
 
-/// Fetches a web page or text resource.
-pub class WebFetchTool {}
+/// Fetches a web page or text resource. Hosts that are loopback, private, link-local or cloud
+/// metadata addresses are refused (also after each redirect) unless `allow_private` is set
+/// (`web_fetch.allow_private` in config.json); see `util.netguard` for what is and is not caught.
+pub class WebFetchTool {
+    pub allow_private: bool = false
+}
+
+/// `tools` with `web_fetch` allowed (or not) to reach private addresses.
+pub fn configure(tools: List[tool.Tool], allow_private: bool) -> List[tool.Tool] {
+    let out: List[tool.Tool] = []
+    for t in tools {
+        if t.name() == "web_fetch" {
+            out.push(WebFetchTool { allow_private: allow_private })
+        } else {
+            out.push(t)
+        }
+    }
+    return out
+}
+
+fn guard_private(allow_private: bool, u: str) -> str? {
+    if allow_private {
+        return none
+    }
+    let why = netguard.blocked_url(u) or return none
+    return some("{why}; set web_fetch.allow_private in config.json to allow it")
+}
+
+/// `other` with the private-address rule in front of it.
+pub fn guard_with(allow_private: bool, other: fn(str) -> str?) -> fn(str) -> str? {
+    return fn(u) {
+        if let some(why) = guard_private(allow_private, u) {
+            return some(why)
+        }
+        return other(u)
+    }
+}
 
 /// What came back from the network.
 pub struct Fetched {
@@ -282,7 +318,11 @@ impl tool.Tool for WebFetchTool {
         if ctx.abort.is_aborted() {
             return ok(tool.ToolResult.error("[aborted]"))
         }
-        let job = go fetch(u, float(timeout), MAX_BODY_BYTES, ctx.url_blocked)
+        let guard = guard_with(self.allow_private, ctx.url_blocked)
+        if let some(why) = guard_private(self.allow_private, u) {
+            return ok(tool.ToolResult.error("Cannot fetch {u}: {why}"))
+        }
+        let job = go fetch(u, float(timeout), MAX_BODY_BYTES, guard)
         let token = ctx.abort.on_abort(fn() { job.cancel() })
         defer ctx.abort.remove(token)
         let joined = job.join_result()

@@ -13,6 +13,10 @@
 ///   "vision": {"model": "openrouter/google/gemini-2.5-flash", "models": {"opencode-go/glm-5.1": false}},
 ///   "tui": {"show_thinking": false},
 ///   "sandbox": {"enabled": false, "network": false, "allow_write": [], "deny_read": []},
+///   "env": {"scrub": true, "allow": ["AWS_REGION", "MY_PREFIX_*"]},
+///   "web_fetch": {"allow_private": false},
+///   "notify": ["/usr/local/bin/ping-me", "--flag"],
+///   "pricing": {"p/model": {"input": 3.0, "output": 15.0, "cache_read": 0.3, "cache_write": 3.75}},
 ///   "orchestrator": {"planner": "p/strong", "executor": "p/cheap,p/fallback", "enabled": true,
 ///     "review": true, "max_reviews": 2, "check_every": 15, "escalate_after": 2,
 ///     "planner_tools": ["read", "grep"]},
@@ -30,7 +34,9 @@ import time
 import agent.compaction
 import ai.providers
 import tools.sandbox
+import ai.usage
 import tools.web_search
+import util.envscrub
 import util.jsonx
 
 /// Model used when neither `--model`, `$MORA_MODEL` nor the config file name one.
@@ -86,7 +92,18 @@ pub struct Config {
     pub web_search: json.Value? = none
     /// `{"enabled": false, "network": false, "allow_write": [], "deny_read": [], "required": false}`.
     pub sandbox: json.Value? = none
+    /// `{"scrub": true, "allow": [...]}` (see `util.envscrub`).
+    pub env: json.Value? = none
+    /// `web_fetch.allow_private`: let `web_fetch` reach loopback, private and metadata addresses.
+    pub web_fetch_allow_private: bool = false
+    /// `notify`: the program and arguments run at the end of every turn (see `cli.notify`).
+    pub notify: List[str] = []
+    /// `pricing`: `provider/model` -> dollars per million tokens, for the cost estimates.
+    pub pricing: Map[str, usage.Price] = Map[str, usage.Price]()
 }
+
+/// The environment scrubbing policy of the config.
+pub fn env_policy(cfg: Config) -> envscrub.Policy => envscrub.parse(cfg.env) or envscrub.Policy {}
 
 /// The context window to assume for `model` (`provider/model`): the per-model entry, then the
 /// global one, then the built-in default.
@@ -132,6 +149,22 @@ pub fn parse(text: str) -> Result[Config] {
     }
     web_search.parse_settings(v.get("web_search"))?
     sandbox.parse_settings(v.get("sandbox"), false, false)?
+    envscrub.parse(v.get("env"))?
+    let fetch = v.get("web_fetch") or jsonx.empty_obj()
+    if fetch.kind() != "map" {
+        return err("`web_fetch` must be an object")
+    }
+    let notify: List[str] = []
+    if let some(n) = v.get("notify") {
+        let items = n.as_list() or return err("`notify` must be a list: [\"program\", \"arg\"...]")
+        for it in items {
+            notify.push(it.as_str() or return err("`notify` must list strings"))
+        }
+        if notify.first().map(fn(x) => x.trim().is_empty()) == some(true) {
+            return err("`notify` needs a program as its first element")
+        }
+    }
+    let pricing = usage.parse_pricing(v.get("pricing"))?
     let comp = v.get("compaction") or jsonx.empty_obj()
     let adv = v.get("advisor") or jsonx.empty_obj()
     let vis = v.get("vision") or jsonx.empty_obj()
@@ -190,6 +223,10 @@ pub fn parse(text: str) -> Result[Config] {
             show_thinking: jsonx.get_bool(tui, "show_thinking"),
             web_search: v.get("web_search"),
             sandbox: v.get("sandbox"),
+            env: v.get("env"),
+            web_fetch_allow_private: jsonx.get_bool(fetch, "allow_private") or false,
+            notify: notify,
+            pricing: pricing,
         },
     )
 }

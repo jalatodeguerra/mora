@@ -9,6 +9,7 @@ import mcp.client
 import mcp.config
 import mcp.tools
 import util.abort
+import util.envscrub
 import util.jsonx
 import util.platform
 
@@ -439,4 +440,44 @@ test "tasklist CSV output is parsed by the pid field" {
         !csv_has_pid("INFO: No tasks are running which match the specified criteria.\r\n", "4242"),
     )
     assert(!csv_has_pid("", "4242"))
+}
+
+test "stdio: secrets of the parent are not passed, explicit env entries and allowed names are" {
+    let dir = fs.make_temp_dir("mora-mcp-env-").expect("tmp")
+    defer fs.remove_tree(dir)
+    os.set_env("TESTSCRUB_API_KEY", "parent-secret-value-1")
+    os.set_env("TESTSCRUB_PLAIN", "visible")
+    os.set_env("TESTSCRUB_ALLOWED_TOKEN", "allowed-secret-value")
+    defer os.unset_env("TESTSCRUB_API_KEY")
+    defer os.unset_env("TESTSCRUB_PLAIN")
+    defer os.unset_env("TESTSCRUB_ALLOWED_TOKEN")
+    let out = "{dir}/env.txt"
+    let env = Map[str, str]()
+    env["EXPLICIT_API_KEY"] = "explicit-value"
+    env["ENVOUT"] = out
+    let cfg = config.ServerConfig {
+        name: "fx",
+        transport: config.Transport.Stdio(
+            command: "sh",
+            args: ["-c", "env > \"$ENVOUT\"; exec python3 -I {fixture()} stdio"],
+            env: env,
+            cwd: none,
+        ),
+        call_timeout: 10.0,
+        startup_timeout: ready_deadline(),
+    }
+    let policy = envscrub.Policy { allow: ["TESTSCRUB_ALLOWED_*"] }
+    let c = client.Client.connect(cfg, policy).expect("connect")
+    c.close()
+    let seen = fs.read(out).expect("env dump")
+    assert(!seen.contains("TESTSCRUB_API_KEY"))
+    assert(!seen.contains("parent-secret-value-1"))
+    assert(seen.contains("TESTSCRUB_PLAIN=visible"))
+    assert(seen.contains("TESTSCRUB_ALLOWED_TOKEN=allowed-secret-value"))
+    assert(seen.contains("EXPLICIT_API_KEY=explicit-value"))
+    assert(seen.contains("PATH="))
+    // with scrubbing off everything is passed
+    let off = client.Client.connect(cfg, envscrub.Policy { enabled: false }).expect("connect")
+    off.close()
+    assert(fs.read(out).expect("env dump").contains("TESTSCRUB_API_KEY=parent-secret-value-1"))
 }

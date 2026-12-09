@@ -18,9 +18,11 @@ import ai.image
 import ai.keystore
 import ai.providers
 import ai.types
+import ai.usage
 import cli.app as cli_app
 import cli.attach
 import cli.config
+import cli.notify
 import resources.templates
 import subagent.review
 import session.jsonl
@@ -142,6 +144,9 @@ class Ui {
     last_answer: str = ""
     /// Images of the message being submitted, taken from the editor before it is cleared.
     next_images: List[types.Image] = []
+    /// Runs the `notify` program when a turn ends (nothing when none is configured).
+    notifier: notify.Notifier = notify.Notifier.new([], fn(l) {})
+    run_started: float = 0.0
     /// Tokens of finished runs and of the run in progress.
     tok_in: int = 0
     tok_out: int = 0
@@ -882,6 +887,13 @@ impl Ui {
 
     fn on_done(self, o: events.Outcome) {
         self.running = false
+        self.notifier.turn_done(
+            self.agent.session_id(),
+            self.b.cwd,
+            self.agent.messages(),
+            o,
+            int((time.now() - self.run_started) * 1000.0),
+        )
         self.branch = sources.git_branch(self.b.cwd)
         self.aborting = false
         // steering that arrived too late for this run is sent as the next message
@@ -1609,6 +1621,7 @@ impl Ui {
         self.commit_items(transcript.push_user(self.live, shown, time.now()))
         self.running = true
         self.live.running = true
+        self.run_started = time.now()
         let _ = go run_agent(self.agent, prompt, images, self.ch)
     }
 
@@ -1618,6 +1631,29 @@ impl Ui {
             return false
         }
         return true
+    }
+
+    /// `/usage`: tokens and estimated cost of this session, from its usage entries (so a resumed
+    /// session counts what it had before); without a session file, this run's token counters.
+    fn show_usage(self) {
+        let rep = usage.Report.new()
+        if !self.session_path.is_empty() && fs.exists(self.session_path) {
+            usage.scan_file(rep, self.session_path, none, self.b.cfg.pricing)
+        }
+        if rep.total.turns == 0 {
+            self.notice(
+                transcript.Level.Dim,
+                "tokens this run: {self.tok_in} in, {self.tok_out} out, {self.cache_read} cache read",
+            )
+            return
+        }
+        let items: List[transcript.Item] = []
+        for l in usage.render(rep).split("\n") {
+            if !l.is_empty() {
+                items.push(transcript.Item.Banner(text: l))
+            }
+        }
+        self.commit_items(items)
     }
 
     /// Runs a slash command; `false` when `name` is not one (the text is then a prompt).
@@ -1639,6 +1675,7 @@ impl Ui {
                 }
                 self.commit_items(items)
             }
+            "usage" => self.show_usage()
             "todo" => {
                 if self.live.todos.is_empty() {
                     self.notice(transcript.Level.Dim, "no todos")
@@ -3204,6 +3241,7 @@ fn run(b: cli_app.Built, ch: Channel[Msg]) -> int {
         home_dir: platform.user_home(),
         branch: sources.git_branch(b.cwd),
         session_path: b.session_path,
+        notifier: notify.Notifier.new(b.cfg.notify, fn(l) { notify.debug_log(b.home, l) }),
     }
     defer {
         ui.scr.clear_live()

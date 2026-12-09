@@ -3,6 +3,7 @@ import args
 import io
 import os
 import rand
+import time
 import str
 import fs
 import json
@@ -28,15 +29,18 @@ import agent.tool
 import agent.store
 import ai.keystore
 import ai.providers
+import ai.usage
 import ai.types
 import lsp.setup
 import cli.acp_cmd
 import cli.attach
 import cli.config
 import cli.listing
+import cli.notify
 import cli.permcfg
 import cli.prompt
 import cli.render
+import cli.secrets
 import resources.context
 import resources.skills
 import resources.templates
@@ -53,10 +57,13 @@ import tools.all
 import tools.ask_user
 import tools.memory as memtools
 import tools.sandbox
+import tools.web_fetch
 import tools.web_search
 import util.abort
 import util.jsonx
+import util.envscrub
 import util.platform
+import util.redact
 
 /// Model run in print mode when nothing else is configured: see `config.DEFAULT_MODEL`.
 pub const MAX_STEPS_DEFAULT = 50
@@ -106,7 +113,8 @@ pub fn make_parser() -> args.Parser {
         help: "With --continue: copy the latest session into a new one and continue there",
     )
     p.flag("no-session", help: "Do not write a session file")
-    p.flag("json", help: "Print events as JSON lines")
+    p.flag("json", help: "Print events as JSON lines (with `usage`: the totals as JSON)")
+    p.option("since", help: "With `usage`: only turns of the last span, e.g. 7d, 12h, 2w")
     p.flag("verbose", short: "v", help: "Show thinking, usage and session details on stderr")
     p.option(
         "edit-mode",
@@ -270,6 +278,26 @@ test "models listing hides embeddings unless --all and shows names with -v" {
     assert(format_models("p", ms, false, true).contains("    GLM 5.4\n"))
 }
 
+/// `mora usage [--since 7d] [--json]`: tokens and estimated cost by model and by day, summed over
+/// the usage entries of every session file under the mora home.
+fn usage_command(home: str, cfg: config.Config, since: str?, as_json: bool) -> int {
+    let mut limit: float? = none
+    if let some(span) = since {
+        let secs = match usage.parse_span(span) {
+            ok(s)  => s
+            err(e) => return fail("--since: {e.message()}")
+        }
+        limit = some(time.now() - secs)
+    }
+    let rep = usage.scan_home(home, limit, cfg.pricing)
+    if as_json {
+        io.write("{usage.to_json(rep)}\n")
+    } else {
+        io.write(usage.render(rep))
+    }
+    return 0
+}
+
 /// What a front end needs to call `build`: the parsed command line and everything resolved from
 /// it and from the configuration so far.
 pub struct Wiring {
@@ -356,6 +384,9 @@ pub fn run(front: fn(Wiring) -> int) -> int {
             return fail("cannot save the trust decision: {e}")
         }
     }
+    if is_subcommand(positional, parsed.option("prompt"), "usage", 1) {
+        return usage_command(home, cfg, parsed.option("since"), parsed.flag("json"))
+    }
     let edit_mode = parsed.option("edit-mode")
         or (os.env("MORA_EDIT_MODE") or (cfg.edit_mode or "hashline"))
     let sandbox_settings = match sandbox.parse_settings(
@@ -367,12 +398,17 @@ pub fn run(front: fn(Wiring) -> int) -> int {
         err(e) => return fail("{e}")
     }
     let sb = sandbox.start(sandbox_settings)
+    sb.env = config.env_policy(cfg)
     defer sb.close()
+    let redactor = secrets.redactor(reg, home)
     if !sb.notice.is_empty() {
         io.eprintln("mora: warning: {sb.notice}")
     }
     let tool_list = match all.tools_with(edit_mode, sb) {
-        ok(t)  => web_search.configure(t, cfg.web_search)
+        ok(t) => web_fetch.configure(
+            web_search.configure(t, cfg.web_search),
+            cfg.web_fetch_allow_private,
+        )
         err(e) => return fail("{e}")
     }
     if is_subcommand(positional, parsed.option("prompt"), "config", 99)
@@ -433,6 +469,8 @@ pub fn run(front: fn(Wiring) -> int) -> int {
                 orchestrator: orch,
                 argv: args.list(),
                 permission_mode: parsed.option("permission-mode"),
+                redactor: redactor,
+                pricing: cfg.pricing,
             },
         )
     }
@@ -517,6 +555,8 @@ pub fn run(front: fn(Wiring) -> int) -> int {
     // Ctrl-C aborts the run (kills the stream and any running command) instead of the process.
     let interrupts = os.interrupted()
     let watcher = go watch_interrupts(interrupts, agent)
+    let notifier = notify.Notifier.new(cfg.notify, fn(l) { notify.debug_log(home, l) })
+    let started = time.now()
     let mut structured_failed = false
     let outcome = if let some(sch) = schema {
         let sent = [0]
@@ -539,8 +579,18 @@ pub fn run(front: fn(Wiring) -> int) -> int {
         agent.run_with_images(final_prompt, images)
     }
     watcher.cancel()
+    notifier.turn_done(
+        built.session_id,
+        built.cwd,
+        agent.messages(),
+        outcome,
+        int((time.now() - started) * 1000.0),
+    )
     agent.end("exit")
     built.close()
+    // the process ends next: give the program a moment to finish
+    notifier.drain(5.0)
+    notifier.close()
     if structured_failed {
         return 1
     }
@@ -860,6 +910,7 @@ pub fn build(
         os.set_env(providers.SESSION_OVERRIDE_ENV, providers.project_routing_id(cwd))
     }
     let verbose = parsed.flag("verbose")
+    let redactor = secrets.redactor(reg, home)
     let files = prompt.load_context_files(home, cwd)
     let found_skills: List[skills.Skill] = if parsed.flag("no-skills") {
         []
@@ -1011,6 +1062,9 @@ pub fn build(
             items: [cmd_hooks.child_hooks(), perms.hooks.child(), lsp_setup.hooks],
         },
         vision_cfg,
+        config.env_policy(cfg),
+        redactor,
+        cfg.pricing,
     )
     // after the `task` tool took its copy of the tool list: subagents cannot ask the user
     if let some(a) = asker {
@@ -1040,6 +1094,8 @@ pub fn build(
         vision: vision_cfg,
         orchestrator: orch,
         memories: memory_notes,
+        redactor: redactor,
+        pricing: cfg.pricing,
     }
     let agent = loop.Agent.new(agent_cfg)
     let built = Built {
@@ -1278,6 +1334,9 @@ fn add_ecosystem_tools(
     memory_notes: str,
     child_hooks: fn() -> hooks.Hooks,
     vision_cfg: vision.Settings,
+    env_policy: envscrub.Policy,
+    redactor: redact.Redactor,
+    pricing: Map[str, usage.Price],
 ) -> (List[mcp_client.Client], int, task_tool.TaskTool?) {
     let clients: List[mcp_client.Client] = []
     let mut blocked = 0
@@ -1288,7 +1347,7 @@ fn add_ecosystem_tools(
             io.eprintln("mora: warning: {w}")
         }
         if !loaded.servers.is_empty() {
-            let conn = mcp_tools.connect_all(loaded.servers)
+            let conn = mcp_tools.connect_all(loaded.servers, env_policy)
             for w in conn.warnings {
                 io.eprintln("mora: warning: {w}")
             }
@@ -1330,6 +1389,8 @@ fn add_ecosystem_tools(
                 compaction: settings,
                 memories: memory_notes,
                 vision: vision_cfg,
+                redactor: redactor,
+                pricing: pricing,
             },
         )
         task = some(tt)

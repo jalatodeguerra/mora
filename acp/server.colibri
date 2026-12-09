@@ -29,6 +29,8 @@ import tools.read
 import tools.support
 import util.abort
 import util.jsonx
+import util.redact
+import ai.usage
 import agent.compaction
 import agent.advisor
 import agent.permhooks
@@ -95,6 +97,9 @@ pub struct Env {
     )
     /// Judges calls in `smart` mode (the advisor model); without one `smart` asks the client.
     pub judge: permhooks.Judge? = none
+    /// Masks secrets in tool results, errors and the session files.
+    pub redactor: redact.Redactor = redact.Redactor.new()
+    pub pricing: Map[str, usage.Price] = Map[str, usage.Price]()
 }
 
 /// An answer to a request the agent sent. The JSON is kept as text because a `Channel` carries
@@ -610,6 +615,8 @@ impl Server {
                 cwd: cwd,
                 session_id: sid,
                 compaction: self.env.compaction,
+                redactor: self.env.redactor,
+                pricing: self.env.pricing,
             },
         )
         let s = Session {

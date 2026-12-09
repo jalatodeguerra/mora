@@ -1,5 +1,6 @@
 import fs
 import json
+import os
 import time
 import agent.events
 import agent.store
@@ -11,6 +12,7 @@ import tools.bash_jobs
 import tools.jobs
 import tools.sandbox
 import util.abort
+import util.envscrub
 import util.jsonx
 
 fn args(pairs: List[(str, json.Value)]) -> json.Value {
@@ -312,4 +314,78 @@ test "a planted repository's core.fsmonitor does not run through the bash tool" 
         let _ = b.run(args([("command", s("cd evil && {c}"))]), ctx(dir)).expect("run")
         assert(!fs.exists(marker), c)
     }
+}
+
+fn shell_with(policy: envscrub.Policy) -> bash.BashTool {
+    let sb = sandbox.disabled()
+    sb.env = policy
+    return bash.BashTool { jobs: jobs.Jobs.with_sandbox(sb) }
+}
+
+fn run_fg(b: bash.BashTool, dir: str, command: str) -> tool.ToolResult {
+    return b.run(args([("command", s(command))]), ctx(dir)).expect("run")
+}
+
+test "bash: secret-named variables are removed from the command's environment, the rest stays" {
+    let dir = scratch()
+    defer fs.remove_tree(dir)
+    os.set_env("SCRUBTEST_API_KEY", "secret-value-123")
+    os.set_env("SCRUBTEST_DB_PASSWORD", "pw-value-123")
+    os.set_env("SCRUBTEST_KEEP_ME", "kept")
+    os.set_env("AWS_SECRET_ACCESS_KEY", "aws-secret-value")
+    os.set_env("GITHUB_TOKEN", "gh-token-value")
+    defer {
+        os.unset_env("SCRUBTEST_API_KEY")
+        os.unset_env("SCRUBTEST_DB_PASSWORD")
+        os.unset_env("SCRUBTEST_KEEP_ME")
+        os.unset_env("AWS_SECRET_ACCESS_KEY")
+        os.unset_env("GITHUB_TOKEN")
+    }
+    let b = shell_with(envscrub.Policy {})
+    defer b.close()
+    let r = run_fg(b, dir, "env")
+    assert(!r.is_error)
+    for gone in [
+        "SCRUBTEST_API_KEY",
+        "SCRUBTEST_DB_PASSWORD",
+        "AWS_SECRET_ACCESS_KEY",
+        "GITHUB_TOKEN",
+    ] {
+        assert(!r.content.contains(gone), gone)
+    }
+    assert(r.content.contains("SCRUBTEST_KEEP_ME=kept"))
+    assert(r.content.contains("PATH="))
+    // the settings the tool makes for git survive, though GIT_CONFIG_KEY_0 matches *KEY*
+    assert(r.content.contains("=safe.bareRepository"))
+    assert(r.content.contains("GIT_CONFIG_COUNT="))
+}
+
+test "bash: allow list and scrub=false, also for background jobs" {
+    let dir = scratch()
+    defer fs.remove_tree(dir)
+    os.set_env("SCRUBTEST_API_KEY", "secret-value-123")
+    os.set_env("SCRUBTEST_OTHER_TOKEN", "other-value-123")
+    defer {
+        os.unset_env("SCRUBTEST_API_KEY")
+        os.unset_env("SCRUBTEST_OTHER_TOKEN")
+    }
+    let allowed = shell_with(envscrub.Policy { allow: ["SCRUBTEST_API_KEY"] })
+    defer allowed.close()
+    let r = run_fg(allowed, dir, "env")
+    assert(r.content.contains("SCRUBTEST_API_KEY=secret-value-123"))
+    assert(!r.content.contains("SCRUBTEST_OTHER_TOKEN"))
+    let prefix = shell_with(envscrub.Policy { allow: ["SCRUBTEST_*"] })
+    defer prefix.close()
+    let p = run_fg(prefix, dir, "env")
+    assert(p.content.contains("SCRUBTEST_OTHER_TOKEN=other-value-123"))
+    let off = shell_with(envscrub.Policy { enabled: false })
+    defer off.close()
+    assert(run_fg(off, dir, "env").content.contains("SCRUBTEST_API_KEY=secret-value-123"))
+    // a background job goes through the same spawn
+    let bg = shell_with(envscrub.Policy {})
+    defer bg.close()
+    let started = run_bg(bg, dir, "env; sleep 0.2")
+    assert(started.content.contains("Started background job"))
+    assert(!started.content.contains("SCRUBTEST_API_KEY"))
+    assert(!started.content.contains("SCRUBTEST_OTHER_TOKEN"))
 }

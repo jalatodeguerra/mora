@@ -107,7 +107,7 @@ assert end["usage"]["input"]==60+150 and end["usage"]["cache_read"]==40, end["us
 echo "== sessions and --continue"
 mora -p "Read hello.txt" --model mock/default >/dev/null 2>&1
 SESSION="$(ls "$MORA_HOME"/sessions/*/*.jsonl | head -1)"
-[ "$(wc -l < "$SESSION")" = 5 ] && ok "session file: header + 4 messages" || bad "session lines: $(wc -l < "$SESSION")"
+[ "$(grep -c '"type":"message"' "$SESSION")" = 4 ] && [ "$(wc -l < "$SESSION")" = 7 ] && ok "session file: header + 4 messages + 2 usage entries" || bad "session lines: $(wc -l < "$SESSION")"
 head -1 "$SESSION" | "${PY[@]}" -c 'import json,sys; h=json.loads(sys.stdin.read()); assert h["type"]=="session" and h["version"]==1 and h["cwd"]' \
   && ok "session header" || bad "session header"
 sleep 1.1
@@ -532,6 +532,59 @@ if command -v git >/dev/null 2>&1; then
 else
   echo "  skip (git not found)"
 fi
+
+echo "== secret hygiene: env scrubbing, redaction"
+export E2E_API_KEY="e2e-api-key-value-1" E2E_PLAIN="plain-value"
+OUT="$(mora -p "go" --model mock/envdump --no-session --permission-mode bypass 2>/dev/null)"
+[ "$OUT" = "bash said: [][plain-value][]" ] && ok "bash children do not inherit *KEY* variables (other variables stay)" || bad "env scrub: $OUT"
+SCRUBHOME="$WORK/scrubhome"; mkdir -p "$SCRUBHOME"
+echo '{"env": {"allow": ["E2E_API_*"]}}' > "$SCRUBHOME/config.json"
+OUT="$(MORA_HOME="$SCRUBHOME" mora -p "go" --model mock/envdump --no-session --permission-mode bypass 2>/dev/null)"
+[ "$OUT" = "bash said: [][plain-value][[REDACTED]]" ] && ok "env.allow lets a variable through (its value is still redacted in the result)" || bad "env allow: $OUT"
+echo '{"env": {"scrub": false}}' > "$SCRUBHOME/config.json"
+OUT="$(MORA_HOME="$SCRUBHOME" mora -p "go" --model mock/envdump --no-session --permission-mode bypass 2>/dev/null)"
+[ "$OUT" = "bash said: [[REDACTED]][plain-value][[REDACTED]]" ] && ok "env.scrub=false passes everything (values still redacted in the result)" || bad "env scrub off: $OUT"
+echo '{"env": {"scrub": "no"}}' > "$SCRUBHOME/config.json"
+MORA_HOME="$SCRUBHOME" mora -p "go" --model mock/envdump --no-session >/dev/null 2>"$WORK/err_env"; RC=$?
+[ "$RC" = 1 ] && contains "$(cat "$WORK/err_env")" "env.scrub" && ok "a bad env section is a config error" || bad "bad env section (rc $RC)"
+rm -f "$SCRUBHOME/config.json"
+mora -p "go" --model mock/leak --permission-mode bypass >/dev/null 2>&1
+contains "$(last_tool_msg)" "key=[REDACTED] gh=[REDACTED]" && ok "tool results are redacted before the model sees them" || bad "redaction: $(last_tool_msg)"
+SESSION_FILE="$(ls -t "$MORA_HOME"/sessions/*/*.jsonl | head -1)"
+if grep -q "ghp_abcdefghij" "$SESSION_FILE" || grep -q "key=secret-key" "$SESSION_FILE"; then bad "the session file holds a secret"; else ok "the session file holds no secret"; fi
+contains "$(cat "$SESSION_FILE")" "[REDACTED]" && ok "the session file has the redaction marks" || bad "session marks"
+
+echo "== usage: session entries, mora usage, pricing"
+USEHOME="$WORK/usehome"; mkdir -p "$USEHOME"
+echo '{"pricing": {"mock/default": {"input": 1.0, "output": 2.0, "cache_read": 0.5}}}' > "$USEHOME/config.json"
+MORA_HOME="$USEHOME" mora -p "Read hello.txt and tell me what it says" --model mock/default >/dev/null 2>&1
+USE_FILE="$(ls -t "$USEHOME"/sessions/*/*.jsonl | head -1)"
+[ "$(grep -c '"custom_type":"usage"' "$USE_FILE")" = 2 ] && ok "one usage entry per model call in the session file" || bad "usage entries: $(grep -c custom_type "$USE_FILE")"
+contains "$(cat "$USE_FILE")" '"model":"mock/default"' && ok "the usage entry names the model" || bad "usage model"
+OUT="$(MORA_HOME="$USEHOME" mora usage --json 2>&1)"
+[ "$("${PY[@]}" -c 'import json,sys; d=json.loads(sys.argv[1]); print(d["total"]["turns"], d["by_model"]["mock/default"]["input"] > 0, d["total"]["cost"] > 0)' "$OUT")" = "2 True True" ] && ok "mora usage --json totals turns, tokens and cost" || bad "usage json: $OUT"
+OUT="$(MORA_HOME="$USEHOME" mora usage 2>&1)"
+contains "$OUT" "mock/default" && contains "$OUT" "day" && ok "mora usage prints a table by model and by day" || bad "usage table: $OUT"
+OUT="$(MORA_HOME="$USEHOME" mora usage --since 1h --json 2>&1)"
+contains "$OUT" '"turns":2' && ok "--since keeps recent turns" || bad "since: $OUT"
+OUT="$(MORA_HOME="$WORK/emptyhome" mora usage 2>&1)"
+contains "$OUT" "No usage recorded" && ok "no sessions: says so" || bad "empty usage: $OUT"
+mora usage --since bogus >/dev/null 2>"$WORK/err_since"; RC=$?
+[ "$RC" = 1 ] && contains "$(cat "$WORK/err_since")" "--since" && ok "a bad --since is an error" || bad "bad since (rc $RC)"
+
+echo "== notify: program called at the end of the turn"
+NOTEHOME="$WORK/notehome"; mkdir -p "$NOTEHOME"
+cat > "$WORK/notify.sh" <<NOTE
+#!/bin/sh
+printf '%s' "\$1" > "$WORK/notify_arg.txt"
+NOTE
+echo "{\"notify\": [\"sh\", \"$WORK/notify.sh\"]}" > "$NOTEHOME/config.json"
+MORA_HOME="$NOTEHOME" mora -p "Read hello.txt and tell me what it says" --model mock/default >/dev/null 2>&1
+NOTE_ARG="$(cat "$WORK/notify_arg.txt" 2>/dev/null)"
+[ "$("${PY[@]}" -c 'import json,sys; d=json.loads(sys.argv[1]); print(d["type"], d["cwd"] == sys.argv[2], d["input_messages"], d["usage"]["input"] > 0, "hello from mora" in d["last_assistant_message"], bool(d["session_id"]), d["duration_ms"] >= 0)' "$NOTE_ARG" "$PROJ")" = "agent-turn-complete True 1 True True True True" ] && ok "notify gets the turn summary as JSON in the last argument" || bad "notify payload: $NOTE_ARG"
+echo '{"notify": ["/nonexistent/notify-prog"]}' > "$NOTEHOME/config.json"
+OUT="$(MORA_HOME="$NOTEHOME" mora -p "hi" --model mock/plain --no-session 2>"$WORK/err_notify")"; RC=$?
+[ "$RC" = 0 ] && ! contains "$(cat "$WORK/err_notify")" "notify" && contains "$(cat "$NOTEHOME/debug.log")" "cannot start" && ok "a failing notify program never reaches the screen, only debug.log" || bad "notify failure (rc $RC): $(cat "$WORK/err_notify")"
 
 echo
 echo "e2e: $PASS passed, $FAIL failed"

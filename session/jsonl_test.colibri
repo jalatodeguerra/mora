@@ -2,6 +2,8 @@ import fs
 import json
 import agent.compaction
 import agent.store
+import agent.testkit
+import util.redact
 import ai.types
 import session.jsonl
 
@@ -149,4 +151,43 @@ test "images in user messages and tool results survive the session file" {
     assert_eq(loaded.len(), 2)
     assert_eq(loaded[0].message, user)
     assert_eq(loaded[1].message, result)
+}
+
+test "the session file never holds known secrets or key shapes, and still loads" {
+    let home = fs.make_temp_dir("mora-home-").expect("tmp")
+    defer fs.remove_tree(home)
+    let s = jsonl.JsonlStore.create(home, "/work/proj").expect("create")
+    let secret = "my-provider-key-0123456789"
+    let b = testkit.Scripted {
+        steps: [
+            testkit.Step.Reply(
+                msg: testkit.call_msg(
+                    [
+                        testkit.call(
+                            "c1",
+                            "echo",
+                            "\{\"text\":\"{secret} AKIAIOSFODNN7EXAMPLE\"\}",
+                        ),
+                    ],
+                ),
+            ),
+            testkit.Step.Reply(msg: testkit.reply("the key was {secret}")),
+        ],
+    }
+    let a = testkit.make_agent(
+        b,
+        s,
+        [testkit.EchoTool {}],
+        redactor: redact.Redactor.with_values([secret]),
+    )
+    let _ = a.run("use {secret} and ghp_abcdefghijklmnopqrstuvwxyz0123456789")
+    let text = fs.read(s.path).expect("read")
+    assert(!text.contains(secret))
+    assert(!text.contains("AKIAIOSFODNN7EXAMPLE"))
+    assert(!text.contains("ghp_abcdefghij"))
+    assert(text.contains("[REDACTED]"))
+    let entries = s.load().expect("loads")
+    assert(entries.len() >= 4)
+    // the per-turn usage entries are in the file too
+    assert(entries.any(fn(e) => testkit.is_usage(e)))
 }

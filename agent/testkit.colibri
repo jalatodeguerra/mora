@@ -15,6 +15,8 @@ import agent.store
 import agent.tool
 import agent.vision
 import util.abort
+import util.redact
+import ai.usage
 import util.jsonx
 
 /// One scripted model response.
@@ -166,6 +168,8 @@ pub fn make_agent(
     memories: str = "",
     vis: vision.Settings = vision.Settings {},
     model_id: str = "p/m",
+    redactor: redact.Redactor = redact.Redactor.new(),
+    pricing: Map[str, usage.Price] = Map[str, usage.Price](),
 ) -> loop.Agent {
     if let some(o) = orch {
         for t in o.tools() {
@@ -189,6 +193,8 @@ pub fn make_agent(
             max_steps: max_steps,
             memories: memories,
             vision: vis,
+            redactor: redactor,
+            pricing: pricing,
         },
     )
 }
@@ -263,4 +269,9 @@ impl tool.Tool for EchoTool {
     fn run(self, args: json.Value, ctx: tool.ToolContext) -> Result[tool.ToolResult] {
         return ok(tool.ToolResult.text("echo: {jsonx.get_str(args, "text") or ""}"))
     }
+}
+
+/// Whether `e` is the usage record of a model call (a `custom` entry of type `usage`).
+pub fn is_usage(e: store.Entry) -> bool {
+    return e.kind == store.KIND_CUSTOM && (jsonx.get_str(e.data, "custom_type") or "") == "usage"
 }
