@@ -272,21 +272,21 @@ terminal, mora runs in print mode as before; `mora acp` is unchanged.
 The UI is **inline**: it stays in the terminal's normal scrollback, so you can scroll, select and
 copy as usual. Starting mora scrolls the previous terminal output up (it is not erased) and
 begins on a clean screen with the banner at the top. Finished output (your messages, answers, one
-line per tool group, notices) is written once below it, and the **composer stays at the bottom**:
+line per tool call, notices) is written once below it, and the **composer stays at the bottom**:
 the input box and the footer (directory, git branch, model, context %, tokens, cache hit %, todo
 progress) are always on the last rows, with menus, queued messages and the running tools and
 streaming answer just above them. `/new` and `/resume` reset the screen the same way (the old
-content moves up into the scrollback). Tool calls are collapsed and grouped: every run of
-consecutive tool calls is one line such as `▸ 3 tools  read ×2 · bash   ✓ 3 ok`; press Ctrl+O
-to show the last group expanded in a panel above the input box, and Ctrl+O or Esc again to close
-it (nothing is printed twice).
+content moves up into the scrollback). Every tool call is one line in the
+transcript as soon as it finishes, such as `◆ read tui/app.colibri   ✓ 412 lines`; while it runs
+only the status line above the input box shows it. Press Ctrl+O to print the details (diffs,
+outputs) of the last tool calls into the transcript; pressing it again with nothing new says so.
 
 | Key | Action |
 | --- | --- |
 | Enter | send; while a run is going, queue as steering (delivered after the current tool) |
 | Alt+Enter | while running: queue a follow-up (sent when the run ends) |
 | Ctrl+J, Shift+Enter | newline (Shift+Enter needs a terminal with Kitty keys) |
-| Esc | abort the run (queued messages go back to the editor); close a menu or the Ctrl+O panel; skip a question of the model (`ask_user`: Up/Down or 1-9, Enter, Space in multiple choice) |
+| Esc | abort the run (queued messages go back to the editor); close a menu; skip a question of the model (`ask_user`: Up/Down or 1-9, Enter, Space in multiple choice) |
 | Ctrl+C | clear the editor; on an empty one press twice to exit; while running: abort |
 | Ctrl+D | exit when the editor is empty |
 | Up / Down | move in the editor; on the first/last line browse prompt history (`$MORA_HOME/history.jsonl`) |
@@ -294,7 +294,7 @@ it (nothing is printed twice).
 | Tab | complete `/command` or `@file` |
 | Up / Down, PageUp / PageDown, Home / End | in a menu or picker: move the selection (Home / End only in pickers, they keep moving the cursor in the `/` and `@` menus); typing filters (fuzzy), Enter picks, Esc closes |
 | Ctrl+T | show/hide thinking (committed in full for later turns) |
-| Ctrl+O | toggle the last tool group expanded (panel above the input box) |
+| Ctrl+O | print details of the last tool calls into the transcript |
 | Ctrl+A/E, Alt+B/F, Ctrl+W, Ctrl+U/K, Alt+Backspace | editing |
 
 Large pastes (more than 10 lines or 1000 characters) show as `[paste #1 +42 lines]` and are

@@ -133,9 +133,8 @@ class Ui {
     last_ctrl_c: float = -10.0
     hint: str = ""
     hint_until: float = 0.0
-    last_group: List[transcript.ToolRec] = []
-    /// The Ctrl+O panel (the last tool group expanded) is open in the live area.
-    expanded: bool = false
+    /// Which finished calls Ctrl+O printed last (their ids), so a second press says so.
+    details_sig: str = ""
     last_answer: str = ""
     /// Images of the message being submitted, taken from the editor before it is cleared.
     next_images: List[types.Image] = []
@@ -406,9 +405,6 @@ impl Ui {
 
     fn commit_items(self, items: List[transcript.Item]) {
         for it in items {
-            if let some(tools) = tools_of(it) {
-                self.last_group = tools
-            }
             self.history.push(match it {
                 Assistant(text, _) => transcript.Item.Assistant(text: text, skip: 0)
                 _                  => it
@@ -578,10 +574,6 @@ impl Ui {
             }
         }
         let view = self.ed.render(self.w, self.theme, border, placeholder: ph, hint: hint)
-        let panel = self.expanded_panel(lines.len() + below.len() + view.lines.len() + 1)
-        for l in panel {
-            lines.push(l)
-        }
         if self.panel_shown() {
             let room = self.h - lines.len() - below.len() - view.lines.len() - 1
             let sv = settings.View {
@@ -605,15 +597,28 @@ impl Ui {
         return (lines, some((top + view.cursor_row, view.cursor_col)))
     }
 
-    /// The Ctrl+O panel: the last tool group expanded, cut to the rows the terminal has left
-    /// (at least 3) with a dim `… N more lines` at the end. `used` is the number of other live
-    /// rows. Empty when the panel is closed.
-    fn expanded_panel(self, used: int) -> List[str] {
-        if !self.expanded || self.last_group.is_empty() {
-            return []
+    /// Ctrl+O: prints the details (diffs, outputs) of the finished calls of the current batch, or
+    /// of the last one, into the transcript. A second press with nothing new says so.
+    fn print_details(self) {
+        let batch = if self.live.group.is_empty() { self.live.last } else { self.live.group }
+        let done = batch.filter(
+            fn(r) => r.status == transcript.Status.Ok || r.status == transcript.Status.Failed,
+        )
+        if done.is_empty() {
+            self.set_hint("no tool calls yet", 2.0)
+            return
         }
-        let all = transcript.render_expanded(self.last_group, self.w, self.st)
-        return viewkit.cap_rows(all, (self.h - used).max(3), self.st)
+        let sig = done.map(fn(r) => r.id).join(",")
+        if sig == self.details_sig {
+            self.set_hint("details already shown", 2.0)
+            return
+        }
+        self.details_sig = sig
+        self.commit_items(
+            [
+                transcript.Item.Details(tools: done),
+            ],
+        )
     }
 
     // ---- messages ----
@@ -786,12 +791,6 @@ impl Ui {
             self.cancel_form()
             return
         }
-        if self.expanded && k.code == .Esc {
-            self.expanded = false
-            if !self.running && self.busy.is_empty() {
-                return
-            }
-        }
         let act = self.ed.handle_key(k)
         match act {
             None => {}
@@ -835,16 +834,8 @@ impl Ui {
                     2.0,
                 )
             }
-            ExpandTools => {
-                if self.expanded {
-                    self.expanded = false
-                } else if self.last_group.is_empty() {
-                    self.set_hint("no tool group yet", 2.0)
-                } else {
-                    self.expanded = true
-                }
-            }
-            PullQueue => self.pull_queue()
+            ExpandTools => self.print_details()
+            PullQueue   => self.pull_queue()
         }
     }
 
@@ -970,7 +961,6 @@ impl Ui {
         self.ask_draft = self.ed.text()
         self.ed.clear()
         self.menu = none
-        self.expanded = false
         self.asking = some(question.Panel.new(q))
         self.ask_reply = some(reply)
     }
@@ -1582,7 +1572,6 @@ impl Ui {
         self.set_key = ""
         self.set_input = false
         self.set_sel = 0
-        self.expanded = false
         if self.load_settings_rows() {
             self.settings_open = true
         }
@@ -2636,8 +2625,7 @@ impl Ui {
         let keep = self.live.show_thinking
         self.live = transcript.Live.new()
         self.live.show_thinking = keep
-        self.last_group = []
-        self.expanded = false
+        self.details_sig = ""
         self.last_answer = ""
         self.tok_in = 0
         self.tok_out = 0
@@ -2873,13 +2861,6 @@ impl Ui {
             )
         }
         self.after_idle()
-    }
-}
-
-fn tools_of(it: transcript.Item) -> List[transcript.ToolRec]? {
-    return match it {
-        Tools(tools) => some(tools)
-        _            => none
     }
 }
 
