@@ -278,8 +278,7 @@ progress) are always on the last rows, with menus, queued messages and the runni
 streaming answer just above them. `/new` and `/resume` reset the screen the same way (the old
 content moves up into the scrollback). Every tool call is one line in the
 transcript as soon as it finishes, such as `◆ read tui/app.colibri   ✓ 412 lines`; while it runs
-only the status line above the input box shows it. Press Ctrl+O to print the details (diffs,
-outputs) of the last tool calls into the transcript; pressing it again with nothing new says so.
+only the status line above the input box shows it.
 
 | Key | Action |
 | --- | --- |
@@ -294,7 +293,6 @@ outputs) of the last tool calls into the transcript; pressing it again with noth
 | Tab | complete `/command` or `@file` |
 | Up / Down, PageUp / PageDown, Home / End | in a menu or picker: move the selection (Home / End only in pickers, they keep moving the cursor in the `/` and `@` menus); typing filters (fuzzy), Enter picks, Esc closes |
 | Ctrl+T | show/hide thinking (committed in full for later turns) |
-| Ctrl+O | print details of the last tool calls into the transcript |
 | Ctrl+A/E, Alt+B/F, Ctrl+W, Ctrl+U/K, Alt+Backspace | editing |
 
 Large pastes (more than 10 lines or 1000 characters) show as `[paste #1 +42 lines]` and are

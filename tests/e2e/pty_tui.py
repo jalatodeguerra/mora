@@ -184,16 +184,6 @@ out = plain(t.buf)
 check("the finished tool call is committed as its own line", "◆ read hello.txt" in out and "◆ 1 tool" not in out, out[-600:])
 check("user message echoed with the prompt mark", "› Read hello.txt" in out)
 check("no expanded tool rows by default", "● read hello.txt" not in out)
-t.send("\x0f")  # Ctrl+O prints the details of the last tool calls into the transcript
-check("Ctrl+O prints the details", t.wait_for("1 tool"))
-t.pump(0.3)
-vt = screen_of(t)
-dump("details printed", vt)
-check("the details are in the transcript, not pinned above the editor", any("1 tool" in r for r in vt.rows) and box_row(vt) == vt.h - 2, repr(vt.rows[-12:]))
-t.send("\x0f")  # nothing new: it says so instead of printing again
-check("a second Ctrl+O says the details were already shown", t.wait_for("details already shown"))
-t.pump(0.3)
-check("the details were printed once", t.buf.count("1 tool".encode()) == 1, str(t.buf.count("1 tool".encode())))
 vt = screen_of(t)
 check("the editor box is still on the last-but-one row", box_row(vt) == vt.h - 2, repr(vt.rows[-8:]))
 t.send("\x04")  # Ctrl+D on an empty editor

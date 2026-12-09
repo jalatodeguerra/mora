@@ -133,8 +133,6 @@ class Ui {
     last_ctrl_c: float = -10.0
     hint: str = ""
     hint_until: float = 0.0
-    /// Which finished calls Ctrl+O printed last (their ids), so a second press says so.
-    details_sig: str = ""
     last_answer: str = ""
     /// Images of the message being submitted, taken from the editor before it is cleared.
     next_images: List[types.Image] = []
@@ -597,37 +595,6 @@ impl Ui {
         return (lines, some((top + view.cursor_row, view.cursor_col)))
     }
 
-    /// Ctrl+O: prints the details (diffs, outputs) of the finished calls of the current batch, or
-    /// of the last one, into the transcript. A second press with nothing new says so.
-    fn print_details(self) {
-        // printing now would split the streaming answer on screen and reorder the history
-        if !self.live.text.is_empty() {
-            self.set_hint("details after the answer", 2.0)
-            return
-        }
-        let fin = fn(r: transcript.ToolRec) => r.status == transcript.Status.Ok
-            || r.status == transcript.Status.Failed
-        let mut done = self.live.group.filter(fin)
-        if done.is_empty() {
-            done = self.live.last.filter(fin)
-        }
-        if done.is_empty() {
-            self.set_hint("no tool calls yet", 2.0)
-            return
-        }
-        let sig = done.map(fn(r) => r.id).join(",")
-        if sig == self.details_sig {
-            self.set_hint("details already shown", 2.0)
-            return
-        }
-        self.details_sig = sig
-        self.commit_items(
-            [
-                transcript.Item.Details(tools: done),
-            ],
-        )
-    }
-
     // ---- messages ----
 
     fn handle(self, m: Msg) {
@@ -841,8 +808,7 @@ impl Ui {
                     2.0,
                 )
             }
-            ExpandTools => self.print_details()
-            PullQueue   => self.pull_queue()
+            PullQueue => self.pull_queue()
         }
     }
 
@@ -2632,7 +2598,6 @@ impl Ui {
         let keep = self.live.show_thinking
         self.live = transcript.Live.new()
         self.live.show_thinking = keep
-        self.details_sig = ""
         self.last_answer = ""
         self.tok_in = 0
         self.tok_out = 0
