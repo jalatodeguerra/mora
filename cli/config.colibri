@@ -688,6 +688,17 @@ test "update writes atomically, creates the home and refuses invalid files" {
     let _ = fs.remove_tree(d)
 }
 
+test "the memory section: reflect mode and max_chars" {
+    let c = parse(r#"{"memory":{"reflect":"auto","max_chars":1500}}"#).expect("parses")
+    assert_eq(c.memory_reflect, some("auto"))
+    assert_eq(c.memory_max_chars, some(1500))
+    let d = parse("{{}}").expect("parses")
+    assert(d.memory_reflect.is_none() && d.memory_max_chars.is_none())
+    assert(parse(r#"{"memory":{"reflect":"sometimes"}}"#).is_err())
+    assert(parse(r#"{"memory":{"max_chars":5}}"#).is_err())
+    assert(parse(r#"{"memory":"yes"}"#).is_err())
+}
+
 test "config reads the orchestrator section" {
     let c = parse(
         r#"{"orchestrator":{"planner":"a/big","executor":"b/small,b/other","enabled":true,"review":false,"max_reviews":3,"check_every":0,"escalate_after":4,"planner_tools":["read","mcp__*"]}}"#,

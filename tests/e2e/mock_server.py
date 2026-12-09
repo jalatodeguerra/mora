@@ -38,6 +38,9 @@ streaming SSE, plus GET /v1/models. The model name picks a behaviour:
            options Postgres/SQLite/Redis; multi choice; free text; single choice with allow_other),
            then answer "ask said: <tool result, newlines as |>"
 
+Any model answers a memory reflection request (system prompt "You maintain the long-term memory ...") with
+a JSON proposal: one project note "E2E learned fact" and a skill draft "e2e-skill".
+
 Any model answers a compaction request (system prompt "You compress the transcript ...") with the
 text "E2E SUMMARY".
 
@@ -145,6 +148,16 @@ class Handler(BaseHTTPRequestHandler):
         if "You compress the transcript" in json.dumps(body):
             self.sse_start()
             self.emit_text(wire, ["E2E SUMMARY"], usage=True)
+            return self.sse_end()
+        if "You maintain the long-term memory" in json.dumps(body):
+            proposal = {
+                "add": [{"scope": "project", "text": "E2E learned fact", "why": "e2e"}],
+                "update": [],
+                "forget": [],
+                "skill": {"name": "e2e-skill", "description": "An e2e skill", "body": "1. do it"},
+            }
+            self.sse_start()
+            self.emit_text(wire, [json.dumps(proposal)], usage=True)
             return self.sse_end()
         with lock:
             seen[model] = seen.get(model, 0) + 1

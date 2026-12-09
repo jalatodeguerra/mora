@@ -24,6 +24,7 @@ import agent.permhooks
 import agent.permissions
 import agent.loop
 import agent.provider
+import agent.reflect
 import agent.rules
 import agent.structured
 import agent.tool
@@ -57,6 +58,7 @@ import subagent.task_tool
 import tools.all
 import tools.ask_user
 import tools.memory as memtools
+import cli.learn
 import session.search as session_search
 import tools.session_search as session_tool
 import tools.sandbox
@@ -648,6 +650,23 @@ pub fn run(front: fn(Wiring) -> int) -> int {
         outcome,
         int((time.now() - started) * 1000.0),
     )
+    // the learning loop is off in print mode unless `memory.reflect` is set
+    let reflect_mode = reflect.effective_mode(cfg.memory_reflect, false)
+    if reflect_mode != reflect.OFF
+        && !parsed.flag("no-memory")
+        && outcome.stop == types.StopReason.Stop {
+        let env = learn.Env {
+            home: home,
+            cwd: built.cwd,
+            backend: built.agent_cfg.backend,
+            roles: cfg.roles,
+            redactor: built.agent_cfg.redactor,
+            session_id: built.session_id,
+        }
+        for l in learn.headless(env, reflect_mode, agent) {
+            io.eprintln(l)
+        }
+    }
     agent.end("exit")
     built.close()
     // the process ends next: give the program a moment to finish

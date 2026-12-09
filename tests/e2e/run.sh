@@ -602,6 +602,40 @@ mora -p "hi" --model smol --no-session >/dev/null 2>"$WORK/err_role2"
 OUT="$(MOCK_KEY_2=second-key mora -p "Read hello.txt and tell me what it says" --model mock/default --no-session -v 2>"$WORK/err_rot")"
 contains "$OUT" "hello from mora" && ! contains "$(cat "$WORK/err_rot")" "secret-key" && ok "extra key variables work and no key is printed with -v" || bad "extra keys: $(cat "$WORK/err_rot")"
 
+echo "== learning loop: session search, reflection"
+LRHOME="$WORK/lrhome"; rm -rf "$LRHOME" "$PROJ/.mora"; mkdir -p "$LRHOME"
+OTHER="$WORK/other"; mkdir -p "$OTHER"
+MORA_HOME="$LRHOME" mora -p "zebra crossing question" --model mock/plain >/dev/null 2>&1
+MORA_HOME="$LRHOME" "$COLIBRI" run "$ROOT" -- --cwd "$OTHER" --base-url "$BASE" --api-key-env MOCK_KEY --no-lsp --no-memory -p "zebra in the other project" --model mock/plain >/dev/null 2>&1
+OUT="$(MORA_HOME="$LRHOME" mora sessions search zebra 2>&1)"
+contains "$OUT" "zebra crossing question" && ! contains "$OUT" "other project" && ok "mora sessions search finds this project's sessions only" || bad "sessions search: $OUT"
+OUT="$(MORA_HOME="$LRHOME" mora sessions search zebra --all 2>&1)"
+contains "$OUT" "zebra crossing question" && contains "$OUT" "zebra in the other project" && ok "--all searches every project" || bad "sessions search --all: $OUT"
+OUT="$(MORA_HOME="$LRHOME" mora sessions search zebra --json 2>&1)"
+"${PY[@]}" -c '
+import json,sys
+d=json.loads(sys.argv[1])
+assert len(d)==1 and d[0]["title"]=="zebra crossing question" and d[0]["snippets"] and d[0]["score"]>=1 and d[0]["id"], d
+' "$OUT" && ok "--json prints id, date, title, snippets" || bad "sessions search --json: $OUT"
+OUT="$(MORA_HOME="$LRHOME" mora sessions search zebra giraffe 2>&1)"
+contains "$OUT" "No matching sessions." && ok "every word must match" || bad "sessions search all-words: $OUT"
+MORA_HOME="$LRHOME" mora sessions >/dev/null 2>&1; [ "$?" != 0 ] && ok "mora sessions without search is a usage error" || bad "mora sessions usage"
+
+: > "$WORK/requests.jsonl"
+MORA_HOME="$LRHOME" mora_mem -p "Read hello.txt and tell me what it says" --model mock/default --no-session >/dev/null 2>"$WORK/err_lr0"
+[ "$(req_query 'sum(1 for p in posts if "You maintain the long-term memory" in json.dumps(p["body"]))')" = 0 ] && [ ! -e "$PROJ/.mora/memory.jsonl" ] && ok "print mode: reflection is off by default" || bad "reflect default: $(cat "$WORK/err_lr0")"
+echo '{"memory": {"reflect": "auto"}, "models": {"smol": "mock/smolmodel"}}' > "$LRHOME/config.json"
+: > "$WORK/requests.jsonl"
+MORA_HOME="$LRHOME" mora_mem -p "Read hello.txt and tell me what it says" --model mock/default --no-session >/dev/null 2>"$WORK/err_lr1"
+[ "$(req_query 'sum(1 for p in posts if "You maintain the long-term memory" in json.dumps(p["body"]))')" = 1 ] && [ "$(req_query 'posts[-1]["body"]["model"]')" = "smolmodel" ] && ok "memory.reflect=auto reflects after the run with the smol role" || bad "reflect auto request: $(cat "$WORK/err_lr1")"
+contains "$(cat "$PROJ/.mora/memory.jsonl" 2>/dev/null)" "E2E learned fact" && ok "auto mode saved the proposed memory" || bad "auto memory file"
+[ -f "$LRHOME/skills/_drafts/e2e-skill/SKILL.md" ] && [ ! -e "$LRHOME/skills/e2e-skill" ] && ok "a skill draft waits in skills/_drafts" || bad "skill draft"
+echo '{"memory": {"reflect": "off"}}' > "$LRHOME/config.json"
+: > "$WORK/requests.jsonl"
+MORA_HOME="$LRHOME" mora_mem -p "Read hello.txt and tell me what it says" --model mock/default --no-session >/dev/null 2>&1
+[ "$(req_query 'sum(1 for p in posts if "You maintain the long-term memory" in json.dumps(p["body"]))')" = 0 ] && ok "memory.reflect=off makes no reflection call" || bad "reflect off"
+rm -rf "$PROJ/.mora"
+
 echo
 echo "e2e: $PASS passed, $FAIL failed"
 [ "$FAIL" = 0 ]

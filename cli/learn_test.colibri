@@ -1,0 +1,79 @@
+import fs
+import agent.loop
+import agent.reflect
+import agent.store
+import agent.testkit
+import cli.learn
+import memory.store as mem
+import util.redact
+
+const PROPOSAL = r#"{"add":[{"scope":"project","text":"Use tabs in this repo.","why":"asked"}],"update":[],"forget":[],"skill":{"name":"cut-release","description":"How to cut a release","body":"1. tag\n2. push"}}"#
+
+struct Rig {
+    root: str
+    backend: testkit.Scripted
+    st: store.MemoryStore
+    agent: loop.Agent
+    env: learn.Env
+}
+
+/// An agent that already ran `turns` prompts, and a backend whose next answer is the proposal.
+fn rig(turns: int) -> Rig {
+    let root = fs.make_temp_dir("mora-learn-").expect("tmp")
+    let steps: List[testkit.Step] = []
+    for i in 0..turns {
+        steps.push(testkit.Step.Reply(msg: testkit.reply("answer {i}")))
+    }
+    steps.push(testkit.Step.Reply(msg: testkit.reply(PROPOSAL)))
+    let backend = testkit.Scripted { steps: steps }
+    let st = store.MemoryStore.new()
+    let agent = testkit.make_agent(backend, st, [])
+    for i in 0..turns {
+        let _ = agent.run("prompt {i}")
+    }
+    let env = learn.Env {
+        home: "{root}/home",
+        cwd: "{root}/proj",
+        backend: backend,
+        roles: {"smol": "p/small"},
+        redactor: redact.Redactor.new(),
+    }
+    return Rig { root: root, backend: backend, st: st, agent: agent, env: env }
+}
+
+test "auto: memories are applied, the skill is kept as a draft, the smol model is used and recorded" {
+    let r = rig(2)
+    defer fs.remove_tree(r.root)
+    let lines = learn.headless(r.env, reflect.AUTO, r.agent)
+    assert_eq(r.backend.requests.len(), 3)
+    assert_eq(r.backend.requests[2].model.model, "small")
+    let notes = mem.load_all(mem.paths("{r.root}/home", "{r.root}/proj"))
+    assert_eq(notes.map(fn(m) => m.content), ["Use tabs in this repo."])
+    assert(fs.exists("{r.root}/home/skills/_drafts/cut-release/SKILL.md"))
+    assert(!fs.exists("{r.root}/home/skills/cut-release"))
+    assert(lines.any(fn(l) => l.contains("memory: saved project memory")))
+    assert(lines.any(fn(l) => l.contains("skill draft saved")))
+    // the call is in the usage ledger under the model that answered
+    let usage = r.st.load().expect("load").filter(fn(e) => testkit.is_usage(e))
+    assert_eq(usage.len(), 3)
+}
+
+test "suggest without a UI changes nothing and only lists the proposals" {
+    let r = rig(2)
+    defer fs.remove_tree(r.root)
+    let lines = learn.headless(r.env, reflect.SUGGEST, r.agent)
+    assert(mem.load_all(mem.paths("{r.root}/home", "{r.root}/proj")).is_empty())
+    assert(!fs.exists("{r.root}/home/skills"))
+    assert(lines.any(fn(l) => l.contains("add (project): Use tabs in this repo.")))
+}
+
+test "off and trivial runs make no model call" {
+    let r = rig(2)
+    defer fs.remove_tree(r.root)
+    assert(learn.headless(r.env, reflect.OFF, r.agent).is_empty())
+    assert_eq(r.backend.requests.len(), 2)
+    let t = rig(1)
+    defer fs.remove_tree(t.root)
+    assert(learn.headless(t.env, reflect.AUTO, t.agent).is_empty())
+    assert_eq(t.backend.requests.len(), 1)
+}

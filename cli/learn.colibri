@@ -1,0 +1,82 @@
+/// The glue of the learning loop (`agent.reflect`) for the front ends: building the reflector
+/// from what a session was wired with, and the run without a UI (print mode), where there is
+/// nobody to ask.
+import agent.loop
+import agent.provider
+import agent.reflect
+import ai.types
+import memory.store as memstore
+import util.abort
+import util.redact
+
+/// What a reflection needs to know about the session.
+pub struct Env {
+    pub home: str
+    pub cwd: str
+    pub backend: provider.ModelBackend
+    /// The `models` section (role -> chain), `--role` flags included.
+    pub roles: Map[str, str]
+    pub redactor: redact.Redactor
+    pub session_id: str = ""
+}
+
+/// The reflector of `env`: the `smol` role, else the models `current` of the session.
+pub fn reflector(env: Env, current: List[types.ModelRef], ab: abort.Abort) -> reflect.Reflector {
+    return reflect.Reflector {
+        backend: env.backend,
+        models: reflect.pick_models(env.roles, current),
+        abort: ab,
+        redactor: env.redactor,
+        session_id: env.session_id,
+    }
+}
+
+/// One line per proposed item, for a terminal.
+pub fn describe(p: reflect.Proposal) -> List[str] {
+    let out: List[str] = []
+    for i in p.items {
+        out.push(i.label())
+    }
+    return out
+}
+
+/// Reflection after a run without a UI. `auto` applies the memory changes and keeps a skill
+/// draft under `<home>/skills/_drafts`; `suggest` (nobody to ask) only lists the proposals.
+/// Returns the lines to show on stderr. Records the model call in the session's usage ledger.
+pub fn headless(env: Env, mode: str, agent: loop.Agent) -> List[str] {
+    let msgs = agent.messages()
+    if mode == reflect.OFF || !reflect.worth_reflecting(msgs) {
+        return []
+    }
+    let mp = memstore.paths(env.home, env.cwd)
+    let out = match reflect.reflect(
+        reflector(env, agent.models(), abort.Abort.new()),
+        msgs,
+        memstore.load_all(mp),
+    ) {
+        ok(o)  => o
+        err(e) => return ["mora: memory reflection failed: {e.message()}"]
+    }
+    agent.record_external_usage(out.model, out.usage)
+    let lines: List[str] = []
+    if out.proposal.is_empty() {
+        return lines
+    }
+    if mode == reflect.AUTO {
+        for l in reflect.apply_memories(mp, out.proposal.memory_items()) {
+            lines.push("mora: memory: {l}")
+        }
+        if let some(sk) = out.proposal.skill() {
+            match reflect.write_skill(reflect.drafts_dir(env.home), sk) {
+                ok(f)  => lines.push("mora: skill draft saved to {f} (move it to review)")
+                err(e) => lines.push("mora: skill draft not saved: {e.message()}")
+            }
+        }
+        return lines
+    }
+    lines.push("mora: memory suggestions (set memory.reflect to \"auto\" to apply them):")
+    for l in describe(out.proposal) {
+        lines.push("  {l}")
+    }
+    return lines
+}

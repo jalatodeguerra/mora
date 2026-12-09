@@ -24,14 +24,14 @@ def check(name, cond, extra=""):
     print(("  ok   " if cond else "  FAIL ") + name + ("" if cond else " " + extra))
 
 
-def start(extra_args, env_extra=None):
+def start(extra_args, env_extra=None, memory=False):
     pid, fd = pty.fork()
     if pid == 0:
         env = dict(os.environ, MOCK_KEY="secret-key", TERM="xterm-256color")
         env.update(env_extra or {})
         argv = [colibri, "run", root, "--", "--cwd", proj, "--base-url", base,
                 "--api-key-env", "MOCK_KEY", "--edit-mode", "replace", "--no-lsp",
-                "--no-memory"] + extra_args
+                ] + ([] if memory else ["--no-memory"]) + extra_args
         os.execvpe(colibri, argv, env)
     fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
     return pid, fd
@@ -1257,6 +1257,43 @@ for how in ("ctrl+z", "kill -TSTP"):
     t.send("\x04")
     code = t.finish()
     check(how + ": mora exits cleanly afterwards", code == 0, str(code))
+
+
+# ---- learning loop: /exit reflects, the review panel applies or dismisses ----
+import shutil
+import tempfile
+
+for how in ("accept", "dismiss"):
+    lhome = tempfile.mkdtemp(prefix="mora-learn-")
+    with open(lhome + "/config.json", "w") as f:
+        f.write('{"memory": {"reflect": "suggest"}}')
+    shutil.rmtree(proj + "/.mora", ignore_errors=True)
+    t = Term(*start(["--model", "mock/default", "--no-session"], {"MORA_HOME": lhome}, memory=True))
+    t.wait_for("coding agent")
+    t.pump(0.3)
+    t.send("Read hello.txt and tell me what it says\r")
+    check("reflect %s: the run finishes" % how, t.wait_for("hello from mora"))
+    t.pump(0.5)
+    t.send("/exit\r")
+    check("reflect %s: /exit shows the review panel" % how, t.wait_for("memory review"))
+    t.pump(0.5)
+    shown = t.buf.decode(errors="replace")
+    check("reflect %s: the panel lists the note and the skill" % how,
+          "E2E learned fact" in shown and "e2e-skill" in shown, shown[-600:])
+    check("reflect %s: nothing is written before approval" % how,
+          not os.path.exists(proj + "/.mora/memory.jsonl"))
+    t.send("\r" if how == "accept" else "\x1b")
+    code = t.finish()
+    check("reflect %s: mora exits cleanly" % how, code == 0, str(code))
+    mem_file = proj + "/.mora/memory.jsonl"
+    skill = lhome + "/skills/e2e-skill/SKILL.md"
+    if how == "accept":
+        check("reflect accept: the note is saved", os.path.exists(mem_file) and "E2E learned fact" in open(mem_file).read())
+        check("reflect accept: the skill is saved", os.path.exists(skill))
+    else:
+        check("reflect dismiss: nothing is saved", not os.path.exists(mem_file) and not os.path.exists(skill))
+    shutil.rmtree(lhome, ignore_errors=True)
+    shutil.rmtree(proj + "/.mora", ignore_errors=True)
 
 
 sys.exit(0 if all(RESULTS) else 1)
