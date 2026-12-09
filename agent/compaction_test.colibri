@@ -96,8 +96,8 @@ test "crossing the threshold summarizes older messages and keeps the recent ones
         .as_str()
         .expect("str")
     assert_eq(first_kept, "a4")
-    // plus the usage entry of the one model turn after the compaction
-    assert_eq(entries.len(), 12 + 1 + 1 + 1 + 1)
+    // plus the usage entries of the summary call and of the one model turn after it
+    assert_eq(entries.len(), 12 + 1 + 1 + 1 + 1 + 1)
     assert_eq(
         testkit.event_names(evs),
         ["start", "cstart:threshold", "compaction:threshold", "turn1", "turnend", "end"],
@@ -235,6 +235,29 @@ test "manual compact summarizes, shrinks the context and reports sizes" {
     if let User(t, _) = b.requests[0].messages[0] {
         assert(t.contains("Additional focus: focus on tests"))
     }
+}
+
+test "the summary call goes into the usage ledger" {
+    let st = long_store()
+    let b = testkit.Scripted {
+        steps: [
+            testkit.Step.Reply(
+                msg: types.AssistantMessage {
+                    text: "SUMMARY",
+                    model: "p/sum",
+                    usage: types.Usage { input: 700, output: 30 },
+                },
+            ),
+        ],
+    }
+    let a = testkit.make_agent(b, st, [], settings: small())
+    let _ = a.resume()
+    let _ = a.compact().expect("compacts")
+    let ledger = st.load().expect("load").filter(fn(e) => testkit.is_usage(e))
+    assert_eq(ledger.len(), 1)
+    let v = ledger[0].data.get("value").expect("value")
+    assert_eq(jsonx.get_str(v, "model"), some("p/sum"))
+    assert_eq(jsonx.get_int(v, "input"), some(700))
 }
 
 test "manual compact with almost no history reports there is nothing to compact" {
