@@ -129,6 +129,42 @@ test "closing the tool kills every background job" {
     b.close()
 }
 
+test "stop_background kills the running jobs, forgets them, and the tool stays usable" {
+    let dir = sandbox()
+    defer fs.remove_tree(dir)
+    let js = jobs.Jobs.new()
+    let b = bash.BashTool { jobs: js }
+    let _ = run_bg(b, dir, "sleep 60")
+    let _ = run_bg(b, dir, "echo done")
+    let all = js.all()
+    assert_eq(b.stop_background(), 1)
+    assert(jobs.poll_until(3.0, fn() => all.all(fn(j) => j.exited())))
+    assert(js.all().is_empty())
+    let r = run_bg(b, dir, "echo again")
+    assert(r.content.contains("again") || r.content.contains("j"))
+    b.close()
+}
+
+test "exited jobs whose output was read are pruned once the list is long" {
+    let dir = sandbox()
+    defer fs.remove_tree(dir)
+    let js = jobs.Jobs.new()
+    let b = bash.BashTool { jobs: js }
+    for _ in 0..(jobs.MAX_KEPT + 3) {
+        let j = js.start("true", dir).expect("start")
+        assert(jobs.poll_until(3.0, fn() => j.settled()))
+        let _ = j.take_new()
+    }
+    assert(js.all().len() <= jobs.MAX_KEPT + 1)
+    // output not yet read keeps a job
+    let j = js.start("echo keep", dir).expect("start")
+    assert(jobs.poll_until(3.0, fn() => j.settled()))
+    let keep = j.id
+    let _ = js.start("true", dir).expect("start")
+    assert(js.get(keep).is_some())
+    b.close()
+}
+
 test "job buffer keeps only the tail and says how much was dropped" {
     let dir = sandbox()
     defer fs.remove_tree(dir)

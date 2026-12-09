@@ -12,6 +12,9 @@ pub const MAX_BUFFER = 1048576
 /// Most background jobs running at once.
 pub const MAX_RUNNING = 16
 
+/// Jobs kept in the list before exited, fully read ones are forgotten.
+pub const MAX_KEPT = 20
+
 /// One command with its captured output. Create with `Job.start`.
 pub class Job {
     /// `j1`, `j2`, ... for background jobs; empty for a foreground command.
@@ -202,10 +205,39 @@ impl Jobs {
                 "Too many background jobs running ({running}); kill one with bash_kill first.",
             )
         }
+        self.prune()
         let job = Job.start("j{self.next}", command, cwd)?
         self.next += 1
         self.jobs.push(job)
         return ok(job)
+    }
+
+    /// Forgets the oldest exited jobs whose output was all read, once more than `MAX_KEPT` are
+    /// known (a long session of short background commands must not grow without bound).
+    pub fn prune(self) {
+        let mut i = 0
+        while self.jobs.len() > MAX_KEPT && i < self.jobs.len() {
+            let j = self.jobs[i]
+            if j.settled() && !j.has_new() {
+                j.shutdown()
+                self.jobs.remove(i)
+            } else {
+                i += 1
+            }
+        }
+    }
+
+    /// Kills the running jobs and forgets all jobs; how many were running. The set stays usable.
+    pub fn stop_running(self) -> int {
+        let mut n = 0
+        for j in self.jobs {
+            if !j.exited() {
+                n += 1
+            }
+            j.shutdown()
+        }
+        self.jobs = []
+        return n
     }
 
     /// The job called `id`.
