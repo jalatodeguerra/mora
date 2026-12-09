@@ -98,7 +98,7 @@ pub fn git_bash_candidates(lookup: fn(str) -> str?) -> List[str] {
 }
 
 /// Picks the shell. `MORA_SHELL` wins. On Windows: Git Bash (never WSL's `bash.exe` in
-/// System32), else PowerShell. Elsewhere: `sh`.
+/// System32), else PowerShell. Elsewhere: `bash` when installed, else `sh`.
 pub fn resolve_shell_with(
     windows: bool,
     lookup: fn(str) -> str?,
@@ -110,6 +110,12 @@ pub fn resolve_shell_with(
         }
     }
     if !windows {
+        // bash when there is one: the permission engine reads commands as bash does
+        for b in ["/bin/bash", "/usr/bin/bash", "/usr/local/bin/bash", "/opt/homebrew/bin/bash"] {
+            if exists(b) {
+                return Shell { program: "bash", args: ["-c"], label: "bash", posix: true }
+            }
+        }
         return Shell { program: "sh", args: ["-c"], label: "sh", posix: true }
     }
     for c in git_bash_candidates(lookup) {
@@ -148,6 +154,9 @@ test "unix resolves sh, MORA_SHELL overrides" {
     let s = resolve_shell_with(false, none_env, fn(p) => false)
     assert_eq(s.program, "sh")
     assert(s.posix)
+    let has_bash = resolve_shell_with(false, none_env, fn(p) => p == "/usr/bin/bash")
+    assert_eq(has_bash.program, "bash")
+    assert(has_bash.posix)
     let pick = fn(n: str) -> str? => if n == "MORA_SHELL" { some("/bin/zsh") } else { none }
     assert_eq(resolve_shell_with(false, pick, fn(p) => false).program, "/bin/zsh")
     let ps = fn(n: str) -> str? => if n == "MORA_SHELL" { some("C:\\x\\pwsh.exe") } else { none }

@@ -221,3 +221,24 @@ test "abort cancels a request that is waiting for the server" {
         },
     )
 }
+
+test "every redirect hop is checked with the guard" {
+    with_server(
+        fn(base) {
+            // allowed: the redirect is followed
+            let f = web_fetch.fetch("{base}/redir", 10.0, 70000).expect("follows")
+            assert_eq(f.status, 200)
+            // blocked: the hop is refused with the reason, nothing is fetched
+            let seen: List[str] = []
+            let guard = fn(u: str) -> str? {
+                seen.push(u)
+                return some("a deny rule covers {u}")
+            }
+            let blocked = web_fetch.fetch("{base}/redir", 10.0, 70000, guard)
+            assert(blocked.is_err())
+            assert((blocked.err().expect("e")).message().contains("a deny rule covers"))
+            assert_eq(seen.len(), 1)
+            assert(seen[0].contains("/"))
+        },
+    )
+}

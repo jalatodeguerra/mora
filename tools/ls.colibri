@@ -25,10 +25,12 @@ impl tool.Tool for LsTool {
     fn run(self, args: json.Value, ctx: tool.ToolContext) -> Result[tool.ToolResult] {
         let p = jsonx.get_str(args, "path") or "."
         let full = support.resolve(ctx.cwd, p)
-        let names = match fs.list(full) {
+        let listed = match fs.list(full) {
             ok(n)  => n
             err(e) => return ok(tool.ToolResult.error("Cannot list `{p}`: {e.message()}"))
         }
+        // files a Read deny rule covers are not listed
+        let names = listed.filter(fn(n) => !ctx.read_hidden("{full}/{n}"))
         if names.is_empty() {
             return ok(tool.ToolResult.text("(empty directory)"))
         }

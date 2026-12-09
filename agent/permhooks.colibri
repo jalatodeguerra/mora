@@ -1,0 +1,394 @@
+/// The permission hook: runs `agent.permissions` on every tool call and, when the verdict is
+/// "ask", puts the question to whoever can answer: the user (a `Prompter`: the TUI's question
+/// panel, or the ACP client), the safety judge in `smart` mode, or nobody (print mode).
+///
+/// Order in the hook chain: command hooks first (PreToolUse may rewrite the arguments), then this,
+/// then LSP and the rest, so the prompt shows the call as the hooks left it. A PreToolUse hook
+/// that asks (`permissionDecision: ask`) arrives here as `before_tool_asked`.
+import agent.advisor
+import agent.ask
+import agent.hooks
+import agent.permissions
+import agent.provider
+import ai.types
+import util.abort
+import util.text as textutil
+
+/// Print mode (`-p`) has nobody to ask: a call that would ask is refused (`true`) or allowed
+/// (`false`). Flip it here to make non-interactive runs permissive by default.
+pub fn print_mode_denies_asks() -> bool => true
+
+/// What the user is asked.
+pub struct Request {
+    pub call: types.ToolCall
+    /// The tool's name.
+    pub tool: str
+    /// One line: the command, the path with its size, the URL.
+    pub summary: str
+    /// Why it asks.
+    pub why: str
+    /// The rule "don't ask again" adds (`Bash(npm test *)`), or empty when none is safe to offer.
+    pub suggestion: str
+    /// The whole call for the safety judge (the command, the full content or edit), and whether
+    /// it is complete (not cut at the cap).
+    pub detail: str = ""
+    pub detail_complete: bool = true
+    /// Whether "always" can be saved, and where (`.mora/settings.json`, `config.json`).
+    pub save_to: str = ""
+}
+
+/// What the user chose.
+pub enum Choice {
+    Once
+    /// Allow it and the calls the suggested rule covers for the rest of the session.
+    Session
+    /// Like `Session`, and save the rule.
+    Always
+    /// Refuse; `why` is what the user told the model (may be empty).
+    Reject(why: str)
+    /// The turn was cancelled while asking.
+    Cancelled
+}
+
+/// Something that can put a permission question to a person.
+pub interface Prompter {
+    /// Blocks until the user answers or `cancel` fires.
+    fn ask(self, req: Request, cancel: abort.Abort) -> Choice
+}
+
+/// Who judges in `smart` mode.
+pub interface Judge {
+    fn judge(self, req: Request, cancel: abort.Abort) -> Result[advisor.Judgement]
+}
+
+/// The judge that asks the advisor model, giving up after `seconds`.
+pub class AdvisorJudge {
+    pub backend: provider.ModelBackend
+    pub settings: advisor.Settings
+    pub session_id: str
+    pub seconds: float = 20.0
+}
+
+impl Judge for AdvisorJudge {
+    fn judge(self, req: Request, cancel: abort.Abort) -> Result[advisor.Judgement] {
+        let inner = abort.Abort.new()
+        let token = cancel.on_abort(fn() { inner.abort() })
+        let finished = [false]
+        let limit = self.seconds
+        let watchdog = go fn() {
+            let mut waited = 0.0
+            while !finished[0] && waited < limit {
+                wait(0.1)
+                waited += 0.1
+            }
+            if !finished[0] {
+                inner.abort()
+            }
+        }()
+        if !req.detail_complete {
+            // part of the call was cut: no decision on a call that was not seen whole
+            finished[0] = true
+            cancel.remove(token)
+            watchdog.join()
+            return ok(advisor.Judgement.Unsure)
+        }
+        let r = advisor.judge(
+            self.backend,
+            self.settings,
+            inner,
+            self.session_id,
+            req.tool,
+            if req.detail.is_empty() { req.summary } else { req.detail },
+            req.why,
+        )
+        finished[0] = true
+        cancel.remove(token)
+        watchdog.join()
+        return match r {
+            ok(j) => ok(j)
+            err(e) => if inner.is_aborted() && !cancel.is_aborted() {
+                err("the safety reviewer timed out")
+            } else {
+                err(e.message())
+            }
+        }
+    }
+}
+
+/// The text a refused call tells the model in print mode, and where to go to allow it.
+pub fn print_denial(req: Request) -> str {
+    let how = if req.suggestion.is_empty() {
+        "pass --permission-mode accept_edits or bypass"
+    } else {
+        "pass --allow '{req.suggestion}', or --permission-mode accept_edits or bypass"
+    }
+    return "permission needed ({textutil.display_safe(req.why)}) but there is no one to ask in print mode: {how}"
+}
+
+/// The option labels of the question the TUI shows (see `AskerPrompter`).
+pub const YES_ONCE = "Yes, once"
+pub const YES_SESSION = "Yes, this session"
+pub const YES_ALWAYS = "Yes, always"
+pub const NO = "No"
+pub const NO_WHY = "No, and tell the model why"
+
+fn question_for(req: Request) -> ask.Question {
+    let options: List[ask.Choice] = [ask.Choice { label: YES_ONCE }]
+    if !req.suggestion.is_empty() {
+        options.push(
+            ask.Choice { label: YES_SESSION, description: "don't ask again for {req.suggestion}" },
+        )
+        if !req.save_to.is_empty() {
+            options.push(
+                ask.Choice {
+                    label: YES_ALWAYS,
+                    description: "save {req.suggestion} to {req.save_to}",
+                },
+            )
+        }
+    }
+    options.push(ask.Choice { label: NO })
+    return ask.Question {
+        header: "Permission",
+        // the reason comes first and is pinned (never cut); then the whole call, made safe to show
+        text: "{textutil.display_safe(req.tool)} {textutil.display_safe(req.why)}\n{textutil.display_safe(req.summary)}",
+        pinned: 1,
+        kind: ask.Kind.Single,
+        options: options,
+        allow_other: true,
+        other_label: NO_WHY,
+    }
+}
+
+/// The user's answer to `question_for(req)`.
+pub fn choice_of(a: ask.Answer, req: Request) -> Choice {
+    return match a {
+        Dismissed      => Choice.Reject(why: "")
+        Unavailable(_) => Choice.Reject(why: "")
+        Text(t)        => Choice.Reject(why: t)
+        Picked(labels, other) => {
+            if let some(o) = other {
+                return Choice.Reject(why: o)
+            }
+            let label = labels.get(0) or ""
+            if label == YES_ONCE {
+                Choice.Once
+            } else if label == YES_SESSION {
+                Choice.Session
+            } else if label == YES_ALWAYS {
+                Choice.Always
+            } else {
+                Choice.Reject(why: "")
+            }
+        }
+    }
+}
+
+/// The question the TUI shows for `req` (exposed for tests).
+pub fn question(req: Request) -> ask.Question => question_for(req)
+
+/// Asks through the interactive UI's question panel (`agent.ask.Asker`): the four options of
+/// Claude Code's prompt, the last one ("No, and tell the model why") being the panel's inner
+/// "Other..." text row.
+pub class AskerPrompter {
+    pub asker: ask.Asker
+}
+
+impl Prompter for AskerPrompter {
+    fn ask(self, req: Request, cancel: abort.Abort) -> Choice {
+        let a = self.asker.ask(question_for(req), cancel)
+        if cancel.is_aborted() {
+            return Choice.Cancelled
+        }
+        return choice_of(a, req)
+    }
+}
+
+/// The permission hook. Create with `PermissionHooks.new`.
+pub class PermissionHooks {
+    pub engine: permissions.Engine
+    /// Who can be asked; `none` in print mode.
+    pub prompter: Prompter?
+    pub judge: Judge?
+    /// Saves a rule for "always"; returns where it went, or the error.
+    pub persist: fn(permissions.Rule) -> Result[str]
+    /// Where `persist` writes, for the prompt (empty: "always" is not offered).
+    pub save_to: str
+    /// Reports a decision or a problem (stderr, the transcript).
+    pub notify: fn(str)
+    session: hooks.Session
+}
+
+impl PermissionHooks {
+    pub fn new(
+        engine: permissions.Engine,
+        prompter: Prompter?,
+        judge: Judge?,
+        persist: fn(permissions.Rule) -> Result[str],
+        save_to: str,
+        notify: fn(str),
+    ) -> PermissionHooks {
+        return PermissionHooks {
+            engine: engine,
+            prompter: prompter,
+            judge: judge,
+            persist: persist,
+            save_to: save_to,
+            notify: notify,
+            session: hooks.Session { id: "", cwd: "", abort: abort.Abort.new() },
+        }
+    }
+
+    /// The same rules, prompter and judge for a subagent, with a session of its own (the cancel
+    /// handle of the child's run).
+    pub fn child(self) -> PermissionHooks {
+        return PermissionHooks.new(
+            self.engine,
+            self.prompter,
+            self.judge,
+            self.persist,
+            self.save_to,
+            self.notify,
+        )
+    }
+
+    /// What to do with a call that must be confirmed because of `why`.
+    ///
+    /// `ask_judge` is false for what only a person may decide: protected files, paths outside
+    /// the workspace, a rule that asks, a hook that asked (see `permissions.judgeable`).
+    fn resolve(
+        self,
+        call: types.ToolCall,
+        why: str,
+        suggestion: str,
+        ask_judge: bool,
+    ) -> hooks.ToolDecision {
+        let full = self.engine.detail(call)
+        let req = Request {
+            call: call,
+            tool: call.name,
+            summary: self.engine.summary(call),
+            why: why,
+            suggestion: suggestion,
+            detail: full.0,
+            detail_complete: full.1,
+            save_to: self.save_to,
+        }
+        let cancel = self.session.abort
+        let mut judged_error = ""
+        if self.engine.mode.name() == "smart" && ask_judge {
+            if let some(j) = self.judge {
+                match j.judge(req, cancel) {
+                    ok(v) => match v {
+                        Allow(w) => {
+                            self.notify("[permissions] smart: allowed {call.name}: {w}")
+                            return hooks.ToolDecision.Allow
+                        }
+                        Deny(w) => {
+                            let why_no = if w.is_empty() { "judged unsafe" } else { w }
+                            self.notify("[permissions] smart: denied {call.name}: {why_no}")
+                            return hooks.ToolDecision.Deny(
+                                reason: "denied by the safety reviewer: {why_no}",
+                            )
+                        }
+                        Unsure => {}
+                    }
+                    err(e) => judged_error = e.message()
+                }
+            }
+        }
+        let p = match self.prompter {
+            some(p) => p
+            none => {
+                let reason = if judged_error.is_empty() {
+                    print_denial(req)
+                } else {
+                    "{print_denial(req)} (the safety reviewer failed: {judged_error})"
+                }
+                self.notify("mora: permission denied: {reason}")
+                if print_mode_denies_asks() {
+                    return hooks.ToolDecision.Deny(reason: reason)
+                }
+                return hooks.ToolDecision.Allow
+            }
+        }
+        if cancel.is_aborted() {
+            return hooks.ToolDecision.Deny(reason: "the turn was cancelled")
+        }
+        return match p.ask(req, cancel) {
+            Once => hooks.ToolDecision.Allow
+            Session => {
+                self.remember(suggestion, false)
+                hooks.ToolDecision.Allow
+            }
+            Always => {
+                self.remember(suggestion, true)
+                hooks.ToolDecision.Allow
+            }
+            Reject(t) => {
+                let tail = if t.trim().is_empty() { "" } else { ": {t.trim()}" }
+                hooks.ToolDecision.Deny(reason: "the user rejected this {call.name} call{tail}")
+            }
+            Cancelled => hooks.ToolDecision.Deny(reason: "the turn was cancelled")
+        }
+    }
+
+    fn remember(self, suggestion: str, save: bool) {
+        if suggestion.is_empty() {
+            return
+        }
+        match permissions.parse_rule(suggestion, permissions.Kind.Allow, "session") {
+            ok(r) => {
+                self.engine.add_rule(r)
+                if save {
+                    match self.persist(r) {
+                        ok(where_) => self.notify(
+                            if where_.starts_with("this session") {
+                                "[permissions] {r.raw}: kept for {where_}"
+                            } else {
+                                "[permissions] saved {r.raw} to {where_}"
+                            },
+                        )
+                        err(e) => self.notify(
+                            "mora: warning: cannot save the rule: {e.message()}",
+                        )
+                    }
+                }
+            }
+            err(e) => self.notify("mora: warning: {e.message()}")
+        }
+    }
+}
+
+fn suggestion_of(v: permissions.Verdict) -> str {
+    return match v {
+        Ask(_, s) => s
+        _         => ""
+    }
+}
+
+impl hooks.Hooks for PermissionHooks {
+    fn bind(self, session: hooks.Session) {
+        self.session = session
+    }
+
+    fn before_tool(self, call: types.ToolCall) -> hooks.ToolDecision {
+        return match self.engine.decide(call) {
+            Allow         => hooks.ToolDecision.Allow
+            Deny(reason)  => hooks.ToolDecision.Deny(reason: reason)
+            Ask(why, sug) => self.resolve(call, why, sug, permissions.judgeable(why))
+        }
+    }
+
+    fn read_hidden(self, path: str) -> bool => self.engine.read_denied(path)
+
+    fn url_blocked(self, url: str) -> str? => self.engine.url_blocked(url)
+
+    fn before_tool_asked(self, call: types.ToolCall, reason: str) -> hooks.ToolDecision {
+        let v = self.engine.decide(call)
+        return match v {
+            Deny(r) => hooks.ToolDecision.Deny(reason: r)
+            _       => self.resolve(call, reason, suggestion_of(v), false)
+        }
+    }
+}

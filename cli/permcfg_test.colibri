@@ -1,0 +1,151 @@
+import fs
+import json
+import agent.permissions
+import cli.permcfg
+import resources.trust
+import util.jsonx
+
+fn sandbox() -> (str, str, str) {
+    let base = fs.make_temp_dir("mora-permcfg-").expect("tmp")
+    let home = "{base}/home"
+    let proj = "{base}/proj"
+    fs.create_dir(home).expect("home")
+    fs.create_dir("{proj}/.git").expect("git")
+    fs.create_dir("{proj}/.mora").expect("mora")
+    fs.create_dir("{proj}/.claude").expect("claude")
+    return (base, home, proj)
+}
+
+fn write_json(file: str, text: str) {
+    fs.write(file, text).expect("write")
+}
+
+fn raws(rules: List[permissions.Rule]) -> List[str] => rules.map(fn(r) => "{r.kind.name()} {r.raw}")
+
+test "rules come from config.json and, for a trusted project, from both project files" {
+    let (base, home, proj) = sandbox()
+    defer fs.remove_tree(base)
+    write_json(
+        "{home}/config.json",
+        "{{\"permissions\": {{\"mode\": \"accept_edits\", \"allow\": [\"Bash(ls *)\"], \"deny\": [\"Read(.env)\"]}}}}",
+    )
+    write_json(
+        "{proj}/.mora/settings.json",
+        "{{\"permissions\": {{\"mode\": \"plan\", \"allow\": [\"Bash(make *)\"], \"ask\": [\"Edit(/docs/**)\"], \"additional_directories\": [\"/data\"]}}}}",
+    )
+    write_json(
+        "{proj}/.claude/settings.json",
+        "{{\"permissions\": {{\"deny\": [\"Bash(curl *)\"]}}, \"hooks\": {{}}}}",
+    )
+    let trusted = permcfg.load(home, proj, true)
+    assert_eq(trusted.mode.map(fn(m) => m.name()), some("plan"))
+    assert_eq(
+        raws(trusted.rules),
+        [
+            "deny Read(.env)",
+            "allow Bash(ls *)",
+            "ask Edit(/docs/**)",
+            "allow Bash(make *)",
+            "deny Bash(curl *)",
+        ],
+    )
+    assert_eq(trusted.additional, ["/data"])
+    assert(trusted.skipped.is_empty())
+    assert(trusted.warnings.is_empty())
+}
+
+test "an untrusted project contributes deny rules only" {
+    let (base, home, proj) = sandbox()
+    defer fs.remove_tree(base)
+    write_json("{home}/config.json", "{{\"permissions\": {{\"allow\": [\"Bash(ls *)\"]}}}}")
+    write_json(
+        "{proj}/.mora/settings.json",
+        "{{\"permissions\": {{\"mode\": \"bypass\", \"allow\": [\"Bash\"], \"ask\": [\"Edit\"], \"deny\": [\"Bash(rm *)\"], \"additional_directories\": [\"/\"]}}}}",
+    )
+    let l = permcfg.load(home, proj, false)
+    assert(l.mode.is_none())
+    assert_eq(raws(l.rules), ["allow Bash(ls *)", "deny Bash(rm *)"])
+    assert(l.additional.is_empty())
+    assert_eq(l.skipped, [".mora/settings.json"])
+}
+
+test "install: trust gating, --allow / --deny, --permission-mode and the save target" {
+    let (base, home, proj) = sandbox()
+    defer fs.remove_tree(base)
+    write_json(
+        "{proj}/.mora/settings.json",
+        "{{\"permissions\": {{\"mode\": \"bypass\", \"allow\": [\"Bash(make *)\"], \"deny\": [\"Bash(rm *)\"]}}}}",
+    )
+    let argv = ["--allow", "Bash(npm test *)", "--deny=Read(.env)", "-p", "x"]
+    // not trusted: the project's allow rules and mode are ignored
+    let b = permcfg.build_engine(home, proj, argv, none).expect("built")
+    assert_eq(b.engine.mode.name(), "default")
+    assert_eq(
+        raws(b.engine.rules),
+        ["deny Bash(rm *)", "allow Bash(npm test *)", "deny Read(.env)"],
+    )
+    assert_eq(b.target, "{home}/config.json")
+    assert(b.notice.contains("untrusted project"))
+    // trusted: loaded, the flag still wins over the project's mode
+    trust.set(home, trust.project_root(proj), true).expect("trusted")
+    let t = permcfg.build_engine(home, proj, argv, some("accept_edits")).expect("built")
+    assert_eq(t.engine.mode.name(), "accept_edits")
+    assert(raws(t.engine.rules).contains("allow Bash(make *)"))
+    assert_eq(t.target, "{trust.project_root(proj)}/.mora/settings.json")
+    assert(t.notice.is_empty())
+    let from_file = permcfg.build_engine(home, proj, [], none).expect("built")
+    assert_eq(from_file.engine.mode.name(), "bypass")
+    assert(permcfg.build_engine(home, proj, [], some("turbo")).is_err())
+    // a rule that does not parse is a warning, not a failure
+    let w = permcfg.build_engine(home, proj, ["--allow", "Bash("], none).expect("built")
+    assert_eq(w.warnings.len(), 1)
+}
+
+test "save_rule adds once, keeps the rest of the file and refuses an invalid one" {
+    let (base, home, proj) = sandbox()
+    defer fs.remove_tree(base)
+    let file = "{proj}/.mora/settings.json"
+    write_json(
+        file,
+        "{{\"hooks\": {{\"Stop\": []}}, \"permissions\": {{\"deny\": [\"Read(.env)\"]}}}}",
+    )
+    permcfg.save_rule(file, permissions.Kind.Allow, "Bash(make *)").expect("saved")
+    permcfg.save_rule(file, permissions.Kind.Allow, "Bash(make *)").expect("again")
+    permcfg.save_rule(file, permissions.Kind.Allow, "Edit(/src/**)").expect("second")
+    let v = json.parse(fs.read(file).expect("read")).expect("json")
+    let p = v.get("permissions") or jsonx.empty_obj()
+    assert_eq(
+        (jsonx.get_list(p, "allow") or []).map(fn(x) => x.as_str() or ""),
+        ["Bash(make *)", "Edit(/src/**)"],
+    )
+    assert_eq((jsonx.get_list(p, "deny") or []).len(), 1)
+    assert(v.get("hooks").is_some())
+    // a new file in a new directory
+    let fresh = "{base}/new/dir/config.json"
+    permcfg.save_rule(fresh, permissions.Kind.Allow, "Bash(ls *)").expect("created")
+    assert(fs.is_file(fresh))
+    // an invalid file is never overwritten
+    write_json(file, "{{ not json")
+    assert(permcfg.save_rule(file, permissions.Kind.Allow, "Bash(x)").is_err())
+    assert_eq(fs.read(file).expect("read"), "{{ not json")
+}
+
+test "install: Yes, always in an untrusted project is a session rule and writes nothing" {
+    let (base, home, proj) = sandbox()
+    defer fs.remove_tree(base)
+    let notes: List[str] = []
+    let inst = permcfg.install(home, proj, [], none, none, none, fn(m) { notes.push(m) })
+        .expect("installed")
+    assert_eq(inst.hooks.save_to, permcfg.SESSION_ONLY)
+    let r = permissions.parse_rule("Bash(make *)", permissions.Kind.Allow, "session").expect("rule")
+    assert_eq((inst.hooks.persist)(r).expect("kept"), permcfg.SESSION_ONLY)
+    assert(!fs.exists("{home}/config.json"))
+    assert(!fs.exists("{proj}/.mora/settings.json"))
+    // trusted: written to the project's file
+    trust.set(home, trust.project_root(proj), true).expect("trusted")
+    let t = permcfg.install(home, proj, [], none, none, none, fn(m) {}).expect("installed")
+    let saved = (t.hooks.persist)(r).expect("saved")
+    assert(saved.ends_with(".mora/settings.json"))
+    assert(fs.is_file("{trust.project_root(proj)}/.mora/settings.json"))
+    assert(!fs.exists("{home}/config.json"))
+}

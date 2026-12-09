@@ -1,3 +1,5 @@
+import str
+
 /// Text helpers that are safe on multi-byte (UTF-8) text. Byte slices such as `s[0..n]` panic when
 /// `n` falls inside a character, so anything cutting text of unknown content goes through here.
 
@@ -90,4 +92,54 @@ test "find_near agrees with find_from" {
             assert_eq(find_near(hay, needle, from), hay.find_from(needle, from))
         }
     }
+}
+
+fn hex2(n: int) -> str {
+    let digits = "0123456789abcdef"
+    let hi = n / 16
+    let lo = n % 16
+    return "{digits[hi..hi + 1]}{digits[lo..lo + 1]}"
+}
+
+/// `s` made safe to show in a terminal or a client's title: control characters (C0 except newline
+/// and tab, ESC, DEL, C1, CR), the bidirectional overrides and isolates (U+202A-U+202E,
+/// U+2066-U+2069) and the invisible separators (zero-width characters, U+2028, U+2029, BOM) are
+/// replaced by a visible escape such as `\x1b` or `\u202e`. What a command or a path contains
+/// must not be able to repaint the prompt that asks about it.
+pub fn display_safe(s: str) -> str {
+    let sb = StrBuilder()
+    for c in s.chars() {
+        let n = str.ord(c)
+        if c == '\n' || c == '\t' {
+            sb.push_char(c)
+        } else if n < 32 || n == 127 || (n >= 128 && n < 160) {
+            sb.push("\\x{hex2(n)}")
+        } else if (n >= 8234 && n <= 8238)
+            || (n >= 8294 && n <= 8297)
+            || (n >= 8203 && n <= 8207)
+            || n == 8232
+            || n == 8233
+            || n == 65279
+            || n == 1564 {
+            let h = "{hex2(n / 256)}{hex2(n % 256)}"
+            sb.push("\\u{h}")
+        } else {
+            sb.push_char(c)
+        }
+    }
+    return sb.to_str()
+}
+
+test "display_safe escapes what can repaint a prompt" {
+    assert_eq(display_safe("ls -la"), "ls -la")
+    assert_eq(display_safe("a\nb\tc"), "a\nb\tc")
+    assert_eq(display_safe("a\u{1b}[2Jb"), "a\\x1b[2Jb")
+    assert_eq(display_safe("a\rb"), "a\\x0db")
+    assert_eq(display_safe("a\u{7f}b"), "a\\x7fb")
+    assert_eq(display_safe("a\u{85}b"), "a\\x85b")
+    assert_eq(display_safe("a\u{202e}b"), "a\\u202eb")
+    assert_eq(display_safe("a\u{2066}b\u{2069}"), "a\\u2066b\\u2069")
+    assert_eq(display_safe("a\u{200b}b"), "a\\u200bb")
+    assert_eq(display_safe("héllo ✓"), "héllo ✓")
+    assert_eq(display_safe("\u{0}"), "\\x00")
 }

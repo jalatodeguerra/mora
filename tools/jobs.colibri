@@ -1,8 +1,11 @@
 /// Commands run by the `bash` tool as jobs: a process in its own group whose output is captured
 /// as it arrives, so a foreground command can show progress and a background one can be read,
 /// waited for and killed later.
+import os
 import process
+import str
 import time
+import tools.sandbox
 import util.platform
 import util.proc
 
@@ -35,6 +38,11 @@ pub class Job {
     open_streams: int = 0
     group: CoGroup = CoGroup()
     pub started_at: float = 0.0
+    pub sb: sandbox.Sandbox = sandbox.disabled()
+    lease: sandbox.Lease = sandbox.Lease {}
+    /// Sandbox warnings about this command (a protected file it created was moved aside, ...),
+    /// known once it ended.
+    pub notes: str = ""
 }
 
 /// Reads `s` into the job's buffer until the stream ends.
@@ -55,12 +63,37 @@ fn pump(job: Job, s: process.Stream) {
 /// Records the exit status.
 fn watch(job: Job) {
     job.status = some(job.child.wait() or -1)
+    job.give_back()
+}
+
+/// Settings every command's `git` gets through the environment, so a repository planted in the
+/// project (a bare repository with `core.fsmonitor`, a `config` that names a program) does not run
+/// anything: bare repositories are used only when named explicitly (`--git-dir`, `GIT_DIR`) and
+/// no file system monitor runs. They are appended after the entries of a `GIT_CONFIG_COUNT`
+/// already in the environment.
+pub fn git_env(lookup: fn(str) -> str?) -> Map[str, str] {
+    let out = Map[str, str]()
+    let mut n = 0
+    if let some(c) = lookup("GIT_CONFIG_COUNT") {
+        n = str.parse_int(c.trim()) or 0
+        if n < 0 || n > 1000 {
+            n = 0
+        }
+    }
+    let settings = [("safe.bareRepository", "explicit"), ("core.fsmonitor", "false")]
+    for (k, v) in settings {
+        out["GIT_CONFIG_KEY_{n}"] = k
+        out["GIT_CONFIG_VALUE_{n}"] = v
+        n += 1
+    }
+    out["GIT_CONFIG_COUNT"] = "{n}"
+    return out
 }
 
 impl Job {
     /// Starts `command` in the platform shell (`sh -c`, as the `bash` tool always did) in `cwd`,
     /// in a process group of its own, with standard error merged into standard output.
-    pub fn start(id: str, command: str, cwd: str) -> Result[Job, str] {
+    pub fn start(id: str, command: str, cwd: str, sb: sandbox.Sandbox) -> Result[Job, str] {
         let mut opts = process.options()
         opts.cwd = some(cwd)
         opts.group = true
@@ -71,17 +104,37 @@ impl Job {
             argv.push(a)
         }
         argv.push(platform.command_text(sh, command))
-        let child = match process.spawn_with(sh.program, argv, opts) {
-            ok(c)  => c
-            err(e) => return err("Cannot start the shell: {e.message()}")
+        // under bubblewrap the command runs inside it; killing the group kills bwrap, whose
+        // --die-with-parent and PID namespace take the rest down
+        let launch = sb.wrap(cwd, sh.program, argv)
+        for (k, v) in git_env(fn(n) => os.env(n)) {
+            opts.env[k] = v
+        }
+        for (k, v) in launch.env {
+            opts.env[k] = v
+        }
+        let child = match process.spawn_with(launch.program, launch.args, opts) {
+            ok(c) => c
+            err(e) => {
+                let _ = sb.release(launch.lease)
+                return err("Cannot start the shell: {e.message()}")
+            }
         }
         let out = match child.stdout() {
-            ok(s)  => s
-            err(e) => return err("Cannot read the command's output: {e.message()}")
+            ok(s) => s
+            err(e) => {
+                proc.kill_tree(child)
+                let _ = sb.release(launch.lease)
+                return err("Cannot read the command's output: {e.message()}")
+            }
         }
         let errs = match child.stderr() {
-            ok(s)  => s
-            err(e) => return err("Cannot read the command's output: {e.message()}")
+            ok(s) => s
+            err(e) => {
+                proc.kill_tree(child)
+                let _ = sb.release(launch.lease)
+                return err("Cannot read the command's output: {e.message()}")
+            }
         }
         let job = Job {
             id: id,
@@ -89,6 +142,8 @@ impl Job {
             child: child,
             open_streams: 2,
             started_at: time.now(),
+            sb: sb,
+            lease: launch.lease,
         }
         job.group.go(pump(job, out))
         job.group.go(pump(job, errs))
@@ -102,6 +157,14 @@ impl Job {
         while self.total - self.first_off > MAX_BUFFER && self.chunks.len() > 1 {
             let gone = self.chunks.remove(0)
             self.first_off += gone.len()
+        }
+    }
+
+    /// Gives the sandbox's placeholders back (once the command ended).
+    fn give_back(self) {
+        let n = self.sb.release(self.lease)
+        if !n.is_empty() {
+            self.notes = n
         }
     }
 
@@ -176,6 +239,7 @@ impl Job {
         if self.status.is_none() {
             self.status = some(-1)
         }
+        self.give_back()
     }
 
     /// `running`, `exited N` or `killed`.
@@ -191,11 +255,16 @@ impl Job {
 pub class Jobs {
     jobs: List[Job] = []
     next: int = 1
+    /// What commands are confined by (`sandbox.disabled()` for none).
+    pub sandbox: sandbox.Sandbox = sandbox.disabled()
 }
 
 impl Jobs {
     /// An empty set.
     pub fn new() -> Jobs => Jobs {}
+
+    /// An empty set whose commands run under `sb`.
+    pub fn with_sandbox(sb: sandbox.Sandbox) -> Jobs => Jobs { sandbox: sb }
 
     /// Starts a background job, `err` when too many are running or the shell cannot start.
     pub fn start(self, command: str, cwd: str) -> Result[Job, str] {
@@ -206,7 +275,7 @@ impl Jobs {
             )
         }
         self.prune()
-        let job = Job.start("j{self.next}", command, cwd)?
+        let job = Job.start("j{self.next}", command, cwd, self.sandbox)?
         self.next += 1
         self.jobs.push(job)
         return ok(job)

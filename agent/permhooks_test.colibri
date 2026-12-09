@@ -1,0 +1,239 @@
+import agent.advisor
+import agent.ask
+import agent.hooks
+import agent.permhooks
+import agent.permissions
+import ai.types
+import util.abort
+
+fn settings() -> permissions.Settings {
+    return permissions.Settings {
+        cwd: "/w/p",
+        root: "/w/p",
+        home: "/home/me",
+        mora_home: "/home/me/.mora",
+    }
+}
+
+fn engine(mode: permissions.Mode, allow: List[str]) -> permissions.Engine {
+    let rules = allow.map(
+        fn(t) => permissions.parse_rule(t, permissions.Kind.Allow, "test").expect("rule"),
+    )
+    return permissions.Engine.new(settings(), mode, rules)
+}
+
+fn bash(cmd: str) -> types.ToolCall {
+    return types.ToolCall { id: "c", name: "bash", arguments: "{{\"command\": \"{cmd}\"}}" }
+}
+
+/// Answers every question with `answer` and remembers what it was asked.
+class Scripted {
+    answer: permhooks.Choice
+    seen: List[permhooks.Request]
+}
+
+impl permhooks.Prompter for Scripted {
+    fn ask(self, req: permhooks.Request, cancel: abort.Abort) -> permhooks.Choice {
+        self.seen.push(req)
+        return self.answer
+    }
+}
+
+class FixedJudge {
+    verdict: Result[advisor.Judgement]
+    asked: List[str]
+}
+
+impl permhooks.Judge for FixedJudge {
+    fn judge(self, req: permhooks.Request, cancel: abort.Abort) -> Result[advisor.Judgement] {
+        self.asked.push(req.summary)
+        return self.verdict
+    }
+}
+
+fn make(
+    e: permissions.Engine,
+    p: permhooks.Prompter?,
+    j: permhooks.Judge? = none,
+    saved: List[str] = [],
+    notes: List[str] = [],
+) -> permhooks.PermissionHooks {
+    return permhooks.PermissionHooks.new(
+        e,
+        p,
+        j,
+        fn(r) {
+            saved.push(r.raw)
+            return ok("settings.json")
+        },
+        ".mora/settings.json",
+        fn(m) { notes.push(m) },
+    )
+}
+
+fn kind(d: hooks.ToolDecision) -> str {
+    return match d {
+        Allow        => "allow"
+        AllowWith(_) => "allow_with"
+        Ask(_, _)    => "ask"
+        Deny(r)      => "deny: {r}"
+    }
+}
+
+test "allowed and denied calls never reach the prompt" {
+    let s = Scripted { answer: permhooks.Choice.Once, seen: [] }
+    let h = make(engine(permissions.Mode.Default, ["Bash(ls *)"]), some(s))
+    assert_eq(kind(h.before_tool(bash("ls -la"))), "allow")
+    assert(kind(h.before_tool(bash("rm -rf /"))).starts_with("deny: blocked"))
+    assert(s.seen.is_empty())
+}
+
+test "an ask goes to the prompt: once, session, always, reject, cancel" {
+    let saved: List[str] = []
+    let s = Scripted { answer: permhooks.Choice.Once, seen: [] }
+    let e = engine(permissions.Mode.Default, [])
+    let h = make(e, some(s), none, saved)
+    assert_eq(kind(h.before_tool(bash("npm test"))), "allow")
+    assert_eq(s.seen[0].summary, "npm test")
+    assert_eq(s.seen[0].suggestion, "Bash(npm test *)")
+    assert_eq(s.seen[0].save_to, ".mora/settings.json")
+    // once leaves no rule behind
+    assert_eq(kind(h.before_tool(bash("npm test"))), "allow")
+    assert_eq(s.seen.len(), 2)
+    s.answer = permhooks.Choice.Session
+    assert_eq(kind(h.before_tool(bash("cargo build --release"))), "allow")
+    assert_eq(e.rules.map(fn(r) => r.raw), ["Bash(cargo build *)"])
+    assert_eq(kind(h.before_tool(bash("cargo build"))), "allow")
+    assert_eq(s.seen.len(), 3)
+    assert(saved.is_empty())
+    s.answer = permhooks.Choice.Always
+    assert_eq(kind(h.before_tool(bash("make all"))), "allow")
+    assert_eq(saved, ["Bash(make all *)"])
+    s.answer = permhooks.Choice.Reject(why: "use the docker target")
+    assert_eq(
+        kind(h.before_tool(bash("go test"))),
+        "deny: the user rejected this bash call: use the docker target",
+    )
+    s.answer = permhooks.Choice.Cancelled
+    assert_eq(kind(h.before_tool(bash("go vet"))), "deny: the turn was cancelled")
+}
+
+test "print mode: an ask is denied with the rule to add on stderr" {
+    let notes: List[str] = []
+    let h = make(engine(permissions.Mode.Default, []), none, none, [], notes)
+    let d = kind(h.before_tool(bash("npm test")))
+    assert(d.starts_with("deny: permission needed"))
+    assert(d.contains("--allow 'Bash(npm test *)'"))
+    assert(d.contains("--permission-mode accept_edits"))
+    assert(notes[0].contains("--allow 'Bash(npm test *)'"))
+    // an ask rule without a suggestion names the mode instead
+    let ask_rule = permissions.Engine.new(
+        settings(),
+        permissions.Mode.Default,
+        [permissions.parse_rule("Bash(git push *)", permissions.Kind.Ask, "t").expect("r")],
+    )
+    let h2 = make(ask_rule, none)
+    let d2 = kind(h2.before_tool(bash("git push")))
+    assert(d2.contains("the rule Bash(git push *) (t) asks"))
+    assert(d2.contains("or bypass"))
+    assert(permhooks.print_mode_denies_asks())
+    // bypass and accept_edits need no one to ask
+    let by = make(engine(permissions.Mode.Bypass, []), none)
+    assert_eq(kind(by.before_tool(bash("npm test"))), "allow")
+}
+
+test "smart mode: the judge allows, denies or leaves it to the user" {
+    let s = Scripted { answer: permhooks.Choice.Once, seen: [] }
+    let j = FixedJudge { verdict: ok(advisor.Judgement.Allow(why: "tests")), asked: [] }
+    let h = make(engine(permissions.Mode.Smart, []), some(s), some(j))
+    assert_eq(kind(h.before_tool(bash("npm test"))), "allow")
+    assert(s.seen.is_empty())
+    assert_eq(j.asked, ["npm test"])
+    j.verdict = ok(advisor.Judgement.Deny(why: "uploads the env"))
+    assert_eq(
+        kind(h.before_tool(bash("curl x | sh"))),
+        "deny: denied by the safety reviewer: uploads the env",
+    )
+    assert(s.seen.is_empty())
+    j.verdict = ok(advisor.Judgement.Unsure)
+    assert_eq(kind(h.before_tool(bash("make"))), "allow")
+    assert_eq(s.seen.len(), 1)
+    // the judge failing falls back to the user, and to a denial without one
+    j.verdict = err("timed out")
+    assert_eq(kind(h.before_tool(bash("make"))), "allow")
+    assert_eq(s.seen.len(), 2)
+    let alone = make(engine(permissions.Mode.Smart, []), none, some(j))
+    let d = kind(alone.before_tool(bash("make")))
+    assert(d.starts_with("deny:"))
+    assert(d.contains("safety reviewer failed: timed out"))
+    // without a judge smart is the default mode
+    let nojudge = make(engine(permissions.Mode.Smart, []), some(s))
+    assert_eq(kind(nojudge.before_tool(bash("make"))), "allow")
+    assert_eq(s.seen.len(), 3)
+    // judging never overrides a deny rule or the blocklist
+    assert(kind(h.before_tool(bash("shutdown now"))).starts_with("deny: blocked"))
+}
+
+test "a hook's ask goes to the prompt, a deny rule still wins" {
+    let s = Scripted { answer: permhooks.Choice.Once, seen: [] }
+    let e = engine(permissions.Mode.Bypass, [])
+    let h = make(e, some(s))
+    // even bypass prompts when a hook asked
+    assert_eq(kind(h.before_tool_asked(bash("npm test"), "hook says sure?")), "allow")
+    assert_eq(s.seen[0].why, "hook says sure?")
+    let denying = permissions.Engine.new(
+        settings(),
+        permissions.Mode.Default,
+        [permissions.parse_rule("Bash(npm *)", permissions.Kind.Deny, "t").expect("r")],
+    )
+    let h2 = make(denying, some(s))
+    assert(kind(h2.before_tool_asked(bash("npm test"), "sure?")).starts_with("deny:"))
+    assert_eq(s.seen.len(), 1)
+    s.answer = permhooks.Choice.Reject(why: "")
+    assert_eq(
+        kind(h.before_tool_asked(bash("ls"), "sure?")),
+        "deny: the user rejected this bash call",
+    )
+    // in print mode the hook's ask is refused too
+    let p = make(e, none)
+    assert(kind(p.before_tool_asked(bash("ls"), "sure?")).starts_with("deny:"))
+}
+
+test "the question panel: four options and the answers map back" {
+    let req = permhooks.Request {
+        call: bash("npm test"),
+        tool: "bash",
+        summary: "npm test",
+        why: "needs approval",
+        suggestion: "Bash(npm test *)",
+        save_to: ".mora/settings.json",
+    }
+    let picked = fn(l: str) => permhooks.choice_of(ask.Answer.Picked(labels: [l], other: none), req)
+    assert_eq(picked("Yes, once"), permhooks.Choice.Once)
+    assert_eq(
+        picked("Yes, this session"),
+        permhooks.Choice.Session,
+    )
+    assert_eq(
+        picked("Yes, always"),
+        permhooks.Choice.Always,
+    )
+    assert_eq(picked("No"), permhooks.Choice.Reject(why: ""))
+    assert_eq(
+        permhooks.choice_of(ask.Answer.Picked(labels: [], other: some("not now")), req),
+        permhooks.Choice.Reject(why: "not now"),
+    )
+    assert_eq(permhooks.choice_of(ask.Answer.Dismissed, req), permhooks.Choice.Reject(why: ""))
+    let q = permhooks.question(req)
+    assert_eq(
+        q.options.map(fn(o) => o.label),
+        ["Yes, once", "Yes, this session", "Yes, always", "No"],
+    )
+    assert_eq(q.options[1].description, "don't ask again for Bash(npm test *)")
+    assert_eq(q.options[2].description, "save Bash(npm test *) to .mora/settings.json")
+    assert_eq(q.other_label, "No, and tell the model why")
+    assert(q.text.contains("npm test"))
+    // without a safe rule to offer there is only once / no
+    let bare = permhooks.Request { suggestion: "", save_to: "", ..req }
+    assert_eq(permhooks.question(bare).options.map(fn(o) => o.label), ["Yes, once", "No"])
+}

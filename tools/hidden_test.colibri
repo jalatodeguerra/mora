@@ -1,0 +1,46 @@
+import fs
+import json
+import agent.tool
+import tools.find
+import tools.grep
+import tools.ls
+import util.abort
+
+fn ctx(dir: str) -> tool.ToolContext {
+    return tool.ToolContext {
+        cwd: dir,
+        abort: abort.Abort.new(),
+        read_hidden: fn(p) => p.ends_with(".env") || p.contains("/secrets/"),
+    }
+}
+
+fn setup() -> str {
+    let dir = fs.make_temp_dir("hidden").expect("temp dir")
+    fs.write("{dir}/a.txt", "token=1\n").expect("w")
+    fs.write("{dir}/.env", "token=2\n").expect("w")
+    fs.create_dir("{dir}/secrets").expect("d")
+    fs.write("{dir}/secrets/k.txt", "token=3\n").expect("w")
+    return dir
+}
+
+test "grep, find and ls leave out the files a Read deny rule covers" {
+    let dir = setup()
+    let args = json.parse(r#"{"pattern": "token"}"#).expect("json")
+    let hits = grep.GrepTool {}.run(args, ctx(dir)).expect("runs").content
+    assert(hits.contains("a.txt"))
+    assert(!hits.contains(".env"))
+    assert(!hits.contains("secrets"))
+    let f = json.parse(r#"{"pattern": "**"}"#).expect("json")
+    let found = find.FindTool {}.run(f, ctx(dir)).expect("runs").content
+    assert(found.contains("a.txt"))
+    assert(!found.contains(".env"))
+    assert(!found.contains("k.txt"))
+    let listed = ls.LsTool {}
+        .run(json.parse("{{}}").expect("json"), ctx(dir))
+        .expect("runs").content
+    assert(listed.contains("a.txt"))
+    assert(!listed.contains(".env"))
+    let direct = json.parse(r#"{"pattern": "token", "path": ".env"}"#).expect("json")
+    assert(grep.GrepTool {}.run(direct, ctx(dir)).expect("runs").is_error)
+    fs.remove_tree(dir).expect("cleanup")
+}

@@ -1,0 +1,1911 @@
+/// Shell command analysis for permission rules (`agent.permissions`): splitting a command line
+/// into the simple commands it runs, spotting what makes it unpredictable (command substitution,
+/// subshells, unbalanced quotes), the files it redirects into, the read-only commands, rule
+/// patterns (`npm run *`, `git push:*`) and the hard blocklist.
+///
+/// This is a conservative reading, not a shell: whatever it cannot follow makes the command
+/// "unsafe", and an unsafe command is never allowed by an allow rule.
+import regex
+
+/// One simple command of a command line.
+pub struct Part {
+    /// The words as written (quotes kept) joined by single spaces: what rules match against.
+    pub text: str
+    /// The words as the shell would pass them (quotes and escapes removed).
+    pub words: List[str]
+    /// The words as written, one per `words` entry.
+    pub raws: List[str]
+    /// Files the command writes with `>`, `>>`, `&>` or `>|` (not `/dev/null`).
+    pub outs: List[str]
+    /// Files it reads with `<`.
+    pub ins: List[str]
+    /// The part came from inside a command substitution.
+    pub nested: bool = false
+}
+
+/// A command line split into its simple commands.
+pub class Parsed {
+    pub parts: List[Part]
+    /// A command or process substitution (`$(`, backticks, `<(`), a subshell or a here-document
+    /// that contains one: what runs is not what is written.
+    pub subst: bool
+    /// Unbalanced quotes or an operator with nothing after it: the line cannot be split reliably.
+    pub broken: bool
+}
+
+/// Longest command line the parser looks at, and the deepest nesting of substitutions: beyond
+/// either the line is `broken` (it asks) instead of being scanned.
+const MAX_CMD = 65536
+const MAX_DEPTH = 64
+
+/// The command line split at `&&`, `||`, `;`, `|`, `|&`, `&` and newlines, honouring quotes,
+/// comments and here-documents. The commands inside substitutions are listed too (`nested`).
+/// Whatever the scanner does not model exactly (`$'..\..'`, `${x:-..}`, odd here-document
+/// delimiters, a redirect without target, a line over `MAX_CMD`) makes the line `broken`.
+pub fn parse(cmd: str) -> Parsed {
+    let res = Parsed { parts: [], subst: false, broken: false }
+    if cmd.len() > MAX_CMD {
+        res.broken = true
+        res.subst = true
+        return res
+    }
+    let cs = cmd.chars().to_list()
+    run(cs, 0, false, 0, false, res)
+    return res
+}
+
+class Cur {
+    words: List[str] = []
+    raws: List[str] = []
+    outs: List[str] = []
+    ins: List[str] = []
+    /// The word being read, unquoted and as written, and whether it exists (`""` is a word).
+    unq: StrBuilder = StrBuilder()
+    raw: StrBuilder = StrBuilder()
+    has: bool = false
+    /// The kind of redirect waiting for its target: `out`, `in`, `dupout` and `dupin` (`>&WORD`,
+    /// `<&WORD`: a file unless WORD is a descriptor), `skip` (here-strings) or empty.
+    redirect: str = ""
+}
+
+/// A here-document waiting for its body.
+class Heredoc {
+    delim: str
+    /// `<<-`: leading tabs of the lines are ignored.
+    strip: bool
+    /// The delimiter was quoted: the body is literal.
+    quoted: bool
+}
+
+fn is_digits(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for c in s.chars() {
+        if c < '0' || c > '9' {
+            return false
+        }
+    }
+    return true
+}
+
+/// The target of `>&` / `<&` that is a descriptor (`2`, `-`, `2-`) and not a file.
+fn is_dup_target(w: str) -> bool {
+    if w == "-" {
+        return true
+    }
+    if w.len() > 1 && w.ends_with("-") {
+        return is_digits(w[0..w.len() - 1])
+    }
+    return is_digits(w)
+}
+
+fn silent_file(w: str) -> bool => w == "/dev/null" || w == "/dev/stdout" || w == "/dev/stderr"
+
+fn end_word(cur: Cur) {
+    if !cur.has {
+        return
+    }
+    let w = cur.unq.to_str()
+    let r = cur.raw.to_str()
+    cur.unq = StrBuilder()
+    cur.raw = StrBuilder()
+    cur.has = false
+    let kind = cur.redirect
+    if kind == "dupout" || kind == "dupin" {
+        cur.redirect = ""
+        if is_dup_target(w) {
+            return
+        }
+        if kind == "dupout" {
+            if !silent_file(w) {
+                cur.outs.push(w)
+            }
+        } else {
+            cur.ins.push(w)
+        }
+        return
+    }
+    if kind == "out" {
+        if !silent_file(w) {
+            cur.outs.push(w)
+        }
+        cur.redirect = ""
+        return
+    }
+    if kind == "in" {
+        cur.ins.push(w)
+        cur.redirect = ""
+        return
+    }
+    if kind == "skip" {
+        cur.redirect = ""
+        return
+    }
+    cur.words.push(w)
+    cur.raws.push(r)
+}
+
+fn end_part(cur: Cur, res: Parsed, nested: bool) {
+    end_word(cur)
+    if !cur.redirect.is_empty() {
+        // a redirect with no target
+        res.broken = true
+    }
+    if !cur.words.is_empty() || !cur.outs.is_empty() || !cur.ins.is_empty() {
+        res.parts.push(
+            Part {
+                text: cur.raws.join(" "),
+                words: cur.words,
+                raws: cur.raws,
+                outs: cur.outs,
+                ins: cur.ins,
+                nested: nested,
+            },
+        )
+    }
+    cur.words = []
+    cur.raws = []
+    cur.outs = []
+    cur.ins = []
+    cur.redirect = ""
+}
+
+fn slice(cs: List[char], a: int, b: int) -> str {
+    let sb = StrBuilder()
+    let mut i = a
+    while i < b && i < cs.len() {
+        sb.push_char(cs[i])
+        i += 1
+    }
+    return sb.to_str()
+}
+
+fn put(cur: Cur, c: char) {
+    cur.has = true
+    cur.raw.push_char(c)
+    cur.unq.push_char(c)
+}
+
+fn put_str(cur: Cur, s: str) {
+    cur.has = true
+    cur.raw.push(s)
+    cur.unq.push(s)
+}
+
+fn is_name_start(c: char) -> bool => (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+
+fn is_name_char(c: char) -> bool => is_name_start(c) || (c >= '0' && c <= '9')
+
+/// A backtick substitution whose opening backtick is at `from`: its body is scanned as a command
+/// line of its own. Returns the index after the closing backtick.
+fn read_tick(cs: List[char], from: int, cur: Cur, depth: int, res: Parsed) -> int {
+    let mut j = from + 1
+    let mut closed = false
+    while j < cs.len() {
+        if cs[j] == '\\' && j + 1 < cs.len() {
+            j += 2
+            continue
+        }
+        if cs[j] == '`' {
+            closed = true
+            break
+        }
+        j += 1
+    }
+    res.subst = true
+    if !closed {
+        res.broken = true
+    }
+    let body = slice(cs, from + 1, j)
+    let sub = body.chars().to_list()
+    run(sub, 0, false, depth + 1, true, res)
+    let end = if closed { j + 1 } else { cs.len() }
+    put_str(cur, slice(cs, from, end))
+    return end
+}
+
+/// What follows a `$` at `i` (not in single quotes): `$(...)`, `${NAME}`, `$'...'` and `$"..."`
+/// are handled here; returns the index after what was consumed, or `-1` when the `$` is an
+/// ordinary character (`$HOME`, `$1`, `$$`).
+fn read_dollar(cs: List[char], i: int, cur: Cur, depth: int, in_double: bool, res: Parsed) -> int {
+    if i + 1 >= cs.len() {
+        return -1
+    }
+    let n = cs[i + 1]
+    if n == '(' {
+        res.subst = true
+        let r = run(cs, i + 2, true, depth + 1, true, res)
+        if !r.1 {
+            res.broken = true
+        }
+        put_str(cur, slice(cs, i, r.0))
+        return r.0
+    }
+    if n == '{' {
+        // only the plain `${NAME}` is understood
+        let mut j = i + 2
+        if j < cs.len() && is_name_start(cs[j]) {
+            while j < cs.len() && is_name_char(cs[j]) {
+                j += 1
+            }
+            if j < cs.len() && cs[j] == '}' {
+                put_str(cur, slice(cs, i, j + 1))
+                return j + 1
+            }
+        }
+        res.broken = true
+        return -1
+    }
+    if n == '\'' && !in_double {
+        // ANSI-C quoting: `\'` does not close it. Escapes make the value unknown.
+        let mut j = i + 2
+        let mut closed = false
+        let mut escapes = false
+        while j < cs.len() {
+            if cs[j] == '\\' {
+                escapes = true
+                j += 2
+                continue
+            }
+            if cs[j] == '\'' {
+                closed = true
+                break
+            }
+            j += 1
+        }
+        if !closed {
+            res.broken = true
+            j = cs.len()
+        }
+        if escapes {
+            res.broken = true
+        }
+        let end = if closed { j + 1 } else { cs.len() }
+        cur.has = true
+        cur.raw.push(slice(cs, i, end))
+        cur.unq.push(slice(cs, i + 2, j))
+        return end
+    }
+    return -1
+}
+
+/// A double-quoted string whose opening quote was just before `from`. Returns the index after the
+/// closing quote (the end of the input, and the line `broken`, when it never closes).
+fn read_double(cs: List[char], from: int, cur: Cur, depth: int, res: Parsed) -> int {
+    let mut i = from
+    while i < cs.len() {
+        let c = cs[i]
+        if c == '"' {
+            cur.raw.push_char(c)
+            return i + 1
+        }
+        if c == '\\' && i + 1 < cs.len() {
+            let n = cs[i + 1]
+            if n == '\n' {
+                i += 2
+                continue
+            }
+            if n == '$' || n == '`' || n == '"' || n == '\\' {
+                cur.raw.push_char(c)
+                cur.raw.push_char(n)
+                cur.unq.push_char(n)
+                i += 2
+                continue
+            }
+            put(cur, c)
+            i += 1
+            continue
+        }
+        if c == '`' {
+            i = read_tick(cs, i, cur, depth, res)
+            continue
+        }
+        if c == '$' {
+            let k = read_dollar(cs, i, cur, depth, true, res)
+            if k >= 0 {
+                i = k
+                continue
+            }
+        }
+        put(cur, c)
+        i += 1
+    }
+    res.broken = true
+    return cs.len()
+}
+
+/// Scans the command line `cs` from `from`: splits it into the simple commands of `res`. With
+/// `stop_paren` (the body of `$(`, `<(`, `>(`) it stops at the `)` that closes it. Returns the
+/// index after that `)` (or the end) and whether the `)` was found.
+fn run(
+    cs: List[char],
+    from: int,
+    stop_paren: bool,
+    depth: int,
+    nested: bool,
+    res: Parsed,
+) -> (int, bool) {
+    if depth > MAX_DEPTH {
+        res.broken = true
+        return (cs.len(), false)
+    }
+    let cur = Cur {}
+    let heredocs: List[Heredoc] = []
+    // an operator (`&&`, `||`, `|`) was the last thing seen: a command must follow
+    let mut open_op = false
+    let mut parens = 0
+    let mut i = from
+    while i < cs.len() {
+        let c = cs[i]
+        if c == ' ' || c == '\t' {
+            end_word(cur)
+            i += 1
+            continue
+        }
+        if c == '#' && !cur.has {
+            if cur.redirect.is_empty() {
+                // a comment runs to the end of the line; quotes in it open nothing
+                while i < cs.len() && cs[i] != '\n' {
+                    i += 1
+                }
+                continue
+            }
+            res.broken = true
+        }
+        if c == '\\' && i + 1 < cs.len() {
+            if cs[i + 1] == '\n' {
+                // a line continuation joins the lines
+                i += 2
+                continue
+            }
+            cur.has = true
+            cur.raw.push_char(c)
+            cur.raw.push_char(cs[i + 1])
+            cur.unq.push_char(cs[i + 1])
+            open_op = false
+            i += 2
+            continue
+        }
+        if c == '\'' {
+            cur.has = true
+            cur.raw.push_char(c)
+            open_op = false
+            i += 1
+            let mut closed = false
+            while i < cs.len() {
+                cur.raw.push_char(cs[i])
+                if cs[i] == '\'' {
+                    closed = true
+                    i += 1
+                    break
+                }
+                cur.unq.push_char(cs[i])
+                i += 1
+            }
+            if !closed {
+                res.broken = true
+            }
+            continue
+        }
+        if c == '"' {
+            cur.has = true
+            cur.raw.push_char(c)
+            open_op = false
+            i = read_double(cs, i + 1, cur, depth, res)
+            continue
+        }
+        if c == '`' {
+            i = read_tick(cs, i, cur, depth, res)
+            open_op = false
+            continue
+        }
+        if c == '$' {
+            if i + 1 < cs.len() && cs[i + 1] == '"' {
+                // `$"..."` is a double-quoted string
+                cur.has = true
+                cur.raw.push("$\"")
+                open_op = false
+                i = read_double(cs, i + 2, cur, depth, res)
+                continue
+            }
+            let k = read_dollar(cs, i, cur, depth, false, res)
+            open_op = false
+            if k >= 0 {
+                i = k
+                continue
+            }
+            put(cur, c)
+            i += 1
+            continue
+        }
+        if (c == '<' || c == '>') && i + 1 < cs.len() && cs[i + 1] == '(' {
+            res.subst = true
+            let r = run(cs, i + 2, true, depth + 1, true, res)
+            if !r.1 {
+                res.broken = true
+            }
+            put_str(cur, slice(cs, i, r.0))
+            open_op = false
+            i = r.0
+            continue
+        }
+        if c == '\n' {
+            end_part(cur, res, nested)
+            i += 1
+            if !heredocs.is_empty() {
+                i = read_heredocs(cs, i, heredocs, res)
+            }
+            continue
+        }
+        if c == ';' {
+            end_part(cur, res, nested)
+            open_op = false
+            i += 1
+            continue
+        }
+        if c == '(' {
+            end_part(cur, res, nested)
+            res.subst = true
+            parens += 1
+            i += 1
+            continue
+        }
+        if c == ')' {
+            end_part(cur, res, nested)
+            if parens > 0 {
+                parens -= 1
+                res.subst = true
+            } else if stop_paren {
+                if !heredocs.is_empty() {
+                    res.broken = true
+                }
+                return (i + 1, true)
+            } else {
+                res.subst = true
+            }
+            i += 1
+            continue
+        }
+        if c == '|' {
+            end_part(cur, res, nested)
+            open_op = true
+            i += 1
+            if i < cs.len() && (cs[i] == '|' || cs[i] == '&') {
+                i += 1
+            }
+            continue
+        }
+        if c == '&' {
+            if i + 1 < cs.len() && cs[i + 1] == '>' {
+                // `&>file` and `&>>file`
+                end_word(cur)
+                cur.redirect = "out"
+                i += 2
+                if i < cs.len() && cs[i] == '>' {
+                    i += 1
+                }
+                continue
+            }
+            end_part(cur, res, nested)
+            i += 1
+            if i < cs.len() && cs[i] == '&' {
+                i += 1
+                open_op = true
+            }
+            continue
+        }
+        if c == '>' || c == '<' {
+            // a number right before the operator is a file descriptor, not an argument
+            if cur.has && is_digits(cur.raw.to_str()) {
+                cur.unq = StrBuilder()
+                cur.raw = StrBuilder()
+                cur.has = false
+            } else {
+                end_word(cur)
+            }
+            let mut kind = if c == '>' { "out" } else { "in" }
+            i += 1
+            if c == '>' && i < cs.len() && (cs[i] == '>' || cs[i] == '|') {
+                i += 1
+            } else if c == '<' && i < cs.len() && cs[i] == '<' {
+                i += 1
+                if i < cs.len() && cs[i] == '<' {
+                    // `<<<word`
+                    i += 1
+                    cur.redirect = "skip"
+                    continue
+                }
+                let mut strip = false
+                if i < cs.len() && cs[i] == '-' {
+                    strip = true
+                    i += 1
+                }
+                let d = read_delimiter(cs, i)
+                if !d.3 {
+                    res.broken = true
+                }
+                heredocs.push(Heredoc { delim: d.1, strip: strip, quoted: d.2 })
+                i = d.0
+                cur.redirect = ""
+                continue
+            }
+            if i < cs.len() && cs[i] == '&' {
+                i += 1
+                kind = if c == '>' { "dupout" } else { "dupin" }
+            }
+            cur.redirect = kind
+            continue
+        }
+        put(cur, c)
+        open_op = false
+        i += 1
+    }
+    if !heredocs.is_empty() {
+        res.broken = true
+    }
+    end_part(cur, res, nested)
+    if open_op {
+        res.broken = true
+    }
+    return (cs.len(), false)
+}
+
+/// The delimiter word after `<<` / `<<-` starting at `from`: its end index, its value (quotes and
+/// backslashes removed), whether it was quoted, and whether it is plain enough to trust (no
+/// whitespace, expansion or missing closing quote in it, not empty).
+fn read_delimiter(cs: List[char], from: int) -> (int, str, bool, bool) {
+    let mut i = from
+    while i < cs.len() && (cs[i] == ' ' || cs[i] == '\t') {
+        i += 1
+    }
+    let sb = StrBuilder()
+    let mut quoted = false
+    let mut plain = true
+    while i < cs.len() {
+        let c = cs[i]
+        if c == ' '
+            || c == '\t'
+            || c == '\n'
+            || c == ';'
+            || c == '&'
+            || c == '|'
+            || c == '('
+            || c == ')'
+            || c == '<'
+            || c == '>' {
+            break
+        }
+        if c == '\'' {
+            quoted = true
+            i += 1
+            let mut closed = false
+            while i < cs.len() {
+                if cs[i] == '\'' {
+                    closed = true
+                    i += 1
+                    break
+                }
+                sb.push_char(cs[i])
+                i += 1
+            }
+            if !closed {
+                plain = false
+            }
+            continue
+        }
+        if c == '"' {
+            quoted = true
+            i += 1
+            let mut closed = false
+            while i < cs.len() {
+                if cs[i] == '"' {
+                    closed = true
+                    i += 1
+                    break
+                }
+                if cs[i] == '\\' && i + 1 < cs.len() {
+                    plain = false
+                }
+                if cs[i] == '$' || cs[i] == '`' {
+                    plain = false
+                }
+                sb.push_char(cs[i])
+                i += 1
+            }
+            if !closed {
+                plain = false
+            }
+            continue
+        }
+        if c == '\\' && i + 1 < cs.len() {
+            quoted = true
+            sb.push_char(cs[i + 1])
+            i += 2
+            continue
+        }
+        if c == '$' || c == '`' {
+            plain = false
+        }
+        sb.push_char(c)
+        i += 1
+    }
+    let d = sb.to_str()
+    if d.is_empty() {
+        plain = false
+    }
+    for ch in d.chars() {
+        if ch == ' ' || ch == '\t' || ch == '\r' {
+            plain = false
+        }
+    }
+    return (i, d, quoted, plain)
+}
+
+/// Skips the bodies of the pending here-documents that start at `from` (the line after the one
+/// that named them). A line ends a body only when it is exactly the delimiter (for `<<-` after
+/// leading tabs). A body that never ends makes the line broken; an unquoted body with a
+/// substitution (or a backslash-newline) is not what it looks like.
+fn read_heredocs(cs: List[char], from: int, docs: List[Heredoc], res: Parsed) -> int {
+    let mut i = from
+    for d in docs {
+        let mut ended = false
+        while i < cs.len() {
+            let sb = StrBuilder()
+            while i < cs.len() && cs[i] != '\n' {
+                sb.push_char(cs[i])
+                i += 1
+            }
+            if i < cs.len() {
+                i += 1
+            }
+            let mut line = sb.to_str()
+            if d.strip {
+                line = line.trim_start_matches("\t")
+            }
+            if line == d.delim {
+                ended = true
+                break
+            }
+            if !d.quoted {
+                if line.contains("$(") || line.contains("`") {
+                    res.subst = true
+                }
+                if line.ends_with("\\") {
+                    res.broken = true
+                }
+            }
+        }
+        if !ended {
+            res.broken = true
+        }
+    }
+    docs.clear()
+    return i
+}
+
+// ---- rule patterns --------------------------------------------------------------------------------
+
+/// Whether the Bash rule pattern `pat` matches the command text `cmd`. `*` matches any text; a
+/// trailing ` *` (or the older `:*`) also matches the bare command (`git log *` matches `git log`);
+/// without `*` the match is exact.
+pub fn pattern_match(pat: str, cmd: str) -> bool {
+    let mut p = pat.trim()
+    if p.ends_with(":*") {
+        p = "{p[0..p.len() - 2]} *"
+    }
+    if p == "*" {
+        return true
+    }
+    if !p.contains("*") {
+        return p == cmd.trim()
+    }
+    let stars = p.split("*").len() - 1
+    let sb = StrBuilder()
+    sb.push("(?s)^")
+    if stars == 1 && p.ends_with(" *") {
+        sb.push(regex.escape(p[0..p.len() - 2]))
+        sb.push("(?: .*)?$")
+    } else {
+        let pieces = p.split("*")
+        for (k, piece) in pieces.iter().enumerate() {
+            if k > 0 {
+                sb.push(".*")
+            }
+            sb.push(regex.escape(piece))
+        }
+        sb.push("$")
+    }
+    let re = regex.compile(sb.to_str()) or return false
+    return re.is_match(cmd.trim())
+}
+
+/// `pat` against `text` with `*` standing for any text and no other special meaning (the whole text
+/// must match).
+pub fn pattern_match_exact(pat: str, text: str) -> bool {
+    if !pat.contains("*") {
+        return pat == text
+    }
+    let sb = StrBuilder()
+    sb.push("(?s)^")
+    for (k, piece) in pat.split("*").iter().enumerate() {
+        if k > 0 {
+            sb.push(".*")
+        }
+        sb.push(regex.escape(piece))
+    }
+    sb.push("$")
+    let re = regex.compile(sb.to_str()) or return false
+    return re.is_match(text)
+}
+
+/// Variables whose assignment in front of a command changes nothing about what it can do: they
+/// may be stripped when matching allow rules and when judging a command read-only. Anything else
+/// (`GIT_*`, `LD_*`, `PATH`, `PAGER`, `BASH_ENV`, ..., and also `GOFLAGS`) can make a command run
+/// something else, so a command with such an assignment is never auto-allowed.
+const SAFE_ENV = [
+    "NODE_ENV",
+    "CI",
+    "LANG",
+    "LC_ALL",
+    "TZ",
+    "TERM",
+    "RUST_BACKTRACE",
+    "RUST_LOG",
+    "NO_COLOR",
+    "FORCE_COLOR",
+    "PYTHONUNBUFFERED",
+    "COLUMNS",
+]
+
+/// Whether the variable `name` is one that is safe to set in front of a command.
+pub fn safe_env(name: str) -> bool => SAFE_ENV.contains(name) || name.starts_with("LC_")
+
+fn is_assignment(w: str) -> bool {
+    let eq = w.find("=") or return false
+    if eq == 0 {
+        return false
+    }
+    let name = w[0..eq]
+    for (k, c) in name.chars().to_list().iter().enumerate() {
+        let letter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+        let digit = c >= '0' && c <= '9'
+        if !(letter || (digit && k > 0)) {
+            return false
+        }
+    }
+    return true
+}
+
+fn is_flag(w: str) -> bool => w.starts_with("-") && w.len() > 1
+
+/// Index of the first word of the command proper: leading `NAME=value` assignments and the
+/// wrappers `timeout`, `time`, `nice`, `nohup`, `stdbuf`, `command`, `builtin` are skipped. With
+/// `any_env` false an assignment of a variable that is not in the safe list yields `-1` (the part
+/// cannot be reduced for an allow match).
+pub fn strip_wrappers(words: List[str], any_env: bool) -> int {
+    let mut i = 0
+    while i < words.len() {
+        let w = words[i]
+        if is_assignment(w) {
+            let name = w[0..w.find("=").expect("has =")]
+            if !any_env && !safe_env(name) {
+                return -1
+            }
+            i += 1
+            continue
+        }
+        if w == "time" || w == "nohup" || w == "builtin" {
+            i += 1
+            continue
+        }
+        if w == "command" && i + 1 < words.len() && words[i + 1] != "-v" && words[i + 1] != "-V" {
+            i += 1
+            continue
+        }
+        if w == "nice" {
+            i += 1
+            while i < words.len() && is_flag(words[i]) {
+                let was_n = words[i] == "-n"
+                i += 1
+                if was_n && i < words.len() {
+                    i += 1
+                }
+            }
+            continue
+        }
+        if w == "timeout" {
+            i += 1
+            while i < words.len() && is_flag(words[i]) {
+                let takes = words[i] == "-s" || words[i] == "-k"
+                i += 1
+                if takes && i < words.len() {
+                    i += 1
+                }
+            }
+            if i < words.len() {
+                i += 1
+            }
+            continue
+        }
+        if w == "stdbuf" {
+            i += 1
+            while i < words.len() && is_flag(words[i]) {
+                i += 1
+            }
+            continue
+        }
+        break
+    }
+    return i
+}
+
+/// The last segment of a command name given as a path (`/bin/rm` is `rm`).
+pub fn base_name(w: str) -> str {
+    return match w.rsplit_once("/") {
+        some(pair) => if pair.1.is_empty() { w } else { pair.1 }
+        none       => w
+    }
+}
+
+/// Shell keywords and prefix operators that may stand in front of a command in a part (`! cmd`,
+/// `{ cmd`, `(cmd`, `then cmd`, `do cmd`, `exec cmd`).
+const SHELL_PREFIX = [
+    "!",
+    "{{",
+    "(",
+    "((",
+    "if",
+    "then",
+    "else",
+    "elif",
+    "while",
+    "until",
+    "do",
+    "exec",
+    "coproc",
+]
+
+/// Commands that run another command given as their arguments.
+const WRAPPERS = [
+    "env",
+    "sudo",
+    "doas",
+    "xargs",
+    "time",
+    "command",
+    "builtin",
+    "nice",
+    "timeout",
+    "nohup",
+    "stdbuf",
+    "ionice",
+    "setsid",
+    "chroot",
+    "eval",
+    "watch",
+    "script",
+    "su",
+]
+
+/// Whether `part` starts with a shell keyword or a wrapper (after any assignments), so what it
+/// runs is not simply what its first word says: a safety judge must not decide on it.
+pub fn starts_with_wrapper(part: Part) -> bool {
+    let mut i = 0
+    while i < part.words.len() && is_assignment(part.words[i]) {
+        i += 1
+    }
+    if i >= part.words.len() {
+        return false
+    }
+    let n = base_name(part.words[i])
+    return SHELL_PREFIX.contains(n) || WRAPPERS.contains(n)
+}
+
+/// Options of the wrappers that take a value in the next word (`-u USER`, `--adjustment 5`).
+fn wrapper_takes_value(wrapper: str, a: str) -> bool {
+    if a.starts_with("--") {
+        if a.contains("=") {
+            return false
+        }
+        return match wrapper {
+            "env" => [
+                "--unset",
+                "--chdir",
+                "--split-string",
+                "--argv0",
+                "--block-signal",
+                "--default-signal",
+                "--ignore-signal",
+            ].contains(a)
+            "sudo" => [
+                "--user",
+                "--group",
+                "--host",
+                "--prompt",
+                "--chdir",
+                "--role",
+                "--type",
+                "--other-user",
+                "--close-from",
+                "--command-timeout",
+                "--chroot",
+            ].contains(a)
+            "xargs" => [
+                "--arg-file",
+                "--delimiter",
+                "--eof",
+                "--replace",
+                "--max-lines",
+                "--max-args",
+                "--max-procs",
+                "--max-chars",
+                "--process-slot-var",
+            ].contains(a)
+            "nice"    => a == "--adjustment"
+            "timeout" => a == "--signal" || a == "--kill-after"
+            "stdbuf"  => ["--input", "--output", "--error"].contains(a)
+            "ionice"  => ["--class", "--classdata", "--pid", "--pgid", "--uid"].contains(a)
+            _         => false
+        }
+    }
+    return match wrapper {
+        "env"     => a == "-u" || a == "-C" || a == "-S" || a == "-a"
+        "sudo"    => ["-u", "-g", "-h", "-p", "-C", "-D", "-R", "-T", "-r", "-t", "-U"].contains(a)
+        "doas"    => a == "-u" || a == "-C"
+        "xargs"   => ["-a", "-d", "-E", "-I", "-L", "-n", "-P", "-s"].contains(a)
+        "nice"    => a == "-n"
+        "timeout" => a == "-s" || a == "-k"
+        "stdbuf"  => a == "-i" || a == "-o" || a == "-e"
+        "ionice"  => ["-c", "-n", "-p", "-P", "-u", "-t"].contains(a)
+        _         => false
+    }
+}
+
+/// Like `strip_wrappers` but for deny and ask rules, so a rule is not dodged by a prefix: also
+/// skips `!`, `{`, `(`, `then`/`do`/`else`/`elif`/`if`/`while`/`until`, `exec`, `env` with its
+/// options, `sudo`/`doas`/`xargs` with their options, `time -p`, `command -p`, and the options
+/// (with values) of `nice`, `timeout`, `nohup`, `stdbuf`, `ionice`. Returns the index of the
+/// command word and whether every word was understood (false: the caller must match crudely).
+pub fn strip_restrictive(words: List[str]) -> (int, bool) {
+    let mut i = 0
+    let mut sure = true
+    while i < words.len() {
+        let w = words[i]
+        let n = base_name(w)
+        if is_assignment(w) || SHELL_PREFIX.contains(w) {
+            i += 1
+            continue
+        }
+        if n == "builtin" || n == "nohup" || n == "setsid" || n == "time" {
+            i += 1
+            while i < words.len() && is_flag(words[i]) && n != "builtin" {
+                i += 1
+            }
+            continue
+        }
+        if n == "command" {
+            if i + 1 < words.len() && (words[i + 1] == "-v" || words[i + 1] == "-V") {
+                break
+            }
+            i += 1
+            while i < words.len() && is_flag(words[i]) {
+                i += 1
+            }
+            continue
+        }
+        if n == "env"
+            || n == "sudo"
+            || n == "doas"
+            || n == "xargs"
+            || n == "nice"
+            || n == "timeout"
+            || n == "stdbuf"
+            || n == "ionice" {
+            i += 1
+            while i < words.len() {
+                let a = words[i]
+                if a == "--" {
+                    i += 1
+                    break
+                }
+                if !is_flag(a) {
+                    // `env` takes assignments, `nice -5`-style numbers are flags already
+                    if n == "env" && is_assignment(a) {
+                        i += 1
+                        continue
+                    }
+                    break
+                }
+                i += 1
+                if n == "env" && (a == "-S" || a.starts_with("--split")) {
+                    // a command line in one word
+                    sure = false
+                }
+                if wrapper_takes_value(n, a) {
+                    i += 1
+                }
+            }
+            if n == "timeout" && i < words.len() {
+                // the duration
+                i += 1
+            }
+            continue
+        }
+        break
+    }
+    if i < words.len()
+        && WRAPPERS.contains(base_name(words[i]))
+        && base_name(words[i]) != "command" {
+        // a wrapper left that was not unwrapped (`su -c`, `watch`, `eval`, `chroot`...)
+        sure = false
+    }
+    return (i, sure)
+}
+
+/// The texts rules are matched against for `part`: as written, and without wrappers and leading
+/// assignments. For allow rules (`restrictive` false) only safe variables are stripped. Deny and
+/// ask rules (`restrictive`) also see the unquoted words (`'rm' -rf`, `\rm`), the command
+/// without its directory (`/bin/rm -rf x` is `rm -rf x`) and the command with every prefix a
+/// shell allows removed (`env -i rm x`, `{ git push`, `! git push`, `sudo rm`): a rule must not
+/// be dodged by spelling. Where a wrapper cannot be understood every tail of the words is a
+/// candidate.
+pub fn candidates(part: Part, restrictive: bool) -> List[str] {
+    let out = [part.text]
+    let k = strip_wrappers(part.words, restrictive)
+    if k > 0 && k < part.words.len() {
+        out.push(part.raws[k..part.raws.len()].join(" "))
+    }
+    if restrictive {
+        let plain = part.words.join(" ")
+        if !out.contains(plain) {
+            out.push(plain)
+        }
+        let r = strip_restrictive(part.words)
+        let ks = [k]
+        if r.0 != k {
+            ks.push(r.0)
+            if r.0 > 0 && r.0 < part.words.len() {
+                let rt = part.raws[r.0..part.raws.len()].join(" ")
+                if !out.contains(rt) {
+                    out.push(rt)
+                }
+            }
+        }
+        if !r.1 {
+            // crude: any word may be the start of the command that runs
+            let mut j = 1
+            while j < part.words.len() {
+                ks.push(j)
+                j += 1
+            }
+        }
+        for kk in ks {
+            if kk >= 0 && kk < part.words.len() {
+                let tail = part.words[kk..part.words.len()]
+                let t = tail.join(" ")
+                if !out.contains(t) {
+                    out.push(t)
+                }
+                let name = tail[0]
+                if base_name(name) != name {
+                    tail[0] = base_name(name)
+                    let b = tail.join(" ")
+                    if !out.contains(b) {
+                        out.push(b)
+                    }
+                }
+            }
+        }
+    }
+    return out
+}
+
+// ---- read-only commands ---------------------------------------------------------------------------
+
+/// The commands that only read, each reviewed: what could make it write or run something is
+/// checked in `is_read_only`. Not here on purpose: `sed` (`w`, `-i`), `awk` (`system()`), `tee`,
+/// `sort` (`-o`), `less`/`more`/`man` (pagers run `!cmd`), `xargs`, `env`, `watch`, `curl`,
+/// `wget`, `git config|branch|tag|stash|checkout`, and `printf` (`-v`).
+const READ_ONLY = [
+    // lists directories (no write option)
+    "ls",
+    // print files
+    "cat",
+    "head",
+    "tail",
+    "nl",
+    "cut",
+    "wc",
+    // search text (GNU grep has no option that writes or runs a program)
+    "grep",
+    "egrep",
+    "fgrep",
+    // show where something is
+    "which",
+    "pwd",
+    "stat",
+    "du",
+    "basename",
+    "dirname",
+    "realpath",
+    "readlink",
+    // print arguments / exit status / the user
+    "echo",
+    "true",
+    "false",
+    "whoami",
+    "uname",
+    // changes only the shell's directory (later relative paths are then unknown to the engine)
+    "cd",
+    // compares files: `--output` is refused below
+    "diff",
+]
+
+/// Commands read-only only in a restricted form (see `is_read_only`): `tree` without `-o`,
+/// `date` without arguments to set the clock, `uniq` with at most one file.
+const READ_ONLY_SPECIAL = ["tree", "date", "uniq", "rg", "find", "git"]
+
+const READ_ONLY_GIT = [
+    "status",
+    "diff",
+    "log",
+    "show",
+    "blame",
+    "ls-files",
+    "ls-tree",
+    "rev-parse",
+    "describe",
+    "shortlog",
+    "cat-file",
+    "show-ref",
+    "grep",
+]
+
+/// `git` options that write a file, run a program or open a pager (also matched as abbreviations,
+/// git accepts `--out=x` for `--output=x`).
+const GIT_DANGEROUS = ["--output", "--ext-diff", "--textconv", "--filters", "--open-files-in-pager"]
+
+const RG_DANGEROUS = ["--pre", "--hostname-bin", "--search-zip"]
+
+const FIND_WRITERS = [
+    "-exec",
+    "-execdir",
+    "-ok",
+    "-okdir",
+    "-delete",
+    "-fprint",
+    "-fprint0",
+    "-fprintf",
+    "-fls",
+    "-files0-from",
+]
+
+/// Whether `a` is the long option `opt` or an abbreviation of it (at least `--x`), with or
+/// without `=value`.
+pub fn long_opt_is(a: str, opt: str) -> bool {
+    if !a.starts_with("--") {
+        return false
+    }
+    let name = match a.find("=") {
+        some(i) => a[0..i]
+        none    => a
+    }
+    return name == opt || (name.len() >= 3 && opt.starts_with(name))
+}
+
+/// Whether `a` is a bundle of short flags (`-nO`) containing `c`.
+fn short_has(a: str, c: str) -> bool => a.starts_with("-") && !a.starts_with("--") && a.contains(c)
+
+/// The index of the command word of `part` for read-only judging: only safe variables are
+/// stripped; `-1` for any other assignment (or no command).
+fn ro_index(part: Part) -> int {
+    let k = strip_wrappers(part.words, false)
+    return if k >= part.words.len() { -1 } else { k }
+}
+
+/// Whether an assignment of a variable that is not safe stands in front of the command of `part`.
+pub fn unsafe_env(part: Part) -> bool => strip_wrappers(part.words, false) < 0
+
+/// The index of the command word of `part` (after wrappers and assignments), or `-1`.
+fn command_index(part: Part) -> int {
+    let k = strip_wrappers(part.words, true)
+    return if k >= part.words.len() { -1 } else { k }
+}
+
+/// Whether the text of a word as written can expand to something unknown: `$`, a backtick, an
+/// unquoted glob character or brace, or a leading `~`.
+pub fn dynamic(raw: str) -> bool {
+    if raw.starts_with("~") {
+        return true
+    }
+    let mut single = false
+    let mut double = false
+    let mut esc = false
+    for c in raw.chars() {
+        if esc {
+            esc = false
+            continue
+        }
+        if single {
+            if c == '\'' {
+                single = false
+            }
+            continue
+        }
+        if c == '\\' {
+            esc = true
+            continue
+        }
+        if c == '$' || c == '`' {
+            return true
+        }
+        if double {
+            if c == '"' {
+                double = false
+            }
+            continue
+        }
+        if c == '\'' {
+            single = true
+        } else if c == '"' {
+            double = true
+        } else if c == '*' || c == '?' || c == '[' || c == '{' {
+            return true
+        }
+    }
+    return false
+}
+
+/// Whether `part` only reads: a listed command (`ls`, `cat`, `grep`, `rg`, `find` without actions
+/// that run or write, `git status|diff|log|show...`, ...) with none of the options that write or
+/// run something, no output redirection, and no assignment of anything but a safe variable in
+/// front of it.
+pub fn is_read_only(part: Part) -> bool {
+    if !part.outs.is_empty() {
+        return false
+    }
+    let k = ro_index(part)
+    if k < 0 {
+        return false
+    }
+    let name = part.words[k]
+    let args = part.words[k + 1..part.words.len()]
+    let raws = part.raws[k..part.raws.len()]
+    // the command name itself must be a plain word
+    if dynamic(raws[0]) || raws[0].starts_with("$") {
+        return false
+    }
+    // an argument that expands (`$X` may be `--output=f`) is not judged, except for echo
+    if name != "echo" {
+        for r in raws[1..raws.len()] {
+            if r.contains("$") || r.contains("`") {
+                return false
+            }
+        }
+    }
+    if READ_ONLY.contains(name) {
+        if name == "diff" {
+            return !args.any(fn(a) => long_opt_is(a, "--output"))
+        }
+        return true
+    }
+    if !READ_ONLY_SPECIAL.contains(name) {
+        return false
+    }
+    // a glob or brace in an argument may expand to a file named like an option
+    let globbed = raws[1..raws.len()].any(fn(r) => dynamic(r))
+    if name == "tree" {
+        return !args.any(
+            fn(a) => short_has(a, "o")
+                || short_has(a, "R")
+                || long_opt_is(a, "--fromfile")
+                || long_opt_is(a, "--output"),
+        )
+    }
+    if name == "date" {
+        return args.all(fn(a) => a.starts_with("+"))
+    }
+    if name == "uniq" {
+        return args.filter(fn(a) => !is_flag(a)).len() <= 1
+    }
+    if name == "rg" {
+        if globbed {
+            return false
+        }
+        return !args.any(
+            fn(a) => RG_DANGEROUS.any(fn(o) => a == o || a.starts_with("{o}="))
+                || a.starts_with("--pre")
+                || a.starts_with("--hostname-bin")
+                || short_has(a, "z"),
+        )
+    }
+    if name == "find" {
+        if globbed {
+            return false
+        }
+        return !args.any(fn(a) => FIND_WRITERS.contains(a))
+    }
+    if name == "git" {
+        if args.is_empty() || !READ_ONLY_GIT.contains(args[0]) || globbed {
+            return false
+        }
+        return !args.any(
+            fn(a) => GIT_DANGEROUS.any(fn(o) => long_opt_is(a, o)) || short_has(a, "O"),
+        )
+    }
+    return false
+}
+
+/// Whether `part` is a `git` command.
+pub fn is_git(part: Part) -> bool {
+    let w = command_words(part)
+    return !w.is_empty() && base_name(w[0]) == "git"
+}
+
+/// Whether `part` is `cp` or `mv`: it reads its sources, so a `Read` deny rule applies to them.
+pub fn is_copy(part: Part) -> bool {
+    let w = command_words(part)
+    return !w.is_empty() && ["cp", "mv"].contains(base_name(w[0]))
+}
+
+/// Whether `part` changes the shell's directory (`cd`, `pushd`, `popd`).
+pub fn moves(part: Part) -> bool {
+    let w = command_words(part)
+    return !w.is_empty() && ["cd", "pushd", "popd"].contains(base_name(w[0]))
+}
+
+/// The path-like arguments of a read-only command (everything that is not a flag).
+pub fn read_args(part: Part) -> List[str] {
+    let k = command_index(part)
+    if k < 0 {
+        return []
+    }
+    let out: List[str] = []
+    for a in part.words[k + 1..part.words.len()] {
+        if !is_flag(a) && !a.is_empty() {
+            out.push(a)
+        }
+    }
+    for f in part.ins {
+        out.push(f)
+    }
+    return out
+}
+
+/// The command word and its arguments with wrappers removed (empty for an empty part).
+pub fn command_words(part: Part) -> List[str] {
+    let k = command_index(part)
+    if k < 0 {
+        return []
+    }
+    return part.words[k..part.words.len()]
+}
+
+/// The words of `command_words` as written (quotes kept), one per word.
+pub fn command_raws(part: Part) -> List[str] {
+    let k = command_index(part)
+    if k < 0 {
+        return []
+    }
+    return part.raws[k..part.raws.len()]
+}
+
+/// Whether the read-only `part` looks through directory trees or repository history, so a file a
+/// deny rule hides may be among what it reads: `rg`, `find`, `tree`, `du`, a recursive `grep`,
+/// `ls -R`, and `git` (`grep`, `log`, `show`, `diff`, ...).
+pub fn walks(part: Part) -> bool {
+    let w = command_words(part)
+    if w.is_empty() {
+        return false
+    }
+    let name = base_name(w[0])
+    let args = w[1..w.len()]
+    if name == "rg" || name == "find" || name == "tree" || name == "du" || name == "git" {
+        return true
+    }
+    if name == "cp" || name == "mv" {
+        return args.any(
+            fn(a) => long_opt_is(a, "--recursive")
+                || long_opt_is(a, "--archive")
+                || short_has(a, "r")
+                || short_has(a, "R")
+                || short_has(a, "a"),
+        )
+    }
+    if name == "diff" {
+        return args.any(fn(a) => long_opt_is(a, "--recursive") || short_has(a, "r"))
+    }
+    if name == "grep" || name == "egrep" || name == "fgrep" {
+        let mut j = 0
+        while j < args.len() {
+            // `-d recurse`, `-drecurse`, `--directories=recurse` (also abbreviated)
+            let a = args[j]
+            let mut v = ""
+            if a == "-d" || (long_opt_is(a, "--directories") && !a.contains("=")) {
+                v = if j + 1 < args.len() { args[j + 1] } else { "" }
+            } else if a.starts_with("-d") && !a.starts_with("--") {
+                v = a[2..a.len()]
+            } else if long_opt_is(a, "--directories") {
+                v = a[a.find("=").expect("has =") + 1..a.len()]
+            }
+            if v.len() >= 3 && "recurse".starts_with(v) {
+                return true
+            }
+            j += 1
+        }
+        return args.any(
+            fn(a) => long_opt_is(a, "--recursive")
+                || long_opt_is(a, "--dereference-recursive")
+                || short_has(a, "r")
+                || short_has(a, "R"),
+        )
+    }
+    if name == "ls" {
+        return args.any(fn(a) => long_opt_is(a, "--recursive") || short_has(a, "R"))
+    }
+    return false
+}
+
+/// The pieces of a command line that cannot be parsed reliably, split crudely at every operator
+/// character, so a deny or ask rule can still be matched against what may run.
+pub fn crude_parts(cmd: str) -> List[str] {
+    let sb = StrBuilder()
+    for c in cmd.chars() {
+        if c == ';'
+            || c == '&'
+            || c == '|'
+            || c == '\n'
+            || c == '('
+            || c == ')'
+            || c == '`'
+            || c == '{'
+            || c == '}' {
+            sb.push_char('\n')
+        } else {
+            sb.push_char(c)
+        }
+    }
+    let out: List[str] = []
+    for line in sb.to_str().split("\n") {
+        let t = line.trim()
+        if !t.is_empty() {
+            out.push(t)
+        }
+    }
+    return out
+}
+
+// ---- suggested rules ------------------------------------------------------------------------------
+
+/// The rule offered for "don't ask again": the command and its subcommand with a trailing `*`
+/// (`git push *`, `npm run *`), or just the command with `*` when the second word is a flag or a
+/// path, or the exact command for a single word.
+pub fn suggest(part: Part) -> str {
+    // only safe variables may precede the command of a rule (the same reduction allow rules get)
+    let k = strip_wrappers(part.words, false)
+    if k < 0 || k >= part.words.len() {
+        return ""
+    }
+    let w = part.words[k..part.words.len()]
+    if dynamic(part.raws[k]) || NEVER_SUGGEST.contains(base_name(w[0])) {
+        return ""
+    }
+    if w.len() == 1 {
+        return w[0]
+    }
+    let second = w[1]
+    let plain = !is_flag(second)
+        && !second.contains("/")
+        && !second.contains(".")
+        && !second.contains("=")
+        && !second.contains("$")
+    if plain {
+        return "{w[0]} {second} *"
+    }
+    return "{w[0]} *"
+}
+
+/// Commands that run whatever they are given: a rule for them would allow everything.
+const NEVER_SUGGEST = [
+    "sh",
+    "bash",
+    "zsh",
+    "dash",
+    "ksh",
+    "fish",
+    "eval",
+    "exec",
+    "env",
+    "sudo",
+    "doas",
+    "su",
+    "xargs",
+]
+
+// ---- hard blocklist -------------------------------------------------------------------------------
+
+const POWER = ["shutdown", "reboot", "halt", "poweroff"]
+
+const ROOTS = [
+    "/",
+    "/*",
+    "~",
+    "~/*",
+    "~/.*",
+    "$HOME",
+    "$HOME/*",
+    "${{HOME}}",
+    "${{HOME}}/*",
+]
+
+/// Whether `a` names the file system root or the home directory as a whole: `/`, `//`, `/.`,
+/// `/./`, `/*`, `~`, `~/.`, `~/*`, `$HOME`, ...
+fn root_like(a: str) -> bool {
+    let mut s = a
+    while s.contains("//") {
+        s = s.replace("//", "/")
+    }
+    let mut again = true
+    while again {
+        again = false
+        if s.ends_with("/.") {
+            s = s[0..s.len() - 2]
+            again = true
+        } else if s.len() > 1 && s.ends_with("/") {
+            s = s[0..s.len() - 1]
+            again = true
+        }
+    }
+    if s.is_empty() {
+        s = "/"
+    }
+    return ROOTS.contains(s)
+}
+
+/// The disk device prefixes `dd of=` and `> /dev/...` must never target.
+fn is_disk_device(p: str) -> bool {
+    for d in ["sd", "hd", "vd", "xvd", "nvme", "mmcblk", "disk", "rdisk", "mapper/", "dm-", "md"] {
+        if p.starts_with("/dev/{d}") {
+            return true
+        }
+    }
+    return false
+}
+
+fn has_recursive(args: List[str]) -> bool {
+    for a in args {
+        if a == "--recursive" {
+            return true
+        }
+        if a.starts_with("-") && !a.starts_with("--") && (a.contains("r") || a.contains("R")) {
+            return true
+        }
+    }
+    return false
+}
+
+fn command_start(words: List[str]) -> int {
+    let mut i = strip_wrappers(words, true)
+    while i < words.len() {
+        let w = words[i]
+        if w == "sudo" || w == "doas" || w == "exec" || w == "env" {
+            i += 1
+            while i < words.len() && (is_flag(words[i]) || is_assignment(words[i])) {
+                let takes = words[i] == "-u" || words[i] == "-g" || words[i] == "-U"
+                i += 1
+                if takes && i < words.len() {
+                    i += 1
+                }
+            }
+            let rest = strip_wrappers(words[i..words.len()], true)
+            i += rest
+            continue
+        }
+        break
+    }
+    return i
+}
+
+fn blocked_words(words: List[str]) -> str? {
+    let k = command_start(words)
+    if k >= words.len() {
+        return none
+    }
+    let name = base_name(words[k])
+    let args = words[k + 1..words.len()]
+    if name == "eval" && args.len() >= 1 {
+        return blocked(args.join(" "))
+    }
+    if name == "shred" || name == "wipefs" {
+        return some("`{name}` destroys data")
+    }
+    if name == "find" && args.contains("-delete") {
+        for a in args {
+            if !is_flag(a) && root_like(a) {
+                return some("find -delete on `{a}`")
+            }
+        }
+    }
+    if name == "rm" && has_recursive(args) {
+        let mut after_dd = false
+        for a in args {
+            if a == "--no-preserve-root" {
+                return some("rm --no-preserve-root")
+            }
+            if a == "--" {
+                after_dd = true
+                continue
+            }
+            if is_flag(a) && !after_dd {
+                continue
+            }
+            if root_like(a) {
+                return some("recursive removal of `{a}`")
+            }
+        }
+    }
+    if name == "mkfs" || name.starts_with("mkfs.") {
+        return some("`{name}` formats a file system")
+    }
+    if name == "dd" {
+        for a in args {
+            if a.starts_with("of=") && is_disk_device(a[3..a.len()]) {
+                return some("dd to a disk device")
+            }
+        }
+    }
+    if name == "chmod" && has_recursive(args) {
+        let modes = args.any(fn(a) => a == "777" || a == "0777" || a == "a+rwx" || a == "ugo+rwx")
+        let root = args.any(fn(a) => a == "/" || a == "/*")
+        if modes && root {
+            return some("chmod -R 777 /")
+        }
+    }
+    if POWER.contains(name) {
+        return some("`{name}` stops the machine")
+    }
+    if name == "systemctl" && args.any(fn(a) => POWER.contains(a)) {
+        return some("`systemctl` stops the machine")
+    }
+    if (name == "sh" || name == "bash" || name == "zsh" || name == "dash" || name == "ksh")
+        && args.len() >= 2 {
+        for (j, a) in args.iter().enumerate() {
+            if a.starts_with("-") && !a.starts_with("--") && a.contains("c") && j + 1 < args.len() {
+                return blocked(args[j + 1])
+            }
+        }
+    }
+    return none
+}
+
+/// Why `cmd` must never run in any mode, if it must not: `rm -rf` of `/`, `/*`, `~`, `$HOME`,
+/// `mkfs`, `dd` onto a disk device, the fork bomb, `chmod -R 777 /`, redirection into a disk
+/// device, `shutdown`, `reboot` (also `halt`, `poweroff`, `systemctl reboot`), also inside `sh -c`
+/// and `sudo`.
+pub fn blocked(cmd: str) -> str? {
+    let squeezed = cmd.replace(" ", "").replace("\t", "").replace("\n", "")
+    if squeezed.contains(":(){{:|:&}};:") {
+        return some("a fork bomb")
+    }
+    let p = parse(cmd)
+    for part in p.parts {
+        if let some(r) = blocked_words(part.words) {
+            return some(r)
+        }
+        for o in part.outs {
+            if is_disk_device(o) {
+                return some("a write into the disk device `{o}`")
+            }
+        }
+    }
+    return none
+}
+
+test "parse splits compound commands and keeps quotes together" {
+    let p = parse("cd src && npm test; git status | head -5\nls")
+    assert_eq(p.parts.map(fn(x) => x.text), ["cd src", "npm test", "git status", "head -5", "ls"])
+    assert(!p.subst)
+    assert(!p.broken)
+    let q = parse("echo 'a && b' \"c; d\" | wc -l")
+    assert_eq(q.parts.map(fn(x) => x.text), ["echo 'a && b' \"c; d\"", "wc -l"])
+    assert_eq(q.parts[0].words, ["echo", "a && b", "c; d"])
+    let bg = parse("sleep 1 & echo hi")
+    assert_eq(bg.parts.map(fn(x) => x.text), ["sleep 1", "echo hi"])
+}
+
+test "parse finds substitutions and nested commands" {
+    let p = parse("echo $(rm -rf x) done")
+    assert(p.subst)
+    assert(p.parts.any(fn(x) => x.text == "rm -rf x" && x.nested))
+    assert(parse("echo `id`").subst)
+    assert(parse("diff <(ls a) <(ls b)").subst)
+    assert(parse("(cd x && ls)").subst)
+    assert(parse("echo \"$(id)\"").subst)
+    // single quotes keep it literal
+    assert(!parse("echo '$(id)' '`x`'").subst)
+}
+
+test "parse flags unbalanced quotes and dangling operators" {
+    assert(parse("echo 'abc").broken)
+    assert(parse("echo \"abc").broken)
+    assert(parse("npm test &&").broken)
+    assert(parse("a ||").broken)
+    assert(!parse("npm test && echo ok").broken)
+    assert(!parse("sleep 1 &").broken)
+}
+
+test "parse extracts redirections" {
+    let p = parse("echo hi > out.txt 2>&1")
+    assert_eq(p.parts[0].words, ["echo", "hi"])
+    assert_eq(p.parts[0].outs, ["out.txt"])
+    let q = parse("make 2>/dev/null >>log && cat <in.txt")
+    assert_eq(q.parts[0].outs, ["log"])
+    assert_eq(q.parts[1].ins, ["in.txt"])
+    let r = parse("cmd &>all.log")
+    assert_eq(r.parts[0].outs, ["all.log"])
+    assert_eq(parse("echo a>b").parts[0].outs, ["b"])
+    assert_eq(parse("echo 2 > f").parts[0].words, ["echo", "2"])
+    assert_eq(parse("tee x | cat").parts[0].outs, [])
+}
+
+test "parse skips here-document bodies" {
+    let p = parse("cat <<EOF > f.txt\nrm -rf /\nEOF\nls")
+    assert_eq(p.parts.map(fn(x) => x.words[0]), ["cat", "ls"])
+    assert_eq(p.parts[0].outs, ["f.txt"])
+    assert(!p.subst)
+    assert(parse("cat <<EOF\n$(id)\nEOF").subst)
+    assert_eq(parse("cat <<'EOF'\n$(id)\nEOF").parts.len(), 1)
+}
+
+test "pattern_match: exact, prefix, wildcard and the legacy colon form" {
+    assert(pattern_match("npm run build", "npm run build"))
+    assert(!pattern_match("npm run build", "npm run build --watch"))
+    assert(pattern_match("npm run *", "npm run test --watch"))
+    assert(pattern_match("npm run *", "npm run"))
+    assert(!pattern_match("npm run *", "npm install"))
+    assert(pattern_match("npm run test:*", "npm run test"))
+    assert(pattern_match("npm run test:*", "npm run test --x"))
+    assert(!pattern_match("ls *", "lsof"))
+    assert(pattern_match("ls*", "lsof"))
+    assert(pattern_match("git * main", "git push origin main"))
+    assert(!pattern_match("git * main", "git log"))
+    assert(pattern_match("* --version", "node --version"))
+    assert(!pattern_match("* --help *", "npm --help"))
+    assert(pattern_match("*", "anything at all"))
+    assert(pattern_match("echo a.b", "echo a.b"))
+    assert(!pattern_match("echo a.b", "echo aXb"))
+}
+
+test "wrappers and safe assignments are stripped for matching" {
+    let p = parse("NODE_ENV=test timeout 30 npm test").parts[0]
+    assert_eq(candidates(p, false), ["NODE_ENV=test timeout 30 npm test", "npm test"])
+    let q = parse("FOO=bar npm test").parts[0]
+    assert_eq(candidates(q, false), ["FOO=bar npm test"])
+    assert_eq(candidates(q, true), ["FOO=bar npm test", "npm test"])
+    let n = parse("nice -n 5 nohup make").parts[0]
+    assert_eq(candidates(n, false)[1], "make")
+    let c = parse("command -v node").parts[0]
+    assert_eq(candidates(c, false), ["command -v node"])
+}
+
+test "read-only commands" {
+    for ok_cmd in [
+        "ls -la",
+        "cat a.txt",
+        "head -n 5 a",
+        "grep -rn foo src",
+        "rg foo",
+        "find . -name '*.rs'",
+        "git status",
+        "git diff HEAD~1",
+        "git log --oneline",
+        "git show HEAD",
+        "pwd",
+        "echo hi",
+        "wc -l a",
+        "which node",
+        "timeout 5 ls",
+    ] {
+        assert(is_read_only(parse(ok_cmd).parts[0]), ok_cmd)
+    }
+    for no in [
+        "find . -delete",
+        "find . -exec rm {{}} ;",
+        "git push",
+        "git -C x status",
+        "git commit -m x",
+        "git diff --output=x",
+        "rg --pre ./x foo",
+        "rm a",
+        "echo hi > f",
+        "npm test",
+        "git branch -D x",
+    ] {
+        assert(!is_read_only(parse(no).parts[0]), no)
+    }
+}
+
+test "suggested rules" {
+    assert_eq(suggest(parse("npm run build --prod").parts[0]), "npm run *")
+    assert_eq(suggest(parse("git push origin main").parts[0]), "git push *")
+    assert_eq(suggest(parse("git status").parts[0]), "git status *")
+    assert_eq(suggest(parse("ls").parts[0]), "ls")
+    assert_eq(suggest(parse("cargo build --release").parts[0]), "cargo build *")
+    assert_eq(suggest(parse("python3 script.py x").parts[0]), "python3 *")
+    assert_eq(suggest(parse("make -j4").parts[0]), "make *")
+}
+
+test "hard blocklist: precise matches" {
+    for bad in [
+        "rm -rf /",
+        "rm -rf /*",
+        "rm -fr ~",
+        "rm -rf ~/",
+        "rm -rf $HOME",
+        "rm -rf \"$HOME\"",
+        "rm -rf ${{HOME}}/*",
+        "rm -r /",
+        "rm --recursive --force /",
+        "rm -rf --no-preserve-root /x",
+        "sudo rm -rf /",
+        "cd x && rm -rf /",
+        "bash -c 'rm -rf /'",
+        "mkfs.ext4 /dev/sdb1",
+        "mkfs /dev/sdb",
+        "sudo mkfs -t ext4 /dev/sda",
+        "dd if=/dev/zero of=/dev/sda bs=1M",
+        "dd if=x of=/dev/nvme0n1",
+        ":(){{ :|:& }};:",
+        "chmod -R 777 /",
+        "chmod -R 777 /*",
+        "echo x > /dev/sda",
+        "shutdown -h now",
+        "sudo reboot",
+        "systemctl reboot",
+        "poweroff",
+    ] {
+        assert(blocked(bad).is_some(), bad)
+    }
+    for good in [
+        "rm -rf /tmp/build",
+        "rm -rf ./build",
+        "rm -rf ~/proj/target",
+        "rm file",
+        "rm -f /",
+        "echo reboot",
+        "git commit -m 'shutdown handler'",
+        "grep shutdown log",
+        "dd if=a of=b.img",
+        "dd if=/dev/zero of=/dev/null",
+        "chmod -R 755 /srv/x",
+        "chmod 777 /",
+        "mkdir mkfs",
+        "echo hi > /dev/null",
+        "ls /",
+        "cat /dev/sda1 | head -c 10",
+        "pip install reboot-tool",
+    ] {
+        assert(blocked(good).is_none(), good)
+    }
+}

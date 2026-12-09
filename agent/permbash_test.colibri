@@ -1,0 +1,328 @@
+import fs
+import process
+import time
+import agent.permbash
+
+/// Whether the parse has a simple command whose first word is `name`.
+fn runs(cmd: str, name: str) -> bool {
+    return permbash.parse(cmd).parts.any(fn(p) => p.words.len() > 0 && p.words[0] == name)
+}
+
+fn ro(cmd: str) -> bool {
+    let p = permbash.parse(cmd)
+    return !p.broken && !p.subst && p.parts.all(fn(x) => permbash.is_read_only(x))
+}
+
+/// The files `shell -c cmd` leaves in an empty directory (empty when the shell is missing).
+fn real_shell(shell: str, cmd: str) -> List[str] {
+    if !fs.exists("/bin/{shell}") && !fs.exists("/usr/bin/{shell}") {
+        return ["(no {shell})"]
+    }
+    let dir = fs.make_temp_dir("permbash").expect("temp dir")
+    let mut o = process.options()
+    o.cwd = some(dir)
+    let _ = process.run_with(shell, ["-c", cmd], o)
+    let files = fs.list(dir).expect("list")
+    fs.remove_tree(dir).expect("cleanup")
+    return files
+}
+
+test "# starts a comment at the start of a word, quotes in it open nothing" {
+    let ex = "ls # '\ntouch pwned\n'"
+    let p = permbash.parse(ex)
+    assert(runs(ex, "touch"))
+    assert(p.broken)
+    // the real shell runs the touch too
+    let files = real_shell("sh", ex)
+    assert(files == ["pwned"] || files == ["(no sh)"])
+    // a comment hides the rest of its line, also after `;` and `&&`
+    assert(!runs("ls # ; touch x", "touch"))
+    assert(!runs("ls && # touch x\nls", "touch"))
+    assert(!permbash.parse("ls # it's \"fine\"").broken)
+    // `#` inside a word is literal
+    assert(runs("echo a#b; touch x", "touch"))
+    assert_eq(permbash.parse("echo a#b").parts[0].words, ["echo", "a#b"])
+    assert_eq(permbash.parse("echo ${{#x}}").broken, true)
+    // a redirect target starting with `#` is not understood
+    assert(permbash.parse("echo >#f").broken)
+}
+
+test "here-document delimiters are read with quotes and the body must end exactly" {
+    let ex = "cat <<\"A B\"\n\"\nA B\ntouch pwned3\n"
+    assert(runs(ex, "touch"))
+    assert(permbash.parse(ex).broken)
+    assert(real_shell("sh", ex) == ["pwned3"] || real_shell("sh", ex) == ["(no sh)"])
+    // `<<-` strips tabs only
+    let t = permbash.parse("cat <<-EOF\n\tbody\n\tEOF\nls")
+    assert(!t.broken)
+    assert_eq(t.parts.map(fn(x) => x.words[0]), ["cat", "ls"])
+    // spaces do not end a body: `  EOF` is still body, so the body never ends
+    assert(permbash.parse("cat <<EOF\n  EOF\ntouch x").broken)
+    assert(!runs("cat <<EOF\n  EOF\ntouch x", "touch"))
+    assert(permbash.parse("cat <<EOF\nbody").broken)
+    assert(permbash.parse("cat <<'EO F'\nx\nEO F\nls").broken)
+    assert(!permbash.parse("cat <<'EOF'\nx\nEOF\nls").broken)
+    assert(permbash.parse("cat <<\"\"\nx\n\nls").broken)
+    assert(permbash.parse("cat <<EOF").broken)
+    assert(permbash.parse("cat <<EOF\n$(id)\nEOF").subst)
+    assert(permbash.parse("cat <<EOF\nline \\\nEOF").broken)
+}
+
+test "ANSI-C and locale quotes" {
+    let ex = "ls $'\\'' ; touch pwned ; #'"
+    assert(runs(ex, "touch"))
+    assert(permbash.parse(ex).broken)
+    let files = real_shell("bash", ex)
+    assert(files == ["pwned"] || files == ["(no bash)"])
+    assert(permbash.parse("echo $'a\\nb'").broken)
+    assert(permbash.parse("echo $'ab'").parts[0].words == ["echo", "ab"])
+    assert(permbash.parse("echo $'ab").broken)
+    // `$"..."` is a double quote: the `;` inside does not split
+    assert_eq(permbash.parse("echo $\"a ; b\"").parts.len(), 1)
+    assert(!runs("echo $\"a ; touch b\"", "touch"))
+    assert(permbash.parse("echo $\"a ; b").broken)
+    assert(permbash.parse("echo ${{x:-$(id)}}").broken)
+}
+
+test ">&WORD, <&WORD and &>WORD name files unless WORD is a descriptor" {
+    assert_eq(permbash.parse("echo x >&.git/config").parts[0].outs, [".git/config"])
+    assert_eq(permbash.parse("echo x >&out").parts[0].outs, ["out"])
+    assert_eq(permbash.parse("echo x &>.git/config").parts[0].outs, [".git/config"])
+    assert_eq(permbash.parse("echo x &>>.git/config").parts[0].outs, [".git/config"])
+    assert_eq(permbash.parse("cat <&in.txt").parts[0].ins, ["in.txt"])
+    assert_eq(permbash.parse("echo x 2>&1").parts[0].outs, [])
+    assert_eq(permbash.parse("echo x >&2").parts[0].outs, [])
+    assert_eq(permbash.parse("echo x >&-").parts[0].outs, [])
+    assert_eq(permbash.parse("echo x 2>&1-").parts[0].outs, [])
+    assert_eq(permbash.parse("cat <&0").parts[0].ins, [])
+    assert(permbash.parse("echo x >").broken)
+    let files = real_shell("bash", "echo x >&pwned4")
+    assert(files == ["pwned4"] || files == ["(no bash)"])
+}
+
+test "line continuations and CR" {
+    assert(runs("to\\\nuch x", "touch"))
+    assert(!runs("ls\rtouch x", "touch"))
+}
+
+test "only a few variables may be set in front of a read-only command" {
+    for bad in [
+        "GIT_EXTERNAL_DIFF='touch p;:' git diff",
+        "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.fsmonitor GIT_CONFIG_VALUE_0='touch p' git status",
+        "LD_PRELOAD=./x.so ls",
+        "PATH=. ls",
+        "DYLD_INSERT_LIBRARIES=x ls",
+        "PAGER='touch p' git log",
+        "EDITOR=x ls",
+        "BASH_ENV=./x ls",
+        "ENV=./x ls",
+        "PROMPT_COMMAND=x ls",
+        "IFS=x ls",
+        "PS4=x ls",
+        "RIPGREP_CONFIG_PATH=x rg a",
+        "GOFLAGS=-toolexec=x ls",
+        "FOO=bar ls",
+    ] {
+        assert(!ro(bad), bad)
+        assert_eq(permbash.strip_wrappers(permbash.parse(bad).parts[0].words, false), -1)
+    }
+    for good in [
+        "LANG=C ls",
+        "LC_ALL=C TZ=UTC ls",
+        "NO_COLOR=1 TERM=dumb COLUMNS=80 git status",
+        "LC_TIME=C ls",
+    ] {
+        assert(ro(good), good)
+    }
+    // names and arguments that expand are not judged
+    assert(!ro("$CMD"))
+    assert(!ro("l$x"))
+    assert(!ro("git log $OPTS"))
+    assert(!ro("git log \"$OPTS\""))
+    assert(!ro("git log --*"))
+    assert(!ro("find * -name x"))
+    assert(ro("echo $HOME"))
+    assert(ro("cat src/*"))
+}
+
+test "read-only list: dangerous options" {
+    for bad in [
+        "git grep -O pattern",
+        "git grep -Oless pattern",
+        "git grep -nOless p",
+        "git grep --open-files-in-pager=less p",
+        "git grep --open-files-in-pager p",
+        "git log --output=f",
+        "git log --output f",
+        "git log --out=f",
+        "git diff --output=f",
+        "git show --output=f HEAD",
+        "git diff --ext-diff",
+        "git diff --ext HEAD",
+        "git log --textconv",
+        "git show --textconv HEAD:f",
+        "git cat-file --textconv HEAD:f",
+        "git -c core.pager=x log",
+        "git -c core.fsmonitor=x status",
+        "git --config-env=a=b status",
+        "git --exec-path status",
+        "git config user.name x",
+        "git config --global x y",
+        "git branch x",
+        "git tag x",
+        "git stash",
+        "git checkout x",
+        "rg --pre ./x foo",
+        "rg --pre=./x foo",
+        "rg --hostname-bin ./x foo",
+        "rg --hostname-bin=./x foo",
+        "rg -z foo",
+        "rg -iz foo",
+        "rg --search-zip foo",
+        "find . -exec rm {{}} ;",
+        "find . -execdir x ;",
+        "find . -ok rm {{}} ;",
+        "find . -okdir rm {{}} ;",
+        "find . -delete",
+        "find . -fprint f",
+        "find . -fprint0 f",
+        "find . -fprintf f x",
+        "find . -fls f",
+        "sed -i s/a/b/ f",
+        "sed -n w f",
+        "sed p f",
+        "uniq a b",
+        "uniq in out",
+        "tree -o f",
+        "tree -ao f",
+        "tree --fromfile",
+        "date -s 2020-01-01",
+        "date 010100002020",
+        "sort -o f a",
+        "sort --output=f a",
+        "tee f",
+        "less f",
+        "more f",
+        "man ls",
+        "xargs rm",
+        "env touch x",
+        "nice touch x",
+        "timeout 5 touch x",
+        "watch ls",
+        "awk 'BEGIN{{system(\"x\")}}'",
+        "diff --output=f a b",
+        "curl x",
+        "wget x",
+    ] {
+        assert(!ro(bad), bad)
+    }
+    for good in [
+        "ls -la",
+        "git status",
+        "git diff HEAD~1",
+        "git log --oneline -n 5",
+        "git show HEAD",
+        "git grep -n foo",
+        "git blame f",
+        "rg -n foo src",
+        "find . -name '*.rs' -type f",
+        "uniq a",
+        "uniq -c",
+        "date",
+        "date +%Y",
+        "tree -L 2",
+        "timeout 5 ls",
+        "diff a b",
+        "cat a | head -3",
+    ] {
+        assert(ro(good), good)
+    }
+}
+
+test "deny and ask rules also see unquoted words and the command's base name" {
+    for spelled in [
+        "'rm' -rf x",
+        "\\rm -rf x",
+        "/bin/rm -rf x",
+        "\"/usr/bin/rm\" -rf x",
+        "r\\m -rf x",
+    ] {
+        let p = permbash.parse(spelled).parts[0]
+        assert(
+            permbash.candidates(p, true).any(fn(t) => permbash.pattern_match("rm *", t)),
+            spelled,
+        )
+    }
+    // allow rules do not get the base name: /tmp/git is not git
+    let q = permbash.parse("/tmp/evil/git status").parts[0]
+    assert(!permbash.candidates(q, false).any(fn(t) => permbash.pattern_match("git status *", t)))
+}
+
+test "hard blocklist: more spellings" {
+    for bad in [
+        "/bin/rm -rf /",
+        "/usr/bin/rm -rf /",
+        "rm -rf //",
+        "rm -rf /.",
+        "rm -rf /./",
+        "rm -rf ~/.",
+        "rm -rf ~/./",
+        "rm -rf ~/.*",
+        "find / -delete",
+        "find // -name x -delete",
+        "shred /dev/sda",
+        "shred -u file",
+        "wipefs -a /dev/sda",
+        "dd if=x of=/dev/mapper/vg-root",
+        "dd if=x of=/dev/dm-0",
+        "eval 'rm -rf /'",
+        "eval rm -rf /",
+        "sh -c 'rm -rf //'",
+        "sudo sh -c \"/bin/rm -rf /\"",
+        "env FOO=1 /bin/rm -rf /",
+    ] {
+        assert(permbash.blocked(bad).is_some(), bad)
+    }
+    for good in [
+        "find . -delete",
+        "find ./build -delete",
+        "rm -rf ./x",
+        "eval echo hi",
+        "find /tmp/x -delete",
+    ] {
+        assert(permbash.blocked(good).is_none(), good)
+    }
+}
+
+test "the parser is linear and capped" {
+    let t0 = time.monotonic()
+    let opens = "$(".repeat(4000)
+    let closes = ")".repeat(4000)
+    let nested = permbash.parse("echo {opens}{closes}")
+    assert(nested.broken)
+    let big = permbash.parse("echo a; ls -la | grep x && ".repeat(16000))
+    assert(big.broken)
+    let xs = "x".repeat(60000)
+    let one = permbash.parse("echo '{xs}' | wc -l\n")
+    assert(!one.broken)
+    let many = permbash.parse("echo $(echo $(echo $(ls)))")
+    assert_eq(many.parts.len(), 4)
+    let flat = "ls a\n".repeat(10000)
+    assert_eq(permbash.parse(flat).parts.len(), 10000)
+    let t1 = time.monotonic()
+    // time.monotonic is in nanoseconds or milliseconds depending on the platform: both are far
+    // below the bound
+    assert(t1 - t0 < 3000000000)
+    let tick = "`ls ".repeat(501)
+    assert(permbash.parse("echo {tick}").broken)
+}
+
+test "suggested rules strip only safe variables and never cover shells" {
+    assert_eq(permbash.suggest(permbash.parse("LANG=C npm run build").parts[0]), "npm run *")
+    assert_eq(permbash.suggest(permbash.parse("FOO=1 npm run build").parts[0]), "")
+    assert_eq(permbash.suggest(permbash.parse("PATH=. make").parts[0]), "")
+    assert_eq(permbash.suggest(permbash.parse("bash -c 'make'").parts[0]), "")
+    assert_eq(permbash.suggest(permbash.parse("sudo make install").parts[0]), "")
+    assert_eq(permbash.suggest(permbash.parse("$X run").parts[0]), "")
+    assert_eq(permbash.suggest(permbash.parse("timeout 5 npm test").parts[0]), "npm test *")
+}

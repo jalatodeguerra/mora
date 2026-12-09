@@ -1,0 +1,1435 @@
+/// Permission rules in the style of Claude Code, plus protected paths and modes.
+///
+/// A rule is `Tool` or `Tool(specifier)` in one of three lists, `allow`, `ask` and `deny`. A call
+/// is judged by `Engine.decide`:
+///
+/// 1. the hard blocklist (`rm -rf /`, `mkfs`, ...) denies in every mode;
+/// 2. a `deny` rule denies;
+/// 3. in `plan` mode (also `read_only`) anything but reads and read-only commands is denied;
+/// 4. an `ask` rule asks;
+/// 5. in `bypass` mode the call is allowed;
+/// 6. protected paths ask for writes, whatever the allow rules and the mode say;
+/// 7. an `allow` rule allows, a write outside the workspace asks, `accept_edits` allows writes
+///    inside it, and everything else is the mode's default: reads are allowed, edits, commands,
+///    fetches of new domains and MCP tools ask.
+///
+/// Tool names are Claude Code's (`Bash`, `Edit`, `Write`, `Read`, `WebFetch`, `WebSearch`, `Task`,
+/// `mcp__server__tool`); mora's own names (`bash`, `web_fetch`, ...) work too. `Edit` covers the
+/// edit, hashline_edit and write tools and `lsp` rename; `Read` covers read, grep, find and ls.
+/// Specifiers: Bash patterns with `*` (`npm run *`, `git push:*`), path globs for the file tools
+/// (`//abs`, `~/home`, `/project-root`, `./cwd-relative`, `**`), `domain:host` for WebFetch.
+///
+/// `Engine` is pure: it only looks at the call, the rules, the mode and the directories. Asking
+/// the user is `agent.permhooks`.
+import fs
+import json
+import regex
+import agent.hookcfg
+import agent.permbash
+import agent.permpath
+import ai.types
+import util.jsonx
+import util.text as textutil
+
+/// How strict the session is.
+pub enum Mode {
+    /// Reads are allowed; edits, commands, fetches and MCP tools ask unless a rule allows them.
+    Default
+    /// Like `Default`, and edits inside the workspace (not protected paths) are allowed.
+    AcceptEdits
+    /// Only reads and read-only commands: everything else is denied.
+    Plan
+    /// Everything is allowed except `deny` rules and the hard blocklist.
+    Bypass
+    /// Like `Default`, but an ask goes to the advisor model first (see `agent.permhooks`).
+    Smart
+}
+
+impl Mode {
+    /// The name in settings and flags: `default`, `accept_edits`, `plan`, `bypass`, `smart`.
+    pub fn name(self) -> str {
+        return match self {
+            Default     => "default"
+            AcceptEdits => "accept_edits"
+            Plan        => "plan"
+            Bypass      => "bypass"
+            Smart       => "smart"
+        }
+    }
+
+    /// The mode called `s` (`accept_edits` also as `acceptEdits` / `accept-edits`, `plan` also as
+    /// `read_only`, `bypass` also as `bypassPermissions`).
+    pub fn parse(s: str) -> Mode? {
+        return match s.trim().to_lower().replace("-", "_") {
+            "default"                         => some(Mode.Default)
+            "accept_edits" | "acceptedits"    => some(Mode.AcceptEdits)
+            "plan" | "read_only" | "readonly" => some(Mode.Plan)
+            "bypass" | "bypasspermissions"    => some(Mode.Bypass)
+            "smart"                           => some(Mode.Smart)
+            _                                 => none
+        }
+    }
+
+    /// Shift+Tab: default, accept_edits, plan, then default again (any other mode goes to
+    /// default).
+    pub fn cycle(self) -> Mode {
+        return match self {
+            Default     => Mode.AcceptEdits
+            AcceptEdits => Mode.Plan
+            _           => Mode.Default
+        }
+    }
+
+    /// A short label for the footer.
+    pub fn label(self) -> str {
+        return match self {
+            Default     => "default"
+            AcceptEdits => "accept edits"
+            Plan        => "plan"
+            Bypass      => "bypass"
+            Smart       => "smart"
+        }
+    }
+}
+
+/// The three rule lists.
+pub enum Kind {
+    Allow
+    Ask
+    Deny
+}
+
+impl Kind {
+    /// `allow`, `ask` or `deny`.
+    pub fn name(self) -> str {
+        return match self {
+            Allow => "allow"
+            Ask   => "ask"
+            Deny  => "deny"
+        }
+    }
+}
+
+/// One rule.
+pub struct Rule {
+    pub kind: Kind
+    /// The tool in Claude Code's spelling (`Bash`, `Edit`, `mcp__srv__*`, ...).
+    pub tool: str
+    /// What is in the parentheses, if anything.
+    pub spec: str? = none
+    /// The rule as written: `Bash(npm run *)`.
+    pub raw: str
+    /// Where it came from (`config.json`, `.mora/settings.json`, `--allow`, `session`).
+    pub source: str
+}
+
+impl Rule {
+    /// `Bash(npm run *) (config.json)`.
+    pub fn describe(self) -> str => "{self.raw} ({self.source})"
+}
+
+/// The most characters of a call a reviewer is given; a longer call is never decided on.
+pub const DETAIL_CAP = 12000
+
+/// What the `why` of a plain "needs approval" ask ends with: the asks the mode's default produces
+/// (nothing in the call is protected, outside the workspace or covered by a rule). Only those may
+/// go to the safety judge; every other ask is for a person.
+pub const NEEDS_APPROVAL = "needs your approval"
+
+/// Whether an ask with this `why` may be put to the safety judge (`smart` mode).
+pub fn judgeable(why: str) -> bool => why.ends_with(NEEDS_APPROVAL)
+
+/// The long options of `mkdir`, `touch`, `mv` and `cp` that do not name a path, spelled in full;
+/// any other long option (an abbreviation of `--target-directory`, `--reference`, ...) asks.
+const FS_LONG_OPTS = [
+    "--recursive",
+    "--parents",
+    "--force",
+    "--verbose",
+    "--no-clobber",
+    "--archive",
+    "--interactive",
+    "--update",
+    "--no-create",
+]
+
+/// The verdict on one call.
+pub enum Verdict {
+    Allow
+    /// The user has to say. `suggestion` is the rule "don't ask again" would add.
+    Ask(why: str, suggestion: str)
+    Deny(reason: str)
+}
+
+/// Claude Code's spelling of the tool names rules use; anything else is kept as it is.
+fn canonical_tool(t: str) -> str {
+    return match t {
+        "bash" | "Shell"     => "Bash"
+        "read"               => "Read"
+        "write"              => "Write"
+        "edit" | "MultiEdit" => "Edit"
+        "web_fetch"          => "WebFetch"
+        "web_search"         => "WebSearch"
+        "task" | "Agent"     => "Task"
+        "grep"               => "Grep"
+        "find"               => "Glob"
+        "ls"                 => "LS"
+        _                    => t
+    }
+}
+
+/// Parses `Tool` or `Tool(specifier)`. A rule for an MCP tool takes no specifier, and an empty
+/// `Tool()` is the bare tool.
+pub fn parse_rule(text: str, kind: Kind, source: str) -> Result[Rule] {
+    let t = text.trim()
+    if t.is_empty() {
+        return err("empty permission rule")
+    }
+    let mut tool = t
+    let mut spec: str? = none
+    if let some(open) = t.find("(") {
+        if !t.ends_with(")") {
+            return err("permission rule `{t}`: missing `)`")
+        }
+        tool = t[0..open].trim()
+        let inner = t[open + 1..t.len() - 1]
+        if !inner.trim().is_empty() {
+            spec = some(inner.trim())
+        }
+    }
+    if tool.is_empty() {
+        return err("permission rule `{t}`: no tool name")
+    }
+    if tool.starts_with("mcp__") && spec.is_some() {
+        return err("permission rule `{t}`: MCP tools take no specifier")
+    }
+    if spec == some("*") && (tool == "Bash" || tool == "bash") {
+        spec = none
+    }
+    return ok(Rule { kind: kind, tool: canonical_tool(tool), spec: spec, raw: t, source: source })
+}
+
+/// What the engine reads: where things are.
+pub struct Settings {
+    pub cwd: str
+    /// The project root (the git root of `cwd`, else `cwd`).
+    pub root: str
+    /// The user's home directory (`~`).
+    pub home: str
+    /// `$MORA_HOME`.
+    pub mora_home: str
+    /// `additional_directories`: more places writes may go.
+    pub additional: List[str] = []
+    pub windows: bool = false
+}
+
+/// Directories (any depth) writes into which always ask, with the reason.
+const PROTECTED_DIRS = [
+    (".git", "hooks, config and history"),
+    (".mora", "hooks, MCP servers, trust"),
+    (".claude", "settings, hooks, commands and agents"),
+    (".husky", "git hooks"),
+    (".vscode", "tasks and settings that run programs"),
+    (".idea", "run configurations"),
+    (".direnv", "environment scripts"),
+]
+
+/// File names (any depth; a trailing `*` is a prefix) writes to which always ask.
+const PROTECTED_NAMES = [
+    (".gitconfig", "git configuration"),
+    (".gitmodules", "submodule URLs"),
+    (".npmrc", "package manager configuration"),
+    (".yarnrc*", "package manager configuration"),
+    (".envrc", "run by direnv"),
+]
+
+/// Directories below the home writes into which always ask.
+const HOME_DIRS = [
+    ".ssh",
+    ".aws",
+    ".gnupg",
+    ".config/fish",
+    ".config/git",
+    ".config/systemd",
+    ".local/bin",
+    "library/launchagents",
+]
+
+/// Files in the home writes to which always ask.
+const HOME_FILES = [
+    ".bashrc",
+    ".bash_profile",
+    ".bash_login",
+    ".bash_logout",
+    ".profile",
+    ".zshrc",
+    ".zprofile",
+    ".zshenv",
+    ".zlogin",
+    ".zlogout",
+]
+
+/// The rules and the mode of one session. A class: the TUI changes the mode and adds session
+/// rules while the agent holds the same engine, and subagents share their parent's.
+pub class Engine {
+    pub mode: Mode
+    pub rules: List[Rule]
+    a: permpath.Anchors
+    windows: bool
+    /// Workspace directories in comparison form.
+    dirs: List[str]
+    mora_home: str
+    home: str
+}
+
+impl Engine {
+    pub fn new(s: Settings, mode: Mode, rules: List[Rule]) -> Engine {
+        let a = permpath.Anchors {
+            cwd: s.cwd,
+            root: s.root,
+            home: permpath.norm(s.home, s.windows),
+            windows: s.windows,
+        }
+        // the workspace: the working directory, the project root and the additional directories.
+        // The home directory, `/` and anything above the home are never a workspace (a session
+        // started there has no project): writes there ask.
+        let dirs: List[str] = []
+        let wanted = [permpath.norm(s.cwd, s.windows), permpath.norm(s.root, s.windows)]
+        for d in s.additional {
+            wanted.push(permpath.resolve(a, d))
+        }
+        for d in wanted {
+            if !permpath.under(a.home, d) && !dirs.contains(d) {
+                dirs.push(d)
+            }
+        }
+        return Engine {
+            mode: mode,
+            rules: rules,
+            a: a,
+            windows: s.windows,
+            dirs: dirs,
+            mora_home: permpath.norm(s.mora_home, s.windows),
+            home: a.home,
+        }
+    }
+
+    /// Adds a rule (a session rule, or one just saved).
+    pub fn add_rule(self, r: Rule) {
+        if !self.rules.any(fn(x) => x.raw == r.raw && x.kind.name() == r.kind.name()) {
+            self.rules.push(r)
+        }
+    }
+
+    /// Drops the rule at `index` of `rules`.
+    pub fn remove_rule(self, index: int) {
+        if index >= 0 && index < self.rules.len() {
+            self.rules.remove(index)
+        }
+    }
+
+    /// The absolute comparison form of a path argument.
+    pub fn resolve(self, p: str) -> str => permpath.resolve(self.a, p)
+
+    /// Whether `p` (comparison form) is inside the working directory, the project root or an
+    /// additional directory.
+    pub fn in_workspace(self, p: str) -> bool {
+        for d in self.dirs {
+            if permpath.under(p, d) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Why writing `p` (comparison form) always needs a say, or none. Names are compared in
+    /// lower case and without trailing dots, spaces and `::$` streams (see `permpath.guard`).
+    pub fn protected(self, p0: str) -> str? {
+        let p = permpath.guard(p0)
+        let home = permpath.guard(self.home)
+        let mut segs = p.split("/")
+        // a task worktree (`.mora/worktrees/<id>/...`) is a checkout of the project: judge what is
+        // inside it as the project's own files
+        for (i, s) in segs.iter().enumerate() {
+            if s == ".mora" && i + 3 < segs.len() && segs[i + 1] == "worktrees" {
+                segs = segs[i + 3..segs.len()]
+                break
+            }
+        }
+        for d in PROTECTED_DIRS {
+            if segs.contains(d.0) {
+                return some("it is inside {d.0} ({d.1})")
+            }
+        }
+        let name = permpath.base(p)
+        if name.starts_with(".env") {
+            return some("it is an .env file")
+        }
+        if name == ".mcp.json" {
+            return some("it is .mcp.json (starts programs)")
+        }
+        for f in PROTECTED_NAMES {
+            if name == f.0 || (f.0.ends_with("*") && name.starts_with(f.0[0..f.0.len() - 1])) {
+                return some("it is {name} ({f.1})")
+            }
+        }
+        for d in HOME_DIRS {
+            if permpath.under(p, "{home}/{d}") {
+                return some("it is in ~/{d}")
+            }
+        }
+        for f in HOME_FILES {
+            if p == "{home}/{f}" {
+                return some("it is ~/{f} (a shell start-up file)")
+            }
+        }
+        let mora = permpath.guard(self.mora_home)
+        for f in ["config.json", "trust.json", "hooks.json", "auth.json", "mcp.json"] {
+            if p == "{mora}/{f}" {
+                return some("it is mora's own {f}")
+            }
+        }
+        return none
+    }
+
+    // ---- rule matching ----------------------------------------------------------------------
+
+    /// The rules of `kind` that name this tool.
+    fn tool_rules(self, kind: Kind, c: Call) -> List[Rule] {
+        let out: List[Rule] = []
+        for r in self.rules {
+            if r.kind.name() == kind.name() && c.covered_by(r.tool, kind.name() != "allow") {
+                out.push(r)
+            }
+        }
+        return out
+    }
+
+    /// The first rule of `kind` for the call whose specifier accepts it (`accept` gets the
+    /// specifier text and whether the rule is restrictive: deny and ask).
+    fn first_rule(self, kind: Kind, c: Call, accept: fn(Rule, str) -> bool) -> Rule? {
+        for r in self.tool_rules(kind, c) {
+            match r.spec {
+                none => return some(r)
+                some(s) => {
+                    if accept(r, s) {
+                        return some(r)
+                    }
+                }
+            }
+        }
+        return none
+    }
+
+    fn path_accept(self, p: str, r: Rule, spec: str) -> bool {
+        let restrictive = r.kind.name() != "allow"
+        let g = permpath.pattern_glob(self.a, spec, restrictive)
+        if permpath.glob_match(g, p) {
+            return true
+        }
+        // a deny or ask rule also covers the other spellings of a path: other case, trailing
+        // dots and spaces, alternate data streams
+        return restrictive && permpath.glob_match(g.to_lower(), permpath.guard(p))
+    }
+
+    /// The first symbolic link on the way to `p` (comparison form) below the workspace directory
+    /// that holds it: where a write there lands is not what the name says (`cfg -> .git/config`).
+    pub fn symlink_in(self, p: str) -> str? {
+        if self.windows {
+            return none
+        }
+        for d in self.dirs {
+            if !permpath.under(p, d) || p == d {
+                continue
+            }
+            let rest = if d == "/" { p[1..p.len()] } else { p[d.len() + 1..p.len()] }
+            let mut cur = d
+            for seg in rest.split("/") {
+                if seg.is_empty() {
+                    continue
+                }
+                cur = if cur == "/" { "/{seg}" } else { "{cur}/{seg}" }
+                let st = fs.stat(cur) or break
+                if st.kind == "symlink" {
+                    return some(cur)
+                }
+            }
+        }
+        return none
+    }
+
+    fn deny_text(self, r: Rule) -> str => "denied by the rule {r.describe()}"
+
+    // ---- the decision -----------------------------------------------------------------------
+
+    /// Judges one tool call.
+    pub fn decide(self, call: types.ToolCall) -> Verdict {
+        let args = json.parse(
+            if call.arguments.trim().is_empty() { "{{}}" } else { call.arguments },
+        )
+            .ok()
+            or jsonx.empty_obj()
+        let c = Call.of(call.name, args)
+        return match c.cat {
+            Bash         => self.decide_bash(call, c)
+            Write        => self.decide_write(call, c)
+            Read         => self.decide_read(call, c)
+            Fetch        => self.decide_fetch(call, c)
+            Search       => self.decide_plain(call, c, true)
+            Task         => self.decide_task(call, c)
+            Free         => self.decide_plain(call, c, true)
+            FreeMutating => self.decide_memory(call, c)
+            Other        => self.decide_other(call, c)
+        }
+    }
+
+    fn read_only_denial(self, what: str) -> Verdict {
+        return Verdict.Deny(
+            reason: "read-only mode: {what} is not available (switch the permission mode to allow it)",
+        )
+    }
+
+    /// Deny and ask rules for a tool with no path or command to look at (the tool name decides).
+    fn decide_plain(self, call: types.ToolCall, c: Call, allowed: bool) -> Verdict {
+        if let some(r) = self.first_rule(Kind.Deny, c, fn(r, s) => c.spec_matches(s)) {
+            return Verdict.Deny(reason: self.deny_text(r))
+        }
+        if !allowed {
+            return self.read_only_denial("`{call.name}`")
+        }
+        if self.mode.name() != "bypass" {
+            if let some(r) = self.first_rule(Kind.Ask, c, fn(r, s) => c.spec_matches(s)) {
+                return Verdict.Ask(why: "the rule {r.describe()} asks", suggestion: "")
+            }
+        }
+        return Verdict.Allow
+    }
+
+    /// `task`: a subagent in its own git worktree writes files (and runs git), so a read-only mode
+    /// refuses it.
+    fn decide_task(self, call: types.ToolCall, c: Call) -> Verdict {
+        let worktree = (jsonx.get_str(c.args, "isolation") or "").to_lower() == "worktree"
+        return self.decide_plain(call, c, !(worktree && self.mode.name() == "plan"))
+    }
+
+    /// `memory_save` and `memory_forget`: global memory is shown to every project, so saving to it
+    /// asks (unless a rule with a specifier, `memory_save(scope:global)`, allows it).
+    fn decide_memory(self, call: types.ToolCall, c: Call) -> Verdict {
+        let v = self.decide_plain(call, c, self.mode.name() != "plan")
+        if let Allow = v {
+            let global = jsonx.get_str(c.args, "scope") == some("global")
+            if call.name == "memory_save" && global && self.mode.name() != "bypass" {
+                let allowed = self.first_rule(Kind.Allow, c, fn(r, s) => c.spec_matches(s))
+                if allowed.map(fn(r) => r.spec.is_some()) != some(true) {
+                    return Verdict.Ask(
+                        why: "global memory is shown to every project",
+                        suggestion: "memory_save(scope:global)",
+                    )
+                }
+            }
+        }
+        return v
+    }
+
+    /// MCP tools and tools mora does not know: ask unless a rule allows them.
+    fn decide_other(self, call: types.ToolCall, c: Call) -> Verdict {
+        if let some(r) = self.first_rule(Kind.Deny, c, fn(r, s) => c.spec_matches(s)) {
+            return Verdict.Deny(reason: self.deny_text(r))
+        }
+        if self.mode.name() == "plan" {
+            if self.first_rule(Kind.Allow, c, fn(r, s) => c.spec_matches(s)).is_none() {
+                return self.read_only_denial("`{call.name}`")
+            }
+        }
+        let bypass = self.mode.name() == "bypass"
+        if !bypass {
+            if let some(r) = self.first_rule(Kind.Ask, c, fn(r, s) => c.spec_matches(s)) {
+                return Verdict.Ask(why: "the rule {r.describe()} asks", suggestion: call.name)
+            }
+        }
+        if bypass || self.first_rule(Kind.Allow, c, fn(r, s) => c.spec_matches(s)).is_some() {
+            return Verdict.Allow
+        }
+        return Verdict.Ask(why: "`{call.name}` {NEEDS_APPROVAL}", suggestion: call.name)
+    }
+
+    fn decide_read(self, call: types.ToolCall, c: Call) -> Verdict {
+        let p = self.resolve(c.path or ".")
+        if let some(r) = self.first_rule(Kind.Deny, c, fn(r, s) => self.path_accept(p, r, s)) {
+            return Verdict.Deny(reason: self.deny_text(r))
+        }
+        if self.mode.name() != "bypass" {
+            if let some(r) = self.first_rule(Kind.Ask, c, fn(r, s) => self.path_accept(p, r, s)) {
+                return Verdict.Ask(why: "the rule {r.describe()} asks", suggestion: "")
+            }
+            // a symbolic link may lead to a file a deny rule hides
+            if !self.tool_rules(Kind.Deny, c).is_empty() {
+                if let some(l) = self.symlink_in(p) {
+                    return Verdict.Ask(
+                        why: "{self.show(p)} goes through the symbolic link {self.show(l)}, and a Read deny rule exists",
+                        suggestion: "",
+                    )
+                }
+            }
+        }
+        return Verdict.Allow
+    }
+
+    /// Whether reading `p` (an absolute path) is denied by a `Read` rule: the file and directory
+    /// search tools (grep, find, ls) skip such files in what they list.
+    pub fn read_denied(self, path: str) -> bool {
+        let p = self.resolve(path)
+        let c = Call.of("read", jsonx.empty_obj())
+        return self.first_rule(Kind.Deny, c, fn(r, s) => self.path_accept(p, r, s)).is_some()
+    }
+
+    /// Why a redirect of `web_fetch` to `url` must not be followed: a deny rule covers it, or it
+    /// would need a question (the model can fetch the new address itself, which asks).
+    pub fn url_blocked(self, url: str) -> str? {
+        let call = types.ToolCall {
+            id: "redirect",
+            name: "web_fetch",
+            arguments: "{{\"url\": {json.Value.str(url).to_json() or "\"\""}}}",
+        }
+        return match self.decide(call) {
+            Allow        => none
+            Ask(why, _)  => some("{why}; fetch that address directly to be asked")
+            Deny(reason) => some(reason)
+        }
+    }
+
+    fn decide_fetch(self, call: types.ToolCall, c: Call) -> Verdict {
+        let host = domain_of(c.url or "")
+        let accept = fn(r: Rule, s: str) => domain_rule_matches(s, host)
+        if let some(r) = self.first_rule(Kind.Deny, c, accept) {
+            return Verdict.Deny(reason: self.deny_text(r))
+        }
+        let allowed = self.first_rule(Kind.Allow, c, accept).is_some()
+        if self.mode.name() == "plan" && !allowed {
+            return self.read_only_denial("`web_fetch`")
+        }
+        let bypass = self.mode.name() == "bypass"
+        if !bypass {
+            if let some(r) = self.first_rule(Kind.Ask, c, accept) {
+                return Verdict.Ask(
+                    why: "the rule {r.describe()} asks",
+                    suggestion: "WebFetch(domain:{host})",
+                )
+            }
+        }
+        if bypass || allowed {
+            return Verdict.Allow
+        }
+        return Verdict.Ask(
+            why: "fetching {host} {NEEDS_APPROVAL}",
+            suggestion: "WebFetch(domain:{host})",
+        )
+    }
+
+    /// The verdict for writing `p` (comparison form) with the tool of `c` (or, for a command, the
+    /// `Edit` rules): see the module comment.
+    fn write_verdict(self, c: Call, p: str, what: str) -> Verdict {
+        let accept = fn(r: Rule, s: str) => self.path_accept(p, r, s)
+        if let some(r) = self.first_rule(Kind.Deny, c, accept) {
+            return Verdict.Deny(reason: self.deny_text(r))
+        }
+        if self.mode.name() == "plan" {
+            return self.read_only_denial(what)
+        }
+        let bypass = self.mode.name() == "bypass"
+        let suggestion = self.suggest_edit(p)
+        if !bypass {
+            if let some(r) = self.first_rule(Kind.Ask, c, accept) {
+                return Verdict.Ask(why: "the rule {r.describe()} asks", suggestion: suggestion)
+            }
+        }
+        if bypass {
+            return Verdict.Allow
+        }
+        if let some(why) = self.protected(p) {
+            return Verdict.Ask(why: "{self.show(p)} is protected: {why}", suggestion: "")
+        }
+        if let some(l) = self.symlink_in(p) {
+            return Verdict.Ask(
+                why: "{self.show(p)} goes through the symbolic link {self.show(l)}, so the file written is not the one named",
+                suggestion: "",
+            )
+        }
+        if self.first_rule(Kind.Allow, c, accept).is_some() {
+            return Verdict.Allow
+        }
+        if !self.in_workspace(p) {
+            return Verdict.Ask(
+                why: "{self.show(p)} is outside the workspace",
+                suggestion: suggestion,
+            )
+        }
+        if self.mode.name() == "accept_edits" {
+            return Verdict.Allow
+        }
+        return Verdict.Ask(why: "{what} {NEEDS_APPROVAL}", suggestion: suggestion)
+    }
+
+    fn decide_write(self, call: types.ToolCall, c: Call) -> Verdict {
+        let raw = c.path or ""
+        let p = self.resolve(raw)
+        let v = self.write_verdict(c, p, "`{call.name}` of {self.show(p)}")
+        if let Allow = v {
+            let by_rule = self.first_rule(Kind.Allow, c, fn(r, s) => self.path_accept(p, r, s))
+            if call.name == "lsp" && by_rule.is_none() && self.mode.name() == "accept_edits" {
+                return Verdict.Ask(
+                    why: "`lsp` rename writes every file that mentions the symbol, which cannot be known in advance",
+                    suggestion: "",
+                )
+            }
+            if permpath.has_dotdot(raw) && self.mode.name() != "bypass" {
+                return Verdict.Ask(
+                    why: "`{raw}` has a `..` segment, which may lead out of a symbolic link, so the file written is not the one named",
+                    suggestion: "",
+                )
+            }
+            if permpath.odd(raw, self.windows) && self.mode.name() != "bypass" {
+                return Verdict.Ask(
+                    why: "`{raw}` is a path form that cannot be judged (UNC, short name or stream)",
+                    suggestion: "",
+                )
+            }
+        }
+        return v
+    }
+
+    /// `p` relative to the project root when it is inside, else absolute.
+    pub fn show(self, p: str) -> str {
+        let root = permpath.norm(self.a.root, self.windows)
+        if p == root {
+            return "."
+        }
+        if permpath.under(p, root) && root != "/" {
+            return p[root.len() + 1..p.len()]
+        }
+        return p
+    }
+
+    /// `Edit(/dir/**)` for the directory of `p`: relative to the project root when inside it.
+    fn suggest_edit(self, p: str) -> str {
+        let root = permpath.norm(self.a.root, self.windows)
+        let dir = match p.rsplit_once("/") {
+            some(pair) => pair.0
+            none       => ""
+        }
+        if permpath.under(p, root) && root != "/" {
+            if dir == root || dir.is_empty() {
+                // a file of the project root: its kind (`/*.md`), or the file itself
+                let name = permpath.base(p)
+                return match name.rsplit_once(".") {
+                    some(pair) => if pair.0.is_empty() || pair.1.is_empty() {
+                        "Edit(/{name})"
+                    } else {
+                        "Edit(/*.{pair.1})"
+                    }
+                    none => "Edit(/{name})"
+                }
+            }
+            return "Edit(/{dir[root.len() + 1..dir.len()]}/**)"
+        }
+        return "Edit(/{dir}/**)"
+    }
+
+    // ---- bash -------------------------------------------------------------------------------
+
+    /// A file a command writes, as written and whether a `cd` ran before it (a relative path is
+    /// then relative to somewhere the engine does not know).
+    fn written_raws(self, parsed: permbash.Parsed) -> List[WRaw] {
+        let out: List[WRaw] = []
+        let mut moved = false
+        for part in parsed.parts {
+            for o in part.outs {
+                out.push(WRaw { raw: o, moved: moved })
+            }
+            let w = permbash.command_words(part)
+            if !w.is_empty() {
+                let name = permbash.base_name(w[0])
+                if name == "tee" {
+                    for a in w[1..w.len()] {
+                        if !a.starts_with("-") {
+                            out.push(WRaw { raw: a, moved: moved })
+                        }
+                    }
+                }
+                if name == "cd" || name == "pushd" || name == "popd" {
+                    moved = true
+                }
+            }
+        }
+        return out
+    }
+
+    /// Whether `raw` is a path the engine cannot judge: it expands (`$X`, globs, `~user`), it is
+    /// an odd Windows form, or it is relative to an unknown directory.
+    fn unknown_path(self, raw: str, moved: bool) -> bool {
+        if permbash.dynamic(raw) || permpath.odd(raw, self.windows) {
+            return true
+        }
+        return moved && !permpath.is_abs(raw, self.windows)
+    }
+
+    fn decide_bash(self, call: types.ToolCall, c: Call) -> Verdict {
+        let cmd = c.command or ""
+        if let some(why) = permbash.blocked(cmd) {
+            return Verdict.Deny(reason: "blocked in every mode: {why}")
+        }
+        let parsed = permbash.parse(cmd)
+        let mode = self.mode.name()
+        let accept_text = fn(r: Rule, s: str) => bash_rule_matches(
+            s,
+            cmd,
+            parsed,
+            r.kind.name() == "allow",
+        )
+        // deny: the rules, then the files the command writes and reads
+        if let some(r) = self.first_rule(Kind.Deny, c, accept_text) {
+            return Verdict.Deny(reason: self.deny_text(r))
+        }
+        let edit = Call.of("edit", jsonx.empty_obj())
+        let mut worst = Verdict.Allow
+        let mut worst_rank = 0
+        let mut first_write = ""
+        for w in self.written_raws(parsed) {
+            let mut v = Verdict.Allow
+            if self.unknown_path(w.raw, w.moved) {
+                // a deny rule may cover it: nothing to look up, so a person decides
+                v = Verdict.Ask(
+                    why: "the command writes `{w.raw}`, a path that cannot be told in advance",
+                    suggestion: "",
+                )
+                if self.mode.name() == "plan" {
+                    v = self.read_only_denial("a command that writes `{w.raw}`")
+                }
+            } else {
+                let p = self.resolve(w.raw)
+                v = self.write_verdict(edit, p, "writing {self.show(p)}")
+                if let Allow = v {
+                    if permpath.has_dotdot(w.raw) && mode != "bypass" {
+                        v = Verdict.Ask(
+                            why: "`{w.raw}` has a `..` segment, which may lead out of a symbolic link",
+                            suggestion: "",
+                        )
+                    }
+                }
+                if first_write.is_empty() {
+                    first_write = self.show(p)
+                }
+            }
+            let rank = verdict_rank(v)
+            if rank > worst_rank {
+                worst = v
+                worst_rank = rank
+            }
+        }
+        if let Deny(_) = worst {
+            // a read-only mode refuses the whole command, and says why
+            if mode == "plan" {
+                return self.read_only_denial("a command that writes files")
+            }
+            return worst
+        }
+        let read_rule = Call.of("read", jsonx.empty_obj())
+        let deny_reads = self.tool_rules(Kind.Deny, read_rule)
+        let mut read_ask = Verdict.Allow
+        if !deny_reads.is_empty() {
+            let mut moved = false
+            for part in parsed.parts {
+                if ro_after(part, moved) || permbash.is_copy(part) {
+                    let v = self.read_deny_verdict(part, moved, read_rule)
+                    if let Deny(_) = v {
+                        return v
+                    }
+                    if let Ask(_, _) = v {
+                        read_ask = v
+                    }
+                }
+                if permbash.moves(part) {
+                    moved = true
+                }
+            }
+        }
+        if mode == "plan" {
+            let mut ro = !parsed.broken && !parsed.subst
+            let mut after_cd = false
+            for p in parsed.parts {
+                if !ro_after(p, after_cd) {
+                    ro = false
+                }
+                if permbash.moves(p) {
+                    after_cd = true
+                }
+            }
+            if !ro {
+                return self.read_only_denial("this command (only read-only commands run)")
+            }
+        }
+        if mode != "bypass" {
+            if let some(r) = self.first_rule(Kind.Ask, c, accept_text) {
+                return Verdict.Ask(
+                    why: "the rule {r.describe()} asks",
+                    suggestion: "",
+                )
+            }
+        }
+        if mode == "bypass" {
+            return Verdict.Allow
+        }
+        let bare = self.tool_rules(Kind.Allow, c).any(fn(r) => r.spec.is_none())
+        if let Ask(_, _) = worst {
+            return worst
+        }
+        if let Ask(_, _) = read_ask {
+            return read_ask
+        }
+        if bare {
+            return Verdict.Allow
+        }
+        if parsed.broken {
+            return Verdict.Ask(
+                why: "the command cannot be analysed (unbalanced quotes, a dangling operator, an unusual construct or too long)",
+                suggestion: "",
+            )
+        }
+        if parsed.subst {
+            return Verdict.Ask(
+                why: "the command uses substitution or a subshell, so what runs is not what is written",
+                suggestion: "",
+            )
+        }
+        let mut moved = false
+        for part in parsed.parts {
+            let was_moved = moved
+            if permbash.moves(part) {
+                moved = true
+            }
+            if ro_after(part, was_moved) {
+                continue
+            }
+            let by_rule = self.first_rule(
+                Kind.Allow,
+                c,
+                fn(r, s) => part_rule_matches(s, part, true),
+            )
+            if by_rule.is_some() {
+                continue
+            }
+            if mode == "accept_edits" && self.workspace_fs_command(part, was_moved) {
+                continue
+            }
+            let rule_text = permbash.suggest(part)
+            if permbash.starts_with_wrapper(part) {
+                // what runs is not what the first word says: a person decides, not the judge
+                return Verdict.Ask(
+                    why: "`{part.text}` starts with a shell keyword or a wrapper, so a person must approve it",
+                    suggestion: if rule_text.is_empty() { "" } else { "Bash({rule_text})" },
+                )
+            }
+            return Verdict.Ask(
+                why: "`{part.text}` {NEEDS_APPROVAL}",
+                suggestion: if rule_text.is_empty() { "" } else { "Bash({rule_text})" },
+            )
+        }
+        return Verdict.Allow
+    }
+
+    /// The verdict on what the read-only command `part` reads, against the `Read` deny rules
+    /// (there are some): a file a rule names is denied; a directory search that could reach one,
+    /// or a path that cannot be told in advance, asks.
+    fn read_deny_verdict(self, part: permbash.Part, moved: bool, read_rule: Call) -> Verdict {
+        let walks = permbash.walks(part)
+        let raws = permbash.command_raws(part)
+        let words = permbash.command_words(part)
+        let paths: List[(str, str)] = []
+        let mut i = 1
+        while i < words.len() {
+            if !words[i].starts_with("-") && !words[i].is_empty() {
+                paths.push((raws[i], words[i]))
+            }
+            i += 1
+        }
+        if permbash.is_git(part) {
+            // `REV:path` names a file of a revision
+            for pr in paths.clone() {
+                if let some(ix) = pr.1.find(":") {
+                    paths.push((pr.0, pr.1[ix + 1..pr.1.len()]))
+                }
+            }
+        }
+        for f in part.ins {
+            paths.push((f, f))
+        }
+        if walks && (paths.len() <= 1 || permbash.is_git(part)) {
+            // no directory named (or git, which reads revisions and whole trees): it searches
+            // the working directory
+            paths.push((".", "."))
+        }
+        let deny_globs: List[str] = []
+        for r in self.tool_rules(Kind.Deny, read_rule) {
+            if let some(s) = r.spec {
+                deny_globs.push(permpath.pattern_glob(self.a, s, true))
+            }
+        }
+        for pr in paths {
+            if self.unknown_path(pr.0, moved) {
+                return Verdict.Ask(
+                    why: "`{pr.0}` cannot be told in advance, and a Read deny rule exists",
+                    suggestion: "",
+                )
+            }
+            let rp = self.resolve(pr.1)
+            let hit = self.first_rule(
+                Kind.Deny,
+                read_rule,
+                fn(r, s) => self.path_accept(rp, r, s),
+            )
+            if let some(r) = hit {
+                return Verdict.Deny(reason: self.deny_text(r))
+            }
+            if walks {
+                for g in deny_globs {
+                    let sd = permpath.static_dir(g)
+                    if permpath.under(rp, sd) || permpath.under(sd, rp) {
+                        return Verdict.Ask(
+                            why: "this search may reach files hidden by a Read deny rule",
+                            suggestion: "",
+                        )
+                    }
+                }
+            }
+        }
+        return Verdict.Allow
+    }
+
+    /// `mkdir`, `touch`, `mv`, `cp` whose paths all lie in the workspace and are not protected
+    /// (`moved`: a `cd` came before, so relative paths are unknown). The target of `-t DIR`,
+    /// `-tDIR` and `--target-directory[=]DIR` counts as a path (also when the option is
+    /// abbreviated). Only a few long options are understood; any other one, any assignment of a
+    /// variable that is not safe in front of the command, and any path with a `..` segment is not
+    /// auto-allowed.
+    fn workspace_fs_command(self, part: permbash.Part, moved: bool) -> bool {
+        if permbash.unsafe_env(part) {
+            return false
+        }
+        let w = permbash.command_words(part)
+        let raws = permbash.command_raws(part)
+        if w.is_empty() || !["mkdir", "touch", "mv", "cp"].contains(w[0]) {
+            return false
+        }
+        let paths: List[(str, str)] = []
+        let mut i = 1
+        let mut options = true
+        while i < w.len() {
+            let a = w[i]
+            if !options || !a.starts_with("-") || a == "-" {
+                paths.push((raws[i], a))
+                i += 1
+                continue
+            }
+            if a == "--" {
+                options = false
+                i += 1
+                continue
+            }
+            if a.starts_with("--") {
+                if permbash.long_opt_is(a, "--target-directory") {
+                    if a.contains("=") {
+                        let v = a[a.find("=").expect("has =") + 1..a.len()]
+                        paths.push((v, v))
+                        i += 1
+                    } else {
+                        if i + 1 >= w.len() {
+                            return false
+                        }
+                        paths.push((raws[i + 1], w[i + 1]))
+                        i += 2
+                    }
+                    continue
+                }
+                if !FS_LONG_OPTS.contains(a) {
+                    return false
+                }
+                i += 1
+                continue
+            }
+            if a == "-t" {
+                if i + 1 >= w.len() {
+                    return false
+                }
+                paths.push((raws[i + 1], w[i + 1]))
+                i += 2
+                continue
+            }
+            if a.starts_with("-t") && a.len() > 2 {
+                // `-tDIR` (or a bundle such as `-rtDIR`)
+                let k = a.find("t") or 1
+                if k == 1 || a[1..k].chars().all(fn(ch) => ch != 't') {
+                    let v = a[k + 1..a.len()]
+                    if !v.is_empty() {
+                        paths.push((v, v))
+                    }
+                }
+                i += 1
+                continue
+            }
+            i += 1
+        }
+        for pr in paths {
+            if self.unknown_path(pr.0, moved) || permpath.has_dotdot(pr.1) {
+                return false
+            }
+            let p = self.resolve(pr.1)
+            if !self.in_workspace(p)
+                || self.protected(p).is_some()
+                || self.symlink_in(p).is_some() {
+                return false
+            }
+        }
+        return !paths.is_empty()
+    }
+
+    /// Everything a reviewer needs to judge the call: the command, or the path with the whole
+    /// content or edit, or the arguments. The flag is false when it is longer than `DETAIL_CAP`
+    /// characters (then it is cut and a reviewer must not decide on it).
+    pub fn detail(self, call: types.ToolCall) -> (str, bool) {
+        let args = json.parse(
+            if call.arguments.trim().is_empty() { "{{}}" } else { call.arguments },
+        )
+            .ok()
+            or jsonx.empty_obj()
+        let c = Call.of(call.name, args)
+        let mut text = ""
+        match c.cat {
+            Bash => text = c.command or ""
+            Write => {
+                if call.name == "write" {
+                    text = "write {c.path or ""}\n{jsonx.get_str(args, "content") or ""}"
+                } else if call.name == "edit" {
+                    text = "edit {c.path or ""}\n--- old\n{jsonx.get_str(args, "old_string") or ""}\n--- new\n{jsonx.get_str(args, "new_string") or ""}"
+                } else {
+                    text = "{call.name} {call.arguments}"
+                }
+            }
+            Fetch => text = c.url or ""
+            _     => text = call.arguments
+        }
+        if text.len() > DETAIL_CAP {
+            return (text[0..textutil.floor_boundary(text, DETAIL_CAP)], false)
+        }
+        return (text, true)
+    }
+
+    /// A one-line description of the call for a prompt: the command, the path with a size note,
+    /// the URL, or the MCP tool with its arguments.
+    pub fn summary(self, call: types.ToolCall) -> str {
+        let args = json.parse(
+            if call.arguments.trim().is_empty() { "{{}}" } else { call.arguments },
+        )
+            .ok()
+            or jsonx.empty_obj()
+        let c = Call.of(call.name, args)
+        return match c.cat {
+            Bash => c.command or ""
+            Write => {
+                let p = c.path or ""
+                let note = match call.name {
+                    "write" => {
+                        let n = (jsonx.get_str(args, "content") or "").lines().len()
+                        " ({n} lines)"
+                    }
+                    "edit" => {
+                        let old = (jsonx.get_str(args, "old_string") or "").lines().len()
+                        let new = (jsonx.get_str(args, "new_string") or "").lines().len()
+                        " (-{old} +{new} lines)"
+                    }
+                    "hashline_edit" => {
+                        let n = (jsonx.get_list(args, "edits") or []).len()
+                        " ({n} edits)"
+                    }
+                    _ => ""
+                }
+                "{call.name} {p}{note}"
+            }
+            Fetch => c.url or ""
+            Read  => c.path or "."
+            _ => {
+                let a = call.arguments.trim()
+                if a.len() > 120 { "{a[0..120]}..." } else { a }
+            }
+        }
+    }
+}
+
+/// A file a command writes, as written.
+struct WRaw {
+    raw: str
+    moved: bool
+}
+
+fn verdict_rank(v: Verdict) -> int {
+    return match v {
+        Allow     => 0
+        Ask(_, _) => 1
+        Deny(_)   => 2
+    }
+}
+
+// ---- tool classification ----------------------------------------------------------------------
+
+/// How the engine looks at a tool.
+enum Cat {
+    Bash
+    /// Writes a file (the `Edit` family).
+    Write
+    /// Reads paths.
+    Read
+    Fetch
+    Search
+    Task
+    /// Tools that change nothing and are always fine.
+    Free
+    /// Tools that change mora's own state (memory) and so are not part of a read-only mode.
+    FreeMutating
+    /// MCP and unknown tools.
+    Other
+}
+
+/// A tool call as the engine sees it.
+struct Call {
+    name: str
+    cat: Cat
+    args: json.Value
+    /// Rule tool names the call answers to.
+    names: List[str]
+    path: str?
+    command: str?
+    url: str?
+}
+
+impl Call {
+    fn of(name: str, args: json.Value) -> Call {
+        let path = jsonx.get_str(args, "path") or jsonx.get_str(args, "file_path")
+        let mut cat = Cat.Other
+        let mut names: List[str] = [name, hookcfg.cc_name(name)]
+        match name {
+            "bash" => cat = Cat.Bash
+            "write" => {
+                cat = Cat.Write
+                names = ["write", "Write", "Edit"]
+            }
+            "edit" | "hashline_edit" => {
+                cat = Cat.Write
+                names = [name, "Edit"]
+            }
+            "lsp" => {
+                if jsonx.get_str(args, "op") == some("rename") {
+                    cat = Cat.Write
+                    names = ["lsp", "Edit"]
+                } else {
+                    cat = Cat.Read
+                    names = ["lsp", "Read"]
+                }
+            }
+            "read" | "look_at_image" => {
+                cat = Cat.Read
+                names = [name, "Read"]
+            }
+            "grep" | "find" | "ls" => {
+                cat = Cat.Read
+                names = [name, hookcfg.cc_name(name), "Read"]
+            }
+            "web_fetch"  => cat = Cat.Fetch
+            "web_search" => cat = Cat.Search
+            "task" => {
+                cat = Cat.Task
+                names = ["task", "Task", "Agent"]
+            }
+            "todo" | "ask_user" | "memory_search" | "handoff" | "ask_planner" => cat = Cat.Free
+            "bash_output" | "bash_kill"                                       => cat = Cat.Free
+            "memory_save" | "memory_forget"                                   => cat = Cat.FreeMutating
+            _                                                                 => {}
+        }
+        return Call {
+            name: name,
+            cat: cat,
+            args: args,
+            names: names,
+            path: path,
+            command: jsonx.get_str(args, "command"),
+            url: jsonx.get_str(args, "url"),
+        }
+    }
+
+    /// Whether the rule tool `t` names this call. A glob in the tool name is honoured for deny
+    /// and ask rules (`restrictive`), and for allow rules only after a literal `mcp__server__`.
+    fn covered_by(self, t: str, restrictive: bool) -> bool {
+        if self.names.contains(t) {
+            return true
+        }
+        if t.starts_with("mcp__") {
+            if !self.name.starts_with("mcp__") {
+                return false
+            }
+            if !t.contains("*") {
+                // `mcp__server` covers every tool of the server
+                return t == self.name || self.name.starts_with("{t}__")
+            }
+            if !restrictive {
+                // an allow glob must name its server: `mcp__server__get_*`
+                let rest = t[5..t.len()]
+                let server_end = rest.find("__") or return false
+                if rest[0..server_end].contains("*") {
+                    return false
+                }
+            }
+            return glob_name(t, self.name)
+        }
+        if t.contains("*") && restrictive {
+            return self.names.any(fn(n) => glob_name(t, n))
+        }
+        return false
+    }
+
+    /// Whether a specifier that is not a path, command or domain matches: `Task(agent)`, or
+    /// `Tool(param:value)` on a top-level scalar argument.
+    fn spec_matches(self, s: str) -> bool {
+        if let some(colon) = s.find(":") {
+            let key = s[0..colon].trim()
+            let want = s[colon + 1..s.len()].trim()
+            let have = self.args.get(key) or return false
+            let text = match have.kind() {
+                "string" => have.as_str() or ""
+                "int"    => "{have.as_int() or 0}"
+                "bool"   => if have.as_bool() or false { "true" } else { "false" }
+                _        => return false
+            }
+            return permbash.pattern_match_exact(want, text)
+        }
+        if self.cat == Cat.Task {
+            let agent = jsonx.get_str(self.args, "agent") or "general"
+            return permbash.pattern_match_exact(s, agent)
+        }
+        return false
+    }
+}
+
+fn glob_name(glob: str, name: str) -> bool {
+    let sb = StrBuilder()
+    sb.push("^")
+    for (i, piece) in glob.split("*").iter().enumerate() {
+        if i > 0 {
+            sb.push(".*")
+        }
+        sb.push(regex.escape(piece))
+    }
+    sb.push("$")
+    let re = regex.compile(sb.to_str()) or return false
+    return re.is_match(name)
+}
+
+/// The host of `url`, lower case, without port, user info or trailing dot.
+pub fn domain_of(url: str) -> str {
+    let mut rest = url.trim()
+    if let some(i) = rest.find("://") {
+        rest = rest[i + 3..rest.len()]
+    }
+    for sep in ["/", "?", "#"] {
+        if let some(i) = rest.find(sep) {
+            rest = rest[0..i]
+        }
+    }
+    if let some(i) = rest.rfind("@") {
+        rest = rest[i + 1..rest.len()]
+    }
+    if rest.starts_with("[") {
+        if let some(i) = rest.find("]") {
+            rest = rest[0..i + 1]
+        }
+    } else if let some(i) = rest.find(":") {
+        rest = rest[0..i]
+    }
+    return rest.to_lower().trim_end_matches(".")
+}
+
+/// Whether the WebFetch specifier `spec` (`domain:example.com`, `domain:*.example.com`,
+/// `domain:*`) covers `host`. `*.x` covers subdomains at any depth but not `x`; any other `*`
+/// stays between dots.
+pub fn domain_rule_matches(spec: str, host: str) -> bool {
+    if !spec.starts_with("domain:") {
+        return false
+    }
+    let want = spec[7..spec.len()].trim().to_lower().trim_end_matches(".")
+    if want == "*" {
+        return true
+    }
+    let sb = StrBuilder()
+    sb.push("^")
+    let mut body = want
+    if want.starts_with("*.") {
+        sb.push("(?:[^.]+\\.)+")
+        body = want[2..want.len()]
+    }
+    for (i, piece) in body.split("*").iter().enumerate() {
+        if i > 0 {
+            sb.push("[^.]*")
+        }
+        sb.push(regex.escape(piece))
+    }
+    sb.push("$")
+    let re = regex.compile(sb.to_str()) or return false
+    return re.is_match(host)
+}
+
+/// Whether `part` is read-only given that a `cd` ran before it (`moved`): `git` is then not,
+/// because the directory may hold a repository planted for the purpose (its config can name a
+/// program git runs).
+fn ro_after(part: permbash.Part, moved: bool) -> bool {
+    if !permbash.is_read_only(part) {
+        return false
+    }
+    return !(moved && permbash.is_git(part))
+}
+
+/// Whether one rule pattern covers `part`: against the text as written and the text with
+/// wrappers removed.
+fn part_rule_matches(spec: str, part: permbash.Part, allow: bool) -> bool {
+    for t in permbash.candidates(part, !allow) {
+        if permbash.pattern_match(spec, t) {
+            return true
+        }
+    }
+    return false
+}
+
+/// Whether a Bash rule specifier matches the command: for deny and ask rules any simple command
+/// of it (or the whole line) is enough; for allow rules the line is judged part by part in
+/// `decide_bash`, so only the whole line as a single part matches here.
+fn bash_rule_matches(spec: str, cmd: str, parsed: permbash.Parsed, allow: bool) -> bool {
+    if !allow {
+        if permbash.pattern_match(spec, cmd) {
+            return true
+        }
+        for part in parsed.parts {
+            if part_rule_matches(spec, part, false) {
+                return true
+            }
+        }
+        if parsed.broken {
+            // the line could not be split reliably: look at every piece it might contain
+            for piece in permbash.crude_parts(cmd) {
+                if permbash.pattern_match(spec, piece) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+    return parsed.parts.len() == 1
+        && !parsed.subst
+        && !parsed.broken
+        && part_rule_matches(spec, parsed.parts[0], true)
+}

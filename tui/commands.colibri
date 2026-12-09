@@ -31,6 +31,7 @@ pub fn builtin_commands() -> List[Command] {
         Command { name: "compact", desc: "summarize the conversation [focus]" },
         Command { name: "todo", desc: "show the todo list" },
         Command { name: "copy", desc: "copy the last answer to the clipboard" },
+        Command { name: "permissions", desc: "permission mode and rules (remove a session rule)" },
         Command { name: "editor", desc: "edit the message in $VISUAL / $EDITOR (Ctrl+G)" },
         Command { name: "hotkeys", desc: "list the keys" },
         Command { name: "quit", desc: "leave mora" },
@@ -194,6 +195,8 @@ pub enum MenuKind {
     Choice
     /// A short fixed list for one row of `/settings`.
     Setting
+    /// `/permissions`: the rules in force.
+    Permission
 }
 
 impl MenuKind {
@@ -568,6 +571,8 @@ pub struct Footer {
     pub hint: str = ""
     /// The last run ended with an error: the dot turns rose.
     pub failed: bool = false
+    /// The permission mode (`accept edits`, `plan`...), empty for the default one.
+    pub mode: str = ""
 }
 
 /// `cwd` with the home directory shown as `~`.
@@ -680,6 +685,10 @@ pub fn footer_line(f: Footer, w: int, st: viewkit.Style) -> str {
     }
     let rest: List[str] = [f.cwd, f.branch].filter(fn(p) => !p.is_empty()).map(dim)
     let left_parts: List[str] = [state]
+    if !f.mode.is_empty() {
+        let tone = if f.mode == "default" { viewkit.Tone.Dim } else { viewkit.Tone.Accent }
+        left_parts.push(viewkit.paint(st, tone, "⏵⏵ {f.mode}"))
+    }
     for p in rest {
         left_parts.push(p)
     }
@@ -716,6 +725,7 @@ pub fn hotkeys_text() -> List[str] {
         "Ctrl+D           exit when the editor is empty",
         "Up / Down        move in the editor; on the first/last line browse history",
         "Alt+Up           pull queued messages back into the editor",
+        "Shift+Tab        cycle the permission mode: default, accept edits, plan (shown in the footer)",
         "Tab              complete /command or @file",
         "/provider         pick a provider and model, add a custom one, or /provider remove ID",
         "/settings        view and change the settings (config.json): model, providers, edit mode, compaction...",
@@ -858,6 +868,21 @@ test "footer: pieces, percentages and width" {
     assert_eq(footer_extras(busy), ["2 subagents"])
     assert(footer_line(busy, 60, nc).strip_ansi().ends_with("2 subagents"))
     assert_eq(footer_extras(Footer {}), [])
+}
+
+test "footer: the permission mode follows the model, every mode fits" {
+    let nc = viewkit.Style { color: false }
+    let f = Footer { cwd: "~/p", model: "m", mode: "accept edits" }
+    let line = footer_line(f, 80, nc).strip_ansi()
+    assert(line.starts_with("● m  │  ⏵⏵ accept edits  │  ~/p"), line)
+    for m in ["default", "accept edits", "plan", "bypass", "smart"] {
+        for w in [30, 50, 80] {
+            assert(
+                viewkit.width(footer_line(Footer { cwd: "~/p", model: "m", mode: m }, w, nc)) <= w,
+            )
+        }
+    }
+    assert(!footer_line(Footer { model: "m" }, 80, nc).contains("⏵"))
 }
 
 test "ctx meter: ten cells, accent for the filled ones and the track colour for the rest" {

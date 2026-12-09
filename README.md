@@ -35,6 +35,7 @@ $ colibri build . -o mora && ./mora -p "..."                      # one executab
 | `-c, --continue` | resume the newest session for the working directory |
 | `--fork` | with `--continue`: copy the latest session into a new session file and continue there |
 | `--no-session` | do not write a session file |
+| `--sandbox`, `--no-sandbox` | run `bash` commands in an OS sandbox / without one (overrides `config.json`; see [Sandbox](#sandbox)) |
 | `--json` | print agent events as JSONL on stdout |
 | `-v, --verbose` | show thinking, token usage and the session path on stderr |
 | `--cwd DIR` | working directory for tools (default: current) |
@@ -52,12 +53,19 @@ $ colibri build . -o mora && ./mora -p "..."                      # one executab
 | `--no-lsp` | no language servers: no `lsp` tool, no diagnostics after edits |
 | `--no-rules` | do not load stream rules (`.mora/rules`) |
 | `--no-hooks` | do not run lifecycle hooks (see Lifecycle hooks) |
+| `--permission-mode MODE` | `default`, `accept_edits`, `plan`, `bypass` or `smart` (see [Permissions](#permissions); also `permissions.mode` in `config.json`) |
+| `--allow RULE`, `--deny RULE` | add a permission rule, e.g. `--allow 'Bash(npm test *)'`; repeatable |
 | `--no-memory` | no memory tools and no Memories section in the system prompt |
 | `--advisor P/M`, `--advisor-every turn\|tool_batch` | second model that reviews turns and injects guidance (also `advisor` in `config.json`) |
 | `--vision-model P/M` | model that describes images for models that cannot see them (also `vision.model` in `config.json`; see Images) |
 | `--orchestrator`, `--planner P/M[,..]`, `--executor P/M[,..]`, `--no-orchestrator` | planner/executor mode: a strong model plans and reviews, a cheap one edits (also `orchestrator` in `config.json`; `--planner`/`--executor` imply `--orchestrator`; a missing one is `--model`) |
 | `--subagent-depth N` | levels of subagents the `task` tool allows (default 1; 0 removes the tool) |
 | `--base-url URL --wire openai\|anthropic --api-key-env VAR` | define the `--model` provider as any compatible endpoint (local servers, mocks) |
+
+**Print mode does not ask.** A call that needs approval (an edit, a command that no rule allows) is
+refused: the model is told, and stderr names the rule to add or the mode to pass. Run with `--allow`
+rules, `--permission-mode accept_edits` or `--permission-mode bypass` for tools to work unattended
+(see [Permissions](#permissions)).
 
 Tool activity goes to stderr (`[read] src/main.colibri`, `  ok: ...`), assistant text to stdout. Exit
 code: 0 normal, 1 error, 2 usage, 130 aborted (Ctrl-C aborts the stream and kills a running command
@@ -189,8 +197,8 @@ an unknown `/name` is sent unchanged. `mora config` lists everything that was di
 }
 ```
 
-Other sections: `web_search` (see [web_search tool](#web_search-tool)), `lsp`, `advisor`, `vision`, `orchestrator`,
-`compaction`.
+Other sections: `web_search` (see [web_search tool](#web_search-tool)), `sandbox` (see [Sandbox](#sandbox)), `lsp`, `advisor`, `vision`,
+`orchestrator`, `compaction`, `permissions` (see [Permissions](#permissions)).
 
 `/provider` in the interactive UI edits this file for you: pick a provider and a model (saved as
 `default_model`), or add a custom provider with a short form (id, wire, base URL, the *name* of the
@@ -291,6 +299,7 @@ only the status line above the input box shows it.
 | Up / Down | move in the editor; on the first/last line browse prompt history (`$MORA_HOME/history.jsonl`) |
 | Alt+Up | pull queued messages back into the editor |
 | Tab | complete `/command` or `@file` |
+| Shift+Tab | cycle the permission mode: default, accept edits, plan (shown in the footer) |
 | Up / Down, PageUp / PageDown, Home / End | in a menu or picker: move the selection (Home / End only in pickers, they keep moving the cursor in the `/` and `@` menus); typing filters (fuzzy), Enter picks, Esc closes |
 | Ctrl+T | show/hide thinking (committed in full for later turns) |
 | Ctrl+G, `/editor` | edit the message in `$VISUAL`, else `$EDITOR`, else `vi` (`notepad` on Windows); the text comes back into the input box when the editor exits 0 (refused in panels, questions, while typing an API key and while a run, `!cmd` or /compact is in progress) |
@@ -314,7 +323,7 @@ in `config.json`; "+ Add a custom provider…" runs a form, Esc cancels it; `/pr
 providers of `config.json`), `/settings` (interactive panel of the settings saved in `config.json`: Up/Down select,
 Left/Right change, Enter edits or picks, Space toggles, `r` resets, Esc closes), `/new`,
 `/resume` (sessions of this directory, newest first), `/undo`, `/retry`, `/rewind`, `/fork` (see
-Session tree, undo and checkpoints), `/compact [focus]`, `/todo`, `/copy` (last
+Session tree, undo and checkpoints), `/compact [focus]`, `/permissions` (mode and rules with their source; Enter removes a session rule), `/todo`, `/copy` (last
 answer to the clipboard through OSC 52), `/hotkeys`, `/quit` (`/exit`). Prompt templates appear as
 `/name` and skills as `/skill:name`. `@path` completes files of the project (`.gitignore`
 respected). `!cmd` runs a shell command with the bash tool, shows the output and adds it to the
@@ -571,13 +580,15 @@ as the reason: `PreToolUse` refuses the call (the model sees the reason), `UserP
 prompt, `Stop` makes the agent continue with the reason as a `<system-reminder>` message (not a user turn for undo and retry) (at most 3 times per
 run), `PreCompact` skips the compaction, and for `PostToolUse` the reason is appended to the tool
 result. Other exit codes, timeouts and start failures are non-blocking (shown with `--verbose`).
-JSON fields: `hookSpecificOutput.permissionDecision` (`deny` blocks; `ask` is treated as a refusal that
-says so, because there is no prompt to route to), `permissionDecisionReason`,
+JSON fields: `hookSpecificOutput.permissionDecision` (`deny` blocks; `ask` goes to the permission
+prompt of the front end, also in `bypass` mode, and is refused in print mode where nobody can answer),
+`permissionDecisionReason`,
 `hookSpecificOutput.updatedInput` (replaces the tool's arguments; a changed `file_path` becomes `path`), `additionalContext` (a
 `<system-reminder>` message, or appended to the result for tool events), `decision: "block"` with
 `reason`, `continue: false` with `stopReason` (ends the run after the tool, drops the prompt),
 `systemMessage`. For code, `hooks.Hooks` has the matching default methods (`on_prompt`, `on_stop`,
-`on_session_start`, `on_session_end`, `on_pre_compact`, `bind`) and `ToolDecision.AllowWith(arguments)`.
+`on_session_start`, `on_session_end`, `on_pre_compact`, `bind`) and `ToolDecision.AllowWith(arguments)` /
+`ToolDecision.Ask(reason, arguments)` (a later hook, the permission hook, answers it with `before_tool_asked`).
 
 ### Background commands and live output (`bash`)
 
@@ -606,6 +617,73 @@ the last five lines under the running tool, `--json` prints `{"type":"tool_progr
 and ACP sends a `tool_call_update` with status `in_progress` and the latest chunk. A foreground command
 that exits while a program it started still holds its output pipes returns 0.3 s later and that group is
 ended.
+
+### Sandbox
+
+An optional OS sandbox for the commands the `bash` tool runs, foreground and background (off by
+default). Turn it on in `$MORA_HOME/config.json` or per run with `--sandbox` (`--no-sandbox` wins over both):
+
+```json
+{"sandbox": {"enabled": true, "network": false, "allow_write": ["~/.cache/pip"], "deny_read": ["~/.ssh", "secrets.json"], "required": false}}
+```
+
+- Writable: the project (the git root of the working directory, else the working directory itself), a
+  private per-session temp directory (`/tmp` inside bubblewrap, `$TMPDIR` on macOS; removed when mora exits)
+  and the `allow_write` paths (absolute, `~/` or relative to the project; paths that do not exist are
+  skipped). Everything else is read-only. `/`, the home directory and its parents are never bound
+  writable: with one of them as the project, only the temp directory and `allow_write` paths are writable,
+  and the first command's output says so once.
+- Network: off unless `"network": true`.
+- Read-only even inside the project: the whole `.git` (not just hooks and config: a writable `.git` could
+  be renamed and replaced by one with `core.fsmonitor`, which the next host-side `git` would run), `.mora`,
+  `.claude` (settings, commands, agents), `.mcp.json`, `.env*`, `.envrc`, `.gitmodules`, `.gitconfig`,
+  `.npmrc`, `.yarnrc*`, `.vscode`, `.idea`, `.direnv` and `.husky` (the permission engine's protected
+  names, at the project top). **Git write operations (commit, checkout, add, ...) therefore fail inside the sandbox**: run
+  them outside it (`--no-sandbox`, or the TUI's `!` shell) or give the repository an `allow_write` entry
+  for `.git` at your own risk. When `.git` is a file (worktree, submodule) the file and the git directory it
+  names are read-only. Names that do not exist yet cannot be created either: for every missing protected
+  name mora puts an empty read-only placeholder (a file; `{}` for `.mcp.json`; a directory for `.git`,
+  `.mora`, `.claude`, `.vscode`, `.idea`, `.direnv`, `.husky`) in place for the length of the command and removes it afterwards
+  (placeholders are reference counted across concurrent jobs and removed again when mora exits). An
+  `.env.*` file the command still manages to create (the wildcard cannot be held in advance) is renamed to
+  `<name>.mora-blocked-<time>` and the output says so. A project that is not a
+  repository therefore gets a `.git` placeholder too, so a command cannot plant `.git/hooks`:
+  **`git init` fails inside the sandbox** in such a project (run it outside, with `--no-sandbox` or the
+  TUI's `!` shell). Not covered: the same names in sub-directories. `deny_read` paths are
+  hidden: directories are replaced by an empty tmpfs, files by an empty file.
+- Host sockets: `/run`, `/var/run`, `/var/tmp` and `$XDG_RUNTIME_DIR` are replaced by an empty read-only
+  tmpfs (no docker.sock, user D-Bus, systemd-resolved or nscd); with the network on, only the file
+  `/etc/resolv.conf` points at under `/run` stays. `SSH_AUTH_SOCK`, `DBUS_SESSION_BUS_ADDRESS`,
+  `DOCKER_HOST`, `GPG_AGENT_INFO` and `XDG_RUNTIME_DIR` are removed from the command's environment. No
+  seccomp filter: with `"network": true` the network namespace is shared, so **abstract unix sockets of
+  the host** (X11, some D-Bus and container daemons) are reachable, as are unix sockets in writable or
+  readable places outside those directories. Leave `network` off when that matters.
+- Linux: [bubblewrap](https://github.com/containers/bubblewrap) (`bwrap`): `--ro-bind / /`, `--dev /dev`,
+  `--proc /proc`, `--unshare-pid --unshare-ipc --unshare-uts --unshare-cgroup-try`, `--unshare-net`,
+  `--cap-drop ALL`, `--die-with-parent`, `--new-session` (no TIOCSTI), then the binds above. Killing a
+  job (`bash_kill`, timeout, abort, session end) kills the `bwrap` process group; its PID namespace and
+  `--die-with-parent` take the command's children with it.
+- macOS: `sandbox-exec -p <profile>` with a generated Seatbelt profile that starts from `(deny default)`
+  (after Codex's and Chromium's profiles): process exec/fork, `file-read*`, a minimal `mach-lookup`
+  allowlist (no AppleEvents, LaunchServices or launchd), `file-write*` only for the project, the session
+  temp directory, the per-user temp directory (`getconf DARWIN_USER_TEMP_DIR`, `$TMPDIR`), `/dev/null` and
+  `allow_write`; regex denies for the protected names above that also cover names that do not exist yet
+  (write, unlink and rename) and are case-insensitive (`.MCP.json` is `.mcp.json` on the default macOS
+  file system); `deny_read`
+  paths unreadable; no network and no name-lookup services unless enabled. No `/dev/tty` access. Not tested
+  on real macOS yet; the profile text is unit tested. Not run under `setsid`: a new session would leave
+  the process group `bash_kill` ends.
+- Windows: no sandbox. When enabled, mora prints one warning and runs commands unsandboxed.
+- `bwrap` / `sandbox-exec` are found once at startup in `/usr/bin`, `/bin`, `/usr/local/bin` and
+  `/usr/sbin` (never through `PATH`, which a project's `node_modules/.bin` could shadow) and run by
+  absolute path. Availability is probed at startup with the real namespaces, so user namespaces blocked by
+  a container are noticed. When the sandbox is enabled but unavailable mora prints one warning and runs
+  unsandboxed, unless `"required": true`: then every `bash` call returns an error.
+- The `bash` tool description says, once and unchanged for the session (it stays cache-stable), that
+  commands are sandboxed, whether there is network and which directories are writable. A failed command
+  whose output shows `Read-only file system` or a network failure gets a short `[sandbox: ...]` hint (also when read through `bash_output`).
+- Not sandboxed: MCP servers, LSP servers, hooks and the TUI's `!command` shell escape. Tools like `git`
+  or package managers that write to `$HOME` (caches, credentials) need an `allow_write` entry.
 
 ### Parallel tools
 
@@ -655,7 +733,7 @@ the draft comes back afterwards). The question and the answer are committed to t
 ### web_fetch tool
 
 `web_fetch {url, max_chars?, timeout?}` GETs an http(s) URL (other schemes are refused), follows up
-to 10 redirects, reads at most 5 MB and gives the model readable text: HTML is converted to markdown
+to 10 redirects (each hop is checked against the permission rules), reads at most 5 MB and gives the model readable text: HTML is converted to markdown
 in pure Colibri (`tools/html.colibri`: script/style/nav/head/svg dropped, headings, links, lists,
 `pre` blocks, inline code, emphasis, images, simple tables, entities decoded, whitespace collapsed),
 plain text, JSON, XML and markdown pass through, other types are an error. Output is cut at
@@ -729,6 +807,194 @@ $ mora -p "..." --trust-project   # trust this project (remembered) and run
 $ MORA_TRUST_ALL=1 mora -p "..."  # CI: trust every project
 ```
 
+## Permissions
+
+mora asks before it changes things, in the style of Claude Code's permission rules and Codex's
+protected paths. `agent/permissions.colibri` (the engine), `permbash` (shell analysis), `permpath`
+(globs), `permhooks` (asking), `cli/permcfg` (where rules come from).
+
+### Modes
+
+`--permission-mode` / `permissions.mode` / Shift+Tab in the UI / ACP `session/set_mode`:
+
+| mode | reads | edits | bash | web_fetch, MCP, other tools |
+| --- | --- | --- | --- | --- |
+| `default` | allowed | ask | read-only commands run, the rest asks | ask |
+| `accept_edits` | allowed | inside the workspace allowed (not protected paths); `mkdir`, `touch`, `mv`, `cp` there too | as `default` | ask |
+| `plan` (also `read_only`) | allowed | denied: `read-only mode` | read-only commands only | denied (a `WebFetch(domain:...)` allow rule still lets the planner fetch) |
+| `bypass` | allowed | allowed, protected paths too | allowed | allowed |
+| `smart` | allowed | as `default`, but what would ask goes to the advisor model first | | |
+
+*Workspace* is the working directory, the project root (git root) and `additional_directories`. A
+directory that is the home, `/` or above the home is never a workspace (started in `~`, nothing
+counts as inside it: writes ask).
+`smart` needs an advisor model (`--advisor`, `advisor.model`): it answers `ALLOW` (runs), `DENY`
+(refused, the model hears why) or `ASK` (you decide); an error or the 20 second timeout asks you, and
+with nobody to ask (print mode) denies. Without an advisor `smart` is `default`. Only the plain
+"needs your approval" asks go to the judge: a protected path, a path outside the workspace, a path that
+cannot be told in advance, a rule that asks, a hook's ask and an unanalysable command always ask you
+(print mode: denied). The judge is shown the whole call (the command, the full content or edit) as one
+JSON string between random marker lines, told it is untrusted data, and answers `ASK` for a call longer
+than 12000 characters (it is never shown a cut call). The judge stops when the turn is cancelled (ACP too).
+
+Order of evaluation, first match wins: **hard blocklist** (every mode, even `bypass`: `rm -rf` of `/`,
+`/*`, `~`, `$HOME`; `mkfs*`; `dd of=/dev/sd*` (also hd, vd, nvme, mmcblk); the fork bomb;
+`chmod -R 777 /`; a redirect into a disk device; `shutdown`, `reboot`, `halt`, `poweroff`,
+`systemctl reboot`, `shred`, `wipefs`, `find / -delete`, `dd of=/dev/mapper/*` etc.; also by path
+(`/bin/rm -rf /`), as `rm -rf //`, `~/.`, and inside `sudo`, `eval` and `sh -c`) → **deny rules** → `plan` mode → **ask rules** →
+`bypass` → **protected paths** → **allow rules** → writes outside the workspace ask → `accept_edits` →
+the mode's default. Deny beats ask beats allow.
+
+### Rules
+
+`Tool` or `Tool(specifier)` in `allow`, `ask` and `deny` lists. Names are Claude Code's; mora's own
+(`bash`, `web_fetch`, ...) work too.
+
+| Rule | Covers |
+| --- | --- |
+| `Bash`, `Bash(*)` | every command (a bare allow rule also covers substitutions) |
+| `Bash(npm run build)` | exactly that command |
+| `Bash(npm run *)`, `Bash(npm run:*)` | `npm run <anything>`, also bare `npm run` (`:*` is the older spelling) |
+| `Bash(git * main)`, `Bash(* --version)` | `*` matches any text, anywhere |
+| `Edit(/src/**/*.rs)` | edit, hashline_edit, write and `lsp` rename of those files; `Write(...)` only the write tool |
+| `Read(~/secrets/**)` | read, grep, find, ls (and the file arguments of read-only commands such as `cat`); also `Grep(...)`, `Glob(...)`, `LS(...)` |
+| `WebFetch(domain:example.com)` | that host; `domain:*.example.com` any subdomain (not the domain itself); `domain:*` all; `WebFetch` alone: every fetch |
+| `WebSearch`, `Task`, `Task(explore)` | the search tool; subagents (by agent name) |
+| `mcp__github`, `mcp__github__*`, `mcp__github__get_*`, `mcp__github__delete_repo` | a whole server, or tools by glob / name (an allow glob must name its server; `mcp__*` as an allow rule matches nothing) |
+| `Tool(param:value)` | deny and ask only: a top-level scalar argument, `*` allowed (`Task(model:opus)`) |
+
+Path patterns follow gitignore, anchored like Claude Code: `//abs/path` (filesystem root),
+`~/path` (home), `/path` (the project root, whatever file the rule is in), `./path` or `path`
+(the working directory); `*` stays in a segment, `**` crosses directories; a bare name such as `.env`
+matches at any depth; `src/**` in a deny or ask rule also matches nested `src` directories, in an
+allow rule only the top one. Windows paths are compared case-insensitively, with `\` or `/`, and
+`C:\Work` is `/c/work` (`//c/**/.env`).
+
+**Bash commands** are split at `&&`, `||`, `;`, `|`, `|&`, `&` and newlines (quotes, comments and
+here-documents respected: an unquoted `#` at the start of a word comments out the rest of the line and
+a quote in it opens nothing; a here-document body ends only at a line that is exactly its delimiter),
+the leading `NAME=value` and the wrappers `timeout`, `time`, `nice`, `nohup`, `stdbuf`, `command`,
+`builtin` are looked through. Only a short list of harmless variables (`LANG`, `LC_*`, `TZ`, `TERM`,
+`COLUMNS`, `NO_COLOR`, `FORCE_COLOR`, `CI`, `NODE_ENV`, `RUST_BACKTRACE`, `RUST_LOG`,
+`PYTHONUNBUFFERED`) may precede a command that an allow rule or the read-only list lets through;
+`GIT_*`, `LD_*`, `PATH`, `PAGER`, `BASH_ENV`... make the command ask (a suggested "always" rule is
+never offered for it). A deny or ask rule also matches the unquoted words and the command without its
+directory: `'rm' -rf`, `\rm` and `/bin/rm -rf` match `Bash(rm *)`, and the command with everything a shell
+allows in front of it removed: `!`, `{`, `(`, `if`/`then`/`do`/`else`/`while`..., `exec`, `env` with its
+options and assignments, `sudo`/`doas`/`xargs` with their options, `time -p`, `command -p`, and `nice`,
+`timeout`, `nohup`, `stdbuf`, `ionice` with their option values (`env rm x`, `{ git push; }`, `xargs -0 rm`,
+`timeout -s KILL 10 rm x`); where a wrapper's options cannot be understood, every word that may start the
+command is tried. A part that starts with such a keyword or wrapper is never put to the `smart` judge. An *allow* needs every part allowed
+(a rule, or a read-only command); any part matching a *deny* denies, and an *ask* rule asks. What the
+parser does not model exactly makes the line *unanalysable*: command substitution (`$(`, backticks,
+`<(`), subshells, unbalanced quotes, a dangling operator or redirect, `$'...\...'` (escapes), `${x:-..}`
+(only `${NAME}` is understood), odd here-document delimiters, nesting deeper than 64 or a line over 64 KB.
+Such a line is never auto-allowed by an allow rule (it asks; in `plan` it is refused), but a deny rule
+still sees the commands inside (for an unanalysable line, every piece split at an operator
+character). Redirects (`> f`, `>> f`, `&> f`, `>| f`, and `>&WORD`/`<&WORD` unless WORD is a number or
+`-`) and `tee f` are writes to that path: they go through the `Edit` rules and the protected paths; a
+path that cannot be told in advance (`$X`, a glob, `{a,b}`, `~user`, a UNC path) asks, and so does any
+relative path after a `cd`, `pushd` or `popd` in the same command; so does any written path with a `..`
+segment (`L/../x` leaves the project when `L` is a link). In `accept_edits`, `mkdir`, `touch`,
+`mv` and `cp` run when all their paths (also `-t DIR`, `-tDIR`, `--target-directory[=]DIR`, abbreviated or
+not) are in the workspace, not protected, without `..` and not behind a symbolic link, with no variable
+assignment but the harmless ones in front, and with no long option other than `--recursive`, `--parents`,
+`--force`, `--verbose`, `--no-clobber`, `--archive`, `--interactive`, `--update`, `--no-create`.
+
+*Read-only* commands, each reviewed (`permbash.colibri` says why): `ls`, `cat`, `head`, `tail`, `nl`,
+`cut`, `wc`, `grep`/`egrep`/`fgrep`, `which`, `pwd`, `stat`, `du`, `basename`, `dirname`, `realpath`,
+`readlink`, `echo`, `true`, `false`, `whoami`, `uname`, `cd`, `diff` (not `--output`), `rg` (not `--pre*`,
+`--hostname-bin*`, `-z`, `--search-zip`), `find` (not `-exec*`, `-ok*`, `-delete`, `-fprint*`, `-fls`),
+`tree` (not `-o`, `-R`, `--fromfile`), `date` (only `+FORMAT`), `uniq` (one file), and `git status|diff|log|show|
+blame|ls-files|ls-tree|rev-parse|describe|shortlog|cat-file|show-ref|grep` (not `-c`, `--output*`,
+`--ext-diff`, `--textconv`, `--open-files-in-pager`, `-O`, also abbreviated; nothing before the
+subcommand; and no `git` at all after a `cd`, `pushd` or `popd` earlier on the line, as the directory may hold
+a repository planted to run a program through its config. The `bash` tool also sets
+`safe.bareRepository=explicit` and `core.fsmonitor=false` for every `git` it runs, through
+`GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_n`/`GIT_CONFIG_VALUE_n`, appended after any entries already in the
+environment). Not read-only, whatever they are given: `sed`, `awk`, `sort`, `tee`, `less`/`more`/`man`,
+`xargs`, `env`, `watch`, `curl`/`wget`, `git config|branch|tag|stash|checkout`. A command whose name or
+argument expands (`$X`) is not judged read-only (except `echo`), nor is `git`, `rg` or `find` with a
+glob argument (it may expand to a file named like an option). They run in `default` and
+`accept_edits` and are all `plan` allows. Like Claude Code, a deny rule is not a
+security boundary around a program (`sh -c`, `git -C . push` are other spellings): use
+`--permission-mode plan`, an OS sandbox, or a PreToolUse hook for that.
+
+**Read deny rules** also hide files from the `grep`, `find` and `ls` tools (denied files are left out of
+their results; a denied file given to `grep` is an error), and from bash: `cat .env` is denied; with a
+`Read` deny rule present, a search that could reach a denied file (`grep -r`, `rg`, `find`, `tree`, `du`,
+`ls -R`, `grep -d recurse`, `diff -r`, `cp -r`, any `git` command, whose `REV:path` arguments are also
+checked) asks, and `cp`/`mv` sources are checked like `cat`'s files, and so does a read-only command whose path cannot be told in
+advance (`cat *`, `cat $F`). A symbolic link in the workspace on the way to a file also asks when such
+a rule exists. `web_fetch` follows redirects one hop at a time and checks every address against the
+`WebFetch` rules; a hop that is denied or would ask is not followed (the model can fetch it directly,
+which asks). `memory_save` with `scope: global` asks (allow it with `memory_save(scope:global)`); in
+`plan` mode a `task` with `isolation: worktree` is refused; `lsp` rename asks in `default` and in
+`accept_edits` (it writes every file that mentions the symbol) unless an `Edit` rule allows it.
+
+### Protected paths
+
+Writes there ask even when an allow rule or `accept_edits` would allow them, and are denied in
+`plan`; only `bypass` lets them through: anywhere in the tree `.git/` (all of it), `.mora/`, the whole
+`.claude/`, `.husky/`, `.vscode/`, `.idea/`, `.direnv/`, `.mcp.json`, `.env*`, `.envrc`, `.gitconfig`,
+`.gitmodules`, `.npmrc`, `.yarnrc*`; below the home `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.config/fish`,
+`~/.config/git`, `~/.config/systemd`, `~/.local/bin`, `~/Library/LaunchAgents` and the shell start-up
+files (`.bashrc`, `.bash_profile`, `.bash_login`, `.profile`, `.zshrc`, `.zprofile`, `.zshenv`, `.zlogin`...);
+and `$MORA_HOME`'s `config.json`, `trust.json`, `hooks.json`, `auth.json` and `mcp.json`. Names are
+compared in lower case (macOS and Windows ignore case) and without trailing dots and spaces or `::$DATA`
+streams, and deny and ask rules match those spellings too. On Windows `\\?\C:\x` is `C:\x`, and UNC paths,
+other `\\?\` forms, 8.3 short names (`PROGRA~1`) and `name:stream` always ask. A path that goes through a
+symbolic link inside the workspace asks (the file written is not the one named: `cfg -> .git/config`);
+the link is not resolved, so a link to an ordinary file asks too. A write outside the workspace asks
+(unless a rule names the path).
+
+### Where rules come from
+
+```json
+{"permissions": {
+  "mode": "accept_edits",
+  "allow": ["Bash(npm run *)", "Bash(git commit *)", "Edit(/src/**)", "WebFetch(domain:docs.rs)"],
+  "ask": ["Bash(git push *)"],
+  "deny": ["Read(.env)", "Bash(rm -rf *)", "mcp__prod__*"],
+  "additional_directories": ["~/shared/lib"]
+}}
+```
+
+in `$MORA_HOME/config.json`, the project's `.mora/settings.json` and `.claude/settings.json`
+(`permissions` key), and on the command line: `--permission-mode`, `--allow RULE`, `--deny RULE` (repeatable).
+The command line beats the project, which beats `config.json`, for the mode. **Project files are
+repo-supplied, so their `allow` and `ask` rules, `mode` and `additional_directories` load only when
+the project is trusted** ([Project trust](#project-trust)); their `deny` rules always load (they only
+restrict). One stderr line says when a project's settings were skipped.
+
+### Prompts
+
+When a call asks:
+
+- **TUI**: the question panel of `ask_user` opens with the tool, a one-line summary (the command, the
+  path with `(12 lines)` or `(-3 +5 lines)`, the URL) and why it asks; options: *Yes, once*; *Yes, this session*
+  (adds the suggested rule, such as `Bash(cargo build *)` or `Edit(/src/**)`, for the session); *Yes, always*
+  (also saves it to the project's `.mora/settings.json` when the project is trusted; in a project that
+  is not trusted it lasts for the session only and `config.json` is never written); *No*; *No, and tell
+  the model why* (type a reason, the model receives it). Esc refuses. The reason is the first line and is
+  never cut; the whole command follows, and when it is longer than the panel `e` shows all of it. Control
+  characters, ESC, CR, C1 and bidi overrides in a command or path are shown escaped (`\x1b`, `\u202e`);
+  ACP permission titles are escaped the same way. Prompts of parallel calls and subagents queue up. `/permissions` lists the mode and
+  every rule with its source and removes a rule of this session.
+- **ACP**: `session/request_permission` with allow once / always, reject once / always; *always*
+  adds a session rule (allow or deny) for the suggested rule. Subagents' prompts go to the same client. `session/set_mode`
+  takes `default`, `accept_edits`, `plan`, `bypass` (and `smart` when an advisor is configured); the
+  older `ask` means `default` and `auto` means `bypass`.
+- **Print mode (`-p`)**: nobody to ask, so the call is **denied**: the model gets
+  `permission needed (...): pass --allow 'Bash(npm test *)', or --permission-mode accept_edits or bypass`
+  and stderr gets the same line. (`permhooks.print_mode_denies_asks` is the one function that turns
+  this into "allow".)
+- A **PreToolUse hook** answering `ask` goes to the same prompt; a hook's `deny` or rewrite
+  (`updatedInput`) happens before permissions, so the prompt shows the call as the hook left it.
+
+Subagents (`task`) follow the session's mode and rules and ask through the parent's front end. In
+orchestrator mode the planning phase stays read-only through `planner_tools` whatever the mode is.
+
 ## Subagents (`task` tool)
 
 The model can delegate a self-contained job with `task {prompt, description?, agent?, model?}`. The
@@ -789,8 +1055,8 @@ other flags go before `acp` (`mora --model p/m --no-session acp`); logs go to st
 | `session/load` | reopens the stored session, replays it as `session/update`s (user, thought and message chunks, tool calls with their results), then continues with its context |
 | `session/prompt` | runs the agent; text, `resource_link` and embedded `resource` blocks become the prompt; streams `agent_message_chunk`, `agent_thought_chunk`, `tool_call` (kind `read`/`edit`/`execute`/`search`/`fetch`/`think`/`other`, title, `pending`), `tool_call_update` (`in_progress`, `completed`/`failed` with content; `write` and `edit` carry a `diff`) and `plan` (from the `todo` tool); stop reasons `end_turn`, `max_turn_requests` (`--max-steps`), `max_tokens`, `cancelled`; a failing model call is a JSON-RPC error |
 | `session/cancel` | aborts the stream and running tools, releases pending permission requests, the turn ends `cancelled` |
-| `session/set_mode` | `ask` (default) and `auto` (no permission requests) |
-| `session/request_permission` | sent before `write`, `edit`, `hashline_edit` and `bash` (options allow once / always, reject once / always; *always* is remembered per group, edit or execute, for the session); a reject or a cancelled outcome denies the call and the model is told. Also applies to subagents' calls |
+| `session/set_mode` | the [permission modes](#permissions): `default`, `accept_edits`, `plan`, `bypass` (`smart` with an advisor); `ask` = `default` and `auto` = `bypass` |
+| `session/request_permission` | sent for every call the permission rules send to "ask" (edits, commands, new domains, MCP tools; allow once / always, reject once / always; *always* adds a session rule for the suggested rule); a reject or a cancelled outcome denies the call and the model is told. Also applies to subagents' calls |
 | `ask_user` questions | see below: `_mora/ask_user` (opt-in), ACP `elicitation/create`, or `session/request_permission` (opt-in) |
 | `fs/read_text_file`, `fs/write_text_file` | used for `read` and `write` when the client advertises them (editor buffers win over disk); on a client error mora falls back to the local file |
 
@@ -827,8 +1093,8 @@ the hashline anchors (`12:a3f|`) removed; the model still gets them. Not impleme
 
 A session gets the same setup as the CLI: memory tools and the Memories prompt section (`--no-memory`),
 the `lsp` tool and diagnostics appended to edit results (`--no-lsp`, `lsp` in `config.json`), stream rules
-(`--no-rules`), the advisor (`--advisor`, `advisor` in `config.json`). Hooks are chained: the permission
-prompt runs first, then the LSP hook, and a denial or stop from either wins. Rule and advisor events
+(`--no-rules`), the advisor (`--advisor`, `advisor` in `config.json`). Hooks are chained: command hooks, then the permission
+prompt, then the LSP hook, and a denial or stop from any wins. Rule and advisor events
 (`RuleTriggered`, `Advice`) are sent as `agent_thought_chunk`s (`[rule name]`, `[advisor] ...`); advisor
 failures and subagents' rule/advisor events are not sent. Subagents get the memory and `lsp` tools too.
 Not carried over: prompt templates (`/name`).
@@ -870,7 +1136,8 @@ folder and the empty temporary file before the key is written, and again on the 
 mora runs natively on Windows. The `bash` tool picks its shell like this: `$MORA_SHELL` (or `shell` in
 `config.json`), else Git Bash (`bash.exe` / `sh.exe` under `%ProgramFiles%\Git`, `%ProgramFiles(x86)%\Git`
 or `%LOCALAPPDATA%\Programs\Git`; never WSL's `C:\Windows\System32\bash.exe`), else
-`powershell -NoProfile -Command`. On Unix it is `sh -c`. The tool description tells the model which shell
+`powershell -NoProfile -Command`. On Unix it is `bash -c` when a bash is installed (the permission engine
+parses commands as bash does), else `sh -c`. The tool description tells the model which shell
 it got, so it writes the right syntax. The home directory is `$HOME`, else `%USERPROFILE%`. The e2e script
 runs under Git Bash and skips the Ctrl-C scenario there (signals cannot reach native programs).
 
@@ -886,7 +1153,7 @@ context overflow is detected, everything else is final.
 
 ```
 main.colibri            entry point
-cli/                    app.colibri (flags, wiring), attach.colibri (image attachments), config.colibri, prompt.colibri, render.colibri
+cli/                    app.colibri (flags, wiring), attach.colibri (image attachments), config.colibri, permcfg.colibri (permission settings), prompt.colibri, render.colibri
 tui/                    interactive UI: app (event loop), question (the ask_user panel), commands (slash/menus/queue/footer), sources, transcript (events to items), markdown, editor, screen (inline renderer), ansi, text, history
 ai/                     provider layer (imports only util): types, request, sse, wire_openai,
                         wire_anthropic, image (image files), parser (interface), providers (specs/registry/keys/wire choice),
@@ -895,11 +1162,11 @@ mcp/                    MCP client: jsonrpc (framing, SSE, result flattening), c
                         tools (McpTool, connect_all)
 subagent/               the task tool: agents (types, discovery), sessions (linked child sessions), worktree (git isolation), task_tool
 acp/                    ACP server: proto (wire format and mapping), server (sessions, permissions, client fs); cli/acp_cmd wires it
-agent/                  the loop: tool (Tool interface), hooks, hookcfg/hookrun/cmdhooks (command hooks from hooks.json), store (SessionStore, MemoryStore),
+agent/                  the loop: tool (Tool interface), hooks, hookcfg/hookrun/cmdhooks (command hooks from hooks.json), permissions/permbash/permpath/permhooks (permission rules), store (SessionStore, MemoryStore),
                         events, provider (ModelBackend interface), loop (Agent), compaction, todo, ask (Asker interface),
                         rules (stream rules), advisor, vision (images for text-only models), checkpoint (file checkpoints), rewind (undo / rewind types)
 memory/                 store.colibri: the memory JSONL files, search, prompt section
-tools/                  read write edit hashline bash (jobs, bash_jobs: background commands) grep find ls todo ask_user web_fetch web_search look_at_image html, support (schemas, globs), all
+tools/                  read write edit hashline bash (jobs, bash_jobs: background commands; sandbox: bwrap/Seatbelt) grep find ls todo ask_user web_fetch web_search look_at_image html, support (schemas, globs), all
 resources/              frontmatter, skills, context (AGENTS.md/CLAUDE.md), templates (slash commands), trust (project trust store and gate)
 session/                jsonl.colibri: SessionStore on JSONL files (branches, fork); rewind_test.colibri: undo/fork tests
 util/                   abort (cancellation), jsonx (deterministic JSON)
@@ -930,10 +1197,11 @@ agent.abort()                          // from another coroutine: closes the str
 ```
 
 Hooks (`agent/hooks.colibri`) have default methods, so implement only what you need:
-`before_tool` (`Allow` / `Deny(reason)`), `after_tool` (`Keep` / `Replace(result)` / `Stop(reason)`),
+`before_tool` (`Allow` / `Deny(reason)` / `Ask(reason, arguments)`), `after_tool` (`Keep` / `Replace(result)` / `Stop(reason)`),
 `transform_context` (what the model sees; the stored history is untouched). A `Chain` asks the hooks in
-order and stops at the first `Deny`; command hooks come first, so a permission prompt (ACP) shows the
-call as the hooks rewrote it, and a refused call is never prompted.
+order and stops at the first `Deny`; command hooks come first, so the permission prompt shows the
+call as the hooks rewrote it, and a refused call is never prompted. A hook that returns `Ask` leaves
+the question to the later hooks (`before_tool_asked`); a `Chain` where none answers refuses the call.
 
 ## Development
 
@@ -946,7 +1214,7 @@ $ tests/e2e/run.sh       # end-to-end against the mock provider (needs python3)
 
 ## Not done yet
 
-In the interactive UI: linking a `task` call to its subagent, Ctrl+Z and an external editor (Colibri #224/#225). A browser for abandoned branches (they stay in the file; rewind and fork work on the active branch), undo over ACP, image output, steering a running turn with an image, extended-thinking signatures on the Anthropic wire (thinking is not requested,
+Permissions: no symlink resolution (a link inside the workspace pointing out of it is judged by its own path), no managed/enterprise policy files, no per-command save of compound-command rules (one rule is suggested), Windows `cmd`/PowerShell command analysis (the bash tool's shell is judged as POSIX). In the interactive UI: linking a `task` call to its subagent, Ctrl+Z and an external editor (Colibri #224/#225). A browser for abandoned branches (they stay in the file; rewind and fork work on the active branch), undo over ACP, image output, steering a running turn with an image, extended-thinking signatures on the Anthropic wire (thinking is not requested,
 so none are needed), model-catalog lookup of context windows (windows come from flags and
 `config.json`), splitting a single huge turn when compacting, token streaming to stdout (line-granular because Colibri cannot flush partial lines, see
 NOTES-colibri-gaps.md).

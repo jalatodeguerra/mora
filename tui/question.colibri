@@ -3,6 +3,7 @@
 import str
 import term
 import agent.ask
+import util.text as textutil
 import tui.ansi
 import tui.viewkit
 
@@ -31,6 +32,8 @@ pub class Panel {
     pub checked: List[bool] = []
     /// The editor is in use: a text question, or the text of "Other...".
     pub typing: bool = false
+    /// The whole question is shown (key `e`), not its first `MAX_QUESTION_ROWS` lines.
+    pub expanded: bool = false
 }
 
 impl Panel {
@@ -52,6 +55,12 @@ impl Panel {
     }
 
     fn is_other(self, i: int) -> bool => i >= self.q.options.len()
+
+    fn other_text(self) -> str => if self.q.other_label.is_empty() {
+        OTHER_LABEL
+    } else {
+        self.q.other_label
+    }
 
     fn is_multi(self) -> bool => self.q.kind == ask.Kind.Multi
 
@@ -117,6 +126,10 @@ impl Panel {
             }
             .Char(c) => {
                 let s = "{c}"
+                if s == "e" {
+                    self.expanded = !self.expanded
+                    return Step.Idle
+                }
                 if s == " " && self.is_multi() {
                     return self.choose(self.sel)
                 }
@@ -191,18 +204,36 @@ impl Panel {
             )
         }
         let lead = viewkit.paint(st, viewkit.Tone.AccentBold, "? ")
+        // what the question says is shown with its control characters escaped
+        let qtext = textutil.display_safe(self.q.text)
         let qlines = viewkit.wrap_prefixed(
-            viewkit.paint(st, viewkit.Tone.Bold, self.q.text),
+            viewkit.paint(st, viewkit.Tone.Bold, qtext),
             w,
             lead,
             "  ",
         )
+        // the room for the question, and the lines that are never cut (why a prompt asks)
+        let most = (head_room - if show_title { 1 } else { 0 }).max(1)
+        let mut cap = if self.expanded { most } else { q_cap }
+        if self.q.pinned > 0 && has_options {
+            let head = qtext.split("\n")[0..self.q.pinned.min(qtext.split("\n").len())].join("\n")
+            let pinned_rows = viewkit.wrap_prefixed(
+                viewkit.paint(st, viewkit.Tone.Bold, head),
+                w,
+                lead,
+                "  ",
+            )
+                .len()
+            cap = cap.max((pinned_rows + 1).min(most))
+        }
         for (i, l) in qlines.enumerate() {
-            if i >= q_cap {
+            if i >= cap {
                 break
             }
-            if i == q_cap - 1 && qlines.len() > q_cap {
-                out.push(viewkit.fit("{l.strip_ansi()}…", w))
+            if i == cap - 1 && qlines.len() > cap {
+                let more = qlines.len() - (cap - 1)
+                let key = if self.expanded { "" } else { " (e shows all)" }
+                out.push(viewkit.fit("… {more} more lines{key}", w))
             } else {
                 out.push(l)
             }
@@ -215,7 +246,7 @@ impl Panel {
             label_w = label_w.max(viewkit.width(o.label))
         }
         if self.q.allow_other {
-            label_w = label_w.max(viewkit.width(OTHER_LABEL))
+            label_w = label_w.max(viewkit.width(self.other_text()))
         }
         label_w = label_w.min((w / 2).max(8))
         let n = self.row_count()
@@ -226,8 +257,12 @@ impl Panel {
         }
         let to = (from + avail).min(n)
         for i in from..to {
-            let label = if self.is_other(i) { OTHER_LABEL } else { self.q.options[i].label }
-            let desc = if self.is_other(i) { "" } else { self.q.options[i].description }
+            let label = textutil.display_safe(
+                if self.is_other(i) { self.other_text() } else { self.q.options[i].label },
+            )
+            let desc = textutil.display_safe(
+                if self.is_other(i) { "" } else { self.q.options[i].description },
+            )
             let box = if self.is_multi() {
                 if self.checked[i] { "☑ " } else { "☐ " }
             } else {
@@ -398,4 +433,37 @@ test "rendering: question, options with descriptions, checkboxes, every row fits
     }
     let s = Panel.new(question(ask.Kind.Single, false))
     assert(s.render(60, st).join("\n").strip_ansi().contains("▌ 1. Postgres"))
+}
+
+test "a permission question: options with descriptions, the last row says No, and tell the model why" {
+    let st = viewkit.Style { color: false }
+    let q = ask.Question {
+        header: "Permission",
+        text: "bash: npm test (needs approval)",
+        kind: ask.Kind.Single,
+        options: [
+            ask.Choice { label: "Yes, once" },
+            ask.Choice {
+                label: "Yes, this session",
+                description: "don't ask again for Bash(npm test *)",
+            },
+            ask.Choice { label: "No" },
+        ],
+        allow_other: true,
+        other_label: "No, and tell the model why",
+    }
+    let p = Panel.new(q)
+    let text = p.render(80, st).join("\n").strip_ansi()
+    assert(text.contains("bash: npm test"))
+    assert(text.contains("2. Yes, this session"))
+    assert(text.contains("don't ask again for Bash(npm test *)"))
+    assert(text.contains("4. No, and tell the model why"))
+    assert(!text.contains("Other"))
+    assert_eq(picked(p.key(ch('1'))), (["Yes, once"], none))
+    let p2 = Panel.new(q)
+    assert_eq(p2.key(ch('4')), Step.Type)
+    assert_eq(picked(p2.submit_text("use the docker target")), ([], some("use the docker target")))
+    for r in p.render(40, st) {
+        assert(viewkit.width(r) <= 40)
+    }
 }

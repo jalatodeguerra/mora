@@ -12,6 +12,8 @@ import rand
 import agent.ask
 import agent.events
 import agent.hooks
+import agent.permhooks
+import agent.permissions
 import agent.loop
 import agent.provider
 import agent.store
@@ -28,6 +30,8 @@ import util.abort
 import util.jsonx
 import agent.compaction
 import agent.advisor
+import agent.permhooks
+import agent.permissions
 import agent.vision
 import agent.orchestrator
 import agent.rules
@@ -81,6 +85,15 @@ pub struct Env {
     /// model of an unknown provider instead of failing at the first prompt).
     pub known_provider: fn(str) -> bool = fn(id) => true
     pub build: fn(BuildArgs) -> Built
+    /// The permission engine of a new session in `cwd` (rules and mode); every session has its own
+    /// engine so that `session/set_mode` and "always" answers stay per session.
+    pub engine: fn(str) -> permissions.Engine = fn(cwd) => permissions.Engine.new(
+        permissions.Settings { cwd: cwd, root: cwd, home: "", mora_home: "" },
+        permissions.Mode.Default,
+        [],
+    )
+    /// Judges calls in `smart` mode (the advisor model); without one `smart` asks the client.
+    pub judge: permhooks.Judge? = none
 }
 
 /// An answer to a request the agent sent. The JSON is kept as text because a `Channel` carries
@@ -135,9 +148,8 @@ class Session {
     st: store.SessionStore
     built: Built
     agent: loop.Agent
-    /// Permission group (`edit`, `execute`) to `allow` or `reject`, after an "always" answer.
-    always: Map[str, str] = Map[str, str]()
-    mode: str = "ask"
+    /// Rules and mode (`session/set_mode`); "always" answers add session rules to it.
+    engine: permissions.Engine
     /// The model chain of the session: the server's models, or the one chosen with
     /// `session/set_config_option`.
     models: List[types.ModelRef] = []
@@ -171,6 +183,10 @@ class AcpHooks {
 impl hooks.Hooks for AcpHooks {
     fn before_tool(self, call: types.ToolCall) -> hooks.ToolDecision {
         return self.server.before_tool(self.sid, call)
+    }
+
+    fn before_tool_asked(self, call: types.ToolCall, reason: str) -> hooks.ToolDecision {
+        return self.server.before_tool_asked(self.sid, call, reason)
     }
 }
 
@@ -310,13 +326,31 @@ impl ask.Asker for AcpAsker {
 /// language servers and MCP clients), which `session/load` can bring back from its file.
 pub const MAX_SESSIONS = 4
 
+/// The mode `session/set_mode` names: the permission modes, and `ask` (default) and `auto`
+/// (bypass) from before they existed.
+pub fn parse_mode(id: str) -> permissions.Mode? {
+    return match id {
+        "ask"  => some(permissions.Mode.Default)
+        "auto" => some(permissions.Mode.Bypass)
+        _      => permissions.Mode.parse(id)
+    }
+}
+
 /// The modes `session/set_mode` accepts.
-fn modes_value(current: str) -> json.Value {
+fn modes_value(current: str, smart: bool) -> json.Value {
     let items: List[json.Value] = []
-    for (id, name, desc) in [
-        ("ask", "Ask", "Ask before changing files or running commands"),
-        ("auto", "Auto", "Allow every tool call without asking"),
-    ] {
+    let all = [
+        ("default", "Default", "Ask before changing files, running commands or using new tools"),
+        ("accept_edits", "Accept edits", "Edits inside the workspace need no approval"),
+        ("plan", "Plan", "Read-only: reads and read-only commands only"),
+        (
+            "bypass",
+            "Bypass",
+            "Allow every tool call (deny rules and the safety blocklist still apply)",
+        ),
+        ("smart", "Smart", "A reviewer model decides what asks; unsure calls go to you"),
+    ]
+    for (id, name, desc) in all.filter(fn(m) => smart || m.0 != "smart") {
         let o = jsonx.obj()
         o.str("id", id)
         o.str("name", name)
@@ -584,6 +618,7 @@ impl Server {
             built: built,
             agent: agent,
             models: self.env.models,
+            engine: self.env.engine(cwd),
         }
         s.used = self.tick()
         self.sessions[sid] = s
@@ -682,7 +717,7 @@ impl Server {
         let s = self.open_session(st, sid, cwd, self.mcp_from(params))
         let r = jsonx.obj()
         r.str("sessionId", sid)
-        r.val("modes", modes_value("ask"))
+        r.val("modes", modes_value(s.engine.mode.name(), self.env.judge.is_some()))
         r.list("configOptions", self.config_options(s))
         self.reply_ok(id, r.build())
     }
@@ -755,7 +790,7 @@ impl Server {
             }
         }
         let r = jsonx.obj()
-        r.val("modes", modes_value(s.mode))
+        r.val("modes", modes_value(s.engine.mode.name(), self.env.judge.is_some()))
         r.list("configOptions", self.config_options(s))
         self.reply_ok(id, r.build())
     }
@@ -805,14 +840,14 @@ impl Server {
         let s = self.sessions.get(sid) or {
             return self.reply_err(id, proto.RESOURCE_NOT_FOUND, "session not found: {sid}")
         }
-        let mode = jsonx.get_str(params, "modeId") or ""
-        if mode != "ask" && mode != "auto" {
-            return self.reply_err(id, proto.INVALID_PARAMS, "unknown mode `{mode}`")
+        let want = jsonx.get_str(params, "modeId") or ""
+        let mode = parse_mode(want) or {
+            return self.reply_err(id, proto.INVALID_PARAMS, "unknown mode `{want}`")
         }
-        s.mode = mode
+        s.engine.mode = mode
         let u = jsonx.obj()
         u.str("sessionUpdate", "current_mode_update")
-        u.str("currentModeId", mode)
+        u.str("currentModeId", mode.name())
         self.notify(sid, u.build())
         self.reply_ok(id, jsonx.empty_obj())
     }
@@ -885,37 +920,40 @@ impl Server {
         return reply
     }
 
-    /// The permission policy: ask the client for `write`, `edit`, `hashline_edit` and `bash`; an
-    /// "always" answer is remembered for the group (edit / execute) for the rest of the session.
+    /// The permission policy: the session's rules and mode (`agent.permissions`) judge the call;
+    /// what they send to "ask" goes to the client as `session/request_permission` (or, in `smart`
+    /// mode, to the safety judge first). "Always" answers become session rules.
     pub fn before_tool(self, sid: str, call: types.ToolCall) -> hooks.ToolDecision {
+        return self.check(sid, call, none)
+    }
+
+    /// A PreToolUse hook asked for confirmation (`why`): the client is asked even in `bypass`.
+    pub fn before_tool_asked(self, sid: str, call: types.ToolCall, why: str) -> hooks.ToolDecision {
+        return self.check(sid, call, some(why))
+    }
+
+    fn check(self, sid: str, call: types.ToolCall, hook_ask: str?) -> hooks.ToolDecision {
         let s = self.sessions.get(sid) or return hooks.ToolDecision.Allow
         let tid = self.claim_id(s, call)
         if s.cancelled {
             return hooks.ToolDecision.Deny(reason: "the turn was cancelled")
         }
-        if let some(group) = proto.permission_group(call.name) {
-            if s.mode != "auto" {
-                let remembered = s.always.get(group)
-                if remembered == some("reject") {
-                    return hooks.ToolDecision.Deny(
-                        reason: "the user rejected {group} actions for this session",
-                    )
-                }
-                if remembered.is_none() {
-                    let choice = self.ask_permission(s, tid, call)
-                    if choice == "allow_always" {
-                        s.always[group] = "allow"
-                    } else if choice == "reject_always" {
-                        s.always[group] = "reject"
-                    }
-                    if choice == "cancelled" {
-                        return hooks.ToolDecision.Deny(reason: "the turn was cancelled")
-                    }
-                    if choice.starts_with("reject") {
-                        return hooks.ToolDecision.Deny(
-                            reason: "the user rejected this {call.name} call",
-                        )
-                    }
+        let mut verdict = s.engine.decide(call)
+        if let some(why) = hook_ask {
+            verdict = match verdict {
+                Deny(r)    => permissions.Verdict.Deny(reason: r)
+                Ask(_, sg) => permissions.Verdict.Ask(why: why, suggestion: sg)
+                Allow      => permissions.Verdict.Ask(why: why, suggestion: "")
+            }
+        }
+        match verdict {
+            Deny(reason) => return hooks.ToolDecision.Deny(reason: reason)
+            Allow        => {}
+            Ask(why, suggestion) => {
+                let ask_judge = hook_ask.is_none() && permissions.judgeable(why)
+                let decision = self.resolve_ask(s, tid, call, why, suggestion, ask_judge)
+                if let some(d) = decision {
+                    return d
                 }
             }
         }
@@ -923,7 +961,66 @@ impl Server {
         return hooks.ToolDecision.Allow
     }
 
-    fn ask_permission(self, s: Session, tid: str, call: types.ToolCall) -> str {
+    /// Settles an ask: `none` means allowed.
+    fn resolve_ask(
+        self,
+        s: Session,
+        tid: str,
+        call: types.ToolCall,
+        why: str,
+        suggestion: str,
+        ask_judge: bool,
+    ) -> hooks.ToolDecision? {
+        // only a plain "needs approval" ask may go to the judge (never a protected path, a path
+        // outside the workspace, a rule that asks or a hook's ask); the judge stops when the turn
+        // is cancelled
+        if s.engine.mode.name() == "smart" && ask_judge {
+            if let some(j) = self.env.judge {
+                let full = s.engine.detail(call)
+                let req = permhooks.Request {
+                    call: call,
+                    tool: call.name,
+                    summary: s.engine.summary(call),
+                    why: why,
+                    suggestion: suggestion,
+                    detail: full.0,
+                    detail_complete: full.1,
+                }
+                if let ok(v) = j.judge(req, s.agent.abort_handle()) {
+                    match v {
+                        Allow(_) => return none
+                        Deny(w) => return some(
+                            hooks.ToolDecision.Deny(reason: "denied by the safety reviewer: {w}"),
+                        )
+                        Unsure => {}
+                    }
+                }
+            }
+        }
+        let choice = self.ask_permission(s, tid, call, why)
+        if choice == "cancelled" {
+            return some(hooks.ToolDecision.Deny(reason: "the turn was cancelled"))
+        }
+        let rule_text = suggestion
+        if choice == "allow_always" || choice == "reject_always" {
+            let kind = if choice == "allow_always" {
+                permissions.Kind.Allow
+            } else {
+                permissions.Kind.Deny
+            }
+            if !rule_text.is_empty() {
+                if let ok(r) = permissions.parse_rule(rule_text, kind, "session") {
+                    s.engine.add_rule(r)
+                }
+            }
+        }
+        if choice.starts_with("reject") {
+            return some(hooks.ToolDecision.Deny(reason: "the user rejected this {call.name} call"))
+        }
+        return none
+    }
+
+    fn ask_permission(self, s: Session, tid: str, call: types.ToolCall, why: str) -> str {
         let tc = jsonx.obj()
         tc.str("toolCallId", tid)
         tc.str("title", proto.tool_title(call))
