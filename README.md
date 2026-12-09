@@ -293,6 +293,8 @@ only the status line above the input box shows it.
 | Tab | complete `/command` or `@file` |
 | Up / Down, PageUp / PageDown, Home / End | in a menu or picker: move the selection (Home / End only in pickers, they keep moving the cursor in the `/` and `@` menus); typing filters (fuzzy), Enter picks, Esc closes |
 | Ctrl+T | show/hide thinking (committed in full for later turns) |
+| Ctrl+G, `/editor` | edit the message in `$VISUAL`, else `$EDITOR`, else `vi` (`notepad` on Windows); the text comes back into the input box when the editor exits 0 (refused in panels, questions, while typing an API key and while a run, `!cmd` or /compact is in progress) |
+| Ctrl+Z | suspend mora like a shell job (`fg` continues, and the screen is repainted); not available on Windows |
 | Ctrl+A/E, Alt+B/F, Ctrl+W, Ctrl+U/K, Alt+Backspace | editing |
 
 Large pastes (more than 10 lines or 1000 characters) show as `[paste #1 +42 lines]` and are
@@ -855,6 +857,13 @@ OpenCode CLI's auth store (what `opencode auth login` writes): `$XDG_DATA_HOME/o
 `~/.local/share/opencode/auth.json` (`%USERPROFILE%\.local\share\opencode\auth.json` on Windows). The
 file is `{"<provider id>": {"type": "api", "key": "..."}}`; the entries `opencode-go`, then `opencode`, of
 type `api` are used (OAuth entries are ignored). Keys are never printed or logged.
+
+Keys saved by mora itself go to `<MORA_HOME>/auth.json`, written atomically through a private temporary
+folder. On Unix the folder is `chmod 700` and the file `chmod 600` before the key is written. On Windows
+mora runs `icacls <path> /inheritance:r /grant:r <user>:F` (`<user>:(OI)(CI)F` on the folder) on the
+folder and the empty temporary file before the key is written, and again on the final `auth.json`, where
+`<user>` is `%USERDOMAIN%\%USERNAME%` (just `%USERNAME%` without a domain). If `USERNAME` is unset or
+`icacls` fails, the key is not saved.
 
 ### Windows
 
