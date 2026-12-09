@@ -277,6 +277,20 @@ test "retry undoes and sends the same message again" {
     assert_eq(f.agent.turns().expect("turns").len(), 1)
 }
 
+test "undo and retry keep the images of the message" {
+    let f = fixture([])
+    defer fs.remove_tree(f.root)
+    let im = types.Image { media_type: "image/png", data: "QUJD", name: "shot.png" }
+    let _ = f.agent.run_with_images("make a", [im])
+    let r = f.agent.undo().expect("undo")
+    assert_eq(r.text, "make a")
+    assert_eq(r.images, [im])
+    let _ = f.agent.run_with_images("make a", [im])
+    let out = f.agent.retry().expect("retry")
+    assert_eq(out.stop, types.StopReason.Stop)
+    assert_eq(f.agent.messages()[0], types.Message.user_with("make a", [im]))
+}
+
 test "a forked session continues on its own; the parent keeps its branch" {
     let home = fs.make_temp_dir("mora-home-").expect("tmp")
     let root = fs.make_temp_dir("mora-fork-").expect("tmp")
