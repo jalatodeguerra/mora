@@ -11,6 +11,7 @@
 ///   "advisor": {"model": "opencode-go/glm-5.4", "every": "turn", "prompt": "..."},
 ///   "vision": {"model": "openrouter/google/gemini-2.5-flash", "models": {"opencode-go/glm-5.1": false}},
 ///   "tui": {"show_thinking": false},
+///   "sandbox": {"enabled": false, "network": false, "allow_write": [], "deny_read": []},
 ///   "orchestrator": {"planner": "p/strong", "executor": "p/cheap,p/fallback", "enabled": true,
 ///     "review": true, "max_reviews": 2, "check_every": 15, "escalate_after": 2,
 ///     "planner_tools": ["read", "grep"]},
@@ -27,6 +28,7 @@ import rand
 import time
 import agent.compaction
 import ai.providers
+import tools.sandbox
 import tools.web_search
 import util.jsonx
 
@@ -78,6 +80,8 @@ pub struct Config {
     pub show_thinking: bool? = none
     /// The `web_search` section (`enabled`, `provider`), applied by `web_search.configure`.
     pub web_search: json.Value? = none
+    /// `{"enabled": false, "network": false, "allow_write": [], "deny_read": [], "required": false}`.
+    pub sandbox: json.Value? = none
 }
 
 /// The context window to assume for `model` (`provider/model`): the per-model entry, then the
@@ -123,6 +127,7 @@ pub fn parse(text: str) -> Result[Config] {
         }
     }
     web_search.parse_settings(v.get("web_search"))?
+    sandbox.parse_settings(v.get("sandbox"), false, false)?
     let comp = v.get("compaction") or jsonx.empty_obj()
     let adv = v.get("advisor") or jsonx.empty_obj()
     let vis = v.get("vision") or jsonx.empty_obj()
@@ -179,6 +184,7 @@ pub fn parse(text: str) -> Result[Config] {
             routing: routing,
             show_thinking: jsonx.get_bool(tui, "show_thinking"),
             web_search: v.get("web_search"),
+            sandbox: v.get("sandbox"),
         },
     )
 }
@@ -426,6 +432,20 @@ test "config reads context windows and compaction settings" {
     assert_eq(context_window_for(d, "x/y"), 128000)
     assert(d.compaction_enabled)
     assert_eq(d.reserve_tokens, none)
+}
+
+test "config keeps the sandbox section and rejects a bad one" {
+    let c = parse(r#"{"sandbox":{"enabled":true,"network":true,"allow_write":["/x"]}}"#).expect(
+        "parses",
+    )
+    let st = sandbox.parse_settings(c.sandbox, false, false).expect("settings")
+    assert(st.enabled && st.network)
+    assert_eq(st.allow_write, ["/x"])
+    assert(
+        !sandbox.parse_settings(parse("{{}}").expect("parses").sandbox, false, false)
+            .expect("d").enabled,
+    )
+    assert(parse(r#"{"sandbox":{"deny_read":[1]}}"#).is_err())
 }
 
 test "config reads the advisor section" {

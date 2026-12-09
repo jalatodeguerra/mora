@@ -1,0 +1,154 @@
+/// Real bubblewrap tests: they run commands through the `bash` tool and are skipped (they pass
+/// without checking anything) when bwrap cannot be used here (not Linux, no bwrap, namespaces
+/// blocked), the same fallback mora itself takes.
+import fs
+import json
+import os
+import process
+import agent.tool
+import tools.bash
+import tools.jobs
+import tools.sandbox
+import util.abort
+import util.jsonx
+
+fn args(command: str, background: bool) -> json.Value {
+    let o = jsonx.obj()
+    o.str("command", command)
+    if background {
+        o.bool("background", true)
+    }
+    return o.build()
+}
+
+fn ctx(cwd: str) -> tool.ToolContext {
+    return tool.ToolContext { cwd: cwd, abort: abort.Abort.new() }
+}
+
+/// A project with a `.git/hooks` directory and an `.env` file, and the sandboxed tool; none when
+/// bwrap is unusable.
+fn setup(settings: sandbox.Settings) -> (str, bash.BashTool, sandbox.Sandbox)? {
+    let sb = sandbox.start(settings)
+    if os.platform() == "linux"
+        && sb.mode != sandbox.Mode.Bwrap
+        && os.env("MORA_SANDBOX_TEST_REQUIRE") != none {
+        panic("bwrap required but unavailable: {sb.notice}")
+    }
+    if sb.mode != sandbox.Mode.Bwrap {
+        return none
+    }
+    let dir = fs.make_temp_dir("mora-sbx-").expect("tmp")
+    fs.create_dir("{dir}/.git").expect("git")
+    fs.create_dir("{dir}/.git/hooks").expect("hooks")
+    fs.write("{dir}/.env", "SECRET=1\n").expect("env")
+    fs.write("{dir}/data.txt", "hello\n").expect("data")
+    return some((dir, bash.BashTool { jobs: jobs.Jobs.with_sandbox(sb) }, sb))
+}
+
+fn run(b: bash.BashTool, dir: str, command: str) -> tool.ToolResult {
+    return b.run(args(command, false), ctx(dir)).expect("run")
+}
+
+test "sandbox: the project is writable, files outside it are not, with a hint" {
+    let (dir, b, sb) = setup(sandbox.Settings { enabled: true }) or return
+    defer sb.close()
+    defer fs.remove_tree(dir)
+    defer b.close()
+    let ok_w = run(b, dir, "echo hi > made.txt && cat made.txt")
+    assert(!ok_w.is_error, ok_w.content)
+    assert(fs.exists("{dir}/made.txt"))
+    let bad = run(b, dir, "echo x > /var/tmp/mora-sbx-outside")
+    assert(bad.is_error)
+    assert(bad.content.contains("Read-only file system"))
+    assert(bad.content.contains("[sandbox:"))
+    assert(!fs.exists("/var/tmp/mora-sbx-outside"))
+    // the private /tmp is writable but is not the host's
+    let t = run(b, dir, "echo x > /tmp/mora-sbx-private && cat /tmp/mora-sbx-private")
+    assert(!t.is_error, t.content)
+    assert(!fs.exists("/tmp/mora-sbx-private"))
+}
+
+test "sandbox: the network is off unless enabled" {
+    let (dir, b, sb) = setup(sandbox.Settings { enabled: true }) or return
+    defer sb.close()
+    defer fs.remove_tree(dir)
+    defer b.close()
+    let r = run(b, dir, "cat /proc/net/dev")
+    assert(!r.is_error)
+    // only the loopback interface is left
+    assert(r.content.contains("lo:"))
+    let lines = r.content.split("\n").filter(fn(l) => l.contains(":") && !l.contains("|"))
+    assert_eq(lines.len(), 1)
+}
+
+test "sandbox: protected paths stay read-only inside the project, deny_read is hidden" {
+    let s = sandbox.Settings { enabled: true, deny_read: ["data.txt"] }
+    let (dir, b, sb) = setup(s) or return
+    defer sb.close()
+    defer fs.remove_tree(dir)
+    defer b.close()
+    let env = run(b, dir, "echo X >> .env")
+    assert(env.is_error)
+    assert_eq(fs.read("{dir}/.env").expect("env"), "SECRET=1\n")
+    let hook = run(b, dir, "echo x > .git/hooks/pre-commit")
+    assert(hook.is_error)
+    assert(!fs.exists("{dir}/.git/hooks/pre-commit"))
+    let hidden = run(b, dir, "cat data.txt")
+    assert(!hidden.content.contains("hello"))
+    assert(run(b, dir, "touch ok.txt").content != "x")
+    assert(fs.exists("{dir}/ok.txt"))
+}
+
+test "sandbox: allow_write opens an extra directory" {
+    let extra = fs.make_temp_dir("mora-sbx-extra-").expect("tmp")
+    defer fs.remove_tree(extra)
+    let (dir, b, sb) = setup(sandbox.Settings { enabled: true, allow_write: [extra] }) or return
+    defer sb.close()
+    defer fs.remove_tree(dir)
+    defer b.close()
+    let r = run(b, dir, "echo y > {extra}/f && cat {extra}/f")
+    assert(!r.is_error, r.content)
+    assert(fs.exists("{extra}/f"))
+}
+
+test "sandbox: a background job runs confined and bash_kill ends it and its children" {
+    let (dir, b, sb) = setup(sandbox.Settings { enabled: true }) or return
+    defer sb.close()
+    defer fs.remove_tree(dir)
+    defer b.close()
+    let r = b.run(args("echo up; sleep 31337", true), ctx(dir)).expect("run")
+    assert(!r.is_error)
+    assert(r.content.contains("up"))
+    let alive = fn() -> bool {
+        let o = process.run("pgrep", ["-f", "sleep 31337"]).expect("pgrep")
+        return o.status == 0
+    }
+    assert(alive())
+    assert_eq(b.stop_background(), 1)
+    assert(jobs.poll_until(3.0, fn() => !alive()))
+}
+
+test "sandbox required but unavailable refuses the command" {
+    let sb = sandbox.detect(
+        sandbox.Settings { enabled: true, required: true },
+        "linux",
+        fn(p: str, a: List[str]) -> Result[(), str] => err("no namespaces"),
+    )
+    let b = bash.BashTool { jobs: jobs.Jobs.with_sandbox(sb) }
+    let r = run(b, "/", "echo hi")
+    assert(r.is_error)
+    assert(r.content.contains("no namespaces"))
+    assert(b.description().contains("cannot run"))
+}
+
+test "an enabled sandbox is described in the bash tool, a disabled one is not" {
+    let sb = sandbox.Sandbox {
+        settings: sandbox.Settings { enabled: true },
+        mode: sandbox.Mode.Bwrap,
+    }
+    let on = bash.BashTool { jobs: jobs.Jobs.with_sandbox(sb) }
+    assert(on.description().contains("OS sandbox"))
+    assert(on.description().contains("no network access"))
+    assert(!(bash.BashTool {}).description().contains("sandbox"))
+    assert_eq(on.description(), on.description())
+}

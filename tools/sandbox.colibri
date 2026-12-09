@@ -1,0 +1,724 @@
+/// Optional OS sandbox for the commands the `bash` tool runs (foreground and background). Off by
+/// default; `"sandbox": {"enabled": true, ...}` in config.json or `--sandbox` turns it on.
+///
+/// - Linux: bubblewrap. The root is bound read-only; the project (the git root of the working
+///   directory), a private per-session `/tmp` and the `allow_write` paths are writable; the network
+///   is cut with a new network namespace unless `network` is true; `.git/hooks`, `.git/config`,
+///   `.mora`, `.claude/settings*.json`, `.mcp.json` and `.env*` stay read-only inside the project;
+///   `deny_read` paths are hidden.
+/// - macOS: `sandbox-exec` with a generated Seatbelt profile (same policy).
+/// - Windows: no sandbox; one warning that commands run unsandboxed.
+///
+/// When enabled but unavailable (no bwrap, user namespaces blocked) mora warns once and runs
+/// unsandboxed, unless `"required": true`, then the bash tool fails. MCP servers, LSP servers and
+/// hooks are not sandboxed.
+import fs
+import json
+import os
+import path
+import process
+import resources.trust
+import util.jsonx
+import util.platform
+
+/// The `sandbox` section of config.json (with the command-line flags applied).
+pub struct Settings {
+    pub enabled: bool = false
+    /// Allow network access (default: off).
+    pub network: bool = false
+    /// Extra writable paths (absolute, or relative to the project).
+    pub allow_write: List[str] = []
+    /// Paths hidden from commands.
+    pub deny_read: List[str] = []
+    /// Fail the bash tool instead of running unsandboxed when the sandbox is unavailable.
+    pub required: bool = false
+}
+
+fn string_list(v: json.Value, key: str) -> Result[List[str]] {
+    let out: List[str] = []
+    for it in jsonx.get_list(v, key) or [] {
+        let s = it.as_str() or return err("`sandbox.{key}` must list strings")
+        if !s.trim().is_empty() {
+            out.push(s.trim())
+        }
+    }
+    return ok(out)
+}
+
+/// Reads the `sandbox` section; `on`/`off` are `--sandbox` / `--no-sandbox` (off wins).
+pub fn parse_settings(section: json.Value?, on: bool, off: bool) -> Result[Settings] {
+    let v = section or jsonx.empty_obj()
+    if v.kind() != "map" {
+        return err("`sandbox` must be an object")
+    }
+    let enabled = ((jsonx.get_bool(v, "enabled") or false) || on) && !off
+    return ok(
+        Settings {
+            enabled: enabled,
+            network: jsonx.get_bool(v, "network") or false,
+            allow_write: string_list(v, "allow_write")?,
+            deny_read: string_list(v, "deny_read")?,
+            required: jsonx.get_bool(v, "required") or false,
+        },
+    )
+}
+
+/// How commands are confined.
+pub enum Mode {
+    /// Not confined (disabled, or unavailable and not required).
+    Off
+    Bwrap
+    Seatbelt
+    /// Enabled and required, but unavailable: commands are refused.
+    Refuse
+}
+
+/// The sandbox of a session: settings, the mode found at startup, a warning to show once and the
+/// private temp directory.
+pub class Sandbox {
+    pub settings: Settings
+    pub mode: Mode = Mode.Off
+    /// Shown once at startup; empty when there is nothing to say.
+    pub notice: str = ""
+    /// Why the sandbox is unavailable (for the `required` error).
+    pub reason: str = ""
+    /// Per-session writable temp directory (empty when not confined).
+    pub tmp: str = ""
+}
+
+/// No sandbox.
+pub fn disabled() -> Sandbox => Sandbox { settings: Settings {} }
+
+/// Runs `program args`; `err` when it cannot start or exits non-zero.
+fn probe(program: str, args: List[str]) -> Result[(), str] {
+    let out = match process.run(program, args) {
+        ok(o)  => o
+        err(e) => return err(e.message())
+    }
+    if out.status != 0 {
+        let msg = "{out.stderr}{out.stdout}".trim()
+        return err(if msg.is_empty() { "probe exited with {out.status}" } else { msg })
+    }
+    return ok(())
+}
+
+/// Arguments for the availability probe: the same namespaces the real commands use.
+pub fn bwrap_probe_args(network: bool) -> List[str] {
+    let a = ["--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--unshare-pid"]
+    if !network {
+        a.push("--unshare-net")
+    }
+    a.push("true")
+    return a
+}
+
+/// Decides the mode for `settings` on `os_name` with `probe_fn(program, args)` telling whether a
+/// program works. Pure apart from the probe, so the fallbacks can be tested.
+pub fn detect(
+    settings: Settings,
+    os_name: str,
+    probe_fn: fn(str, List[str]) -> Result[(), str],
+) -> Sandbox {
+    let sb = Sandbox { settings: settings }
+    if !settings.enabled {
+        return sb
+    }
+    let mut mode = Mode.Off
+    let mut reason = ""
+    if os_name == "linux" {
+        match probe_fn("bwrap", bwrap_probe_args(settings.network)) {
+            ok(_)  => mode = Mode.Bwrap
+            err(e) => reason = "bubblewrap (bwrap) is not usable: {e}"
+        }
+    } else if os_name == "macos" {
+        match probe_fn("sandbox-exec", ["-p", "(version 1)(allow default)", "true"]) {
+            ok(_)  => mode = Mode.Seatbelt
+            err(e) => reason = "sandbox-exec is not usable: {e}"
+        }
+    } else {
+        reason = "no sandbox is available on {os_name}"
+    }
+    sb.reason = reason
+    if reason.is_empty() {
+        sb.mode = mode
+        return sb
+    }
+    if settings.required {
+        sb.mode = Mode.Refuse
+        sb.notice = "sandbox required but unavailable ({reason}): bash commands are refused"
+    } else {
+        sb.notice = "sandbox enabled but unavailable ({reason}): bash commands run UNSANDBOXED"
+    }
+    return sb
+}
+
+/// Detects the sandbox for the real system and creates its private temp directory.
+pub fn start(settings: Settings) -> Sandbox {
+    let sb = detect(settings, os.platform(), probe)
+    if sb.mode == Mode.Bwrap || sb.mode == Mode.Seatbelt {
+        match fs.make_temp_dir("mora-sandbox-") {
+            ok(d) => sb.tmp = platform.normalize(d)
+            err(e) => {
+                sb.mode = Mode.Off
+                sb.notice = "sandbox disabled, cannot create its temp directory: {e.message()}"
+            }
+        }
+    }
+    return sb
+}
+
+impl Sandbox {
+    /// Commands are confined.
+    pub fn active(self) -> bool => self.mode == Mode.Bwrap || self.mode == Mode.Seatbelt
+
+    /// Removes the private temp directory.
+    pub fn close(self) {
+        if !self.tmp.is_empty() {
+            let _ = fs.remove_tree(self.tmp)
+            self.tmp = ""
+        }
+    }
+}
+
+// ---- paths --------------------------------------------------------------------------------------
+
+/// The writable project root for a working directory: its git root, but never `/` or the home
+/// directory (then the working directory itself).
+pub fn project_root_for(cwd: str, home: str) -> str {
+    let root = trust.project_root(cwd)
+    if root == "/" || root.is_empty() || (!home.is_empty() && root == home) {
+        return trust.absolute(cwd)
+    }
+    return root
+}
+
+/// An absolute POSIX path, or empty when `p` cannot be mounted (Windows drive paths).
+fn resolve(p: str, root: str) -> str {
+    if p.starts_with("/") {
+        return path.normalize(p)
+    }
+    if p.len() > 1 && p[1..2] == ":" {
+        return ""
+    }
+    if p.starts_with("\\") {
+        return ""
+    }
+    return path.normalize(path.join(root, p))
+}
+
+/// Resolved, existing, de-duplicated paths from config entries (`~` is the home directory).
+fn resolve_all(entries: List[str], root: str, home: str, exists: fn(str) -> bool) -> List[str] {
+    let out: List[str] = []
+    for e in entries {
+        let mut p = e
+        if p == "~" || p.starts_with("~/") {
+            if home.is_empty() {
+                continue
+            }
+            p = "{home}{p[1..p.len()]}"
+        }
+        let r = resolve(p, root)
+        if !r.is_empty() && exists(r) && !out.contains(r) {
+            out.push(r)
+        }
+    }
+    return out
+}
+
+/// The paths inside the project that commands may read but never change: git hooks and config,
+/// mora's own directory, Claude settings, MCP config and env files. Only those that exist
+/// (a mount needs an existing target).
+pub fn protected_paths(
+    root: str,
+    exists: fn(str) -> bool,
+    list: fn(str) -> List[str],
+) -> List[str] {
+    let out: List[str] = []
+    for rel in [".git/hooks", ".git/config", ".mora", ".mcp.json"] {
+        if exists("{root}/{rel}") {
+            out.push("{root}/{rel}")
+        }
+    }
+    for name in list("{root}/.claude") {
+        if name.starts_with("settings") && name.ends_with(".json") {
+            out.push("{root}/.claude/{name}")
+        }
+    }
+    for name in list(root) {
+        if name.starts_with(".env") {
+            out.push("{root}/{name}")
+        }
+    }
+    return out
+}
+
+/// Everything the policy needs for one command, resolved against the file system (or a fake).
+pub struct Plan {
+    pub cwd: str
+    pub root: str
+    pub tmp: str
+    pub network: bool
+    /// Extra writable paths that exist.
+    pub writable: List[str]
+    pub protected: List[str]
+    /// Paths to hide, with whether each is a directory.
+    pub hidden: List[(str, bool)]
+}
+
+/// Builds the plan for a command running in `cwd`.
+pub fn plan_with(
+    s: Settings,
+    cwd: str,
+    tmp: str,
+    home: str,
+    exists: fn(str) -> bool,
+    is_dir: fn(str) -> bool,
+    list: fn(str) -> List[str],
+) -> Plan {
+    let root = project_root_for(cwd, home)
+    let hidden: List[(str, bool)] = []
+    for p in resolve_all(s.deny_read, root, home, exists) {
+        hidden.push((p, is_dir(p)))
+    }
+    return Plan {
+        cwd: cwd,
+        root: root,
+        tmp: tmp,
+        network: s.network,
+        writable: resolve_all(s.allow_write, root, home, exists),
+        protected: protected_paths(root, exists, list),
+        hidden: hidden,
+    }
+}
+
+fn names(p: str) -> List[str] => fs.list(p) or []
+
+/// `plan_with` against the real file system.
+pub fn plan(s: Settings, cwd: str, tmp: str) -> Plan {
+    return plan_with(
+        s,
+        cwd,
+        tmp,
+        platform.user_home(),
+        fn(p: str) -> bool => fs.exists(p),
+        fn(p: str) -> bool => fs.is_dir(p),
+        names,
+    )
+}
+
+// ---- bubblewrap ---------------------------------------------------------------------------------
+
+/// The `bwrap` arguments that come before the command: mounts, namespaces and process options.
+/// Later mounts cover earlier ones, so the read-only protected paths and the hidden paths come
+/// after the writable ones.
+pub fn bwrap_args(p: Plan) -> List[str] {
+    let a = ["--die-with-parent", "--new-session", "--unshare-pid"]
+    if !p.network {
+        a.push("--unshare-net")
+    }
+    for x in ["--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc"] {
+        a.push(x)
+    }
+    if !p.tmp.is_empty() {
+        for x in ["--bind", p.tmp, "/tmp", "--setenv", "TMPDIR", "/tmp"] {
+            a.push(x)
+        }
+    }
+    let writable = [p.root]
+    for w in p.writable {
+        writable.push(w)
+    }
+    for w in writable {
+        for x in ["--bind", w, w] {
+            a.push(x)
+        }
+    }
+    for r in p.protected {
+        for x in ["--ro-bind", r, r] {
+            a.push(x)
+        }
+    }
+    for (h, dir) in p.hidden {
+        if dir {
+            a.push("--tmpfs")
+            a.push(h)
+        } else {
+            for x in ["--ro-bind", "/dev/null", h] {
+                a.push(x)
+            }
+        }
+    }
+    a.push("--chdir")
+    a.push(p.cwd)
+    return a
+}
+
+// ---- Seatbelt -----------------------------------------------------------------------------------
+
+/// A string literal for a Seatbelt profile.
+pub fn sb_quote(s: str) -> str {
+    return "\"" + s.replace("\\", "\\\\").replace("\"", "\\\"") + "\""
+}
+
+/// `p` and, for the paths macOS keeps under `/private`, the resolved spelling (a profile matches
+/// the real path, not the symlink).
+fn sb_paths(p: str) -> List[str] {
+    for pre in ["/tmp", "/var", "/etc"] {
+        if p == pre || p.starts_with("{pre}/") {
+            return [p, "/private{p}"]
+        }
+    }
+    return [p]
+}
+
+fn sb_subpaths(ps: List[str]) -> str {
+    let out: List[str] = []
+    for p in ps {
+        for q in sb_paths(p) {
+            out.push("(subpath {sb_quote(q)})")
+        }
+    }
+    return out.join(" ")
+}
+
+/// The Seatbelt profile (SBPL; later rules win): everything allowed, file writes denied except
+/// the project, the session temp directory, `/dev` and `allow_write`; protected paths denied
+/// again; hidden paths unreadable; the network denied unless enabled.
+pub fn seatbelt_profile(p: Plan) -> str {
+    let lines = ["(version 1)", "(allow default)", "(deny file-write*)"]
+    let writable = [p.root]
+    for w in p.writable {
+        writable.push(w)
+    }
+    if !p.tmp.is_empty() {
+        writable.push(p.tmp)
+    }
+    lines.push("(allow file-write* {sb_subpaths(writable)} (subpath \"/dev\"))")
+    if !p.protected.is_empty() {
+        lines.push("(deny file-write* {sb_subpaths(p.protected)})")
+    }
+    if !p.hidden.is_empty() {
+        lines.push("(deny file-read* {sb_subpaths(p.hidden.map(fn(h) => h.0))})")
+    }
+    if !p.network {
+        lines.push("(deny network*)")
+    }
+    return lines.join("\n")
+}
+
+// ---- wrapping a command ---------------------------------------------------------------------------
+
+/// A program with its arguments and extra environment.
+pub struct Launch {
+    pub program: str
+    pub args: List[str]
+    pub env: Map[str, str]
+}
+
+/// The launch for `program args` under `mode`; unchanged for `Off`.
+pub fn wrap_with(mode: Mode, p: Plan, program: str, args: List[str]) -> Launch {
+    let env = Map[str, str]()
+    if mode == Mode.Bwrap {
+        let a = bwrap_args(p)
+        a.push("--")
+        a.push(program)
+        for x in args {
+            a.push(x)
+        }
+        return Launch { program: "bwrap", args: a, env: env }
+    }
+    if mode == Mode.Seatbelt {
+        let a = ["-p", seatbelt_profile(p), program]
+        for x in args {
+            a.push(x)
+        }
+        if !p.tmp.is_empty() {
+            env["TMPDIR"] = p.tmp
+        }
+        return Launch { program: "sandbox-exec", args: a, env: env }
+    }
+    return Launch { program: program, args: args, env: env }
+}
+
+impl Sandbox {
+    /// The launch of a shell command in `cwd` (see `wrap_with`).
+    pub fn wrap(self, cwd: str, program: str, args: List[str]) -> Launch {
+        if !self.active() {
+            return Launch { program: program, args: args, env: Map[str, str]() }
+        }
+        return wrap_with(self.mode, plan(self.settings, cwd, self.tmp), program, args)
+    }
+
+    /// The paragraph for the bash tool description (static for the session: it does not depend on
+    /// the working directory). Empty when commands are not confined.
+    pub fn describe(self) -> str {
+        if self.mode == Mode.Refuse {
+            return " The sandbox is required but unavailable, so commands cannot run."
+        }
+        if !self.active() {
+            return ""
+        }
+        let tmp = if self.mode == Mode.Bwrap { "/tmp" } else { "$TMPDIR" }
+        let mut dirs = "the project directory (the git root of the working directory) and {tmp} (private to this session)"
+        for w in self.settings.allow_write {
+            dirs = "{dirs} and {w}"
+        }
+        let net = if self.settings.network {
+            "The network is available."
+        } else {
+            "There is no network access."
+        }
+        return " Commands run in an OS sandbox: only {dirs} are writable, everything else is read-only. {net} .git/hooks, .git/config, .mora, .claude/settings*.json, .mcp.json and .env* stay read-only, and some paths may be hidden. If a command fails with a sandbox error (Read-only file system, Network is unreachable), do not retry it unchanged: use a writable location or tell the user."
+    }
+
+    /// The error of a refused command.
+    pub fn refusal(self) -> str {
+        return "The sandbox is required but unavailable ({self.reason}); the command was not run."
+    }
+}
+
+/// A short hint to append to the output of a failed command when it looks like the sandbox
+/// stopped it; empty otherwise.
+pub fn hint_for(output: str, network: bool) -> str {
+    if output.contains("Read-only file system") {
+        return "[sandbox: the file system is read-only here; only the project, /tmp and configured allow_write paths are writable]"
+    }
+    if !network {
+        for m in [
+            "Network is unreachable",
+            "Temporary failure in name resolution",
+            "Could not resolve host",
+            "Name or service not known",
+        ] {
+            if output.contains(m) {
+                return "[sandbox: the network is disabled; \"sandbox\": {{\"network\": true}} in config.json enables it]"
+            }
+        }
+    }
+    return ""
+}
+
+// ---- tests --------------------------------------------------------------------------------------
+
+fn fake_list(p: str) -> List[str] {
+    if p == "/w/app" {
+        return [".env", ".env.local", ".git", ".gitignore", "src"]
+    }
+    if p == "/w/app/.claude" {
+        return ["settings.json", "settings.local.json", "agents"]
+    }
+    return []
+}
+
+fn fake_known(p: str) -> bool {
+    let known = [
+        "/w/app",
+        "/w/app/.git",
+        "/w/app/.git/hooks",
+        "/w/app/.git/config",
+        "/w/app/.mora",
+        "/w/app/.mcp.json",
+        "/w/app/.env",
+        "/w/app/.env.local",
+        "/opt/cache",
+        "/w/app/secrets",
+        "/w/app/id_rsa",
+    ]
+    return known.contains(p)
+}
+
+fn fake_dir(p: str) -> bool => p == "/w/app/secrets"
+
+fn fake_plan(s: Settings) -> Plan {
+    return plan_with(s, "/w/app", "/tmp/mora-sb-1", "/home/u", fake_known, fake_dir, fake_list)
+}
+
+fn has_seq(a: List[str], seq: List[str]) -> bool {
+    for i in 0..a.len() {
+        if i + seq.len() > a.len() {
+            break
+        }
+        let mut same = true
+        for j in 0..seq.len() {
+            if a[i + j] != seq[j] {
+                same = false
+                break
+            }
+        }
+        if same {
+            return true
+        }
+    }
+    return false
+}
+
+fn index_of(a: List[str], x: str) -> int {
+    for i in 0..a.len() {
+        if a[i] == x {
+            return i
+        }
+    }
+    return -1
+}
+
+test "settings: defaults, flags and validation" {
+    let d = parse_settings(none, false, false).expect("parses")
+    assert(!d.enabled && !d.network && !d.required && d.allow_write.is_empty())
+    let v = json.parse(
+        r#"{"enabled":true,"network":true,"allow_write":["/opt/cache"],"deny_read":["secrets"],"required":true}"#,
+    )
+        .expect("json")
+    let s = parse_settings(some(v), false, false).expect("parses")
+    assert(s.enabled && s.network && s.required)
+    assert_eq(s.allow_write, ["/opt/cache"])
+    assert_eq(s.deny_read, ["secrets"])
+    assert(parse_settings(none, true, false).expect("on").enabled)
+    assert(!parse_settings(some(v), false, true).expect("off").enabled)
+    assert(!parse_settings(some(v), true, true).expect("off wins").enabled)
+    let bad = json.parse(r#"{"allow_write":[1]}"#).expect("json")
+    assert(parse_settings(some(bad), false, false).is_err())
+}
+
+test "bwrap args: read-only root, writable project and tmp, network off" {
+    let a = bwrap_args(fake_plan(Settings { enabled: true }))
+    assert(has_seq(a, ["--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc"]))
+    assert(a.contains("--die-with-parent") && a.contains("--new-session"))
+    assert(a.contains("--unshare-pid") && a.contains("--unshare-net"))
+    assert(has_seq(a, ["--bind", "/tmp/mora-sb-1", "/tmp"]))
+    assert(has_seq(a, ["--bind", "/w/app", "/w/app"]))
+    assert(has_seq(a, ["--chdir", "/w/app"]))
+}
+
+test "bwrap args: network flag and allow_write" {
+    let s = Settings { enabled: true, network: true, allow_write: ["/opt/cache", "/missing"] }
+    let a = bwrap_args(fake_plan(s))
+    assert(!a.contains("--unshare-net"))
+    assert(has_seq(a, ["--bind", "/opt/cache", "/opt/cache"]))
+    assert(!a.contains("/missing"))
+}
+
+test "bwrap args: protected paths are re-bound read-only after the writable bind" {
+    let a = bwrap_args(fake_plan(Settings { enabled: true }))
+    for p in [
+        "/w/app/.git/hooks",
+        "/w/app/.git/config",
+        "/w/app/.mora",
+        "/w/app/.mcp.json",
+        "/w/app/.env",
+        "/w/app/.env.local",
+    ] {
+        assert(has_seq(a, ["--ro-bind", p, p]), p)
+    }
+    assert(!a.contains("/w/app/.gitignore"))
+    assert(index_of(a, "/w/app/.mora") > index_of(a, "/w/app"))
+}
+
+test "protected paths include .claude/settings*.json" {
+    let known = fn(p: str) -> bool => p == "/w/app/.claude"
+    let got = protected_paths("/w/app", known, fake_list)
+    assert(got.contains("/w/app/.claude/settings.json"))
+    assert(got.contains("/w/app/.claude/settings.local.json"))
+    assert(!got.contains("/w/app/.claude/agents"))
+}
+
+test "bwrap args: deny_read hides directories with tmpfs and files with /dev/null" {
+    let s = Settings { enabled: true, deny_read: ["secrets", "id_rsa", "gone"] }
+    let a = bwrap_args(fake_plan(s))
+    assert(has_seq(a, ["--tmpfs", "/w/app/secrets"]))
+    assert(has_seq(a, ["--ro-bind", "/dev/null", "/w/app/id_rsa"]))
+    assert(!a.contains("/w/app/gone"))
+}
+
+test "paths that cannot be mounted (Windows drive paths) are skipped" {
+    let s = Settings { enabled: true, allow_write: ["C:\\Users\\me\\x", "/opt/cache"] }
+    let a = bwrap_args(fake_plan(s))
+    assert(!a.contains("C:\\Users\\me\\x"))
+    assert(has_seq(a, ["--bind", "/opt/cache", "/opt/cache"]))
+}
+
+test "wrap_with puts the shell after -- and is the identity when off" {
+    let p = fake_plan(Settings { enabled: true })
+    let l = wrap_with(Mode.Bwrap, p, "sh", ["-c", "ls"])
+    assert_eq(l.program, "bwrap")
+    let n = l.args.len()
+    assert_eq(l.args[n - 4], "--")
+    assert_eq(l.args[n - 3], "sh")
+    let off = wrap_with(Mode.Off, p, "sh", ["-c", "ls"])
+    assert_eq(off.program, "sh")
+    assert_eq(off.args, ["-c", "ls"])
+}
+
+test "seatbelt profile: deny writes, allow project and tmp, protect, hide, network" {
+    let prof = seatbelt_profile(fake_plan(Settings { enabled: true, deny_read: ["secrets"] }))
+    assert(prof.starts_with("(version 1)\n(allow default)\n(deny file-write*)"))
+    assert(
+        prof.contains(
+            "(allow file-write* (subpath \"/w/app\") (subpath \"/tmp/mora-sb-1\") (subpath \"/private/tmp/mora-sb-1\") (subpath \"/dev\"))",
+        ),
+    )
+    assert(prof.contains("(deny file-write* "))
+    assert(prof.contains("(subpath \"/w/app/.git/hooks\")"))
+    assert(prof.contains("(subpath \"/w/app/.env\")"))
+    assert(prof.contains("(deny file-read* (subpath \"/w/app/secrets\"))"))
+    assert(prof.contains("(deny network*)"))
+    let net = seatbelt_profile(fake_plan(Settings { enabled: true, network: true }))
+    assert(!net.contains("(deny network*)"))
+    assert_eq(sb_quote("a\"b\\c"), "\"a\\\"b\\\\c\"")
+    let l = wrap_with(Mode.Seatbelt, fake_plan(Settings { enabled: true }), "sh", ["-c", "ls"])
+    assert_eq(l.program, "sandbox-exec")
+    assert_eq(l.args[0], "-p")
+    assert_eq(l.args[2], "sh")
+    assert_eq(l.env["TMPDIR"], "/tmp/mora-sb-1")
+}
+
+fn probe_ok(p: str, a: List[str]) -> Result[(), str] => ok(())
+
+fn probe_blocked(p: str, a: List[str]) -> Result[(), str] => err("blocked")
+
+test "detect: probe success, fallback, required, windows" {
+    let on = Settings { enabled: true }
+    assert(detect(on, "linux", probe_ok).mode == Mode.Bwrap)
+    assert(detect(on, "macos", probe_ok).mode == Mode.Seatbelt)
+    assert(detect(Settings {}, "linux", probe_blocked).mode == Mode.Off)
+    assert(detect(Settings {}, "linux", probe_blocked).notice.is_empty())
+    let fb = detect(on, "linux", probe_blocked)
+    assert(fb.mode == Mode.Off)
+    assert(fb.notice.contains("UNSANDBOXED") && fb.notice.contains("blocked"))
+    assert(fb.describe().is_empty())
+    let req = detect(Settings { enabled: true, required: true }, "linux", probe_blocked)
+    assert(req.mode == Mode.Refuse)
+    assert(req.refusal().contains("blocked"))
+    let win = detect(on, "windows", probe_ok)
+    assert(win.mode == Mode.Off)
+    assert(win.notice.contains("windows") && win.notice.contains("UNSANDBOXED"))
+    assert(!win.active())
+}
+
+test "probe args mirror the real namespaces" {
+    assert(bwrap_probe_args(false).contains("--unshare-net"))
+    assert(!bwrap_probe_args(true).contains("--unshare-net"))
+}
+
+test "description is static and names writable dirs and network" {
+    let sb = Sandbox {
+        settings: Settings { enabled: true, allow_write: ["/opt/cache"] },
+        mode: Mode.Bwrap,
+    }
+    let d = sb.describe()
+    assert(d.contains("no network access"))
+    assert(d.contains("/opt/cache") && d.contains("/tmp") && d.contains("Read-only file system"))
+    let net = Sandbox { settings: Settings { enabled: true, network: true }, mode: Mode.Bwrap }
+    assert(net.describe().contains("The network is available."))
+    assert_eq(sb.describe(), sb.describe())
+}
+
+test "hints for sandbox failures" {
+    assert(hint_for("touch: cannot touch 'x': Read-only file system", false).contains("read-only"))
+    assert(hint_for("curl: (7) Network is unreachable", false).contains("network is disabled"))
+    assert(hint_for("curl: (7) Network is unreachable", true).is_empty())
+    assert(hint_for("all fine", false).is_empty())
+}
+
+test "project root is never / " {
+    assert_eq(project_root_for("/", "/home/u"), "/")
+}

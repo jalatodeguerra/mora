@@ -4,6 +4,7 @@ import json
 import time
 import agent.tool
 import tools.jobs
+import tools.sandbox
 import tools.support
 import util.jsonx
 import util.platform
@@ -59,7 +60,7 @@ impl tool.Tool for BashTool {
 
     fn description(self) -> str {
         let sh = platform.resolve_shell()
-        return "Run a command with {shell_note(sh)} in the working directory and return combined stdout and stderr. Output is truncated to the last 30000 bytes. Commands time out after 120 seconds unless timeout is given. With background=true the command keeps running: you get a job id and the first second of output at once; read more with bash_output and stop it with bash_kill (use it for servers, watchers and long builds)."
+        return "Run a command with {shell_note(sh)} in the working directory and return combined stdout and stderr. Output is truncated to the last 30000 bytes. Commands time out after 120 seconds unless timeout is given. With background=true the command keeps running: you get a job id and the first second of output at once; read more with bash_output and stop it with bash_kill (use it for servers, watchers and long builds).{self.jobs.sandbox.describe()}"
     }
 
     fn schema(self) -> json.Value {
@@ -90,11 +91,14 @@ impl tool.Tool for BashTool {
         let command = support.arg_str(args, "command") or |r| {
             return ok(r)
         }
+        if self.jobs.sandbox.mode == sandbox.Mode.Refuse {
+            return ok(tool.ToolResult.error(self.jobs.sandbox.refusal()))
+        }
         if jsonx.get_bool(args, "background") == some(true) {
             return ok(self.run_background(command, ctx))
         }
         let timeout = support.arg_int(args, "timeout") or DEFAULT_TIMEOUT
-        return ok(run_foreground(command, timeout, ctx))
+        return ok(run_foreground(command, timeout, ctx, self.jobs.sandbox))
     }
 }
 
@@ -125,11 +129,16 @@ impl BashTool {
 }
 
 /// Runs `command` to the end, reporting its output while it runs.
-fn run_foreground(command: str, timeout: int, ctx: tool.ToolContext) -> tool.ToolResult {
+fn run_foreground(
+    command: str,
+    timeout: int,
+    ctx: tool.ToolContext,
+    sb: sandbox.Sandbox,
+) -> tool.ToolResult {
     if ctx.abort.is_aborted() {
         return tool.ToolResult.error("[aborted]")
     }
-    let job = match jobs.Job.start("", command, ctx.cwd) {
+    let job = match jobs.Job.start("", command, ctx.cwd, sb) {
         ok(j)  => j
         err(e) => return tool.ToolResult.error(e)
     }
@@ -176,5 +185,12 @@ fn run_foreground(command: str, timeout: int, ctx: tool.ToolContext) -> tool.Too
         let body = support.keep_tail(out, MAX_OUTPUT)
         return tool.ToolResult.error("{body}\n[timed out after {timeout}s and was killed]")
     }
-    return format_output(out, job.status or -1)
+    let r = format_output(out, job.status or -1)
+    if r.is_error && sb.active() {
+        let hint = sandbox.hint_for(out, sb.settings.network)
+        if !hint.is_empty() {
+            return tool.ToolResult.error("{r.content}\n{hint}")
+        }
+    }
+    return r
 }
