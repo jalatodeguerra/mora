@@ -566,12 +566,12 @@ mora name and its Claude Code name.
 Results, as in Claude Code: exit `0` is fine (stdout is read as JSON when it is one object; for
 `UserPromptSubmit` and `SessionStart` any other stdout becomes context). Exit `2` blocks, with stderr
 as the reason: `PreToolUse` refuses the call (the model sees the reason), `UserPromptSubmit` drops the
-prompt, `Stop` makes the agent continue with the reason as a new user message (at most 3 times per
+prompt, `Stop` makes the agent continue with the reason as a `<system-reminder>` message (not a user turn for undo and retry) (at most 3 times per
 run), `PreCompact` skips the compaction, and for `PostToolUse` the reason is appended to the tool
 result. Other exit codes, timeouts and start failures are non-blocking (shown with `--verbose`).
 JSON fields: `hookSpecificOutput.permissionDecision` (`deny` blocks; `ask` is treated as a refusal that
 says so, because there is no prompt to route to), `permissionDecisionReason`,
-`hookSpecificOutput.updatedInput` (replaces the tool's arguments), `additionalContext` (a
+`hookSpecificOutput.updatedInput` (replaces the tool's arguments; a changed `file_path` becomes `path`), `additionalContext` (a
 `<system-reminder>` message, or appended to the result for tool events), `decision: "block"` with
 `reason`, `continue: false` with `stopReason` (ends the run after the tool, drops the prompt),
 `systemMessage`. For code, `hooks.Hooks` has the matching default methods (`on_prompt`, `on_stop`,
@@ -916,7 +916,9 @@ agent.abort()                          // from another coroutine: closes the str
 
 Hooks (`agent/hooks.colibri`) have default methods, so implement only what you need:
 `before_tool` (`Allow` / `Deny(reason)`), `after_tool` (`Keep` / `Replace(result)` / `Stop(reason)`),
-`transform_context` (what the model sees; the stored history is untouched).
+`transform_context` (what the model sees; the stored history is untouched). A `Chain` asks the hooks in
+order and stops at the first `Deny`; command hooks come first, so a permission prompt (ACP) shows the
+call as the hooks rewrote it, and a refused call is never prompted.
 
 ## Development
 

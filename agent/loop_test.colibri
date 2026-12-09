@@ -6,6 +6,7 @@ import agent.events
 import agent.hooks
 import agent.loop
 import agent.provider
+import agent.rewind
 import agent.store
 import agent.tool
 import util.abort
@@ -656,4 +657,99 @@ test "prompt images and tool result images are recorded in the history and sent 
     // the next prompt has none
     let _ = a.run("again")
     assert_eq(a.messages()[4], types.Message.user("again"))
+}
+
+/// A hook with one scripted behaviour per event, recording what it saw.
+class Probe {
+    block_word: str = ""
+    context: str = ""
+    stop_once: bool = false
+    seen_prompts: List[str] = []
+    end_aborted: bool? = none
+    session: List[hooks.Session] = []
+}
+
+impl hooks.Hooks for Probe {
+    fn bind(self, session: hooks.Session) {
+        self.session = [session]
+    }
+
+    fn on_prompt(self, prompt: str) -> hooks.PromptVerdict {
+        self.seen_prompts.push(prompt)
+        if !self.block_word.is_empty() && prompt.contains(self.block_word) {
+            return hooks.PromptVerdict.Block(reason: "no {self.block_word}")
+        }
+        if !self.context.is_empty() && prompt != "go" {
+            return hooks.PromptVerdict.Context(text: self.context)
+        }
+        return hooks.PromptVerdict.Pass
+    }
+
+    fn on_stop(self, last_text: str, active: bool) -> hooks.StopVerdict {
+        if self.stop_once && !active {
+            self.stop_once = false
+            return hooks.StopVerdict.Continue(reason: "also run the tests")
+        }
+        return hooks.StopVerdict.Finish
+    }
+
+    fn on_session_end(self, reason: str) {
+        self.end_aborted = some(self.session[0].abort.is_aborted())
+    }
+}
+
+test "a Stop hook continuation is a reminder, not a user turn" {
+    let b = Scripted { steps: [Step.Reply(msg: reply("one")), Step.Reply(msg: reply("two"))] }
+    let a = make_agent(b, store.MemoryStore.new(), [], h: Probe { stop_once: true })
+    let out = a.run("go")
+    assert_eq(out.text, "two")
+    let ms = a.messages()
+    assert_eq(ms.len(), 4)
+    assert(!rewind.is_prompt(ms[2]))
+    assert(ms[2] == types.Message.user("<system-reminder>\nalso run the tests\n</system-reminder>"))
+    assert_eq(a.turns().expect("turns").len(), 1)
+}
+
+test "prompt images of a blocked prompt do not leak into the next run" {
+    let b = Scripted { steps: [Step.Reply(msg: reply("ok"))] }
+    let a = make_agent(b, store.MemoryStore.new(), [], h: Probe { block_word: "blocked" })
+    let im = types.Image { media_type: "image/png", data: "REVG", name: "p.png" }
+    let out = a.run_with_images("blocked prompt", [im])
+    assert(out.reason.expect("reason").contains("blocked by a hook"))
+    let _ = a.run("go")
+    assert_eq(a.messages()[0], types.Message.user("go"))
+}
+
+test "SessionEnd hooks get a fresh abort handle after an aborted run" {
+    let p = Probe {}
+    let a = make_agent(Scripted { steps: [] }, store.MemoryStore.new(), [], h: p)
+    let _ = a.run("go")
+    a.abort()
+    a.end("exit")
+    assert_eq(p.end_aborted, some(false))
+}
+
+test "steering messages go through the UserPromptSubmit hooks" {
+    let p = Probe { block_word: "secret", context: "note" }
+    let b = Scripted { steps: [Step.Reply(msg: reply("ok"))] }
+    let evs: List[events.Event] = []
+    let a = make_agent(b, store.MemoryStore.new(), [], h: p, evs: evs)
+    a.steer("a secret thing")
+    a.steer("also this")
+    let _ = a.run("go")
+    let sent = b.requests[0].messages
+    assert(sent.any(fn(m) => m == types.Message.user("also this")))
+    assert(
+        sent.any(fn(m) => m == types.Message.user("<system-reminder>\nnote\n</system-reminder>")),
+    )
+    assert(!sent.any(fn(m) => m == types.Message.user("a secret thing")))
+    assert(
+        evs.any(
+            fn(e) => match e {
+                Warning(t) => t.contains("steering message dropped")
+                _          => false
+            },
+        ),
+    )
+    assert(p.seen_prompts.contains("also this"))
 }

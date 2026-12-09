@@ -415,6 +415,10 @@ impl Agent {
     /// Ends the session for the hooks (`SessionEnd`); call it once when the front end is done
     /// with the agent. `reason`: `exit`, `clear`, `other`, ...
     pub fn end(self, reason: str) {
+        // an aborted run leaves its handle aborted, and the hook processes would be killed on spawn
+        if self.current.is_aborted() {
+            self.current = abort.Abort.new()
+        }
         self.bind_hooks()
         self.cfg.hooks.on_session_end(reason)
     }
@@ -637,6 +641,10 @@ impl Agent {
     }
 
     fn drive(self, prompt: str, st: RunState) -> events.Outcome {
+        // taken at once so that an early return (a blocked prompt, a store error) cannot leak the
+        // images into the next run
+        let images = self.prompt_images
+        self.prompt_images = []
         if self.history.is_empty() && !self.cfg.memories.is_empty() {
             self.record(types.Message.user(self.cfg.memories)) or |e| {
                 return self.finish(st, types.StopReason.Error, some("cannot save message: {e}"))
@@ -665,8 +673,6 @@ impl Agent {
             )
             Context(t) => prompt_context = t
         }
-        let images = self.prompt_images
-        self.prompt_images = []
         self.record(types.Message.user_with(prompt, images)) or |e| {
             return self.finish(st, types.StopReason.Error, some("cannot save message: {e}"))
         }
@@ -693,12 +699,34 @@ impl Agent {
                 let injected: List[str] = []
                 while !self.steering.is_empty() {
                     let s = self.steering.remove(0)
+                    let mut ctx = ""
+                    match self.cfg.hooks.on_prompt(s) {
+                        Pass => {}
+                        Block(why) => {
+                            self.emit(
+                                events.Event.Warning(
+                                    text: "steering message dropped, blocked by a hook: {why}",
+                                ),
+                            )
+                            continue
+                        }
+                        Context(t) => ctx = t
+                    }
                     self.record(types.Message.user(s)) or |e| {
                         return self.finish(
                             st,
                             types.StopReason.Error,
                             some("cannot save message: {e}"),
                         )
+                    }
+                    if !ctx.is_empty() {
+                        self.record(types.Message.user(hook_reminder(ctx))) or |e| {
+                            return self.finish(
+                                st,
+                                types.StopReason.Error,
+                                some("cannot save message: {e}"),
+                            )
+                        }
                     }
                     injected.push(s)
                 }
@@ -875,7 +903,7 @@ impl Agent {
             Finish => return ok(false)
             Continue(reason) => {
                 st.stop_continues += 1
-                self.record(types.Message.user(reason))?
+                self.record(types.Message.user(hook_reminder(reason)))?
                 return ok(true)
             }
         }
