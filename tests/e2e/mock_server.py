@@ -58,6 +58,10 @@ def last_tool_text(messages, wire):
     """Content of the newest tool result, or None when the last turn is not a tool result."""
     last = messages[-1]
     if wire == "openai":
+        # tool-result images follow the tool messages in one user message of parts
+        if last.get("role") == "user" and isinstance(last.get("content"), list) and len(messages) > 1:
+            if any(p.get("type") == "image_url" for p in last["content"]) and messages[-2].get("role") == "tool":
+                last = messages[-2]
         if last.get("role") == "tool":
             return last["content"] if isinstance(last["content"], str) else last["content"][0]["text"]
         return None
@@ -199,7 +203,7 @@ class Handler(BaseHTTPRequestHandler):
             self.sse_start()
             self.emit_text(wire, [f"{model} answers (user messages: {users})"], usage=True)
             return self.sse_end()
-        if model in ("mcp", "delegate", "lspedit", "acpwrite", "wtwrite", "bashrun"):
+        if model in ("mcp", "delegate", "lspedit", "acpwrite", "wtwrite", "bashrun", "readimg"):
             return self.scripted(body, wire, model, tool_text)
         self.sse_start()
         if model == "hang":
@@ -225,7 +229,7 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 self.emit_named_call("write", json.dumps({"path": "sample.fx", "content": "ok line\nBAD line\n"}))
         elif tool_text is not None:
-            prefix = {"mcp": "mcp said: ", "acpwrite": "write finished: ", "bashrun": "bash said: "}.get(model, "delegate finished: ")
+            prefix = {"mcp": "mcp said: ", "acpwrite": "write finished: ", "bashrun": "bash said: ", "readimg": "image said: "}.get(model, "delegate finished: ")
             if model == "wtwrite" and "task" not in names:
                 self.emit_text(wire, ["child report"])
             else:
@@ -236,6 +240,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.emit_named_call("task", '{"prompt": "make a file", "description": "make file", "isolation": "worktree"}')
             else:
                 self.emit_named_call("write", '{"path": "child_file.txt", "content": "from the child\\n"}')
+        elif model == "readimg":
+            self.emit_named_call("read", '{"path": "pic.png"}')
         elif model == "bashrun":
             self.emit_named_call("bash", '{"command": "echo flora-bash-ok"}')
         elif model == "acpwrite":

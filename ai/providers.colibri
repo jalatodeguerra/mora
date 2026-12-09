@@ -110,8 +110,30 @@ pub fn command_code() -> ProviderSpec {
     }
 }
 
+/// OpenRouter: one OpenAI-wire endpoint for many vendors' models. `cache_control` breakpoints
+/// are passed through for Anthropic and Gemini models (other models ignore them and cache
+/// automatically); the usage object reports `prompt_tokens_details.cached_tokens` and
+/// `cache_write_tokens`, the stream carries reasoning in `delta.reasoning`. The key comes from
+/// `OPENROUTER_API_KEY`, else the `openrouter` entry of the OpenCode CLI's auth store. The
+/// referer and title headers are OpenRouter's app attribution.
+pub fn openrouter() -> ProviderSpec {
+    return ProviderSpec {
+        id: "openrouter",
+        openai_base: "https://openrouter.ai/api/v1",
+        models_url: "https://openrouter.ai/api/v1/models",
+        key_envs: ["OPENROUTER_API_KEY"],
+        opencode_auth_ids: ["openrouter"],
+        headers: {
+            "User-Agent": USER_AGENT,
+            "HTTP-Referer": "https://github.com/jalatodeguerra/mora",
+            "X-Title": "mora",
+        },
+        explicit_cache: true,
+    }
+}
+
 /// All built-in providers.
-pub fn builtin() -> List[ProviderSpec] => [opencode_go(), command_code()]
+pub fn builtin() -> List[ProviderSpec] => [opencode_go(), command_code(), openrouter()]
 
 fn trim_slashes(s: str) -> str => s.trim().trim_end_matches("/")
 
@@ -150,6 +172,34 @@ pub struct ModelInfo {
     pub context_length: int = 0
     /// Raw `supported_endpoints` such as `/chat/completions` or `/messages`.
     pub endpoints: List[str] = []
+    /// Whether the catalog says the model takes images: `some(true/false)` when it lists input
+    /// modalities (OpenRouter: `architecture.input_modalities`; also a top-level
+    /// `input_modalities` or `modalities.input`), `none` when it says nothing.
+    pub images: bool? = none
+}
+
+/// The input modalities a catalog entry lists, or `none` when it lists none.
+fn input_modalities(it: json.Value) -> List[str]? {
+    let mut found: json.Value? = none
+    if let some(a) = it.get("architecture") {
+        found = a.get("input_modalities")
+    }
+    if found.is_none() {
+        found = it.get("input_modalities")
+    }
+    if found.is_none() {
+        if let some(m) = it.get("modalities") {
+            found = m.get("input")
+        }
+    }
+    let l = found?.as_list() or return none
+    let out: List[str] = []
+    for x in l {
+        if let some(s) = x.as_str() {
+            out.push(s.to_lower())
+        }
+    }
+    return some(out)
 }
 
 /// Reads `apiKey`, `token` or `access_token` (top level or under `auth`) from a JSON auth file.
@@ -450,6 +500,7 @@ pub fn parse_models(text: str) -> Result[List[ModelInfo]] {
                 context_length: jsonx.get_int(it, "context_length")
                     or (jsonx.get_int(it, "context_window") or 0),
                 endpoints: eps,
+                images: input_modalities(it).map(fn(m) => m.contains("image")),
             },
         )
     }
@@ -636,6 +687,22 @@ impl Registry {
         return ok(c)
     }
 
+    /// What the catalog of provider `id` says about image input for `model`: `none` when the
+    /// provider is unknown, its catalog cannot be fetched or does not say. The catalog is fetched at
+    /// most once per run (a failed fetch counts as an empty catalog).
+    pub fn accepts_images(self, id: str, model: str) -> bool? {
+        let spec = self.specs.get(id)?
+        if !self.catalogs.contains_key(id) {
+            self.catalogs[id] = self.catalog(spec) or []
+        }
+        for m in self.catalogs.get(id) or [] {
+            if m.id == model {
+                return m.images
+            }
+        }
+        return none
+    }
+
     /// The wire for `model` on `spec`, consulting (and caching) the catalog when the provider
     /// asks for it. A failing catalog fetch falls back to the naming rule.
     pub fn wire_for(self, spec: ProviderSpec, model: str) -> Wire {
@@ -692,4 +759,55 @@ test "routing: the project id is a stable 32-digit hash of the path" {
     assert_eq(a, project_routing_id("/work/proj"))
     assert(a != project_routing_id("/work/other"))
     assert_eq(project_routing_id(""), "e3b0c44298fc1c149afbf4c8996fb924")
+}
+
+test "openrouter: spec, attribution headers and key resolution" {
+    let spec = openrouter()
+    assert_eq(spec.id, "openrouter")
+    assert_eq(endpoint_url(spec, Wire.OpenAi), "https://openrouter.ai/api/v1/chat/completions")
+    assert_eq(pick_wire(spec, "anthropic/claude-sonnet-4.5", []).to_str(), "openai")
+    assert_eq(spec.models_url, "https://openrouter.ai/api/v1/models")
+    assert(spec.explicit_cache)
+    assert_eq(spec.key_envs, ["OPENROUTER_API_KEY"])
+    assert_eq(spec.opencode_auth_ids, ["openrouter"])
+    let h = build_headers_with(spec, Wire.OpenAi, some("k"), "s", none)
+    assert_eq(h["HTTP-Referer"], "https://github.com/jalatodeguerra/mora")
+    assert_eq(h["X-Title"], "mora")
+    assert_eq(h["authorization"], "Bearer k")
+    assert(!h.contains_key("x-opencode-session"))
+    assert(Registry.new().get("openrouter").is_some())
+}
+
+test "openrouter: key from the OpenCode auth store entry" {
+    let dir = fs.make_temp_dir("mora-or-").expect("tmp")
+    defer fs.remove_tree(dir)
+    fs.write(
+        "{dir}/auth.json",
+        r#"{"openrouter":{"type":"api","key":"sk-or-1"},"opencode":{"type":"api","key":"other"}}"#,
+    )
+        .expect("w")
+    assert_eq(read_opencode_keys("{dir}/auth.json", openrouter().opencode_auth_ids), ["sk-or-1"])
+}
+
+test "openrouter: catalog context_length is parsed" {
+    let ms = parse_models(
+        r#"{"data":[{"id":"anthropic/claude-sonnet-4.5","name":"Anthropic: Claude Sonnet 4.5","context_length":1000000}]}"#,
+    ).expect("parses")
+    assert_eq(ms[0].context_length, 1000000)
+    assert_eq(ms[0].id, "anthropic/claude-sonnet-4.5")
+}
+
+test "catalog: image input from architecture.input_modalities, modalities.input or nothing" {
+    let ms = parse_models(
+        r#"{"data":[{"id":"a","architecture":{"input_modalities":["text","image"]}},{"id":"b","architecture":{"input_modalities":["text"]}},{"id":"c","modalities":{"input":["text","Image"]}},{"id":"d"},{"id":"e","input_modalities":["text"]}]}"#,
+    ).expect("parses")
+    assert_eq(ms.map(fn(m) => m.images), [some(true), some(false), some(true), none, some(false)])
+}
+
+test "registry: accepts_images reads the cached catalog" {
+    let r = Registry.new()
+    r.set_catalog("openrouter", [ModelInfo { id: "x/y", name: "y", images: some(false) }])
+    assert_eq(r.accepts_images("openrouter", "x/y"), some(false))
+    assert_eq(r.accepts_images("openrouter", "other"), none)
+    assert_eq(r.accepts_images("nope", "x/y"), none)
 }

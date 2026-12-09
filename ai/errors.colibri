@@ -34,6 +34,21 @@ const OVERFLOW_MARKERS = [
     "reduce the length of the messages",
 ]
 
+const IMAGE_MARKERS = [
+    "does not support image",
+    "doesn't support image",
+    "does not support vision",
+    "doesn't support vision",
+    "image input",
+    "images are not supported",
+    "image is not supported",
+    "image_url is only supported",
+    "variant `image_url`",
+    "vision is not supported",
+    "not a multimodal",
+    "text-only",
+]
+
 const TRANSIENT_MARKERS = ["overloaded", "rate limit", "rate_limit", "try again", "temporarily"]
 
 /// Whether an error message says the prompt did not fit the context window.
@@ -47,6 +62,25 @@ pub fn is_context_overflow(message: str) -> bool {
     return false
 }
 
+/// Whether an error message says the model cannot take images.
+pub fn is_image_unsupported(message: str) -> bool {
+    let low = message.to_lower()
+    for m in IMAGE_MARKERS {
+        if low.contains(m) {
+            return true
+        }
+    }
+    return false
+}
+
+/// `message`, with a plain explanation put in front when the provider refused images.
+pub fn explain_images(message: str) -> str {
+    if is_image_unsupported(message) {
+        return "this model does not accept images; remove the image or switch to a vision-capable model ({message})"
+    }
+    return message
+}
+
 /// Whether an HTTP status is worth retrying.
 pub fn is_retryable_status(status: int) -> bool {
     return status == 408 || status == 409 || status == 425 || status == 429 || status >= 500
@@ -55,7 +89,7 @@ pub fn is_retryable_status(status: int) -> bool {
 /// Classifies a non-2xx HTTP response. The provider's JSON error message is extracted when the
 /// body has one.
 pub fn from_http(status: int, body: str) -> ApiError {
-    let message = extract_message(body, status)
+    let message = explain_images(extract_message(body, status))
     let overflow = is_context_overflow(message) || (status == 413)
     return ApiError {
         status: status,
@@ -71,7 +105,8 @@ pub fn from_transport(message: str) -> ApiError {
 }
 
 /// An error event received inside a stream; `kind` is the provider's error type if any.
-pub fn from_stream(message: str, kind: str) -> ApiError {
+pub fn from_stream(raw_message: str, kind: str) -> ApiError {
+    let message = explain_images(raw_message)
     let overflow = is_context_overflow(message)
     let low = "{kind} {message}".to_lower()
     let mut transient = false
@@ -135,4 +170,18 @@ test "http errors are classified" {
     assert(from_transport("connection reset").retryable)
     assert(from_stream("Overloaded", "overloaded_error").retryable)
     assert(!from_stream("bad request", "invalid_request_error").retryable)
+}
+
+test "a provider refusing images gets a clear message" {
+    let e = from_http(
+        400,
+        r#"{"error":{"message":"Invalid content type. image_url is only supported by certain models."}}"#,
+    )
+    assert(e.message.starts_with("this model does not accept images"))
+    assert(e.message.contains("image_url is only supported"))
+    assert(!e.retryable)
+    let s = from_stream("This model does not support image input", "invalid_request_error")
+    assert(s.message.starts_with("this model does not accept images"))
+    assert_eq(from_http(401, r#"{"error":{"message":"bad key"}}"#).message, "bad key")
+    assert(!is_image_unsupported("could not process image data"))
 }

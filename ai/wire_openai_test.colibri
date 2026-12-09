@@ -34,7 +34,13 @@ fn sample_request(cache: bool) -> request.Request {
                     ],
                 },
             ),
-            types.Message.ToolResult(call_id: "c1", name: "ls", content: "a\nb", is_error: false),
+            types.Message.ToolResult(
+                call_id: "c1",
+                name: "ls",
+                content: "a\nb",
+                is_error: false,
+                images: [],
+            ),
         ],
         tools: [
             types.ToolDef { name: "zed", description: "z", input_schema: jsonx.empty_obj() },
@@ -204,7 +210,13 @@ test "openai request: orphan tool calls in a stored history are answered after r
                 ],
             },
         ),
-        types.Message.ToolResult(call_id: "c1", name: "ls", content: "a", is_error: false),
+        types.Message.ToolResult(
+            call_id: "c1",
+            name: "ls",
+            content: "a",
+            is_error: false,
+            images: [],
+        ),
         types.Message.user("again"),
     ]
     let req = request.Request {
@@ -217,4 +229,103 @@ test "openai request: orphan tool calls in a stored history are answered after r
     let roles = msgs.map(fn(m) => jsonx.get_str(m, "role") or "")
     assert_eq(roles, ["user", "assistant", "tool", "tool", "user"])
     assert_eq(jsonx.get_str(msgs[3], "tool_call_id"), some("c2"))
+}
+
+fn png(name: str) -> types.Image => types.Image {
+    media_type: "image/png",
+    data: "QUJD",
+    name: name,
+}
+
+fn request_of(messages: List[types.Message]) -> request.Request {
+    return request.Request {
+        model: types.ModelRef { provider: "p", model: "m" },
+        system: "",
+        messages: messages,
+    }
+}
+
+fn calls(ids: List[str]) -> types.Message {
+    return types.Message.Assistant(
+        msg: types.AssistantMessage {
+            tool_calls: ids.map(fn(i) => types.ToolCall { id: i, name: "read", arguments: "{{}}" }),
+        },
+    )
+}
+
+test "openai request: user images are image_url data URLs after the text" {
+    let body = json.parse(
+        wire_openai.build_request(
+            request_of([types.Message.user_with("what is this?", [png("a.png")])]),
+        ),
+    )
+        .expect("json")
+    let msgs = jsonx.get_list(body, "messages").expect("messages")
+    let parts = jsonx.get_list(msgs[0], "content").expect("parts")
+    assert_eq(parts.len(), 2)
+    assert_eq(jsonx.get_str(parts[0], "text"), some("what is this?"))
+    assert_eq(jsonx.get_str(parts[1], "type"), some("image_url"))
+    assert_eq(
+        jsonx.get_str(parts[1].get("image_url").expect("url"), "url"),
+        some("data:image/png;base64,QUJD"),
+    )
+}
+
+test "openai request: tool-result images follow the whole tool batch in one labeled user message" {
+    let req = request_of(
+        [
+            types.Message.user("look"),
+            calls(["c1", "c2"]),
+            types.Message.ToolResult(
+                call_id: "c1",
+                name: "read",
+                content: "[image a.png, 1 KB]",
+                is_error: false,
+                images: [png("a.png")],
+            ),
+            types.Message.ToolResult(
+                call_id: "c2",
+                name: "read",
+                content: "text",
+                is_error: false,
+                images: [],
+            ),
+        ],
+    )
+    let text = wire_openai.build_request(req)
+    assert_eq(wire_openai.build_request(req), text)
+    let msgs = jsonx.get_list(json.parse(text).expect("json"), "messages").expect("messages")
+    // user, assistant, tool c1, tool c2, then the images message
+    assert_eq(msgs.len(), 5)
+    assert_eq(jsonx.get_str(msgs[2], "role"), some("tool"))
+    assert_eq(jsonx.get_str(msgs[2], "content"), some("[image a.png, 1 KB]"))
+    assert_eq(jsonx.get_str(msgs[3], "role"), some("tool"))
+    assert_eq(jsonx.get_str(msgs[4], "role"), some("user"))
+    let parts = jsonx.get_list(msgs[4], "content").expect("parts")
+    assert_eq(parts.len(), 2)
+    assert(jsonx.get_str(parts[0], "text").expect("label").contains("tool call c1 (read)"))
+    assert_eq(jsonx.get_str(parts[1], "type"), some("image_url"))
+}
+
+test "openai request: images of a batch are flushed before the next message" {
+    let req = request_of(
+        [
+            types.Message.user("look"),
+            calls(["c1"]),
+            types.Message.ToolResult(
+                call_id: "c1",
+                name: "read",
+                content: "x",
+                is_error: false,
+                images: [png("a.png"), png("b.png")],
+            ),
+            types.Message.user("and then?"),
+        ],
+    )
+    let msgs = jsonx.get_list(json.parse(wire_openai.build_request(req)).expect("json"), "messages")
+        .expect("messages")
+    assert_eq(msgs.len(), 5)
+    assert_eq(jsonx.get_str(msgs[3], "role"), some("user"))
+    assert_eq(jsonx.get_list(msgs[3], "content").expect("parts").len(), 3)
+    assert_eq(jsonx.get_str(msgs[4], "content"), some("and then?"))
 }

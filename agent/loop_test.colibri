@@ -6,6 +6,7 @@ import agent.events
 import agent.hooks
 import agent.loop
 import agent.provider
+import agent.rewind
 import agent.store
 import agent.tool
 import util.abort
@@ -122,7 +123,7 @@ fn make_agent(
 fn tool_result_contents(a: loop.Agent) -> List[str] {
     let out: List[str] = []
     for m in a.messages() {
-        if let ToolResult(_, _, c, _) = m {
+        if let ToolResult(_, _, c, _, _) = m {
             out.push(c)
         }
     }
@@ -164,6 +165,7 @@ test "tool call then final text" {
             ToolCallStart(_, _)       => "callstart"
             ToolStart(_)              => "tool+"
             ToolEnd(_, _)             => "tool-"
+            ToolProgress(_, _)        => "progress"
             TurnEnd(_, _)             => "turnend"
             Retry(_, _, _, _)         => "retry"
             CompactionStart(_)        => "cstart"
@@ -172,6 +174,7 @@ test "tool call then final text" {
             RuleTriggered(_)          => "rule"
             Advice(_)                 => "advice"
             AdvisorError(_)           => "advisor_error"
+            Warning(_)                => "warning"
             Phase(_, _, _)            => "phase"
             SteeringInjected(_)       => "steer"
             AgentEnd(_)               => "end"
@@ -526,7 +529,7 @@ fn every_call_is_answered(msgs: List[types.Message]) -> bool {
             let ids: List[str] = []
             let mut j = i + 1
             while j < msgs.len() {
-                if let ToolResult(id, _, _, _) = msgs[j] {
+                if let ToolResult(id, _, _, _, _) = msgs[j] {
                     ids.push(id)
                     j += 1
                 } else {
@@ -591,6 +594,7 @@ test "orphan tool calls in a resumed session are answered in the next request" {
                 name: "echo",
                 content: "echo: a",
                 is_error: false,
+                images: [],
             ),
         },
     )
@@ -604,4 +608,148 @@ test "orphan tool calls in a resumed session are answered in the next request" {
     assert(every_call_is_answered(sent))
     assert_eq(sent[3].role(), "tool_result")
     assert_eq(sent[4], types.Message.user("continue"))
+}
+
+/// A tool that returns text and an image.
+class Shot {}
+
+impl tool.Tool for Shot {
+    fn name(self) -> str => "shot"
+
+    fn description(self) -> str => "returns an image"
+
+    fn schema(self) -> json.Value => jsonx.empty_obj()
+
+    fn run(self, args: json.Value, ctx: tool.ToolContext) -> Result[tool.ToolResult] {
+        return ok(
+            tool.ToolResult.with_images(
+                "[image s.png, 1 KB]",
+                [types.Image { media_type: "image/png", data: "QUJD", name: "s.png" }],
+            ),
+        )
+    }
+}
+
+test "prompt images and tool result images are recorded in the history and sent on" {
+    let b = Scripted {
+        steps: [
+            Step.Reply(
+                msg: call_msg([types.ToolCall { id: "c1", name: "shot", arguments: "{{}}" }]),
+            ),
+            Step.Reply(msg: reply("done")),
+        ],
+    }
+    let a = make_agent(b, store.MemoryStore.new(), [Shot {}])
+    let im = types.Image { media_type: "image/png", data: "REVG", name: "p.png" }
+    let out = a.run_with_images("look", [im])
+    assert_eq(out.stop, types.StopReason.Stop)
+    let ms = a.messages()
+    assert_eq(ms[0], types.Message.user_with("look", [im]))
+    if let ToolResult(_, _, _, _, imgs) = ms[2] {
+        assert_eq(imgs.len(), 1)
+        assert_eq(imgs[0].data, "QUJD")
+    } else {
+        assert(false)
+    }
+    // the second request carries both images
+    assert_eq(b.requests[1].messages[0], ms[0])
+    assert_eq(b.requests[1].messages[2], ms[2])
+    // the next prompt has none
+    let _ = a.run("again")
+    assert_eq(a.messages()[4], types.Message.user("again"))
+}
+
+/// A hook with one scripted behaviour per event, recording what it saw.
+class Probe {
+    block_word: str = ""
+    context: str = ""
+    stop_once: bool = false
+    seen_prompts: List[str] = []
+    end_aborted: bool? = none
+    session: List[hooks.Session] = []
+}
+
+impl hooks.Hooks for Probe {
+    fn bind(self, session: hooks.Session) {
+        self.session = [session]
+    }
+
+    fn on_prompt(self, prompt: str) -> hooks.PromptVerdict {
+        self.seen_prompts.push(prompt)
+        if !self.block_word.is_empty() && prompt.contains(self.block_word) {
+            return hooks.PromptVerdict.Block(reason: "no {self.block_word}")
+        }
+        if !self.context.is_empty() && prompt != "go" {
+            return hooks.PromptVerdict.Context(text: self.context)
+        }
+        return hooks.PromptVerdict.Pass
+    }
+
+    fn on_stop(self, last_text: str, active: bool) -> hooks.StopVerdict {
+        if self.stop_once && !active {
+            self.stop_once = false
+            return hooks.StopVerdict.Continue(reason: "also run the tests")
+        }
+        return hooks.StopVerdict.Finish
+    }
+
+    fn on_session_end(self, reason: str) {
+        self.end_aborted = some(self.session[0].abort.is_aborted())
+    }
+}
+
+test "a Stop hook continuation is a reminder, not a user turn" {
+    let b = Scripted { steps: [Step.Reply(msg: reply("one")), Step.Reply(msg: reply("two"))] }
+    let a = make_agent(b, store.MemoryStore.new(), [], h: Probe { stop_once: true })
+    let out = a.run("go")
+    assert_eq(out.text, "two")
+    let ms = a.messages()
+    assert_eq(ms.len(), 4)
+    assert(!rewind.is_prompt(ms[2]))
+    assert(ms[2] == types.Message.user("<system-reminder>\nalso run the tests\n</system-reminder>"))
+    assert_eq(a.turns().expect("turns").len(), 1)
+}
+
+test "prompt images of a blocked prompt do not leak into the next run" {
+    let b = Scripted { steps: [Step.Reply(msg: reply("ok"))] }
+    let a = make_agent(b, store.MemoryStore.new(), [], h: Probe { block_word: "blocked" })
+    let im = types.Image { media_type: "image/png", data: "REVG", name: "p.png" }
+    let out = a.run_with_images("blocked prompt", [im])
+    assert(out.reason.expect("reason").contains("blocked by a hook"))
+    let _ = a.run("go")
+    assert_eq(a.messages()[0], types.Message.user("go"))
+}
+
+test "SessionEnd hooks get a fresh abort handle after an aborted run" {
+    let p = Probe {}
+    let a = make_agent(Scripted { steps: [] }, store.MemoryStore.new(), [], h: p)
+    let _ = a.run("go")
+    a.abort()
+    a.end("exit")
+    assert_eq(p.end_aborted, some(false))
+}
+
+test "steering messages go through the UserPromptSubmit hooks" {
+    let p = Probe { block_word: "secret", context: "note" }
+    let b = Scripted { steps: [Step.Reply(msg: reply("ok"))] }
+    let evs: List[events.Event] = []
+    let a = make_agent(b, store.MemoryStore.new(), [], h: p, evs: evs)
+    a.steer("a secret thing")
+    a.steer("also this")
+    let _ = a.run("go")
+    let sent = b.requests[0].messages
+    assert(sent.any(fn(m) => m == types.Message.user("also this")))
+    assert(
+        sent.any(fn(m) => m == types.Message.user("<system-reminder>\nnote\n</system-reminder>")),
+    )
+    assert(!sent.any(fn(m) => m == types.Message.user("a secret thing")))
+    assert(
+        evs.any(
+            fn(e) => match e {
+                Warning(t) => t.contains("steering message dropped")
+                _          => false
+            },
+        ),
+    )
+    assert(p.seen_prompts.contains("also this"))
 }

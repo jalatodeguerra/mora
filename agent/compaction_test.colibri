@@ -65,7 +65,7 @@ test "crossing the threshold summarizes older messages and keeps the recent ones
     let sreq = b.requests[0]
     assert_eq(sreq.system, compaction.SUMMARY_SYSTEM)
     assert_eq(sreq.tools.len(), 0)
-    if let User(t) = sreq.messages[0] {
+    if let User(t, _) = sreq.messages[0] {
         assert(t.contains("<conversation>"))
         assert(t.contains("question 0"))
         assert(!t.contains("question 5"))
@@ -76,7 +76,7 @@ test "crossing the threshold summarizes older messages and keeps the recent ones
     // request 1: summary message first, then the kept tail, then the new prompt
     let msgs = b.requests[1].messages
     assert(compaction.is_summary(msgs[0]))
-    if let User(t) = msgs[0] {
+    if let User(t, _) = msgs[0] {
         assert(t.contains("The goal"))
     }
     assert_eq(msgs[msgs.len() - 1], types.Message.user("next question"))
@@ -208,7 +208,7 @@ test "manual compact summarizes, shrinks the context and reports sizes" {
     assert_eq(info.tokens_before, before)
     assert(info.tokens_after < info.tokens_before)
     assert_eq(a.messages().len(), 4)
-    if let User(t) = b.requests[0].messages[0] {
+    if let User(t, _) = b.requests[0].messages[0] {
         assert(t.contains("Additional focus: focus on tests"))
     }
 }
@@ -238,7 +238,7 @@ test "a second compaction folds the previous summary into the new one" {
         let _ = a.steer("more {i} {"m".repeat(400)}")
     }
     let _ = a.compact().expect("second")
-    if let User(t) = b.requests[1].messages[0] {
+    if let User(t, _) = b.requests[1].messages[0] {
         assert(t.contains("<previous-summary>\nFIRST"))
     } else {
         assert(false)
@@ -321,6 +321,7 @@ fn add_file_exchange(st: store.MemoryStore, tag: str, tool: str, path: str) {
                 name: tool,
                 content: "r".repeat(400),
                 is_error: false,
+                images: [],
             ),
         },
     )
@@ -373,7 +374,7 @@ test "file lists include hashline_edit and survive several compactions and a res
     assert_eq(modified, ["b.txt", "c.txt"])
     assert(jsonx_strings(data, "read_files").contains("a.txt"))
     // the previous summary sent to the model had no files section
-    if let User(t) = b.requests[1].messages[0] {
+    if let User(t, _) = b.requests[1].messages[0] {
         assert(t.contains("<previous-summary>\nFIRST"))
         assert(!t.contains("<previous-summary>\nFIRST\n\n## Files"))
     }
@@ -488,6 +489,7 @@ fn huge_turn_store(size: int) -> store.MemoryStore {
                 name: "read",
                 content: "HEAD{"z".repeat(size)}TAIL",
                 is_error: false,
+                images: [],
             ),
         },
     )
@@ -496,7 +498,7 @@ fn huge_turn_store(size: int) -> store.MemoryStore {
 
 fn tool_result_text(msgs: List[types.Message]) -> str {
     for m in msgs {
-        if let ToolResult(_, _, c, _) = m {
+        if let ToolResult(_, _, c, _, _) = m {
             return c
         }
     }
@@ -613,4 +615,33 @@ fn small2() -> compaction.Settings {
         reserve_tokens: 100,
         keep_recent_tokens: 20,
     }
+}
+
+test "images count a fixed number of tokens and never reach the summarizer" {
+    let im = types.Image { media_type: "image/png", data: "A".repeat(400000), name: "big.png" }
+    let user = types.Message.user_with("see", [im, im])
+    assert_eq(
+        compaction.estimate_message(user),
+        compaction.estimate_text("see") + 2 * types.IMAGE_TOKENS,
+    )
+    let result = types.Message.ToolResult(
+        call_id: "c",
+        name: "read",
+        content: "[image big.png, 293 KB]",
+        is_error: false,
+        images: [im],
+    )
+    assert_eq(
+        compaction.estimate_message(result),
+        compaction.estimate_text("read") +
+            compaction.estimate_text("[image big.png, 293 KB]") +
+            types.IMAGE_TOKENS,
+    )
+    let text = compaction.serialize([user, result])
+    assert(text.len() < 1000)
+    assert(!text.contains("AAAA"))
+    assert(text.contains("[image omitted: [image big.png, 293 KB]]"))
+    // trimming a long tool result keeps its images
+    let trimmed = compaction.trim_results([result], 100)
+    assert_eq(trimmed, [result])
 }

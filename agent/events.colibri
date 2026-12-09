@@ -17,6 +17,8 @@ pub struct Outcome {
     pub advisor: types.Usage = types.Usage {}
     /// The part of `usage` spent by the planner model in orchestrator mode.
     pub planner: types.Usage = types.Usage {}
+    /// The part of `usage` spent by the vision model describing images.
+    pub vision: types.Usage = types.Usage {}
     /// Model calls made.
     pub steps: int
     /// Why the run ended abnormally (error text, `max_steps`, a hook's stop reason).
@@ -33,6 +35,9 @@ pub enum Event {
     ToolCallStart(id: str, name: str)
     ToolStart(call: types.ToolCall)
     ToolEnd(call: types.ToolCall, result: tool.ToolResult)
+    /// A running tool produced output (`bash`: the next chunk of the command's output), at most
+    /// about ten times a second per call. Between `ToolStart` and `ToolEnd` of `call_id`.
+    ToolProgress(call_id: str, text: str)
     TurnEnd(msg: types.AssistantMessage, usage: types.Usage)
     /// A model call failed with a retryable error and will be tried again, possibly on the next model.
     Retry(model: str, attempt: int, delay: float, reason: str)
@@ -48,6 +53,9 @@ pub enum Event {
     Advice(text: str)
     /// The advisor call failed; the run goes on without advice.
     AdvisorError(error: str)
+    /// Something the user should know that does not stop the run (a model that cannot see images,
+    /// an image the vision model could not describe).
+    Warning(text: str)
     /// Queued steering messages were injected into the conversation (before the next model call;
     /// not for every turn, and also on a retry of the same turn). Only emitted when there were any.
     SteeringInjected(texts: List[str])

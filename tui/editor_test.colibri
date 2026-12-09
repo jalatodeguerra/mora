@@ -1,4 +1,5 @@
 import term
+import ai.types
 import tui.ansi
 import tui.editor
 import tui.text
@@ -428,6 +429,27 @@ test "render on a tiny width stays within bounds" {
     for l in v.lines {
         assert(text.visible_width(l) <= 7)
     }
+}
+
+test "image markers are atomic, tracked and cleared with the text" {
+    let ed = editor.Editor.new()
+    ed.insert("see ")
+    ed.attach_image(types.Image { media_type: "image/png", data: "QUJD", name: "a.png" })
+    ed.insert(" and ")
+    ed.attach_image(types.Image { media_type: "image/png", data: "REVG", name: "b.png" })
+    assert_eq(ed.text(), "see [image #1 a.png] and [image #2 b.png]")
+    assert_eq(ed.images().len(), 2)
+    assert_eq(ed.images()[1].name, "b.png")
+    // one backspace removes the whole last marker and its image
+    ed.insert("x")
+    let _ = ed.handle_key(key(.Backspace))
+    let _ = ed.handle_key(key(.Backspace))
+    assert_eq(ed.text(), "see [image #1 a.png] and ")
+    assert_eq(ed.images().len(), 1)
+    ed.clear()
+    assert(ed.images().is_empty())
+    ed.attach_image(types.Image { media_type: "image/png", data: "QUJD", name: "c.png" })
+    assert_eq(ed.text(), "[image #1 c.png]")
 }
 
 test "the hint sits at the right of the first row only when it fits after the text" {

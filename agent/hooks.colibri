@@ -1,12 +1,41 @@
 /// Extension points of the agent loop.
 import ai.types
 import agent.tool
+import util.abort
 
 /// A `before_tool` verdict.
 pub enum ToolDecision {
     Allow
+    /// Run the call with these arguments (a JSON object text) instead of the model's.
+    AllowWith(arguments: str)
     /// Skip the call; the model gets `reason` as an error result.
     Deny(reason: str)
+}
+
+/// A `on_prompt` verdict (the user prompt about to start a run).
+pub enum PromptVerdict {
+    Pass
+    /// Do not run the prompt; `reason` is shown to the user.
+    Block(reason: str)
+    /// Run the prompt with this extra context (a `<system-reminder>` message) after it.
+    Context(text: str)
+}
+
+/// An `on_stop` verdict (the model gave a final answer).
+pub enum StopVerdict {
+    Finish
+    /// Do not stop: `reason` goes to the model as a new user message and the run goes on.
+    Continue(reason: str)
+}
+
+/// Who runs the agent, handed to the hooks when a run (or the session end) starts.
+pub struct Session {
+    pub id: str
+    /// The session file, or empty.
+    pub transcript_path: str = ""
+    pub cwd: str
+    /// Abort handle of the current run: a hook that runs a program kills it on abort.
+    pub abort: abort.Abort
 }
 
 /// An `after_tool` verdict.
@@ -34,6 +63,26 @@ pub interface Hooks {
     /// Called before each model call with the full history; the returned list is what the model
     /// sees (the stored history is not changed). Use it to prune or annotate.
     fn transform_context(self, messages: List[types.Message]) -> List[types.Message] => messages
+
+    /// Called when a run (or `Agent.end`) starts, with the session it belongs to.
+    fn bind(self, session: Session) {}
+
+    /// Called with the user's prompt before it is recorded; may block it or add context.
+    fn on_prompt(self, prompt: str) -> PromptVerdict => PromptVerdict.Pass
+
+    /// Called when the model ends a run with a final answer; may ask it to go on. `active` is
+    /// true when an earlier `Continue` already extended this run.
+    fn on_stop(self, last_text: str, active: bool) -> StopVerdict => StopVerdict.Finish
+
+    /// Called once before the first run of an agent; `source` is `startup` or `resume`. The
+    /// returned text is added to the conversation as a reminder.
+    fn on_session_start(self, source: str) -> str? => none
+
+    /// Called by `Agent.end` when the session is over (`reason`: `exit`, `other`, ...).
+    fn on_session_end(self, reason: str) {}
+
+    /// Called before compaction (`trigger`: `manual` or `auto`); `some(reason)` blocks it.
+    fn on_pre_compact(self, trigger: str, instructions: str) -> str? => none
 }
 
 /// The hooks that do nothing.
@@ -43,7 +92,12 @@ impl Hooks for NoHooks {}
 
 /// Several hooks run as one: LSP diagnostics, ACP permission prompts and user hooks can all be
 /// installed at once. Every hook is consulted, in order:
-/// - `before_tool`: the first `Deny` wins; the later hooks are still called (so each sees every call).
+/// - `before_tool`: the first `Deny` wins and the later hooks are not called (a permission prompt
+///   must not ask about a call that was already refused). An `AllowWith` changes the arguments
+///   the later hooks and the tool see, so order the hooks that may rewrite a call (user command
+///   hooks) before the ones that approve it (permission prompts).
+/// - `on_prompt`, `on_stop`, `on_pre_compact`: the first block / continue wins, every hook is
+///   called; contexts of `on_prompt` and `on_session_start` are joined.
 /// - `after_tool`: a `Replace` result is what the next hook receives; a `Stop` from any hook wins
 ///   (the first reason is kept; later hooks still run).
 /// - `transform_context`: each hook sees the output of the previous one.
@@ -54,11 +108,15 @@ pub class Chain {
 impl Hooks for Chain {
     fn before_tool(self, call: types.ToolCall) -> ToolDecision {
         let mut verdict = ToolDecision.Allow
+        let mut current = call
         for h in self.items {
-            let d = h.before_tool(call)
-            match verdict {
-                Allow => verdict = d
-                _     => {}
+            match h.before_tool(current) {
+                Allow => {}
+                AllowWith(a) => {
+                    verdict = ToolDecision.AllowWith(arguments: a)
+                    current = types.ToolCall { arguments: a, ..current }
+                }
+                Deny(r) => return ToolDecision.Deny(reason: r)
             }
         }
         return verdict
@@ -98,6 +156,74 @@ impl Hooks for Chain {
         }
         return out
     }
+
+    fn bind(self, session: Session) {
+        for h in self.items {
+            h.bind(session)
+        }
+    }
+
+    fn on_prompt(self, prompt: str) -> PromptVerdict {
+        let mut blocked: str? = none
+        let mut context = ""
+        for h in self.items {
+            match h.on_prompt(prompt) {
+                Pass => {}
+                Block(r) => {
+                    if blocked.is_none() {
+                        blocked = some(r)
+                    }
+                }
+                Context(t) => context = if context.is_empty() { t } else { "{context}\n{t}" }
+            }
+        }
+        if let some(r) = blocked {
+            return PromptVerdict.Block(reason: r)
+        }
+        if !context.is_empty() {
+            return PromptVerdict.Context(text: context)
+        }
+        return PromptVerdict.Pass
+    }
+
+    fn on_stop(self, last_text: str, active: bool) -> StopVerdict {
+        let mut verdict = StopVerdict.Finish
+        for h in self.items {
+            let d = h.on_stop(last_text, active)
+            match verdict {
+                Finish => verdict = d
+                _      => {}
+            }
+        }
+        return verdict
+    }
+
+    fn on_session_start(self, source: str) -> str? {
+        let mut context = ""
+        for h in self.items {
+            if let some(t) = h.on_session_start(source) {
+                context = if context.is_empty() { t } else { "{context}\n{t}" }
+            }
+        }
+        return if context.is_empty() { none } else { some(context) }
+    }
+
+    fn on_session_end(self, reason: str) {
+        for h in self.items {
+            h.on_session_end(reason)
+        }
+    }
+
+    fn on_pre_compact(self, trigger: str, instructions: str) -> str? {
+        let mut blocked: str? = none
+        for h in self.items {
+            let r = h.on_pre_compact(trigger, instructions)
+            if blocked.is_none() {
+                blocked = r
+            }
+        }
+        return blocked
+    }
 }
 
 class DenyAll {
@@ -131,12 +257,12 @@ test "chain: first deny wins, replaces flow through, stop wins" {
     }
     match chain.before_tool(call) {
         Deny(r) => assert_eq(r, "a")
-        Allow   => assert(false)
+        _       => assert(false)
     }
     assert(
         match (Chain { items: [NoHooks {}] }).before_tool(call) {
-            Allow   => true
-            Deny(_) => false
+            Allow => true
+            _     => false
         },
     )
     let both = Chain {
@@ -163,4 +289,83 @@ test "chain: first deny wins, replaces flow through, stop wins" {
             _    => false
         },
     )
+}
+
+class Rewrite {
+    to: str
+}
+
+impl Hooks for Rewrite {
+    fn before_tool(self, call: types.ToolCall) -> ToolDecision {
+        return ToolDecision.AllowWith(arguments: "{call.arguments}{self.to}")
+    }
+}
+
+test "chain: AllowWith rewrites arguments for later hooks, a deny still wins" {
+    let call = types.ToolCall { id: "1", name: "bash", arguments: "a" }
+    let chain = Chain { items: [Rewrite { to: "b" }, Rewrite { to: "c" }] }
+    match chain.before_tool(call) {
+        AllowWith(a) => assert_eq(a, "abc")
+        _            => assert(false)
+    }
+    let denied = Chain { items: [Rewrite { to: "b" }, DenyAll { reason: "no" }] }
+    match denied.before_tool(call) {
+        Deny(r) => assert_eq(r, "no")
+        _       => assert(false)
+    }
+}
+
+class Count {
+    seen: List[str]
+}
+
+impl Hooks for Count {
+    fn before_tool(self, call: types.ToolCall) -> ToolDecision {
+        self.seen.push(call.arguments)
+        return ToolDecision.Allow
+    }
+}
+
+test "chain: a deny stops the later hooks from being asked" {
+    let call = types.ToolCall { id: "1", name: "bash", arguments: "a" }
+    let later = Count { seen: [] }
+    let chain = Chain { items: [DenyAll { reason: "no" }, later] }
+    match chain.before_tool(call) {
+        Deny(r) => assert_eq(r, "no")
+        _       => assert(false)
+    }
+    assert(later.seen.is_empty())
+    // a rewrite by an earlier hook is what the later hook (the permission prompt) sees
+    let after = Count { seen: [] }
+    let c2 = Chain { items: [Rewrite { to: "b" }, after] }
+    let _ = c2.before_tool(call)
+    assert_eq(after.seen, ["ab"])
+}
+
+class StopOnce {
+    reason: str
+}
+
+impl Hooks for StopOnce {
+    fn on_stop(self, last_text: str, active: bool) -> StopVerdict => StopVerdict.Continue(
+        reason: self.reason,
+    )
+
+    fn on_prompt(self, prompt: str) -> PromptVerdict => PromptVerdict.Context(text: self.reason)
+}
+
+test "chain: first stop continuation wins, prompt contexts are joined" {
+    let chain = Chain {
+        items: [NoHooks {}, StopOnce { reason: "x" }, StopOnce { reason: "y" }],
+    }
+    match chain.on_stop("done", false) {
+        Continue(r) => assert_eq(r, "x")
+        Finish      => assert(false)
+    }
+    match chain.on_prompt("hi") {
+        Context(t) => assert_eq(t, "x\ny")
+        _          => assert(false)
+    }
+    assert(chain.on_session_start("startup").is_none())
+    assert(chain.on_pre_compact("auto", "").is_none())
 }

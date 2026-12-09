@@ -743,6 +743,8 @@ if "Executor model (type to filter" in screen_txt(t):
     t.pump(0.4)
 t.send("\x1b[B")
 time.sleep(0.2)
+t.send("\x1b[B")
+time.sleep(0.2)
 t.send(" ")
 c = wait_cfg(scfg, lambda c: c.get("tui") == {"show_thinking": True})
 check("Space on Show thinking is saved as a nested object", c.get("tui") == {"show_thinking": True}, repr(c))
@@ -798,7 +800,7 @@ t.send("/settings")
 time.sleep(0.2)
 t.send("\r")
 t.wait_for("settings")
-for _ in range(14):
+for _ in range(15):
     t.send("\x1b[B")
 t.pump(0.8)
 vt = VT(12)

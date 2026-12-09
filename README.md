@@ -2,7 +2,7 @@
 
 A minimal coding-agent harness in pure Colibri, inspired by
 [Pi](https://github.com/badlogic/pi-mono). It streams a model's answer, runs the tools the model
-asks for (read, write, edit, bash, grep, find, ls, todo, web_fetch, plus MCP tools and subagents), feeds the results back, and repeats until the
+asks for (read, write, edit, bash, bash_output, bash_kill, grep, find, ls, todo, web_fetch, web_search, plus MCP tools and subagents), feeds the results back, and repeats until the
 model is done.
 
 **Status: early (0.1.0).** Print mode (one prompt in, the assistant's text on stdout) and an
@@ -33,10 +33,12 @@ $ colibri build . -o mora && ./mora -p "..."                      # one executab
 | `-p, --prompt TEXT` | the prompt (or give it as positional words) |
 | `-m, --model P/M[,P/M...]` | model, then fallbacks. Default: `$MORA_MODEL`, `config.json`, then `opencode-go/deepseek-v4.1-flash` |
 | `-c, --continue` | resume the newest session for the working directory |
+| `--fork` | with `--continue`: copy the latest session into a new session file and continue there |
 | `--no-session` | do not write a session file |
 | `--json` | print agent events as JSONL on stdout |
 | `-v, --verbose` | show thinking, token usage and the session path on stderr |
 | `--cwd DIR` | working directory for tools (default: current) |
+| `--image FILE` | attach an image (PNG, JPEG, GIF, WebP; max 3.75 MB) to the prompt; repeatable (see Images) |
 | `--edit-mode hashline\|replace` | file editing style (default `hashline`, see below; also `$MORA_EDIT_MODE`, `edit_mode` in `config.json`) |
 | `--no-skills` | do not discover or list skills |
 | `--list-resources` | list discovered context files, skills and prompt templates, then exit (same as `mora config`) |
@@ -46,10 +48,13 @@ $ colibri build . -o mora && ./mora -p "..."                      # one executab
 | `--keep-recent-tokens N` | recent tokens kept verbatim when compacting (default 20000) |
 | `--no-compact` | never compact |
 | `--no-mcp` | do not connect to MCP servers |
+| `--trust-project` | trust the project (its MCP servers load; remembered, like `mora trust`) |
 | `--no-lsp` | no language servers: no `lsp` tool, no diagnostics after edits |
 | `--no-rules` | do not load stream rules (`.mora/rules`) |
+| `--no-hooks` | do not run lifecycle hooks (see Lifecycle hooks) |
 | `--no-memory` | no memory tools and no Memories section in the system prompt |
 | `--advisor P/M`, `--advisor-every turn\|tool_batch` | second model that reviews turns and injects guidance (also `advisor` in `config.json`) |
+| `--vision-model P/M` | model that describes images for models that cannot see them (also `vision.model` in `config.json`; see Images) |
 | `--orchestrator`, `--planner P/M[,..]`, `--executor P/M[,..]`, `--no-orchestrator` | planner/executor mode: a strong model plans and reviews, a cheap one edits (also `orchestrator` in `config.json`; `--planner`/`--executor` imply `--orchestrator`; a missing one is `--model`) |
 | `--subagent-depth N` | levels of subagents the `task` tool allows (default 1; 0 removes the tool) |
 | `--base-url URL --wire openai\|anthropic --api-key-env VAR` | define the `--model` provider as any compatible endpoint (local servers, mocks) |
@@ -184,26 +189,29 @@ an unknown `/name` is sent unchanged. `mora config` lists everything that was di
 }
 ```
 
+Other sections: `web_search` (see [web_search tool](#web_search-tool)), `lsp`, `advisor`, `vision`, `orchestrator`,
+`compaction`.
+
 `/provider` in the interactive UI edits this file for you: pick a provider and a model (saved as
 `default_model`), or add a custom provider with a short form (id, wire, base URL, the *name* of the
 key variable, optional model; mora never asks for or stores the key). `/provider remove <id>` deletes a
 provider of `config.json`. Other keys of the file are kept as they are; the file is rewritten atomically
 with 2-space indentation, and an invalid file is never overwritten.
 
-`/settings` is an interactive panel over the same file, grouped under Model, Agent, Compaction, Advisor,
+`/settings` is an interactive panel over the same file, grouped under Model, Agent, Compaction, Advisor, Orchestrator, Vision,
 Interface and Info. Every row is edited in place with an inline control: toggles `[on]`, choices
 `‹ hashline ›`, numbers `‹ 16384 ›` and models `name ▸`. Up/Down select; Left/Right change the value
 (toggles flip, choices cycle, numbers step: reserve and keep-recent tokens by 1024, the context window
 through 8k, 16k, 32k, 64k, 128k, 200k, 256k, 400k and 1M; Shift/Alt+arrow or PageUp/PageDown step ten
 times as far), clamped to what is valid (the window must exceed reserve + keep). Space toggles; Enter
-cycles a choice, opens the shared model picker on the Model and Advisor model rows (also Right; Esc comes
+cycles a choice, opens the shared model picker on the Model, Advisor model and Vision model rows (also Right; Esc comes
 back to the same row), opens the `/provider` picker on Providers, and types an exact value into the
 row on the number rows and Shell (empty unsets). `r`, Delete or Backspace reset a row to its default
 (the key is removed from `config.json`). Each change is saved at once, only that key (nested ones as
 nested objects), and the row shows a `saved` mark for a moment; held-down number steps are written
 once, 0.4 s after the last one. Unset rows show the default dimmed with `default`; the selected row's
 description is shown under the rows. The model, show thinking, compaction and the token numbers apply
-at once; edit mode, routing, shell and the advisor say `(next start)`. LSP servers and the advisor prompt
+at once; edit mode, routing, shell, the advisor and the vision model say `(next start)`. LSP servers and the advisor prompt
 are edited in `config.json` directly. The panel scrolls with the selection on short terminals.
 
 Prompt-cache routing: providers such as OpenCode Go key their prompt cache on a session header
@@ -220,9 +228,40 @@ Context windows and compaction can also be set in `config.json`: `"context_windo
 the file.
 
 Sessions are JSONL files at `$MORA_HOME/sessions/<cwd-slug>/<timestamp>_<id>.jsonl`: a header line
-(`type`, `version`, `id`, `cwd`, `created`) and one line per message with `id` and `parent_id`
-(a linear chain for now; the ids make a tree possible later). Besides messages a file can hold
-`compaction` entries and `custom` entries (see below); both carry a `data` object.
+(`type`, `version`, `id`, `cwd`, `created`; a fork adds `parent_session` and `parent_entry`) and one
+line per message with `id` and `parent_id`. Besides messages a file can hold `compaction` entries and
+`custom` entries (see below); both carry a `data` object.
+
+### Session tree, undo and checkpoints
+
+Entries form a tree through `parent_id`. Going back (`/undo`, `/rewind`) does not delete anything: it
+appends a `custom` entry with `custom_type: "leaf"` that names the entry the conversation continues
+from, so the next messages become a new branch of the same file. Loading (`--continue`, `/resume`)
+follows the active branch only: compaction entries, the todo list and fired rules are taken from the
+entries on the path to the active leaf, so a compaction on an abandoned branch does not leak into
+the current one. Files without leaf entries are one linear branch and load as before.
+
+**File checkpoints** (the model of Claude Code's `/rewind`): before `write`, `edit`, `hashline_edit`
+and the files of an `lsp` rename change a file, mora copies its previous content (or notes that it
+did not exist) once per user message, in
+`<session dir>/<session id>.d/checkpoints/<user entry id>/` (plain file copies, so big and binary
+files are fine). **Files changed by `bash` are not tracked**, and neither are changes you make
+yourself. Subagent edits belong to the message that started the `task` (unless it runs in an isolated
+worktree). Tools still work without a session: the checkpoint call is a no-op outside an agent.
+
+| Operation | Does |
+| --- | --- |
+| `/undo` | back to before the last message: files changed since are restored from the checkpoints, the conversation returns to the entry before it, and the message text goes back into the editor |
+| `/retry` | `/undo`, then sends the same message again |
+| `/rewind` | picker of the branch's user messages (newest first), then what to put back: conversation and files, conversation only, or files only |
+| `/fork` | copies the active branch into a new session file (header names the parent session and entry) and continues there; the checkpoints come along, so `/undo` works in the fork |
+
+A file whose content is not what mora last wrote there (you edited it meanwhile) is **skipped** and
+listed in the message: nothing of yours is overwritten. From code: `agent.turns()` (user messages,
+newest first), `agent.rewind(entry_id, rewind.Mode.Both | Conversation | Code)` returning a
+`rewind.Report` (`text`, `restored`, `removed`, `conflicts`, `message()`), `agent.undo()`,
+`agent.retry()` and `JsonlStore.fork()`. Print mode: `mora -c --fork -p "..."` forks the latest
+session before running (the original stays as it was).
 
 ## Interactive mode
 
@@ -259,11 +298,11 @@ it (nothing is printed twice).
 | Ctrl+A/E, Alt+B/F, Ctrl+W, Ctrl+U/K, Alt+Backspace | editing |
 
 Large pastes (more than 10 lines or 1000 characters) show as `[paste #1 +42 lines]` and are
-expanded when sent.
+expanded when sent. Images show as `[image #1 name.png]` (see Images).
 
 Menus and pickers show as many rows as fit above the input box (3 to 20 for pickers) and scroll:
 a dim `↑ 12 more  ↓ 40 more` line says how many rows are out of view. The **model picker** (`/model`,
-the Model and Advisor model rows of `/settings`) lists the models of every provider grouped under
+the Model, Advisor model and Vision model rows of `/settings`) lists the models of every provider grouped under
 the provider's name; catalogs that are still loading show `loading models…` and fill in as they
 arrive, a provider that fails shows a dim error row. Type to filter, or type `provider/model` and
 press Enter when nothing matches to use an id by hand. The advisor picker has an `off` row first
@@ -274,7 +313,8 @@ providers with wire, base URL and key status, then of its models; the choice is 
 in `config.json`; "+ Add a custom provider…" runs a form, Esc cancels it; `/provider remove ID` for
 providers of `config.json`), `/settings` (interactive panel of the settings saved in `config.json`: Up/Down select,
 Left/Right change, Enter edits or picks, Space toggles, `r` resets, Esc closes), `/new`,
-`/resume` (sessions of this directory, newest first), `/compact [focus]`, `/todo`, `/copy` (last
+`/resume` (sessions of this directory, newest first), `/undo`, `/retry`, `/rewind`, `/fork` (see
+Session tree, undo and checkpoints), `/compact [focus]`, `/todo`, `/copy` (last
 answer to the clipboard through OSC 52), `/hotkeys`, `/quit` (`/exit`). Prompt templates appear as
 `/name` and skills as `/skill:name`. `@path` completes files of the project (`.gitignore`
 respected). `!cmd` runs a shell command with the bash tool, shows the output and adds it to the
@@ -284,6 +324,79 @@ conversation (it is sent with your next message); `!!cmd` only shows it.
 Shift+Enter is usually not distinguishable from Enter: use **Ctrl+J** for a newline.
 
 ## Features
+
+### Images
+
+Models can see images: PNG, JPEG, GIF and WebP, detected by their magic bytes, at most 3.75 MiB per file (5 MB as base64, what Bedrock-backed gateways accept) and 8000 px on a side
+(a bigger file, an over-wide image or another format is a clear error; the size is read from the header).
+At most 20 images go into one request (the newest; older ones become an `[image omitted: ...]` text),
+and a model that rejects images gets placeholders (or descriptions from the vision model) and the
+request is retried once instead of the session failing for good. An image is stored base64-encoded in the message
+(`images` list with `media_type`, `data`, `name` in the session JSONL), so sessions stay self-contained
+and old session files without it still load. Ways in:
+
+- **`read`** on an image file returns the text `[image path, N KB]` plus the image (a file with an image
+  extension whose bytes are not an image is read as text). Over ACP the client's text buffers are used
+  for text files only; images are always read from disk.
+- **MCP** tool results with `image` blocks become images of the tool result.
+- **Print mode**: `mora -p "what is wrong here?" --image shot.png --image other.jpg`.
+- **Interactive UI**: `@path/to/img.png` (Tab-completing an image path in the `@` menu, or typing it)
+  attaches the image; pasting or dropping a file path that is an image (plain, quoted, `\ `-escaped or
+  `file://`) attaches it. Attachments show as `[image #1 name.png]` in the editor, are atomic like paste
+  markers and are sent with the message (only when mora is idle).
+- **ACP**: `image` content blocks in `session/prompt` (advertised as `promptCapabilities.image`);
+  resumed sessions replay them as image chunks.
+
+On the wire, Anthropic gets `{"type":"image","source":{"type":"base64",...}}` blocks in user messages
+(before the text) and inside `tool_result` content. OpenAI chat completions gets `image_url` parts with a
+`data:` URL in user messages; a `tool` message cannot hold images there, so the tool messages of a batch
+keep their text and one user message with the images, each group labeled with its tool call, follows the
+last of them. Compaction counts an image as 1500 tokens and sends the summarizer a placeholder line instead
+of the bytes. When the provider answers that the model does not accept images, mora reports
+"this model does not accept images; remove the image or switch to a vision-capable model".
+
+#### Models that cannot see images (vision model)
+
+When the model in use takes no images, mora turns every image of the outgoing messages into text
+before each model call (on a copy: the stored history keeps the image, and a later switch to a
+vision-capable model sends it again). With a vision model configured, that model describes each image
+once (system prompt: describe it for a coding assistant that cannot see, transcribe text, code and
+errors exactly, describe the UI layout, at most about 300 words; the user's message is given as
+context) and the main model gets `[image: shot.png] <description>`. Without one, the image becomes a
+placeholder saying the model cannot see images and pointing at `vision.model`, and a `Warning` event
+is shown once per model.
+
+```json
+"vision": {"model": "openrouter/google/gemini-2.5-flash", "models": {"opencode-go/glm-5.1": false}}
+```
+
+`--vision-model P/M` overrides `vision.model`; the `/settings` panel has a Vision model row (same
+picker as the advisor's, with an `off` row). ACP sessions and subagents use the same settings.
+
+Whether a model takes images is decided in this order:
+
+1. `vision.models`: `"provider/model": true|false` in `config.json`.
+2. A provider refusal earlier in the run (the image-unsupported error above), when a vision model is
+   configured: the model counts as text-only from then on, the images are converted and that call is
+   retried once.
+3. The provider's `/models` catalog when it lists input modalities (OpenRouter:
+   `architecture.input_modalities` contains `image`; also a top-level `input_modalities` or
+   `modalities.input`). The catalog is only fetched when a message holds an image.
+4. A short list of model families: ids containing `claude`, `gpt-4o`, `gpt-4.1`, `gpt-5`, `gemini`,
+   `grok-4`, `kimi-k2.5`, `kimi-k2.6`, `pixtral`, `llava`, `qwen...vl` and `glm-<n>v` take images,
+   `deepseek` (without `vl`) does not.
+5. Anything else is assumed to take images (the behaviour without this feature).
+
+Descriptions are cached by the SHA-256 of the image data, in memory and as session entries
+(`custom_type` `image_description`, `value` `{hash, text}`), so later turns and resumed sessions send
+the very same text (prompt caching stays stable) and a session never describes an image twice. A
+description that fails becomes a note in the text and a `Warning`, and is not cached. The tokens of
+the vision calls are part of `Outcome.usage` and reported as `Outcome.vision` (`--json`
+`agent_end.vision_usage`, `-v` done line).
+
+With a vision model configured the **`look_at_image`** tool is available (also to vision-capable main
+models): `look_at_image {path, question}` asks the vision model a specific question about an image
+file and returns its answer. Its tokens count as subagent tokens (`Outcome.children`).
 
 ### Compaction
 
@@ -406,6 +519,94 @@ gets a short `# Memories` section: a hint that `memory_search` exists and the pi
 that fit in about 400 tokens (built once, so the prompt stays cache-stable). `--no-memory` removes the
 tools and the section. Subagents get the tools and the section too.
 
+### Lifecycle hooks
+
+mora runs user commands at points of the agent's life, in the shape of Claude Code's and Codex's
+`hooks.json` (`agent/hookcfg`, `hookrun`, `cmdhooks`):
+
+```json
+{"hooks": {
+  "PreToolUse": [{"matcher": "Bash|Edit",
+                  "hooks": [{"type": "command", "command": ".mora/hooks/check.sh", "timeout": 60}]}],
+  "Stop": [{"hooks": [{"type": "command", "command": "./run-tests.sh"}]}]
+}}
+```
+
+Files, lowest priority first (all of them run, in this order, identical commands once):
+`$MORA_HOME/hooks.json`, the `hooks` key of `$MORA_HOME/config.json`, then the project's
+`.mora/hooks.json` and the `hooks` key of `.claude/settings.json`. `~/.claude/settings.json` is never
+read (its hooks expect Claude Code). **Project files load only when the project is trusted** (see
+[Project trust](#project-trust)). `--no-hooks` turns everything off.
+Hooks work in print mode, the TUI and ACP; subagents run the tool hooks only.
+
+| Event | Fires | Matcher is matched against |
+| --- | --- | --- |
+| `PreToolUse` | before a tool runs | the tool name |
+| `PostToolUse` | after a tool ran | the tool name |
+| `UserPromptSubmit` | the user's prompt, before it is recorded | (none) |
+| `Stop` | the model gave a final answer | (none) |
+| `SessionStart` | before the first run of a session (`startup`, `resume`, `clear` after `/new`; again as `compact` after a compaction) | the source |
+| `SessionEnd` | print mode ends, TUI quits or `/new`, an ACP session closes | the reason |
+| `PreCompact` | before compaction (`manual` or `auto`) | the trigger |
+
+Only `"type": "command"` handlers exist. The command runs in the shell of the `bash` tool, in the
+working directory, with `CLAUDE_PROJECT_DIR` and `MORA_PROJECT_DIR` set, a 60 s default `timeout`
+(seconds; the process group is killed at the timeout and on abort), and one JSON object on standard
+input: `session_id`, `transcript_path` (when there is a session file), `cwd`, `permission_mode`,
+`hook_event_name`, plus `tool_name`, `tool_input`, `tool_use_id` (tool events), `tool_response`
+(`content`, `is_error`; PostToolUse), `prompt` (UserPromptSubmit), `stop_hook_active` and
+`last_assistant_message` (Stop), `source`, `reason`, `trigger`. `tool_name` is the Claude Code name
+(`bash` is `Bash`, `read` `Read`, `write` `Write`, `edit` and `hashline_edit` `Edit`, `grep` `Grep`,
+`find` `Glob`, `ls` `LS`, `web_fetch` `WebFetch`, `web_search` `WebSearch`, `task` `Task`, `todo`
+`TodoWrite`, `mcp__*` unchanged); mora's own name is in `mora_tool_name`, and `tool_input` also gets
+`file_path` next to `path`.
+
+Matchers: empty, `*` or missing match everything; letters, digits, `_`, `-` and `|` / `,` are an exact
+list (`Bash|Edit`); anything else is an unanchored regex (`mcp__memory__.*`). A tool matches under its
+mora name and its Claude Code name.
+
+Results, as in Claude Code: exit `0` is fine (stdout is read as JSON when it is one object; for
+`UserPromptSubmit` and `SessionStart` any other stdout becomes context). Exit `2` blocks, with stderr
+as the reason: `PreToolUse` refuses the call (the model sees the reason), `UserPromptSubmit` drops the
+prompt, `Stop` makes the agent continue with the reason as a `<system-reminder>` message (not a user turn for undo and retry) (at most 3 times per
+run), `PreCompact` skips the compaction, and for `PostToolUse` the reason is appended to the tool
+result. Other exit codes, timeouts and start failures are non-blocking (shown with `--verbose`).
+JSON fields: `hookSpecificOutput.permissionDecision` (`deny` blocks; `ask` is treated as a refusal that
+says so, because there is no prompt to route to), `permissionDecisionReason`,
+`hookSpecificOutput.updatedInput` (replaces the tool's arguments; a changed `file_path` becomes `path`), `additionalContext` (a
+`<system-reminder>` message, or appended to the result for tool events), `decision: "block"` with
+`reason`, `continue: false` with `stopReason` (ends the run after the tool, drops the prompt),
+`systemMessage`. For code, `hooks.Hooks` has the matching default methods (`on_prompt`, `on_stop`,
+`on_session_start`, `on_session_end`, `on_pre_compact`, `bind`) and `ToolDecision.AllowWith(arguments)`.
+
+### Background commands and live output (`bash`)
+
+`bash` takes `background: true`: the command starts in its own process group and the call returns
+at once with a job id (`j1`, `j2`, ...) and whatever the command printed in its first second. Two more
+tools manage the jobs (`tools/jobs`, `tools/bash_jobs`):
+
+- `bash_output {id?, wait?}` returns the output produced since the last read plus the status
+  (`[running]`, `[exited N]` or `[killed]`). `wait` (seconds, at most 300) waits until the job exits or
+  new output arrives. Without `id` it lists the jobs. Only the last 1 MB of a job's output is kept; a
+  reader that fell behind is told how many bytes were dropped.
+- `bash_kill {id}` kills the job's whole process group and returns its last unread output. Windows has
+  no process groups for Colibri's `Options.group`, so there (for `bash_kill`, timeouts, aborts, session
+  close and command hooks) the tree is ended with `taskkill /T /F /PID <pid>` (`util/proc.colibri`).
+- Jobs belong to the conversation: `/new` and `/resume` stop the running ones (with a notice; `/fork`
+  keeps them), and exited jobs whose output was read are forgotten once more than 20 are listed.
+
+At most 16 jobs run at once. Every job is killed when the session ends: print mode finishes, the TUI
+quits, an ACP session is closed (tools have a `close()` hook; `Built.close` and the ACP session close
+call it, the `task` tool forwards it to its children's tools). An aborted run (Ctrl-C, `session/cancel`)
+stops the running tool call but leaves background jobs alone.
+
+Foreground commands report their output while they run: the agent emits `ToolProgress(call_id, text)`
+events (at most about ten per second; a tool reports through `ToolContext.on_progress`). The TUI shows
+the last five lines under the running tool, `--json` prints `{"type":"tool_progress","id":...,"text":...}`
+and ACP sends a `tool_call_update` with status `in_progress` and the latest chunk. A foreground command
+that exits while a program it started still holds its output pipes returns 0.3 s later and that group is
+ended.
+
 ### Parallel tools
 
 When the model returns several tool calls they run concurrently (coroutines), with Pi's semantics:
@@ -461,6 +662,22 @@ plain text, JSON, XML and markdown pass through, other types are an error. Outpu
 `max_chars` (default 20000, max 200000) with a note saying how much was dropped. Default timeout 30 s
 (max 120); the abort handle cancels the request.
 
+### web_search tool
+
+`web_search {query, limit?}` returns a numbered list (title, URL, snippet); `limit` defaults to 8, max 20.
+Read a promising result with `web_fetch`. Backends (`tools/web_search.colibri`):
+
+| provider | needs | request |
+| --- | --- | --- |
+| `brave` | `BRAVE_API_KEY` | `GET https://api.search.brave.com/res/v1/web/search?q=..&count=N`, header `X-Subscription-Token` |
+| `exa` | `EXA_API_KEY` | `POST https://api.exa.ai/search` `{query, numResults, contents: {text: {maxCharacters}}}`, header `x-api-key` |
+| `duckduckgo` | nothing | `GET https://html.duckduckgo.com/html/?q=..`, result links and snippets parsed, the `uddg` redirect decoded (can be rate limited by DuckDuckGo) |
+
+`auto` (default) is Brave when `BRAVE_API_KEY` is set, else Exa when `EXA_API_KEY` is set, else DuckDuckGo.
+`$MORA_HOME/config.json`: `{"web_search": {"provider": "auto", "enabled": true}}`; `"enabled": false`
+removes the tool, an unknown provider is a config error. 20 s timeout, the abort handle cancels the
+request, it runs in parallel with other tools. The planner of orchestrator mode may use it by default.
+
 ## MCP servers
 
 mora is an MCP client (`mcp/`): stdio servers (spawned in their own process group, newline-delimited
@@ -480,10 +697,37 @@ priority first, `~/.mora/mcp.json`, `./.cursor/mcp.json`, `./.mcp.json` (Claude 
 `${VAR}` / `${VAR:-default}` are expanded from the environment, `"disabled": true` skips an entry,
 `timeout` is seconds per tool call (default 120). Every server's tools become mora tools named
 `mcp__<server>__<tool>` with the server's `inputSchema`; text results are returned as text, images and
-audio become a one-line placeholder (mora has no image input yet), `isError` results are error results.
-All servers are connected at startup in parallel; one that fails to start or answer is skipped with a
+audio become a one-line placeholder; PNG, JPEG, GIF and WebP images (up to 3.75 MB) are passed to the model as real images
+(see Images); `isError` results are error results.
+**Trust.** Project files are repo-supplied and start programs, so they only load for a trusted project;
+`~/.mora/mcp.json` (user level) always loads. See [Project trust](#project-trust). All servers are connected at startup in parallel; one that fails to start or answer is skipped with a
 warning on stderr. `--no-mcp` turns the feature off. The servers are shut down (stdin closed, then
 the process group killed) when the run ends.
+
+### Project trust
+
+A cloned repository must not run commands just because you opened it. Decisions are kept per project
+root (the git root of the working directory, else the directory) in `$MORA_HOME/trust.json`
+(`{"projects": {"/abs/path": "trusted"|"untrusted"}}`); a project with no entry is *unknown*
+(`resources/trust.colibri`, `trust.project_trusted(home, cwd)`). The gate covers everything in a
+repository that starts programs: the project MCP files and the project hook files (`.mora/hooks.json`,
+`hooks` in `.claude/settings.json`).
+
+| situation | project MCP files (`.mcp.json`, `.cursor/mcp.json`, `mcp.json`, `.mora/mcp.json`) and hook files |
+| --- | --- |
+| trusted, or `MORA_TRUST_ALL=1` | loaded |
+| untrusted | skipped, silently |
+| unknown, interactive UI | asked once on the terminal before the UI starts (`y`/`yes` trusts, anything else records untrusted) |
+| unknown, print mode (`-p`) or `mora acp` | treated as untrusted; one stderr line names the skipped servers or hook files and how to trust |
+
+```console
+$ mora trust [DIR]            # trust the project of DIR (default: the current directory)
+$ mora trust --remove [DIR]   # forget the decision (back to unknown)
+# `trust` is the subcommand only as the first word, with at most one directory and no -p;
+# `mora trust the new plan` and `mora -p "..." trust x` are prompts
+$ mora -p "..." --trust-project   # trust this project (remembered) and run
+$ MORA_TRUST_ALL=1 mora -p "..."  # CI: trust every project
+```
 
 ## Subagents (`task` tool)
 
@@ -538,7 +782,7 @@ other flags go before `acp` (`mora --model p/m --no-session acp`); logs go to st
 
 | ACP | mora |
 | --- | --- |
-| `initialize` | protocol version 1; `loadSession`, `sessionCapabilities` (`resume`, `close`), `promptCapabilities.embeddedContext`, `mcpCapabilities.http`; no auth methods (`authenticate` is a no-op) |
+| `initialize` | protocol version 1; `loadSession`, `sessionCapabilities` (`resume`, `close`), `promptCapabilities` (`image`, `embeddedContext`), `mcpCapabilities.http`; no auth methods (`authenticate` is a no-op) |
 | `session/new {cwd, mcpServers}` | a session in `cwd` with the built-in tools, mora's own `mcp.json` servers plus the client's (stdio and http), the `task` tool; session files as usual |
 | `session/resume` | reopens the stored session like `session/load`, but sends no replay (the client keeps its own history); the context is back for the next prompt |
 | `session/set_config_option` | `configId: "model"`, `value: "provider/model"` (any model of a known provider; `-32602` otherwise): the session's following model calls use it, without fallbacks. `session/new`, `session/load` and `session/resume` list the option in `configOptions` (category `model`, a select; the current model is always among its values) |
@@ -579,8 +823,7 @@ Tool call ids are `t<turn>:<call id>` (unique per session, since models reuse ca
 calls add the task path, `t<turn>:<task>:<call id>`, and their titles are prefixed `[agent]`; their
 text is not streamed. Paths in titles, locations, diffs and `fs/*` requests are absolute and in the
 platform's native form (`E:\proj\a.txt` on Windows). The text of `read` results shown to the client has
-the hashline anchors (`12:a3f|`) removed; the model still gets them. Not implemented: terminals (`bash` runs locally), `session/list`, images and
-audio in prompts, slash commands, other config options than the model.
+the hashline anchors (`12:a3f|`) removed; the model still gets them. Not implemented: terminals (`bash` runs locally), `session/list`, audio in prompts, slash commands, other config options than the model.
 
 A session gets the same setup as the CLI: memory tools and the Memories prompt section (`--no-memory`),
 the `lsp` tool and diagnostics appended to edit results (`--no-lsp`, `lsp` in `config.json`), stream rules
@@ -606,6 +849,7 @@ Providers are data (`ai/providers.colibri`, `ProviderSpec`):
 | --- | --- | --- | --- |
 | `opencode-go` | OpenAI `…/inference/go/openai/v1/chat/completions`, Anthropic `…/inference/go/anthropic/v1/messages` | `OPENCODE_API_KEY` (Bearer), else the OpenCode CLI's `auth.json` (see below) | sends `User-Agent: mora/0.1.0` and a stable `x-opencode-session: <session id>`; model ids containing `claude` use the Anthropic wire |
 | `command-code` | `…/provider/v1/chat/completions`, `…/provider/v1/messages` | `COMMAND_CODE_API_KEY` or `COMMANDCODE_API_KEY`, else `~/.commandcode/auth.json` | wire chosen from `GET /models` `supported_endpoints` (once per run, cached), `claude` models fall back to `/messages` |
+| `openrouter` | OpenAI `https://openrouter.ai/api/v1/chat/completions`, catalog `…/api/v1/models` (`context_length`) | `OPENROUTER_API_KEY`, else the `openrouter` entry of the OpenCode CLI's `auth.json` | model ids are `openrouter/<vendor>/<model>` (e.g. `openrouter/anthropic/claude-sonnet-4.5`); sends the app-attribution headers `HTTP-Referer: https://github.com/jalatodeguerra/mora` and `X-Title: mora`; explicit `cache_control` breakpoints are sent (OpenRouter passes them to Anthropic and Gemini models, others cache on their own); cache reads/writes come from `prompt_tokens_details.cached_tokens` / `cache_write_tokens`, reasoning from `delta.reasoning` |
 | any (`--base-url`, `config.json`) | OpenAI-compatible or Anthropic-compatible | optional env var | Anthropic-compatible uses `x-api-key` |
 
 **OpenCode CLI credentials.** When `OPENCODE_API_KEY` is unset, `opencode-go` reads the key from the
@@ -635,22 +879,22 @@ context overflow is detected, everything else is final.
 
 ```
 main.colibri            entry point
-cli/                    app.colibri (flags, wiring), config.colibri, prompt.colibri, render.colibri
+cli/                    app.colibri (flags, wiring), attach.colibri (image attachments), config.colibri, prompt.colibri, render.colibri
 tui/                    interactive UI: app (event loop), question (the ask_user panel), commands (slash/menus/queue/footer), sources, transcript (events to items), markdown, editor, screen (inline renderer), ansi, text, history
 ai/                     provider layer (imports only util): types, request, sse, wire_openai,
-                        wire_anthropic, parser (interface), providers (specs/registry/keys/wire choice),
+                        wire_anthropic, image (image files), parser (interface), providers (specs/registry/keys/wire choice),
                         errors, stream (the entry point: prepare + stream)
 mcp/                    MCP client: jsonrpc (framing, SSE, result flattening), config, client (stdio + HTTP),
                         tools (McpTool, connect_all)
 subagent/               the task tool: agents (types, discovery), sessions (linked child sessions), worktree (git isolation), task_tool
 acp/                    ACP server: proto (wire format and mapping), server (sessions, permissions, client fs); cli/acp_cmd wires it
-agent/                  the loop: tool (Tool interface), hooks, store (SessionStore, MemoryStore),
+agent/                  the loop: tool (Tool interface), hooks, hookcfg/hookrun/cmdhooks (command hooks from hooks.json), store (SessionStore, MemoryStore),
                         events, provider (ModelBackend interface), loop (Agent), compaction, todo, ask (Asker interface),
-                        rules (stream rules), advisor
+                        rules (stream rules), advisor, vision (images for text-only models), checkpoint (file checkpoints), rewind (undo / rewind types)
 memory/                 store.colibri: the memory JSONL files, search, prompt section
-tools/                  read write edit hashline bash grep find ls todo ask_user web_fetch html, support (schemas, globs), all
-resources/              frontmatter, skills, context (AGENTS.md/CLAUDE.md), templates (slash commands)
-session/                jsonl.colibri: SessionStore on JSONL files
+tools/                  read write edit hashline bash (jobs, bash_jobs: background commands) grep find ls todo ask_user web_fetch web_search look_at_image html, support (schemas, globs), all
+resources/              frontmatter, skills, context (AGENTS.md/CLAUDE.md), templates (slash commands), trust (project trust store and gate)
+session/                jsonl.colibri: SessionStore on JSONL files (branches, fork); rewind_test.colibri: undo/fork tests
 util/                   abort (cancellation), jsonx (deterministic JSON)
 tests/e2e/              run.sh + mock_server.py: the real CLI against a mock provider
 tests/fixtures/         mcp_server.py (a tiny MCP server) and acp_client.py (an ACP test client) used by the tests
@@ -680,7 +924,9 @@ agent.abort()                          // from another coroutine: closes the str
 
 Hooks (`agent/hooks.colibri`) have default methods, so implement only what you need:
 `before_tool` (`Allow` / `Deny(reason)`), `after_tool` (`Keep` / `Replace(result)` / `Stop(reason)`),
-`transform_context` (what the model sees; the stored history is untouched).
+`transform_context` (what the model sees; the stored history is untouched). A `Chain` asks the hooks in
+order and stops at the first `Deny`; command hooks come first, so a permission prompt (ACP) shows the
+call as the hooks rewrote it, and a refused call is never prompted.
 
 ## Development
 
@@ -693,8 +939,7 @@ $ tests/e2e/run.sh       # end-to-end against the mock provider (needs python3)
 
 ## Not done yet
 
-In the interactive UI: live output of a running `bash` command (events carry none; the live area shows a timer only), linking a `task` call to its subagent, Ctrl+Z and an external editor (Colibri #224/#225). A session tree UI (entries carry `parent_id` but only one linear branch is
-written), image input, extended-thinking signatures on the Anthropic wire (thinking is not requested,
+In the interactive UI: linking a `task` call to its subagent, Ctrl+Z and an external editor (Colibri #224/#225). A browser for abandoned branches (they stay in the file; rewind and fork work on the active branch), undo over ACP, image output, steering a running turn with an image, extended-thinking signatures on the Anthropic wire (thinking is not requested,
 so none are needed), model-catalog lookup of context windows (windows come from flags and
 `config.json`), splitting a single huge turn when compacting, token streaming to stdout (line-granular because Colibri cannot flush partial lines, see
 NOTES-colibri-gaps.md).

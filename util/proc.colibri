@@ -15,6 +15,19 @@ pub fn wait_exit(child: process.Child, secs: float) -> bool {
     }
 }
 
+/// The arguments of `taskkill` that end process `pid` and every process it started.
+pub fn taskkill_args(pid: int) -> List[str] => ["/T", "/F", "/PID", "{pid}"]
+
+/// Ends `child` and everything it started. On Unix a child started with `Options.group` is killed
+/// with its whole process group by `Child.kill`; Windows has no such groups (the option does
+/// nothing there), so the tree is ended with `taskkill /T /F /PID`, then the child itself.
+pub fn kill_tree(child: process.Child) {
+    if platform.is_windows() {
+        let _ = process.run("taskkill", taskkill_args(child.id()))
+    }
+    let _ = child.kill()
+}
+
 fn report_exit(child: process.Child, done: Channel[bool]) {
     let _ = child.wait()
     done.send(true)
@@ -38,4 +51,15 @@ test "wait_exit: true for a program that ends, false (and the program lives) for
     assert(slow.try_wait().expect("poll").is_none())
     let _ = slow.kill()
     assert(wait_exit(slow, 5.0))
+}
+
+test "taskkill ends the whole tree by pid" {
+    assert_eq(taskkill_args(4242), ["/T", "/F", "/PID", "4242"])
+}
+
+test "kill_tree ends a child on this platform" {
+    let sh = platform.resolve_shell()
+    let child = process.spawn(sh.program, with_arg(sh.args, "sleep 30")).expect("spawn")
+    kill_tree(child)
+    assert(wait_exit(child, 2.0))
 }

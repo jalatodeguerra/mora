@@ -5,15 +5,18 @@ import ai.history
 import ai.request
 import ai.types
 import agent.advisor
+import agent.checkpoint
 import agent.compaction
 import agent.events
 import agent.hooks
 import agent.orchestrator
 import agent.provider
+import agent.rewind
 import agent.rules
 import agent.store
 import agent.todo
 import agent.tool
+import agent.vision
 import memory.store as memstore
 import util.abort
 import util.jsonx
@@ -32,6 +35,8 @@ pub struct AgentConfig {
     pub on_event: fn(events.Event) = fn(e) {}
     pub cwd: str = "."
     pub session_id: str = ""
+    /// Path of the session file (given to hooks as `transcript_path`); empty without one.
+    pub transcript_path: str = ""
     /// The value of the session (cache routing) header, when it is not `session_id`: subagents
     /// send their parent's, so the provider's prompt cache is shared with it.
     pub routing_id: str = ""
@@ -51,9 +56,17 @@ pub struct AgentConfig {
     /// Orchestrator mode (see `agent.orchestrator`): planner and executor models take turns. When
     /// set, the advisor is not used.
     pub orchestrator: orchestrator.Settings? = none
+    /// The auxiliary vision model and image capability overrides (see `agent.vision`). Images are
+    /// converted to text for models that cannot see them.
+    pub vision: vision.Settings = vision.Settings {}
     /// The session's memory notes (`memory.store.notes_block`), a `<system-reminder>` user message
     /// recorded before the first prompt of a new session. Never part of `system`.
     pub memories: str = ""
+    /// Keep file checkpoints (see `agent.checkpoint`) in the store's checkpoint directory, if it
+    /// has one. A subagent turns this off and reports its file changes to `before_write` instead.
+    pub checkpoints: bool = true
+    /// Called with a file's path before a tool changes it, in addition to the checkpoints.
+    pub before_write: fn(str) = fn(p) {}
 }
 
 /// Mutable bookkeeping of one `run`.
@@ -81,7 +94,15 @@ class RunState {
     fail_streak: int = 0
     /// Executor tool batches since the last handoff.
     exec_steps: int = 0
+    /// Times a Stop hook made the run go on.
+    stop_continues: int = 0
 }
+
+/// Most times Stop hooks can keep one run going after a final answer.
+const MAX_STOP_CONTINUES = 3
+
+/// A hook-provided note in the form of the other injected reminders.
+fn hook_reminder(text: str) -> str => "<system-reminder>\n{text}\n</system-reminder>"
 
 /// Most extra turns the advisor can cause by objecting to a final answer, per run.
 const MAX_FINAL_ADVICE = 2
@@ -120,6 +141,8 @@ pub class Agent {
     /// Session entry id of each message of `history` (the compaction entry's id for the summary).
     history_ids: List[str] = []
     steering: List[str] = []
+    /// Images attached to the prompt of the run being started (`run_with_images`).
+    prompt_images: List[types.Image] = []
     current: abort.Abort = abort.Abort.new()
     /// Assistant usage before this index describes a context that was since compacted.
     usage_from: int = 0
@@ -136,15 +159,34 @@ pub class Agent {
     rule_hit: rules.Rule? = none
     /// Whether the last tool batch had a real tool failure (orchestrator error escalation).
     batch_failed: bool = false
+    /// The SessionStart hooks have run for this agent.
+    started: bool = false
+    /// The `source` the SessionStart hooks get (`clear` for an agent made by `/new`); empty: it is
+    /// `startup` for an empty history and `resume` otherwise.
+    start_source: str = ""
+    /// File checkpoints of the turn in progress.
+    cp: checkpoint.Checkpoints = checkpoint.Checkpoints.new("")
+    /// Describes images for text-only models and caches the descriptions.
+    describer: vision.Describer
+    /// Tokens of the vision model in the current run (also part of the run's usage).
+    vision_usage: types.Usage = types.Usage {}
 }
 
 impl Agent {
     /// A fresh agent with an empty history.
-    pub fn new(cfg: AgentConfig) -> Agent => Agent { cfg: cfg }
+    pub fn new(cfg: AgentConfig) -> Agent {
+        let dir = if cfg.checkpoints { cfg.store.checkpoint_dir() } else { "" }
+        return Agent {
+            cfg: cfg,
+            cp: checkpoint.Checkpoints.new(dir),
+            describer: vision.Describer.new(cfg.backend, cfg.vision),
+        }
+    }
 
-    /// Loads the history from the store (for `--continue`). Returns the number of messages.
+    /// Loads the history from the store (for `--continue`): the active branch of the session
+    /// tree. Returns the number of messages.
     pub fn resume(self) -> Result[int] {
-        let entries = self.cfg.store.load()?
+        let entries = store.active_branch(self.cfg.store.load()?)
         let r = compaction.rebuild(entries)
         self.history = r.messages
         self.history_ids = r.ids
@@ -152,11 +194,98 @@ impl Agent {
         self.usage_from = r.usage_from
         self.files_read = r.read_files
         self.files_modified = r.modified_files
-        if let some(t) = r.todos {
-            self.todos.load(t)
+        match r.todos {
+            some(t) => self.todos.load(t)
+            none    => self.todos.load(json.Value.list([]))
         }
         self.fired_rules = r.rules
+        for e in entries {
+            if e.kind == store.KIND_CUSTOM
+                && (jsonx.get_str(e.data, "custom_type") or "") == vision.CUSTOM_TYPE {
+                if let some(v) = e.data.get("value") {
+                    if let some(k) = jsonx.get_str(v, "hash") {
+                        self.describer.load(k, jsonx.get_str(v, "text") or "")
+                    }
+                }
+            }
+        }
         return ok(self.history.len())
+    }
+
+    /// The user messages of the active branch, newest first: the points `rewind` can return to.
+    pub fn turns(self) -> Result[List[rewind.Turn]] {
+        let ts = rewind.turns(store.active_branch(self.cfg.store.load()?))
+        let out: List[rewind.Turn] = []
+        let mut k = ts.len()
+        while k > 0 {
+            k -= 1
+            out.push(ts[k])
+        }
+        return ok(out)
+    }
+
+    /// Goes back to just before the user message `entry_id` (an id from `turns`). `mode` picks
+    /// what is put back: the conversation (the active leaf moves to the entry before the message,
+    /// so what you type next starts a new branch; nothing is deleted), the files (restored from
+    /// the checkpoints of that message and every later one; a file whose content is not what mora
+    /// last wrote is skipped and listed), or both. Files changed by `bash` are not tracked. Do not
+    /// call it while a run is going. The report carries the message's text.
+    pub fn rewind(self, entry_id: str, mode: rewind.Mode) -> Result[rewind.Report] {
+        let branch = store.active_branch(self.cfg.store.load()?)
+        let all = rewind.turns(branch)
+        let mut at = -1
+        for (i, t) in all.iter().enumerate() {
+            if t.id == entry_id {
+                at = i
+            }
+        }
+        if at < 0 {
+            return err("`{entry_id}` is not a user message of this branch")
+        }
+        let report = rewind.Report { text: all[at].text, images: all[at].images, mode: mode }
+        if mode.code() {
+            report.tracked = !self.cp.dir.is_empty()
+            if report.tracked {
+                self.cp.finish()
+                let ids = all[at..all.len()].map(fn(t) => t.id)
+                let r = checkpoint.restore(self.cp.dir, ids, false)
+                report.restored = r.restored
+                report.removed = r.removed
+                report.conflicts = r.conflicts
+            }
+        }
+        if mode.conversation() {
+            let mut parent: str? = none
+            for e in branch {
+                if e.id == entry_id {
+                    parent = e.parent_id
+                }
+            }
+            self.cfg.store.append(
+                store.Entry {
+                    id: "",
+                    parent_id: parent,
+                    kind: store.KIND_CUSTOM,
+                    data: store.leaf_data(parent),
+                },
+            )?
+            self.resume()?
+        }
+        return ok(report)
+    }
+
+    /// Undoes the last user message: its conversation and the files changed since (see
+    /// `rewind`). The report's `text` is the message, for the UI to put back in the editor.
+    pub fn undo(self) -> Result[rewind.Report] {
+        let ts = self.turns()?
+        let last = ts.first() or return err("nothing to undo")
+        return self.rewind(last.id, rewind.Mode.Both)
+    }
+
+    /// `undo`, then sends the same message again (with its images).
+    pub fn retry(self) -> Result[events.Outcome] {
+        let r = self.undo()?
+        return ok(self.run_with_images(r.text, r.images))
     }
 
     /// Size of the context in tokens: the last reported usage plus an estimate of newer messages
@@ -211,6 +340,10 @@ impl Agent {
         if self.current.is_aborted() {
             self.current = abort.Abort.new()
         }
+        self.bind_hooks()
+        if let some(why) = self.cfg.hooks.on_pre_compact("manual", instructions) {
+            return err("compaction blocked by a hook: {why}")
+        }
         return self.do_compact("manual", instructions, true)
     }
 
@@ -260,11 +393,48 @@ impl Agent {
     pub fn run(self, prompt: str) -> events.Outcome {
         self.current = abort.Abort.new()
         self.child_usage = types.Usage {}
+        self.vision_usage = types.Usage {}
+        self.bind_hooks()
         let st = RunState { task: prompt }
         self.emit(events.Event.AgentStart)
         let outcome = self.drive(prompt, st)
+        self.cp.finish()
         self.emit(events.Event.AgentEnd(outcome: outcome))
         return outcome
+    }
+
+    /// Tells the hooks which session and abort handle this run uses.
+    fn bind_hooks(self) {
+        self.cfg.hooks.bind(
+            hooks.Session {
+                id: self.cfg.session_id,
+                transcript_path: self.cfg.transcript_path,
+                cwd: self.cfg.cwd,
+                abort: self.current,
+            },
+        )
+    }
+
+    /// Ends the session for the hooks (`SessionEnd`); call it once when the front end is done
+    /// with the agent. `reason`: `exit`, `clear`, `other`, ...
+    pub fn end(self, reason: str) {
+        // an aborted run leaves its handle aborted, and the hook processes would be killed on spawn
+        if self.current.is_aborted() {
+            self.current = abort.Abort.new()
+        }
+        self.bind_hooks()
+        self.cfg.hooks.on_session_end(reason)
+    }
+
+    /// Sets the SessionStart `source` of this agent's first run (`clear` after `/new`).
+    pub fn set_start_source(self, source: str) {
+        self.start_source = source
+    }
+
+    /// Like `run`, with images attached to the prompt message.
+    pub fn run_with_images(self, prompt: str, images: List[types.Image]) -> events.Outcome {
+        self.prompt_images = images
+        return self.run(prompt)
     }
 
     fn emit(self, ev: events.Event) {
@@ -276,6 +446,9 @@ impl Agent {
         self.history.push(m)
         self.history_ids.push(id)
         self.last_id = some(id)
+        if rewind.is_prompt(m) {
+            self.cp.begin_turn(id)
+        }
         return ok(())
     }
 
@@ -306,6 +479,10 @@ impl Agent {
             return
         }
         if !compaction.should_compact(self.context_tokens(), s) {
+            return
+        }
+        if self.cfg.hooks.on_pre_compact("auto", "").is_some() {
+            st.compact_failed = true
             return
         }
         match self.do_compact("threshold", "", false) {
@@ -431,6 +608,10 @@ impl Agent {
             // recorded after the compaction entry, so a resumed session rebuilds the same context
             let _ = self.record(pm)
         }
+        // the SessionStart hooks run again after a compaction (source `compact`)
+        if let some(ctx) = self.cfg.hooks.on_session_start("compact") {
+            let _ = self.record(types.Message.user(hook_reminder(ctx)))
+        }
         self.usage_from = self.history.len()
         self.files_read = done.read
         self.files_modified = done.modified
@@ -461,9 +642,10 @@ impl Agent {
         return events.Outcome {
             text: st.text,
             stop: stop,
-            usage: st.usage + self.child_usage,
+            usage: st.usage + self.child_usage + self.vision_usage,
             children: self.child_usage,
             advisor: st.advisor_usage,
+            vision: self.vision_usage,
             planner: st.planner_usage,
             steps: st.steps,
             reason: reason,
@@ -471,13 +653,52 @@ impl Agent {
     }
 
     fn drive(self, prompt: str, st: RunState) -> events.Outcome {
+        // taken at once so that an early return (a blocked prompt, a store error) cannot leak the
+        // images into the next run
+        let images = self.prompt_images
+        self.prompt_images = []
+        // decided before the memory notes are recorded: they would make a new session a `resume`
+        let source = if !self.start_source.is_empty() {
+            self.start_source
+        } else if self.history.is_empty() {
+            "startup"
+        } else {
+            "resume"
+        }
         if self.history.is_empty() && !self.cfg.memories.is_empty() {
             self.record(types.Message.user(self.cfg.memories)) or |e| {
                 return self.finish(st, types.StopReason.Error, some("cannot save message: {e}"))
             }
         }
-        self.record(types.Message.user(prompt)) or |e| {
+        if !self.started {
+            self.started = true
+            if let some(ctx) = self.cfg.hooks.on_session_start(source) {
+                self.record(types.Message.user(hook_reminder(ctx))) or |e| {
+                    return self.finish(
+                        st,
+                        types.StopReason.Error,
+                        some("cannot save message: {e}"),
+                    )
+                }
+            }
+        }
+        let mut prompt_context = ""
+        match self.cfg.hooks.on_prompt(prompt) {
+            Pass => {}
+            Block(why) => return self.finish(
+                st,
+                types.StopReason.Stop,
+                some("prompt blocked by a hook: {why}"),
+            )
+            Context(t) => prompt_context = t
+        }
+        self.record(types.Message.user_with(prompt, images)) or |e| {
             return self.finish(st, types.StopReason.Error, some("cannot save message: {e}"))
+        }
+        if !prompt_context.is_empty() {
+            self.record(types.Message.user(hook_reminder(prompt_context))) or |e| {
+                return self.finish(st, types.StopReason.Error, some("cannot save message: {e}"))
+            }
         }
         if let some(o) = self.cfg.orchestrator {
             o.state.pending = none
@@ -497,12 +718,34 @@ impl Agent {
                 let injected: List[str] = []
                 while !self.steering.is_empty() {
                     let s = self.steering.remove(0)
+                    let mut ctx = ""
+                    match self.cfg.hooks.on_prompt(s) {
+                        Pass => {}
+                        Block(why) => {
+                            self.emit(
+                                events.Event.Warning(
+                                    text: "steering message dropped, blocked by a hook: {why}",
+                                ),
+                            )
+                            continue
+                        }
+                        Context(t) => ctx = t
+                    }
                     self.record(types.Message.user(s)) or |e| {
                         return self.finish(
                             st,
                             types.StopReason.Error,
                             some("cannot save message: {e}"),
                         )
+                    }
+                    if !ctx.is_empty() {
+                        self.record(types.Message.user(hook_reminder(ctx))) or |e| {
+                            return self.finish(
+                                st,
+                                types.StopReason.Error,
+                                some("cannot save message: {e}"),
+                            )
+                        }
                     }
                     injected.push(s)
                 }
@@ -640,6 +883,15 @@ impl Agent {
                 } {
                     continue
                 }
+                if self.stop_hook(st, msg) or |e| {
+                    return self.finish(
+                        st,
+                        types.StopReason.Error,
+                        some("cannot save message: {e}"),
+                    )
+                } {
+                    continue
+                }
                 return self.finish(st, msg.stop, none)
             }
             let stopped = match self.run_tools(msg) {
@@ -656,6 +908,22 @@ impl Agent {
             let _ = self.advise(st, msg, false)
             self.after_batch(st, msg) or |e| {
                 return self.finish(st, types.StopReason.Error, some("cannot save message: {e}"))
+            }
+        }
+    }
+
+    /// Asks the Stop hooks whether the final answer `msg` may end the run; when one says to go
+    /// on, its reason is recorded as a user message. `true` when the run continues.
+    fn stop_hook(self, st: RunState, msg: types.AssistantMessage) -> Result[bool] {
+        if st.stop_continues >= MAX_STOP_CONTINUES {
+            return ok(false)
+        }
+        match self.cfg.hooks.on_stop(msg.text, st.stop_continues > 0) {
+            Finish => return ok(false)
+            Continue(reason) => {
+                st.stop_continues += 1
+                self.record(types.Message.user(hook_reminder(reason)))?
+                return ok(true)
             }
         }
     }
@@ -821,7 +1089,7 @@ impl Agent {
         // reminder), so the advisor can check a final answer against earlier reads
         let mut start = self.history.len() - 1
         while start > 0 {
-            if let User(t) = self.history[start] {
+            if let User(t, _) = self.history[start] {
                 if !t.starts_with("<system-reminder>") {
                     break
                 }
@@ -866,10 +1134,44 @@ impl Agent {
         return true
     }
 
+    /// `messages` as `model` can take them: images turned into text when it cannot see them. New
+    /// descriptions are stored in the session, warnings reported, tokens counted.
+    fn for_model(
+        self,
+        model: types.ModelRef,
+        messages: List[types.Message],
+    ) -> List[types.Message] {
+        let out = self.describer.prepare(model, messages, self.current, self.routing())
+        self.vision_usage = self.vision_usage + self.describer.take_usage()
+        for (key, text) in self.describer.take_fresh() {
+            let v = jsonx.obj()
+            v.str("hash", key)
+            v.str("text", text)
+            let d = jsonx.obj()
+            d.str("custom_type", vision.CUSTOM_TYPE)
+            d.val("value", v.build())
+            let saved = self.cfg.store.append(
+                store.Entry {
+                    id: "",
+                    parent_id: self.last_id,
+                    kind: store.KIND_CUSTOM,
+                    data: d.build(),
+                },
+            )
+            if let ok(id) = saved {
+                self.last_id = some(id)
+            }
+        }
+        for n in self.describer.take_notes() {
+            self.emit(events.Event.Warning(text: n))
+        }
+        return out
+    }
+
     /// One assistant message, with retries and model fallback. `rules_on` says whether stream
     /// rules are checked; when one matches, `rule_hit` is set and the (partial) message returned.
     fn call_model(self, rules_on: bool) -> Result[types.AssistantMessage] {
-        let messages = self.cfg.hooks.transform_context(history.repair(self.history))
+        let base = self.cfg.hooks.transform_context(history.repair(self.history))
         let defs = self.tool_defs()
         let mut last: Error = error("no model configured")
         let chain = match self.cfg.orchestrator {
@@ -879,6 +1181,7 @@ impl Agent {
         for model in chain {
             let mut attempt = 0
             while true {
+                let messages = self.for_model(model, base)
                 let req = request.Request {
                     model: model,
                     system: self.cfg.system,
@@ -940,6 +1243,13 @@ impl Agent {
                             return ok(types.AssistantMessage { stop: types.StopReason.Aborted })
                         }
                         last = e
+                        // the model refused the images: describe them with the vision model (or leave
+                        // a placeholder) and ask again (once per model, `reject` is false the second time)
+                        if vision.has_images(base) && errors.is_image_unsupported("{e}") {
+                            if self.describer.reject(model) {
+                                continue
+                            }
+                        }
                         let retryable = match e.as[errors.ApiError]() {
                             some(api) => api.retryable
                             none      => false
@@ -1009,7 +1319,8 @@ impl Agent {
                     slot.result = some(tool.ToolResult.error("Tool call denied: {reason}"))
                     slot.refused = true
                 }
-                Allow => {}
+                AllowWith(a) => slot.call = types.ToolCall { arguments: a, ..slot.call }
+                Allow        => {}
             }
         }
         let mut next = 0
@@ -1127,6 +1438,7 @@ impl Agent {
                     name: slot.call.name,
                     content: r.content,
                     is_error: r.is_error,
+                    images: r.images,
                 ),
             )?
             k += 1
@@ -1199,6 +1511,13 @@ impl Agent {
             todos: self.todos,
             on_todos: fn() { self.todos_changed() },
             add_usage: fn(u) { self.child_usage = self.child_usage + u },
+            on_progress: fn(text) {
+                self.emit(events.Event.ToolProgress(call_id: call.id, text: text))
+            },
+            before_write: fn(p) {
+                self.cp.snapshot(p)
+                self.cfg.before_write(p)
+            },
         }
         return t.run(args, ctx) or |e| => tool.ToolResult.error("Tool `{call.name}` failed: {e}")
     }

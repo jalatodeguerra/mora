@@ -1,0 +1,245 @@
+import fs
+import json
+import time
+import agent.events
+import agent.store
+import agent.testkit
+import agent.tool
+import tools.all
+import tools.bash
+import tools.bash_jobs
+import tools.jobs
+import util.abort
+import util.jsonx
+
+fn args(pairs: List[(str, json.Value)]) -> json.Value {
+    let o = jsonx.obj()
+    for (k, v) in pairs {
+        o.val(k, v)
+    }
+    return o.build()
+}
+
+fn s(v: str) -> json.Value => json.Value.str(v)
+
+fn n(v: int) -> json.Value => json.Value.int(v)
+
+fn ctx(cwd: str) -> tool.ToolContext {
+    return tool.ToolContext { cwd: cwd, abort: abort.Abort.new() }
+}
+
+fn sandbox() -> str => fs.make_temp_dir("mora-jobs-").expect("tmp dir")
+
+/// The three shell tools over one set of jobs.
+fn shell() -> (bash.BashTool, bash_jobs.BashOutputTool, bash_jobs.BashKillTool) {
+    let js = jobs.Jobs.new()
+    return (
+        bash.BashTool { jobs: js },
+        bash_jobs.BashOutputTool { jobs: js },
+        bash_jobs.BashKillTool { jobs: js },
+    )
+}
+
+fn run_bg(b: bash.BashTool, dir: str, command: str) -> tool.ToolResult {
+    return b.run(args([("command", s(command)), ("background", json.Value.bool(true))]), ctx(dir))
+        .expect("run")
+}
+
+test "background: returns a job id and early output, then bash_output reads the rest" {
+    let dir = sandbox()
+    defer fs.remove_tree(dir)
+    let (b, out, _) = shell()
+    defer b.close()
+    let started = time.now()
+    let r = run_bg(b, dir, "echo first; sleep 1.5; echo last-$((1+1))")
+    assert(time.now() - started < 1.4)
+    assert(!r.is_error)
+    assert(r.content.starts_with("Started background job j1: "))
+    assert(r.content.contains("first"))
+    assert(!r.content.contains("last-2"))
+    assert(r.content.contains("[running]"))
+    let more = out.run(args([("id", s("j1")), ("wait", n(10))]), ctx(dir)).expect("run")
+    assert(more.content.contains("last-2"))
+    assert(!more.content.contains("first"))
+    assert(more.content.ends_with("[exited 0]"))
+    let again = out.run(args([("id", s("j1"))]), ctx(dir)).expect("run")
+    assert_eq(again.content, "(no new output)\n[exited 0]")
+}
+
+test "background: a quick command reports its exit at once; the list and unknown ids" {
+    let dir = sandbox()
+    defer fs.remove_tree(dir)
+    let (b, out, _) = shell()
+    defer b.close()
+    let r = run_bg(b, dir, "echo hi; exit 4")
+    assert(r.content.contains("hi"))
+    assert(r.content.ends_with("[exited 4]"))
+    let list = out.run(args([]), ctx(dir)).expect("run")
+    assert(list.content.starts_with("j1  exited 4  "))
+    assert(list.content.contains("echo hi; exit 4"))
+    let bad = out.run(args([("id", s("j9"))]), ctx(dir)).expect("run")
+    assert(bad.is_error)
+    assert(bad.content.contains("j1"))
+    let (_, empty, _) = shell()
+    assert_eq(empty.run(args([]), ctx(dir)).expect("run").content, "No background jobs.")
+}
+
+test "bash_output with wait returns as soon as new output arrives" {
+    let dir = sandbox()
+    defer fs.remove_tree(dir)
+    let (b, out, _) = shell()
+    defer b.close()
+    let _ = run_bg(b, dir, "sleep 1.5; echo late; sleep 60")
+    let started = time.now()
+    let r = out.run(args([("id", s("j1")), ("wait", n(30))]), ctx(dir)).expect("run")
+    assert(time.now() - started < 10.0)
+    assert(r.content.contains("late"))
+    assert(r.content.ends_with("[running]"))
+}
+
+test "bash_kill ends the whole process group" {
+    let dir = sandbox()
+    defer fs.remove_tree(dir)
+    let (b, out, k) = shell()
+    defer b.close()
+    let first = run_bg(b, dir, "echo up; sleep 60 & sleep 60")
+    assert(first.content.contains("up"))
+    let r = k.run(args([("id", s("j1"))]), ctx(dir)).expect("run")
+    assert(r.content.starts_with("Killed j1."))
+    assert(r.content.ends_with("[killed]"))
+    let list = out.run(args([]), ctx(dir)).expect("run")
+    assert(list.content.contains("killed"))
+    let again = k.run(args([("id", s("j1"))]), ctx(dir)).expect("run")
+    assert(again.content.starts_with("Job j1 had already ended."))
+    assert(k.run(args([("id", s("zz"))]), ctx(dir)).expect("run").is_error)
+}
+
+test "closing the tool kills every background job" {
+    let dir = sandbox()
+    defer fs.remove_tree(dir)
+    let js = jobs.Jobs.new()
+    let b = bash.BashTool { jobs: js }
+    let _ = run_bg(b, dir, "sleep 60")
+    let _ = run_bg(b, dir, "sleep 60")
+    let all = js.all()
+    assert_eq(all.len(), 2)
+    assert(all.all(fn(j) => !j.exited()))
+    b.close()
+    assert(jobs.poll_until(3.0, fn() => all.all(fn(j) => j.exited())))
+    b.close()
+}
+
+test "stop_background kills the running jobs, forgets them, and the tool stays usable" {
+    let dir = sandbox()
+    defer fs.remove_tree(dir)
+    let js = jobs.Jobs.new()
+    let b = bash.BashTool { jobs: js }
+    let _ = run_bg(b, dir, "sleep 60")
+    let _ = run_bg(b, dir, "echo done")
+    let all = js.all()
+    assert_eq(b.stop_background(), 1)
+    assert(jobs.poll_until(3.0, fn() => all.all(fn(j) => j.exited())))
+    assert(js.all().is_empty())
+    let r = run_bg(b, dir, "echo again")
+    assert(r.content.contains("again") || r.content.contains("j"))
+    b.close()
+}
+
+test "exited jobs whose output was read are pruned once the list is long" {
+    let dir = sandbox()
+    defer fs.remove_tree(dir)
+    let js = jobs.Jobs.new()
+    let b = bash.BashTool { jobs: js }
+    for _ in 0..(jobs.MAX_KEPT + 3) {
+        let j = js.start("true", dir).expect("start")
+        assert(jobs.poll_until(3.0, fn() => j.settled()))
+        let _ = j.take_new()
+    }
+    assert(js.all().len() <= jobs.MAX_KEPT + 1)
+    // output not yet read keeps a job
+    let j = js.start("echo keep", dir).expect("start")
+    assert(jobs.poll_until(3.0, fn() => j.settled()))
+    let keep = j.id
+    let _ = js.start("true", dir).expect("start")
+    assert(js.get(keep).is_some())
+    b.close()
+}
+
+test "job buffer keeps only the tail and says how much was dropped" {
+    let dir = sandbox()
+    defer fs.remove_tree(dir)
+    let job = jobs.Job
+        .start("", "head -c 2500000 /dev/zero | tr '\\000' a; echo END", dir)
+        .expect("start")
+    defer job.shutdown()
+    assert(jobs.poll_until(20.0, fn() => job.settled()))
+    let (text, dropped) = job.take_new()
+    assert(dropped > 1000000)
+    assert(text.len() <= jobs.MAX_BUFFER + 16)
+    assert(text.ends_with("END\n"))
+    let (snap, truncated) = job.snapshot()
+    assert(truncated)
+    assert(snap.ends_with("END\n"))
+}
+
+test "foreground: output is reported while the command runs, throttled" {
+    let dir = sandbox()
+    defer fs.remove_tree(dir)
+    let chunks: List[str] = []
+    let c = tool.ToolContext {
+        cwd: dir,
+        abort: abort.Abort.new(),
+        on_progress: fn(t) { chunks.push(t) },
+    }
+    let command = "i=0; while [ $i -lt 40 ]; do echo tick-$i; i=$((i+1)); sleep 0.05; done"
+    let r = (bash.BashTool {}).run(args([("command", s(command))]), c).expect("run")
+    assert(r.content.contains("tick-39"))
+    assert(chunks.len() >= 3, "{chunks.len()} chunks")
+    assert(chunks.len() <= 30, "{chunks.len()} chunks")
+    assert(chunks[0].starts_with("tick-0"))
+    // chunks are consecutive pieces of the output
+    assert(r.content.starts_with(chunks.join("")))
+}
+
+test "foreground: a program left holding the pipes does not hold the call up" {
+    let dir = sandbox()
+    defer fs.remove_tree(dir)
+    let started = time.now()
+    let r = (bash.BashTool {})
+        .run(args([("command", s("echo done; (sleep 20 &) ; true"))]), ctx(dir))
+        .expect("run")
+    assert(r.content.contains("done"))
+    assert(time.now() - started < 10.0)
+}
+
+test "the loop turns tool progress into events between ToolStart and ToolEnd" {
+    let dir = sandbox()
+    defer fs.remove_tree(dir)
+    let evs: List[events.Event] = []
+    let command = "echo one; sleep 0.5; echo two; sleep 0.3"
+    let b = testkit.Scripted {
+        steps: [
+            testkit.Step.Reply(
+                msg: testkit.call_msg(
+                    [testkit.call("c1", "bash", "\{\"command\": \"{command}\"}}")],
+                ),
+            ),
+            testkit.Step.Reply(msg: testkit.reply("done")),
+        ],
+    }
+    let a = testkit.make_agent(b, store.MemoryStore.new(), [bash.BashTool {}], evs: evs)
+    let _ = a.run("go")
+    let names = testkit.event_names(evs)
+    let start = names.index_of("+c1") or -1
+    let end = names.index_of("-c1") or -1
+    assert(start >= 0 && end > start)
+    let progress = names.filter(fn(x) => x == "~c1").len()
+    assert(progress >= 1)
+    let mut text = ""
+    for e in evs {
+        if let ToolProgress(_, t) = e {
+            text = "{text}{t}"
+        }
+    }
+    assert(text.contains("one"))
+}

@@ -1,4 +1,5 @@
 import memory.store as memstore
+import base64
 import json
 import regex
 import agent.advisor
@@ -7,6 +8,7 @@ import agent.compaction
 import agent.rules
 import agent.events
 import agent.todo
+import ai.image
 import ai.types
 import acp.proto
 import util.jsonx
@@ -255,13 +257,28 @@ test "prompt blocks become text" {
     assert(t.contains("[Attached: a.rs](file:///w/a.rs)"))
     assert(t.contains("<attachment uri=\"file:///w/b.rs\">\nfn b() \{\}\n</attachment>"))
     assert(t.contains("[Attached binary resource: file:///w/c.bin]"))
-    assert(t.contains("[image attachment omitted: not supported]"))
+    assert(t.contains("[image attachment omitted:"))
     assert_eq(proto.uri_to_path("file:///w/a.rs"), "/w/a.rs")
     assert_eq(proto.uri_to_path("file:///C:/w/a.rs"), "C:/w/a.rs")
     assert_eq(proto.uri_to_path("/plain"), "/plain")
     // multi-byte characters right after the slash must not be sliced mid-character
     assert_eq(proto.uri_to_path("file:///é/x"), "/é/x")
     assert_eq(proto.uri_to_path("file:///日本"), "/日本")
+}
+
+test "image prompt blocks become images" {
+    let good = "{{\"type\":\"image\",\"data\":\"{base64.encode(image.tiny_png())}\",\"mimeType\":\"image/png\"}}"
+    let blocks = [v(r#"{"type":"text","text":"What is this?"}"#), v(good)]
+    let imgs = proto.prompt_images(blocks)
+    assert_eq(imgs.len(), 1)
+    assert_eq(imgs[0].media_type, "image/png")
+    assert_eq(imgs[0].data, base64.encode(image.tiny_png()))
+    // a valid image adds no text
+    assert_eq(proto.prompt_text(blocks), "What is this?")
+    assert(
+        proto.prompt_images([v(r#"{"type":"image","data":"AAAA","mimeType":"image/png"}"#)])
+            .is_empty(),
+    )
 }
 
 test "mcpServers of session/new become client configs" {
@@ -339,7 +356,13 @@ test "a stored conversation replays as updates, results folded into their calls"
                 stop: types.StopReason.ToolUse,
             },
         ),
-        types.Message.ToolResult(call_id: "c1", name: "read", content: "data", is_error: false),
+        types.Message.ToolResult(
+            call_id: "c1",
+            name: "read",
+            content: "data",
+            is_error: false,
+            images: [],
+        ),
         types.Message.Assistant(msg: types.AssistantMessage { text: "done" }),
     ]
     let ups = proto.replay_updates(msgs, "/w")

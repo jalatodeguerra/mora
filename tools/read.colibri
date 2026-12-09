@@ -1,7 +1,9 @@
-/// `read`: show a text file with line numbers.
+/// `read`: show a text file with line numbers, or an image file as an image.
 import fs
 import json
 import agent.tool
+import ai.image
+import ai.types
 import tools.hashline
 import tools.support
 
@@ -37,11 +39,24 @@ pub fn format_lines(text: str, offset: int, limit: int) -> str {
     return sb.to_str()
 }
 
+/// An image file as a tool result: the text `[image path, N KB]` plus the image itself. `none`
+/// when the content is no image at all (a text file with an image extension): read it as text.
+pub fn read_image(full: str, shown: str) -> tool.ToolResult? {
+    let loaded = image.load(full) or |e| {
+        if image.is_not_an_image(e.message()) {
+            return none
+        }
+        return some(tool.ToolResult.error("Cannot read image: {e.message()}"))
+    }
+    let im = types.Image { media_type: loaded.media_type, data: loaded.data, name: shown }
+    return some(tool.ToolResult.with_images(im.label(), [im]))
+}
+
 impl tool.Tool for ReadTool {
     fn name(self) -> str => "read"
 
     fn description(self) -> str {
-        return "Read a text file. Output has line numbers{if self.hashline { " (as LINE:HASH| anchors for hashline_edit)" } else { "" }}. Use offset (1-based line) and limit to page through large files."
+        return "Read a text file, or an image (PNG, JPEG, GIF, WebP; shown to you as an image). Output has line numbers{if self.hashline { " (as LINE:HASH| anchors for hashline_edit)" } else { "" }}. Use offset (1-based line) and limit to page through large files."
     }
 
     fn schema(self) -> json.Value {
@@ -65,6 +80,11 @@ impl tool.Tool for ReadTool {
         let full = support.resolve(ctx.cwd, p)
         if fs.is_dir(full) {
             return ok(tool.ToolResult.error("`{p}` is a directory; use the ls tool."))
+        }
+        if image.has_image_extension(full) {
+            if let some(r) = read_image(full, p) {
+                return ok(r)
+            }
         }
         let text = match fs.read(full) {
             ok(t)  => t

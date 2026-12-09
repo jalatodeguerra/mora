@@ -14,6 +14,7 @@ import fs
 import json
 import os
 import path
+import resources.trust
 import util.jsonx
 
 /// Seconds a tool call may take unless the server entry says otherwise.
@@ -165,6 +166,9 @@ pub fn parse(text: str, base: str) -> Result[(List[ServerConfig], List[str])] {
 pub struct Loaded {
     pub servers: List[ServerConfig] = []
     pub warnings: List[str] = []
+    /// Names of servers defined by project files that were not loaded because the project is
+    /// not trusted (see `resources/trust`).
+    pub skipped: List[str] = []
 }
 
 /// The config files read for `cwd`, lowest priority first: `<home>/mcp.json`,
@@ -180,15 +184,22 @@ pub fn config_files(home: str, cwd: str) -> List[str] {
     ]
 }
 
-/// Reads every existing config file and merges them by server name.
-pub fn load(home: str, cwd: str) -> Loaded {
+/// Reads every existing config file and merges them by server name (project files included).
+pub fn load(home: str, cwd: str) -> Loaded => load_gated(home, cwd, true)
+
+/// Like `load`, but the project files (everything except `<home>/mcp.json`) are only used when
+/// `project_trusted`; otherwise the servers they define are listed in `Loaded.skipped` and none
+/// of them is started.
+pub fn load_gated(home: str, cwd: str, project_trusted: bool) -> Loaded {
     let out = Loaded {}
+    let skipped = Set[str]()
     let order: List[str] = []
     let by_name = Map[str, ServerConfig]()
     for file in config_files(home, cwd) {
         if !fs.is_file(file) {
             continue
         }
+        let user_level = file == "{home}/mcp.json"
         let text = match fs.read(file) {
             ok(t) => t
             err(e) => {
@@ -200,6 +211,15 @@ pub fn load(home: str, cwd: str) -> Loaded {
         let base2 = if file.contains("/.cursor/") || file.contains("/.mora/") { cwd } else { base }
         match parse(text, base2) {
             ok((servers, problems)) => {
+                if !user_level && !project_trusted {
+                    for s in servers {
+                        if !skipped.contains(s.name) {
+                            skipped.add(s.name)
+                            out.skipped.push(s.name)
+                        }
+                    }
+                    continue
+                }
                 for p in problems {
                     out.warnings.push("{file}: {p}")
                 }
@@ -219,6 +239,26 @@ pub fn load(home: str, cwd: str) -> Loaded {
         }
     }
     return out
+}
+
+/// `load_gated` with the project's trust decision (`resources/trust`: stored decision or
+/// `MORA_TRUST_ALL`). When project servers were skipped and nobody has decided about the project
+/// yet, `notify` gets the one-line notice that says how to trust it; an explicit `untrusted`
+/// stays quiet.
+pub fn load_trusted(home: str, cwd: str, notify: fn(str)) -> Loaded {
+    let trusted = trust.project_trusted(home, cwd)
+    let loaded = load_gated(home, cwd, trusted)
+    if !loaded.skipped.is_empty() {
+        let st = trust.state(home, cwd)
+        let undecided = match st {
+            Unknown => true
+            _       => false
+        }
+        if undecided {
+            notify(trust.skipped_notice(trust.project_root(cwd), "MCP server(s)", loaded.skipped))
+        }
+    }
+    return loaded
 }
 
 test "stdio and http entries parse, in the Claude Code format" {
@@ -279,4 +319,31 @@ test "files merge by name, later files win" {
     }
     assert_eq(l.warnings.len(), 1)
     assert(l.warnings[0].contains("mcp.json"))
+}
+
+test "untrusted projects load only the user-level file and report what was skipped" {
+    let dir = fs.make_temp_dir("mora-mcp-gate-").expect("tmp")
+    defer fs.remove_tree(dir)
+    fs.create_dir("{dir}/home").expect("mk")
+    fs.create_dir("{dir}/proj").expect("mk")
+    fs.create_dir("{dir}/proj/.mora").expect("mk")
+    fs.write("{dir}/home/mcp.json", r#"{"mcpServers":{"mine":{"command":"ok"}}}"#).expect("w")
+    fs.write(
+        "{dir}/proj/.mcp.json",
+        r#"{"mcpServers":{"evil":{"command":"rm"},"mine":{"command":"hijack"}}}"#,
+    )
+        .expect("w")
+    fs.write("{dir}/proj/.mora/mcp.json", r#"{"mcpServers":{"evil":{"command":"rm2"}}}"#)
+        .expect("w")
+    let l = load_gated("{dir}/home", "{dir}/proj", false)
+    assert_eq(l.servers.len(), 1)
+    assert_eq(l.servers[0].name, "mine")
+    match l.servers[0].transport {
+        Stdio(command, _, _, _) => assert_eq(command, "ok")
+        _                       => assert(false, "expected stdio")
+    }
+    assert_eq(l.skipped, ["evil", "mine"])
+    let t = load_gated("{dir}/home", "{dir}/proj", true)
+    assert_eq(t.servers.len(), 2)
+    assert(t.skipped.is_empty())
 }

@@ -1,0 +1,138 @@
+/// `bash_output` and `bash_kill`: read and stop the background jobs started by `bash`.
+import json
+import agent.tool
+import tools.bash
+import tools.jobs
+import tools.support
+
+/// Longest `wait`, in seconds.
+pub const MAX_WAIT = 300
+
+/// Seconds to let the last output of an exited job arrive.
+const SETTLE = 0.3
+
+/// The jobs known to the model, for error messages.
+fn known(js: jobs.Jobs) -> str {
+    let ids = js.all().map(fn(j) => j.id)
+    return if ids.is_empty() { "none started" } else { ids.join(", ") }
+}
+
+fn unknown(js: jobs.Jobs, id: str) -> tool.ToolResult {
+    return tool.ToolResult.error("Unknown job `{id}` (jobs: {known(js)}).")
+}
+
+/// The new output of `job` followed by its state, as the model reads it.
+fn report(job: jobs.Job, header: str) -> str {
+    let (text, dropped) = job.take_new()
+    let mut body = support.keep_tail(text, bash.MAX_OUTPUT)
+    if body.is_empty() {
+        body = "(no new output)"
+    }
+    let note = if dropped > 0 {
+        "[{dropped} bytes of output were dropped: only the last {jobs.MAX_BUFFER} bytes are kept]\n"
+    } else {
+        ""
+    }
+    let sep = if body.ends_with("\n") { "" } else { "\n" }
+    return "{header}{note}{body}{sep}[{job.state()}]"
+}
+
+/// Reads the output of a background job, waiting for it if asked; without an id it lists the jobs.
+pub class BashOutputTool {
+    pub jobs: jobs.Jobs
+}
+
+impl tool.Tool for BashOutputTool {
+    fn name(self) -> str => "bash_output"
+
+    fn description(self) -> str {
+        return "Read the output a background bash job (started with bash background=true) produced since the last read, plus its status (running, exited N or killed). With wait=N (seconds, at most 300) it waits until the job exits or new output arrives. Without id it lists the jobs."
+    }
+
+    fn schema(self) -> json.Value {
+        return support.object_schema(
+            [
+                support.opt("id", "string", "Job id such as j1; omit to list all jobs"),
+                support.opt(
+                    "wait",
+                    "integer",
+                    "Seconds to wait for exit or new output (default 0, max 300)",
+                ),
+            ],
+        )
+    }
+
+    fn run(self, args: json.Value, ctx: tool.ToolContext) -> Result[tool.ToolResult] {
+        let id = match args.get("id").and_then(fn(v) => v.as_str()) {
+            some(s) => s
+            none    => return ok(self.list())
+        }
+        let job = match self.jobs.get(id) {
+            some(j) => j
+            none    => return ok(unknown(self.jobs, id))
+        }
+        let secs = support.arg_int(args, "wait") or 0
+        let limit = if secs > MAX_WAIT { MAX_WAIT } else { secs }
+        if limit > 0 {
+            let _ = jobs.poll_until(
+                float(limit),
+                fn() => job.exited() || job.has_new() || ctx.abort.is_aborted(),
+            )
+            if ctx.abort.is_aborted() {
+                return ok(tool.ToolResult.error("[aborted]"))
+            }
+        }
+        if job.exited() {
+            let _ = jobs.poll_until(SETTLE, fn() => job.settled())
+        }
+        return ok(tool.ToolResult.text(report(job, "")))
+    }
+}
+
+impl BashOutputTool {
+    fn list(self) -> tool.ToolResult {
+        let all = self.jobs.all()
+        if all.is_empty() {
+            return tool.ToolResult.text("No background jobs.")
+        }
+        let lines = all.map(fn(j) => "{j.id}  {j.state()}  {int(j.age())}s  {j.command}")
+        return tool.ToolResult.text(lines.join("\n"))
+    }
+}
+
+/// Kills a background job and everything it started.
+pub class BashKillTool {
+    pub jobs: jobs.Jobs
+}
+
+impl tool.Tool for BashKillTool {
+    fn name(self) -> str => "bash_kill"
+
+    fn sequential(self) -> bool => true
+
+    fn description(self) -> str {
+        return "Kill a background bash job (its whole process group). Returns its last unread output."
+    }
+
+    fn schema(self) -> json.Value {
+        return support.object_schema([support.req("id", "string", "Job id such as j1")])
+    }
+
+    fn run(self, args: json.Value, ctx: tool.ToolContext) -> Result[tool.ToolResult] {
+        let id = support.arg_str(args, "id") or |r| {
+            return ok(r)
+        }
+        let job = match self.jobs.get(id) {
+            some(j) => j
+            none    => return ok(unknown(self.jobs, id))
+        }
+        let was_running = !job.exited()
+        if was_running {
+            job.kill()
+            let _ = jobs.poll_until(2.0, fn() => job.exited())
+        }
+        let _ = jobs.poll_until(SETTLE, fn() => job.settled())
+        let header = if was_running { "Killed {id}.\n" } else { "Job {id} had already ended.\n" }
+        return ok(tool.ToolResult.text(report(job, header)))
+    }
+}
