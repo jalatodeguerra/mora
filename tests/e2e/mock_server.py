@@ -21,6 +21,8 @@ streaming SSE, plus GET /v1/models. The model name picks a behaviour:
            the user messages of the request, so a test can tell whether a session kept its history
   wtwrite  (openai wire) like delegate, but the task runs with isolation "worktree" and the
            subagent writes child_file.txt
+  slowtask (openai wire) calls the `task` tool (description "slow research"); the subagent streams one word and
+           then stalls for 60 s (to kill it from /agents); the parent then says "task said: <first result line>"
   delegate (openai wire) calls the `task` tool; the subagent (a request whose system prompt says "You are a subagent")
            answers "child report"; the parent then quotes the task result
 
@@ -237,7 +239,7 @@ class Handler(BaseHTTPRequestHandler):
             self.sse_start()
             self.emit_text(wire, [f"{model} answers (user messages: {users})"], usage=True)
             return self.sse_end()
-        if model in ("mcp", "delegate", "lspedit", "acpwrite", "wtwrite", "bashrun", "readimg", "envwrite", "rmroot", "gitpush", "envdump", "leak"):
+        if model in ("mcp", "delegate", "lspedit", "acpwrite", "wtwrite", "slowtask", "bashrun", "readimg", "envwrite", "rmroot", "gitpush", "envdump", "leak"):
             return self.scripted(body, wire, model, tool_text)
         self.sse_start()
         if model == "hang":
@@ -263,7 +265,7 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 self.emit_named_call("write", json.dumps({"path": "sample.fx", "content": "ok line\nBAD line\n"}))
         elif tool_text is not None:
-            prefix = {"mcp": "mcp said: ", "acpwrite": "write finished: ", "bashrun": "bash said: ", "envdump": "bash said: ", "leak": "bash said: ", "rmroot": "bash said: ", "gitpush": "bash said: ", "envwrite": "write finished: ", "readimg": "image said: "}.get(model, "delegate finished: ")
+            prefix = {"mcp": "mcp said: ", "acpwrite": "write finished: ", "bashrun": "bash said: ", "envdump": "bash said: ", "leak": "bash said: ", "rmroot": "bash said: ", "gitpush": "bash said: ", "envwrite": "write finished: ", "readimg": "image said: ", "slowtask": "task said: "}.get(model, "delegate finished: ")
             if model == "wtwrite" and "task" not in names:
                 self.emit_text(wire, ["child report"])
             else:
@@ -274,6 +276,13 @@ class Handler(BaseHTTPRequestHandler):
                 self.emit_named_call("task", '{"prompt": "make a file", "description": "make file", "isolation": "worktree"}')
             else:
                 self.emit_named_call("write", '{"path": "child_file.txt", "content": "from the child\\n"}')
+        elif model == "slowtask":
+            if "task" in names:
+                self.emit_named_call("task", '{"prompt": "research the thing slowly", "description": "slow research"}')
+            else:
+                self.sse({"choices": [{"delta": {"content": "digging "}}]})
+                time.sleep(60)
+                return
         elif model == "readimg":
             self.emit_named_call("read", '{"path": "pic.png"}')
         elif model == "bashrun":

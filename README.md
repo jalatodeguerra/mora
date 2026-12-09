@@ -361,11 +361,23 @@ in `config.json`; "+ Add a custom provider…" runs a form, Esc cancels it; `/pr
 providers of `config.json`), `/settings` (interactive panel of the settings saved in `config.json`: Up/Down select,
 Left/Right change, Enter edits or picks, Space toggles, `r` resets, Esc closes), `/new`,
 `/resume [words]` (sessions of this directory, newest first; with words, those that mention them), `/reflect` (review what mora could remember; see [Learning loop](#learning-loop)), `/undo`, `/retry`, `/rewind`, `/fork` (see
-Session tree, undo and checkpoints), `/compact [focus]`, `/review [target] [-- instructions]` (see [Review](#review)), `/permissions` (mode and rules with their source; Enter removes a session rule), `/todo`, `/usage` (tokens and estimated cost of this session), `/copy` (last
+Session tree, undo and checkpoints), `/compact [focus]`, `/review [target] [-- instructions]` (see [Review](#review)), `/permissions` (mode and rules with their source; Enter removes a session rule), `/agents` (the subagents of this session, see below), `/todo`, `/usage` (tokens and estimated cost of this session), `/copy` (last
 answer to the clipboard through OSC 52), `/hotkeys`, `/quit` (`/exit`). Prompt templates appear as
 `/name` and skills as `/skill:name`. `@path` completes files of the project (`.gitignore`
 respected). `!cmd` runs a shell command with the bash tool, shows the output and adds it to the
 conversation (it is sent with your next message); `!!cmd` only shows it.
+
+**`/agents`** opens an on-demand panel over the `task` subagents of this session (it works while a run is
+going, which is when it is useful; nothing is pinned above the composer, and there is no key binding for
+it). Rows: running first, then finished, most recent first, with the state (running, done, failed,
+cancelled), agent type, task description, model, elapsed time, model calls (steps), tokens in/out and, for
+an isolated child, its worktree path; parallel `task` calls all show, and the rows update live. Up/Down,
+PageUp/PageDown, Home/End select; **Enter** opens the read-only transcript of the child (its task, text,
+tool calls with their results and your steering lines; kept from its events in a buffer of the last 400
+entries, not read from its session file), scrolled with the same keys and following the end until you scroll
+up; **`k`** kills only that child (its `task` call returns "cancelled by the user" and the parent goes on);
+**`s`** steers it with a one-line message that reaches the child before its next model call, like steering
+the parent; Esc goes back, then closes. The list starts empty again after `/new` and `/resume`.
 
 `NO_COLOR` is respected. On Windows (Windows Terminal or any console with virtual-terminal input)
 Shift+Enter is usually not distinguishable from Enter: use **Ctrl+J** for a newline.
@@ -1395,13 +1407,13 @@ context overflow is detected, everything else is final.
 ```
 main.colibri            entry point
 cli/                    app.colibri (flags, wiring), notify.colibri (`notify` program), secrets.colibri (known secrets for redaction), attach.colibri (image attachments), config.colibri, permcfg.colibri (permission settings), prompt.colibri, render.colibri
-tui/                    interactive UI: app (event loop), question (the ask_user panel), commands (slash/menus/queue/footer), sources, transcript (events to items), markdown, editor, screen (inline renderer), ansi, text, history
+tui/                    interactive UI: app (event loop), question (the ask_user panel), agents (the /agents panel), commands (slash/menus/queue/footer), sources, transcript (events to items), markdown, editor, screen (inline renderer), ansi, text, history
 ai/                     provider layer (imports only util): types, request, sse, wire_openai,
                         wire_anthropic, image (image files), parser (interface), providers (specs/registry/keys/wire choice),
                         errors, usage (pricing, per-turn usage entries, `mora usage` totals), stream (the entry point: prepare + stream)
 mcp/                    MCP client: jsonrpc (framing, SSE, result flattening), config, client (stdio + HTTP),
                         tools (McpTool, connect_all)
-subagent/               the task tool: agents (types, discovery), sessions (linked child sessions), worktree (git isolation), task_tool, review (/review: diff targets, reviewer, report)
+subagent/               the task tool: agents (types, discovery), registry (kill/steer handles of running children), sessions (linked child sessions), worktree (git isolation), task_tool, review (/review: diff targets, reviewer, report)
 acp/                    ACP server: proto (wire format and mapping), server (sessions, permissions, client fs); cli/acp_cmd wires it
 agent/                  the loop: tool (Tool interface), hooks, hookcfg/hookrun/cmdhooks (command hooks from hooks.json), permissions/permbash/permpath/permhooks (permission rules), store (SessionStore, MemoryStore),
                         events, provider (ModelBackend interface), loop (Agent), compaction, todo, ask (Asker interface),

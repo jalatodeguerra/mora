@@ -32,6 +32,7 @@ import resources.trust
 import subagent.review
 import session.jsonl
 import tools.bash
+import tui.agents
 import tui.ansi
 import tui.banner
 import tui.commands
@@ -207,6 +208,8 @@ class Ui {
     /// The question of the model on screen, where its answer goes, and what the editor held
     /// before it (given back afterwards).
     asking: question.Panel? = none
+    /// `/agents`: the subagent panel (state of every child of this session, open or not).
+    hub: agents.Hub = agents.Hub.new()
     /// The run was aborted and has not reported back yet: questions that arrive are skipped.
     aborting: bool = false
     ask_reply: Channel[ask.Answer]? = none
@@ -541,6 +544,7 @@ impl Ui {
             || (!self.hint.is_empty() && self.hint_until > 0.0)
             || !self.pend_key.is_empty()
             || !self.saved_key.is_empty()
+            || self.hub.open
     }
 
     fn notice(self, level: transcript.Level, text: str) {
@@ -684,6 +688,10 @@ impl Ui {
             ph = "Review the proposed changes above"
             hint = ""
         }
+        if self.hub.open && self.asking.is_none() && !self.hub.steer_key.is_empty() {
+            ph = "message for {self.hub.steer_key}"
+            hint = ""
+        }
         self.ed.set_masked(self.secret_input())
         if let some(f) = self.form {
             ph = f.placeholder()
@@ -736,6 +744,12 @@ impl Ui {
                 path: commands.short_cwd("{self.b.home}/config.json", self.home_dir),
             }
             for l in settings.render(self.set_rows, self.set_sel, self.w, room, self.st, sv) {
+                lines.push(l)
+            }
+        }
+        if self.hub.open && self.asking.is_none() {
+            let room = self.h - lines.len() - below.len() - view.lines.len() - 1
+            for l in self.hub.render(self.w, room, self.st, self.frame, now) {
                 lines.push(l)
             }
         }
@@ -886,7 +900,7 @@ impl Ui {
         return external.refusal(
             external.Owner {
                 asking: self.asking.is_some() || self.review.is_some(),
-                panel: self.panel_visible(),
+                panel: self.panel_visible() || self.hub.open,
                 picker: picker,
                 secret: self.secret_input(),
                 input: self.set_input || self.entry.is_some() || self.form.is_some(),
@@ -951,6 +965,7 @@ impl Ui {
         let now = time.now()
         let items = transcript.apply(self.live, ev, now)
         self.commit_items(items)
+        self.hub.feed(ev, now, self.b.controls())
         match ev {
             SteeringInjected(texts) => {
                 for s in self.q.delivered(texts.len()) {
@@ -1053,6 +1068,10 @@ impl Ui {
         }
         if self.review.is_some() {
             self.on_review_key(k)
+            return
+        }
+        if self.hub.open {
+            self.on_agents_key(k)
             return
         }
         if self.on_menu_key(k) {
@@ -1885,6 +1904,7 @@ impl Ui {
                 }
             }
             "provider" => self.provider_command(args)
+            "agents"   => self.open_agents()
             "settings" => {
                 if self.need_idle("/settings") {
                     self.open_settings()
@@ -1943,6 +1963,67 @@ impl Ui {
             err(e) => {
                 self.notice(transcript.Level.Error, "{e}")
                 return none
+            }
+        }
+    }
+
+    // ---- /agents ----
+
+    /// Opens the subagent panel (also while a run is going: that is when it is useful).
+    fn open_agents(self) {
+        self.ed.clear()
+        self.menu = none
+        self.hub.show()
+    }
+
+    fn close_agents(self) {
+        self.hub.close()
+        self.ed.clear()
+    }
+
+    fn on_agents_key(self, k: term.Key) {
+        if k.ctrl && k.code == .Char('d') {
+            self.quit = true
+            return
+        }
+        if k.ctrl && k.code == .Char('c') {
+            if !self.hub.steer_key.is_empty() {
+                self.hub.cancel_steer()
+                self.ed.clear()
+            } else {
+                self.close_agents()
+            }
+            return
+        }
+        if !self.hub.steer_key.is_empty() {
+            // a one-line input: the composer takes the keys until Enter or Esc
+            if k.code == .Esc {
+                self.hub.cancel_steer()
+                self.ed.clear()
+                return
+            }
+            match self.ed.handle_key(k) {
+                Submit | SubmitAlt => {
+                    let step = self.hub.submit_steer(self.ed.submit_text())
+                    self.ed.clear()
+                    self.agents_step(step)
+                }
+                _ => {}
+            }
+            return
+        }
+        self.agents_step(self.hub.key(k))
+    }
+
+    fn agents_step(self, step: agents.Step) {
+        match step {
+            Close       => self.close_agents()
+            AskSteer(_) => self.ed.clear()
+            Idle        => {}
+            _ => {
+                if let some(c) = self.b.controls() {
+                    self.hub.msg = self.hub.act(step, c)
+                }
             }
         }
     }
@@ -3387,6 +3468,7 @@ impl Ui {
     fn reset_conversation(self) {
         let keep = self.live.show_thinking
         self.live = transcript.Live.new()
+        self.hub.clear()
         self.live.show_thinking = keep
         self.last_answer = ""
         self.reflected_len = 0

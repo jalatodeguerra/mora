@@ -1,0 +1,105 @@
+/// Handles on the running subagents, so a UI can act on one child: `kill` aborts only that child
+/// (the `task` call that started it then returns "cancelled by the user" and the parent goes
+/// on), `steer` queues a message into that child the way the user's steering reaches the parent.
+///
+/// The `task` tool registers a child when it starts and removes it when it ends. Ids are the
+/// tool's task ids (`t1`, `t2`, ...); they are unique per session even for nested subagents.
+/// Events carry the same ids, so a UI joins its event-built rows to this registry by id.
+
+/// What the UI cannot learn from the child's events.
+pub struct Info {
+    pub id: str
+    pub agent: str
+    /// The short label of the task (the `description` argument).
+    pub description: str
+    /// First model of the child's chain, `provider/model`.
+    pub model: str
+    /// The isolated worktree's path, empty when the child shares the parent's directory.
+    pub worktree: str = ""
+    /// The task text given to the child.
+    pub prompt: str = ""
+}
+
+/// A running child.
+pub class Handle {
+    pub info: Info
+    kill: fn()
+    steer: fn(str)
+    /// Set by `Controls.kill` before the child is aborted (so the tool can tell a kill from an
+    /// abort of the whole run).
+    pub killed: bool = false
+}
+
+impl Handle {
+    pub fn new(info: Info, kill: fn(), steer: fn(str)) -> Handle {
+        return Handle { info: info, kill: kill, steer: steer }
+    }
+}
+
+/// The registry. One per session; shared by every `TaskTool` copy.
+pub class Controls {
+    handles: Map[str, Handle] = Map[str, Handle]()
+}
+
+impl Controls {
+    pub fn new() -> Controls => Controls {}
+
+    pub fn add(self, h: Handle) {
+        self.handles[h.info.id] = h
+    }
+
+    pub fn remove(self, id: str) {
+        let _ = self.handles.remove(id)
+    }
+
+    pub fn get(self, id: str) -> Handle? => self.handles.get(id)
+
+    /// Ids of the running children, in no particular order.
+    pub fn ids(self) -> List[str] => self.handles.keys()
+
+    /// Aborts child `id` alone. `false` when it is not running (finished or unknown).
+    pub fn kill(self, id: str) -> bool {
+        let h = self.handles.get(id) or return false
+        h.killed = true
+        (h.kill)()
+        return true
+    }
+
+    /// Steers child `id`. `false` when it is not running.
+    pub fn steer(self, id: str, text: str) -> bool {
+        let h = self.handles.get(id) or return false
+        (h.steer)(text)
+        return true
+    }
+}
+
+/// The task id of a UI row key: the last segment of `t1/t2`.
+pub fn id_of(key: str) -> str {
+    let parts = key.split("/")
+    return parts[parts.len() - 1]
+}
+
+test "kill and steer reach only the named child" {
+    let log: List[str] = []
+    let c = Controls.new()
+    for id in ["t1", "t2"] {
+        c.add(
+            Handle.new(
+                Info { id: id, agent: "general", description: "d", model: "p/m" },
+                fn() { log.push("kill {id}") },
+                fn(t: str) { log.push("steer {id} {t}") },
+            ),
+        )
+    }
+    assert(c.steer("t2", "hello"))
+    assert(c.kill("t1"))
+    assert_eq(log, ["steer t2 hello", "kill t1"])
+    assert(c.get("t1").expect("t1").killed)
+    assert(!c.get("t2").expect("t2").killed)
+    c.remove("t1")
+    assert(!c.kill("t1"))
+    assert(!c.steer("nope", "x"))
+    assert_eq(c.ids(), ["t2"])
+    assert_eq(id_of("t1/t4"), "t4")
+    assert_eq(id_of("t3"), "t3")
+}
