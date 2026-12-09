@@ -102,6 +102,11 @@ impl tool.Tool for BashTool {
     }
 }
 
+/// The sandbox's warnings about a job that ended, on a line of their own.
+pub fn notes_line(job: jobs.Job) -> str {
+    return if job.notes.is_empty() { "" } else { "\n{job.notes}" }
+}
+
 impl BashTool {
     fn run_background(self, command: str, ctx: tool.ToolContext) -> tool.ToolResult {
         if ctx.abort.is_aborted() {
@@ -123,7 +128,7 @@ impl BashTool {
             " Use bash_output (id {job.id}) to read more output and bash_kill to stop it."
         }
         return tool.ToolResult.text(
-            "Started background job {job.id}: {command}\n{support.keep_tail(text, MAX_OUTPUT)}{sep}[{job.state()}]{hint}",
+            "Started background job {job.id}: {command}\n{support.keep_tail(text, MAX_OUTPUT)}{sep}[{job.state()}]{hint}{notes_line(job)}",
         )
     }
 }
@@ -185,12 +190,15 @@ fn run_foreground(
         let body = support.keep_tail(out, MAX_OUTPUT)
         return tool.ToolResult.error("{body}\n[timed out after {timeout}s and was killed]")
     }
-    let r = format_output(out, job.status or -1)
+    let mut r = format_output(out, job.status or -1)
     if r.is_error && sb.active() {
         let hint = sandbox.hint_for(out, sb.settings.network)
         if !hint.is_empty() {
-            return tool.ToolResult.error("{r.content}\n{hint}")
+            r = tool.ToolResult.error("{r.content}\n{hint}")
         }
+    }
+    if !job.notes.is_empty() {
+        r = tool.ToolResult { content: "{r.content}\n{job.notes}", is_error: r.is_error }
     }
     return r
 }

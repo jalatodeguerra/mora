@@ -625,30 +625,56 @@ default). Turn it on in `$MORA_HOME/config.json` or per run with `--sandbox` (`-
 {"sandbox": {"enabled": true, "network": false, "allow_write": ["~/.cache/pip"], "deny_read": ["~/.ssh", "secrets.json"], "required": false}}
 ```
 
-- Writable: the project (the git root of the working directory, else the working directory itself; never
-  `/` or the home directory), a private per-session temp directory (`/tmp` inside bubblewrap,
-  `$TMPDIR` on macOS; removed when mora exits) and the `allow_write` paths (absolute, `~/` or relative to
-  the project; paths that do not exist are skipped). Everything else is read-only.
+- Writable: the project (the git root of the working directory, else the working directory itself), a
+  private per-session temp directory (`/tmp` inside bubblewrap, `$TMPDIR` on macOS; removed when mora exits)
+  and the `allow_write` paths (absolute, `~/` or relative to the project; paths that do not exist are
+  skipped). Everything else is read-only. `/`, the home directory and its parents are never bound
+  writable: with one of them as the project, only the temp directory and `allow_write` paths are writable,
+  and the first command's output says so once.
 - Network: off unless `"network": true`.
-- Read-only even inside the project: `.git/hooks`, `.git/config`, `.mora`, `.claude/settings*.json`,
-  `.mcp.json` and `.env*` (only those that exist when the command starts). `deny_read` paths are hidden:
-  directories are replaced by an empty tmpfs, files by an empty file.
+- Read-only even inside the project: the whole `.git` (not just hooks and config: a writable `.git` could
+  be renamed and replaced by one with `core.fsmonitor`, which the next host-side `git` would run), `.mora`,
+  `.claude` (settings, commands, agents), `.mcp.json`, `.env*`, `.envrc`, `.gitmodules`, `.vscode` and
+  `.husky`. **Git write operations (commit, checkout, add, ...) therefore fail inside the sandbox**: run
+  them outside it (`--no-sandbox`, or the TUI's `!` shell) or give the repository an `allow_write` entry
+  for `.git` at your own risk. When `.git` is a file (worktree, submodule) the file and the git directory it
+  names are read-only. Names that do not exist yet cannot be created either: for every missing protected
+  name mora puts an empty read-only placeholder (a file; `{}` for `.mcp.json`; a directory for `.mora`,
+  `.claude`, `.vscode`, `.husky`) in place for the length of the command and removes it afterwards
+  (placeholders are reference counted across concurrent jobs and removed again when mora exits). An
+  `.env.*` file the command still manages to create (the wildcard cannot be held in advance) is renamed to
+  `<name>.mora-blocked-<time>` and the output says so. Not covered: a `.git` that does not exist at all
+  (`git init` inside the sandbox works) and the same names in sub-directories. `deny_read` paths are
+  hidden: directories are replaced by an empty tmpfs, files by an empty file.
+- Host sockets: `/run`, `/var/run`, `/var/tmp` and `$XDG_RUNTIME_DIR` are replaced by an empty read-only
+  tmpfs (no docker.sock, user D-Bus, systemd-resolved or nscd); with the network on, only the file
+  `/etc/resolv.conf` points at under `/run` stays. `SSH_AUTH_SOCK`, `DBUS_SESSION_BUS_ADDRESS`,
+  `DOCKER_HOST`, `GPG_AGENT_INFO` and `XDG_RUNTIME_DIR` are removed from the command's environment. No
+  seccomp filter: with `"network": true`, abstract unix sockets of the host and unix sockets in
+  writable or readable places outside those directories remain reachable.
 - Linux: [bubblewrap](https://github.com/containers/bubblewrap) (`bwrap`): `--ro-bind / /`, `--dev /dev`,
-  `--proc /proc`, `--unshare-pid`, `--unshare-net`, `--die-with-parent`, `--new-session`, then the binds
-  above. Killing a job (`bash_kill`, timeout, abort, session end) kills the `bwrap` process group; its PID
-  namespace and `--die-with-parent` take the command's children with it.
-- macOS: `sandbox-exec -p <profile>` with a generated Seatbelt profile (allow everything, deny
-  `file-write*`, allow the writable paths, deny the protected ones again, deny `file-read*` for
-  `deny_read`, `(deny network*)` unless enabled). Not tested on real macOS yet; the profile text is unit
-  tested.
+  `--proc /proc`, `--unshare-pid --unshare-ipc --unshare-uts --unshare-cgroup-try`, `--unshare-net`,
+  `--cap-drop ALL`, `--die-with-parent`, `--new-session` (no TIOCSTI), then the binds above. Killing a
+  job (`bash_kill`, timeout, abort, session end) kills the `bwrap` process group; its PID namespace and
+  `--die-with-parent` take the command's children with it.
+- macOS: `sandbox-exec -p <profile>` with a generated Seatbelt profile that starts from `(deny default)`
+  (after Codex's and Chromium's profiles): process exec/fork, `file-read*`, a minimal `mach-lookup`
+  allowlist (no AppleEvents, LaunchServices or launchd), `file-write*` only for the project, the session
+  temp directory, the per-user temp directory (`getconf DARWIN_USER_TEMP_DIR`, `$TMPDIR`), `/dev/null` and
+  `allow_write`; regex denies for `.git`, `.mora`, `.claude`, `.mcp.json`, `.env*`, `.gitmodules`,
+  `.vscode` and `.husky` that also cover names that do not exist yet (write, unlink and rename); `deny_read`
+  paths unreadable; no network and no name-lookup services unless enabled. No `/dev/tty` access. Not tested
+  on real macOS yet; the profile text is unit tested. Not run under `setsid`: a new session would leave
+  the process group `bash_kill` ends.
 - Windows: no sandbox. When enabled, mora prints one warning and runs commands unsandboxed.
-- Availability is probed at startup (`bwrap --ro-bind / / --dev /dev --proc /proc --unshare-pid
-  --unshare-net true`, so user namespaces blocked by a container are noticed). When the sandbox is enabled
-  but unavailable mora prints one warning and runs unsandboxed, unless `"required": true`: then every
-  `bash` call returns an error.
+- `bwrap` / `sandbox-exec` are found once at startup in `/usr/bin`, `/bin`, `/usr/local/bin` and
+  `/usr/sbin` (never through `PATH`, which a project's `node_modules/.bin` could shadow) and run by
+  absolute path. Availability is probed at startup with the real namespaces, so user namespaces blocked by
+  a container are noticed. When the sandbox is enabled but unavailable mora prints one warning and runs
+  unsandboxed, unless `"required": true`: then every `bash` call returns an error.
 - The `bash` tool description says, once and unchanged for the session (it stays cache-stable), that
   commands are sandboxed, whether there is network and which directories are writable. A failed command
-  whose output shows `Read-only file system` or a network failure gets a short `[sandbox: ...]` hint.
+  whose output shows `Read-only file system` or a network failure gets a short `[sandbox: ...]` hint (also when read through `bash_output`).
 - Not sandboxed: MCP servers, LSP servers, hooks and the TUI's `!command` shell escape. Tools like `git`
   or package managers that write to `$HOME` (caches, credentials) need an `allow_write` entry.
 

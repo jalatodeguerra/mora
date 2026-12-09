@@ -3,6 +3,7 @@ import json
 import agent.tool
 import tools.bash
 import tools.jobs
+import tools.sandbox
 import tools.support
 
 /// Longest `wait`, in seconds.
@@ -34,7 +35,16 @@ fn report(job: jobs.Job, header: str) -> str {
         ""
     }
     let sep = if body.ends_with("\n") { "" } else { "\n" }
-    return "{header}{note}{body}{sep}[{job.state()}]"
+    return "{header}{note}{body}{sep}[{job.state()}]{bash.notes_line(job)}{sandbox_hint(job, text)}"
+}
+
+/// The sandbox hint for a job that failed and whose output shows the sandbox stopped it.
+fn sandbox_hint(job: jobs.Job, text: str) -> str {
+    if !job.sb.active() || job.status.is_none() || job.status == some(0) {
+        return ""
+    }
+    let h = sandbox.hint_for(text, job.sb.settings.network)
+    return if h.is_empty() { "" } else { "\n{h}" }
 }
 
 /// Reads the output of a background job, waiting for it if asked; without an id it lists the jobs.

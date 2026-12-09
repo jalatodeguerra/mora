@@ -36,6 +36,11 @@ pub class Job {
     open_streams: int = 0
     group: CoGroup = CoGroup()
     pub started_at: float = 0.0
+    pub sb: sandbox.Sandbox = sandbox.disabled()
+    lease: sandbox.Lease = sandbox.Lease {}
+    /// Sandbox warnings about this command (a protected file it created was moved aside, ...),
+    /// known once it ended.
+    pub notes: str = ""
 }
 
 /// Reads `s` into the job's buffer until the stream ends.
@@ -56,6 +61,7 @@ fn pump(job: Job, s: process.Stream) {
 /// Records the exit status.
 fn watch(job: Job) {
     job.status = some(job.child.wait() or -1)
+    job.give_back()
 }
 
 impl Job {
@@ -79,16 +85,27 @@ impl Job {
             opts.env[k] = v
         }
         let child = match process.spawn_with(launch.program, launch.args, opts) {
-            ok(c)  => c
-            err(e) => return err("Cannot start the shell: {e.message()}")
+            ok(c) => c
+            err(e) => {
+                let _ = sb.release(launch.lease)
+                return err("Cannot start the shell: {e.message()}")
+            }
         }
         let out = match child.stdout() {
-            ok(s)  => s
-            err(e) => return err("Cannot read the command's output: {e.message()}")
+            ok(s) => s
+            err(e) => {
+                proc.kill_tree(child)
+                let _ = sb.release(launch.lease)
+                return err("Cannot read the command's output: {e.message()}")
+            }
         }
         let errs = match child.stderr() {
-            ok(s)  => s
-            err(e) => return err("Cannot read the command's output: {e.message()}")
+            ok(s) => s
+            err(e) => {
+                proc.kill_tree(child)
+                let _ = sb.release(launch.lease)
+                return err("Cannot read the command's output: {e.message()}")
+            }
         }
         let job = Job {
             id: id,
@@ -96,6 +113,8 @@ impl Job {
             child: child,
             open_streams: 2,
             started_at: time.now(),
+            sb: sb,
+            lease: launch.lease,
         }
         job.group.go(pump(job, out))
         job.group.go(pump(job, errs))
@@ -109,6 +128,14 @@ impl Job {
         while self.total - self.first_off > MAX_BUFFER && self.chunks.len() > 1 {
             let gone = self.chunks.remove(0)
             self.first_off += gone.len()
+        }
+    }
+
+    /// Gives the sandbox's placeholders back (once the command ended).
+    fn give_back(self) {
+        let n = self.sb.release(self.lease)
+        if !n.is_empty() {
+            self.notes = n
         }
     }
 
@@ -183,6 +210,7 @@ impl Job {
         if self.status.is_none() {
             self.status = some(-1)
         }
+        self.give_back()
     }
 
     /// `running`, `exited N` or `killed`.
