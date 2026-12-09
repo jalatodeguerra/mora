@@ -45,6 +45,9 @@ pub class ToolRec {
     pub result: List[str] = []
     pub started: float = 0.0
     pub ended: float = 0.0
+    /// When it first reported output (0 until then): `ToolStart` is emitted for the whole batch
+    /// before anything runs, so `started` can include time spent queued.
+    pub begun: float = 0.0
     /// Last lines of live output, when the app can supply it (`set_tail`).
     pub tail: str = ""
 }
@@ -302,19 +305,31 @@ fn find_rec(live: Live, id: str) -> ToolRec? {
     return none
 }
 
-fn close_group(live: Live, out: List[Item]) {
+/// Moves the finished calls of the group to `last`. Calls still being written or run stay (their
+/// `ToolEnd` commits them) unless the run is over (`final`): then they are committed as
+/// interrupted, so every call is committed exactly once.
+fn close_group(live: Live, out: List[Item], final: bool) {
     if live.group.is_empty() {
         return
     }
-    for r in live.group {
-        if r.status == Status.Pending || r.status == Status.Running {
-            r.status = Status.Failed
-            r.summary = "interrupted"
-            out.push(Item.Tools(tools: [r]))
+    let open = fn(r: ToolRec) => r.status == Status.Pending || r.status == Status.Running
+    if final {
+        for r in live.group {
+            if open(r) {
+                r.status = Status.Failed
+                r.summary = "interrupted"
+                out.push(Item.Tools(tools: [r]))
+            }
         }
+        live.last = live.group
+        live.group = []
+        return
     }
-    live.last = live.group
-    live.group = []
+    let done = live.group.filter(fn(r) => !open(r))
+    if !done.is_empty() {
+        live.last = done
+        live.group = live.group.filter(open)
+    }
 }
 
 fn close_thinking(live: Live, now: float, out: List[Item]) {
@@ -342,14 +357,14 @@ fn close_text(live: Live, out: List[Item]) {
     live.committed = 0
 }
 
-fn close_all(live: Live, now: float, out: List[Item]) {
+fn close_all(live: Live, now: float, out: List[Item], final: bool) {
     close_thinking(live, now, out)
     close_text(live, out)
-    close_group(live, out)
+    close_group(live, out, final)
 }
 
 fn notice(live: Live, now: float, out: List[Item], level: Level, text: str) {
-    close_all(live, now, out)
+    close_all(live, now, out, false)
     out.push(Item.Notice(level: level, text: text))
 }
 
@@ -412,14 +427,14 @@ pub fn apply(live: Live, ev: events.Event, now: float) -> List[Item] {
         TextDelta(t) => {
             if !t.is_empty() {
                 close_thinking(live, now, out)
-                close_group(live, out)
+                close_group(live, out, false)
                 live.text = "{live.text}{t}"
             }
         }
         ThinkingDelta(t) => {
             if !t.is_empty() {
                 close_text(live, out)
-                close_group(live, out)
+                close_group(live, out, false)
                 if live.thinking.is_empty() {
                     live.think_start = now
                 }
@@ -437,9 +452,22 @@ pub fn apply(live: Live, ev: events.Event, now: float) -> List[Item] {
             close_thinking(live, now, out)
             close_text(live, out)
             let r = find_rec(live, c.id) or {
-                let n = ToolRec { id: c.id, name: c.name }
-                live.group.push(n)
-                n
+                // a gateway may send the name before the id: the call was announced under a
+                // synthesized id, adopt that record
+                let mut adopted: ToolRec? = none
+                for p in live.group {
+                    if adopted.is_none() && p.status == Status.Pending && p.name == c.name {
+                        adopted = some(p)
+                    }
+                }
+                if let some(p) = adopted {
+                    p.id = c.id
+                    p
+                } else {
+                    let n = ToolRec { id: c.id, name: c.name }
+                    live.group.push(n)
+                    n
+                }
             }
             r.name = c.name
             r.args = c.arguments
@@ -464,11 +492,15 @@ pub fn apply(live: Live, ev: events.Event, now: float) -> List[Item] {
             r.summary = summarize(c.name, r.args, res.content, res.is_error)
             r.result = first_n(res.content.lines(), 12)
             r.tail = ""
-            // committed as its own line the moment it finishes (finish order)
+            // committed as its own line the moment it finishes (the loop reports results in call order, so lines appear in call order
+            // when the parallel unit ends)
             out.push(Item.Tools(tools: [r]))
         }
         ToolProgress(id, text) => {
             if let some(r) = find_rec(live, id) {
+                if r.begun == 0.0 {
+                    r.begun = now
+                }
                 r.tail = append_tail(r.tail, text)
             }
         }
@@ -522,7 +554,7 @@ pub fn apply(live: Live, ev: events.Event, now: float) -> List[Item] {
         )
         Warning(text) => notice(live, now, out, Level.Warn, first_line(text))
         Phase(phase, reason, model) => {
-            close_all(live, now, out)
+            close_all(live, now, out, true)
             live.phase = phase
             let text = if reason == "handoff" || reason == "ask_planner" {
                 live.switch_text
@@ -534,7 +566,7 @@ pub fn apply(live: Live, ev: events.Event, now: float) -> List[Item] {
         }
         Subagent(task_id, agent, inner) => on_subagent(live, task_id, agent, inner)
         AgentEnd(o) => {
-            close_all(live, now, out)
+            close_all(live, now, out, true)
             live.running = false
             live.compacting = ""
             live.subs = []
@@ -549,7 +581,7 @@ pub fn apply(live: Live, ev: events.Event, now: float) -> List[Item] {
 /// Items for a user message typed or sent from the editor: closes whatever is open first.
 pub fn push_user(live: Live, text: str, now: float) -> List[Item] {
     let out: List[Item] = []
-    close_all(live, now, out)
+    close_all(live, now, out, true)
     out.push(Item.User(text: text))
     return out
 }
@@ -558,7 +590,7 @@ pub fn push_user(live: Live, text: str, now: float) -> List[Item] {
 /// partly streamed answer and a dim `stopped` notice.
 pub fn stop_now(live: Live, now: float) -> List[Item] {
     let out: List[Item] = []
-    close_all(live, now, out)
+    close_all(live, now, out, true)
     out.push(Item.Notice(level: Level.Dim, text: "stopped"))
     live.running = false
     return out
@@ -567,7 +599,7 @@ pub fn stop_now(live: Live, now: float) -> List[Item] {
 /// Items for a steering message injected into the run: closes the open group first.
 pub fn push_steer(live: Live, text: str, now: float) -> List[Item] {
     let out: List[Item] = []
-    close_all(live, now, out)
+    close_all(live, now, out, false)
     out.push(Item.Steer(text: text))
     return out
 }
@@ -1059,11 +1091,6 @@ pub fn render_item(item: Item, w: int, st: viewkit.Style) -> List[str] {
     return viewkit.clamp(lines, w)
 }
 
-/// The group re-printed expanded (Ctrl+O).
-pub fn render_expanded(tools: List[ToolRec], w: int, st: viewkit.Style) -> List[str] {
-    return viewkit.clamp(render_group(tools, w, st), w)
-}
-
 fn tail_lines(st: viewkit.Style, text: str, w: int) -> List[str] {
     let ls = clean_output(text).lines()
     let from = if ls.len() > 5 { ls.len() - 5 } else { 0 }
@@ -1173,7 +1200,14 @@ fn active_tool(live: Live) -> ToolRec? {
 fn doing(live: Live) -> str {
     if let some(r) = active_tool(live) {
         let nm = if r.name.is_empty() { "a tool" } else { r.name }
-        let n = live.group.filter(fn(x) => x.status == r.status).len() - 1
+        // queued calls (no output yet) are not counted, they have not begun
+        let n = live.group
+            .filter(
+                fn(x) => x.status == r.status
+                    && x.id != r.id
+                    && (r.status != Status.Running || x.begun > 0.0),
+            )
+            .len()
         let more = if n > 0 { " (+{n})" } else { "" }
         let head = if r.status == Status.Running { nm } else { "preparing {nm}" }
         return "{head}{if r.target.is_empty() { "" } else { " {r.target}" }}{more}".replace(
@@ -1204,7 +1238,7 @@ pub fn running_line(live: Live, w: int, st: viewkit.Style, frame: int, now: floa
     let mut since = live.run_start
     if let some(r) = active_tool(live) {
         if r.status == Status.Running {
-            since = r.started
+            since = if r.begun > 0.0 { r.begun } else { r.started }
         }
     }
     return status_line(doing(live), role, now - since, w, st, frame)

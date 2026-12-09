@@ -600,10 +600,17 @@ impl Ui {
     /// Ctrl+O: prints the details (diffs, outputs) of the finished calls of the current batch, or
     /// of the last one, into the transcript. A second press with nothing new says so.
     fn print_details(self) {
-        let batch = if self.live.group.is_empty() { self.live.last } else { self.live.group }
-        let done = batch.filter(
-            fn(r) => r.status == transcript.Status.Ok || r.status == transcript.Status.Failed,
-        )
+        // printing now would split the streaming answer on screen and reorder the history
+        if !self.live.text.is_empty() {
+            self.set_hint("details after the answer", 2.0)
+            return
+        }
+        let fin = fn(r: transcript.ToolRec) => r.status == transcript.Status.Ok
+            || r.status == transcript.Status.Failed
+        let mut done = self.live.group.filter(fin)
+        if done.is_empty() {
+            done = self.live.last.filter(fin)
+        }
         if done.is_empty() {
             self.set_hint("no tool calls yet", 2.0)
             return
