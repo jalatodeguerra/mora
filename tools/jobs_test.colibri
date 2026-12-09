@@ -345,12 +345,8 @@ test "bash: secret-named variables are removed from the command's environment, t
     defer b.close()
     let r = run_fg(b, dir, "env")
     assert(!r.is_error)
-    for gone in [
-        "SCRUBTEST_API_KEY",
-        "SCRUBTEST_DB_PASSWORD",
-        "AWS_SECRET_ACCESS_KEY",
-        "GITHUB_TOKEN",
-    ] {
+    // (on Windows a scrubbed variable is blank, not absent: check the values are gone)
+    for gone in ["secret-value-123", "pw-value-123", "aws-secret-value", "gh-token-value"] {
         assert(!r.content.contains(gone), gone)
     }
     assert(r.content.contains("SCRUBTEST_KEEP_ME=kept"))
@@ -386,6 +382,6 @@ test "bash: allow list and scrub=false, also for background jobs" {
     defer bg.close()
     let started = run_bg(bg, dir, "env; sleep 0.2")
     assert(started.content.contains("Started background job"))
-    assert(!started.content.contains("SCRUBTEST_API_KEY"))
-    assert(!started.content.contains("SCRUBTEST_OTHER_TOKEN"))
+    assert(!started.content.contains("secret-value-123"))
+    assert(!started.content.contains("other-value-123"))
 }

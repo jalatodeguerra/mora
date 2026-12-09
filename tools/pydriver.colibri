@@ -21,6 +21,10 @@
 pub const SOURCE = r#"import sys, os, json, threading, queue, ast, traceback, signal, types, linecache, re
 
 def _driver():
+    # variables mora scrubbed (blanked, where the platform cannot remove them): delete them
+    for _n in os.environ.pop("MORA_SCRUBBED", "").split(","):
+        if _n:
+            os.environ.pop(_n, None)
     proto = os.fdopen(os.dup(1), "w", encoding="utf-8", errors="replace", buffering=1)
     inp = os.fdopen(os.dup(0), "r", encoding="utf-8", errors="replace")
     nul = os.open(os.devnull, os.O_RDONLY)
@@ -109,6 +113,20 @@ def _driver():
     slock = threading.Lock()
     counter = [0]
 
+    def wake_windows_wait():
+        # On Windows time.sleep and other waits of the main thread end on the interpreter's SIGINT
+        # event, which interrupt_main sets only on some versions: set it too. Best effort; a wait
+        # that stays (a lock) is left to mora, which kills the kernel after the grace period.
+        try:
+            import ctypes
+            ev = ctypes.pythonapi._PyOS_SigintEvent
+            ev.restype = ctypes.c_void_p
+            h = ev()
+            if h:
+                ctypes.windll.kernel32.SetEvent(ctypes.c_void_p(h))
+        except Exception:
+            pass
+
     def interrupt(n):
         if cur[0] != n:
             return
@@ -117,6 +135,8 @@ def _driver():
         else:
             import _thread
             _thread.interrupt_main()
+            if os.name == "nt":
+                wake_windows_wait()
 
     def reader():
         for line in inp:
@@ -288,7 +308,11 @@ def _driver():
             os.lseek(capfd, 0, os.SEEK_SET)
         cut = start + dropped[0]
         dropped[0] = 0
-        return data.decode("utf-8", "replace"), cut
+        text = data.decode("utf-8", "replace")
+        if os.name == "nt":
+            # text-mode output on Windows ends its lines with CR LF
+            text = text.replace("\r\n", "\n")
+        return text, cut
 
     def finish(n, value, error):
         out, cut = grab()
