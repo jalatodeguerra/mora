@@ -1,5 +1,6 @@
 /// JSON-RPC 2.0 framing for MCP, tool-result flattening and Server-Sent-Events parsing.
 /// Pure functions: no I/O, so everything here is unit-tested without a server.
+import base64
 import json
 import ai.image
 import ai.types
@@ -160,21 +161,18 @@ fn block_text(b: json.Value) -> str? {
     }
 }
 
-/// An `image` content block as a real image, when its type is supported and it is small enough.
+/// An `image` content block as a real image: the data must decode and be a PNG, JPEG, GIF or WebP
+/// within the size limits (the media type comes from the bytes, not the block); else `none`.
 fn block_image(b: json.Value) -> types.Image? {
     if (jsonx.get_str(b, "type") or "") != "image" {
         return none
     }
-    let mime = (jsonx.get_str(b, "mimeType") or "").to_lower()
-    let data = jsonx.get_str(b, "data") or ""
-    let ok_type = mime == "image/png"
-        || mime == "image/jpeg"
-        || mime == "image/gif"
-        || mime == "image/webp"
-    if !ok_type || data.is_empty() || (data.len() / 4) * 3 > image.MAX_BYTES {
+    let data = jsonx.get_str(b, "data") or return none
+    if data.is_empty() || (data.len() / 4) * 3 > image.MAX_BYTES + 3 {
         return none
     }
-    return some(types.Image { media_type: mime, data: data })
+    let bytes = base64.decode(data) or return none
+    return image.from_bytes(bytes, "").ok()
 }
 
 /// Like `tool_result`, but supported image blocks come back as images (and as an `[image N, type]`
@@ -336,14 +334,19 @@ test "messages are classified" {
 }
 
 test "tool_result_images keeps supported images and drops unsupported ones to placeholders" {
+    let png = base64.encode(image.tiny_png())
     let v = json.parse(
-        r#"{"content":[{"type":"text","text":"a"},{"type":"image","data":"AAAA","mimeType":"image/png"},{"type":"image","data":"AAAA","mimeType":"image/bmp"}]}"#,
+        "{{\"content\":[{{\"type\":\"text\",\"text\":\"a\"}},{{\"type\":\"image\",\"data\":\"{png}\",\"mimeType\":\"image/jpeg\"}},{{\"type\":\"image\",\"data\":\"AAAA\",\"mimeType\":\"image/png\"}},{{\"type\":\"image\",\"data\":\"AAAA\",\"mimeType\":\"image/bmp\"}}]}}",
     )
         .expect("json")
     let (t, bad, imgs) = tool_result_images(v)
-    assert_eq(t, "a\n[image 1: image/png]\n[image/bmp image, 4 bytes of base64 omitted]")
+    // the media type is the one the bytes have; undecodable or non-image data stays a placeholder
+    assert_eq(
+        t,
+        "a\n[image 1: image/png]\n[image/png image, 4 bytes of base64 omitted]\n[image/bmp image, 4 bytes of base64 omitted]",
+    )
     assert(!bad)
-    assert_eq(imgs, [types.Image { media_type: "image/png", data: "AAAA" }])
+    assert_eq(imgs, [types.Image { media_type: "image/png", data: png }])
     let (t2, _, none_imgs) = tool_result_images(
         json.parse(r#"{"content":[{"type":"text","text":"x"}]}"#).expect("json"),
     )
