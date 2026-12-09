@@ -1054,4 +1054,209 @@ check("the model hears the reason", t.wait_for("use docker", 10) and not os.path
 t.send("\x04")
 t.finish()
 
+# --- scenario: Ctrl+G / /editor hand the composer to $EDITOR ---------------------------------
+edir = tempfile.mkdtemp(prefix="mora-ed-")
+ed_ok = os.path.join(edir, "append.sh")
+with open(ed_ok, "w") as f:
+    f.write('#!/bin/sh\nprintf "edited line\\n" >> "$1"\necho "$1" > %s/path.txt\n' % edir)
+ed_bad = os.path.join(edir, "fail.sh")
+with open(ed_bad, "w") as f:
+    f.write('#!/bin/sh\nprintf "garbage" > "$1"\nexit 3\n')
+ed_new = os.path.join(edir, "write.sh")
+with open(ed_new, "w") as f:
+    f.write('#!/bin/sh\nprintf "typed in the editor\\n" > "$1"\n')
+for _f in (ed_ok, ed_bad, ed_new):
+    os.chmod(_f, 0o755)
+
+pid, fd = start(["--model", "mock/default", "--no-session"], {"VISUAL": "", "EDITOR": "sh " + ed_ok})
+t = Term(pid, fd)
+t.wait_for("coding agent")
+t.pump(0.3)
+t.send("first line")
+t.pump(0.3)
+t.send("\x07")  # Ctrl+G
+check("Ctrl+G: the composer shows the text the editor saved", t.wait_for("edited line"), tail(t))
+t.pump(0.6)
+vt = screen_of(t)
+dump("after ctrl+g", vt)
+txt = "\n".join(vt.rows)
+check("Ctrl+G: the old text and the appended line are both in the composer", "first line" in txt and "edited line" in txt, txt)
+check("Ctrl+G: the box is at the bottom again", box_row(vt) == vt.h - 2, repr(vt.rows[-8:]))
+tmp = open(os.path.join(edir, "path.txt")).read().strip()
+check("Ctrl+G: the file was an .md in the temp dir and is removed afterwards", tmp.endswith(".md") and not os.path.exists(tmp), tmp)
+t.send("!")
+t.pump(0.4)
+check("Ctrl+G: typing goes on after the editor", "edited line!" in "\n".join(screen_of(t).rows), "\n".join(screen_of(t).rows))
+t.send("\x03")
+t.send("\x04")
+t.finish()
+
+pid, fd = start(["--model", "mock/default", "--no-session"], {"VISUAL": "", "EDITOR": ed_bad})
+t = Term(pid, fd)
+t.wait_for("coding agent")
+t.pump(0.3)
+t.send("keep me")
+t.pump(0.3)
+t.send("\x07")
+check("Ctrl+G: a failing editor shows a notice", wait_plain(t, "the editor exited with status 3"), tail(t))
+t.pump(0.4)
+vt = screen_of(t)
+txt = "\n".join(vt.rows)
+check("Ctrl+G: a failing editor keeps the old text", "keep me" in txt and "garbage" not in txt, txt)
+t.send("\x03")
+t.send("\x04")
+t.finish()
+
+pid, fd = start(["--model", "mock/default", "--no-session"], {"VISUAL": ed_new, "EDITOR": "false"})
+t = Term(pid, fd)
+t.wait_for("coding agent")
+t.pump(0.3)
+t.send("/editor")
+t.pump(0.3)
+t.send("\r")
+check("/editor: $VISUAL wins and its text lands in the composer", wait_plain(t, "typed in the editor"), tail(t))
+t.pump(0.4)
+vt = screen_of(t)
+check("/editor: the box is at the bottom again", box_row(vt) == vt.h - 2, repr(vt.rows[-8:]))
+t.send("\x03")
+t.send("\x04")
+t.finish()
+
+pid, fd = start(["--model", "mock/default", "--no-session"], {"VISUAL": "", "EDITOR": ed_ok})
+t = Term(pid, fd)
+t.wait_for("coding agent")
+t.pump(0.3)
+t.send("/settings")
+time.sleep(0.2)
+t.send("\r")
+t.wait_for("Compaction")
+t.send("\x07")
+t.pump(0.5)
+txt = "\n".join(screen_of(t).rows)
+check("Ctrl+G is refused while the settings panel has the keys", "close the panel first" in txt and "edited line" not in txt, txt)
+t.send("\x1b")
+t.send("\x04")
+t.finish()
+
+
+# --- scenario: Ctrl+Z suspends like a shell job; kill -TSTP / -CONT repaint as well ----------
+def start_job(extra_args, env_extra=None):
+    """Runs mora as a job of a tiny job-control shell (a process group of its own, in the
+    foreground, with a parent in the session: a group without one is orphaned and the system
+    drops the stop signals). The shell reports on a pipe and `cont` (fg) is told on another."""
+    cr, cw = os.pipe()
+    sr, sw = os.pipe()
+    pid, fd = pty.fork()
+    if pid == 0:
+        for sg in (signal.SIGTTOU, signal.SIGTTIN, signal.SIGTSTP):
+            signal.signal(sg, signal.SIG_IGN)
+        os.close(cw)
+        os.close(sr)
+        job = os.fork()
+        if job == 0:
+            os.setpgid(0, 0)
+            os.tcsetpgrp(0, os.getpid())
+            for sg in (signal.SIGTTOU, signal.SIGTTIN, signal.SIGTSTP):
+                signal.signal(sg, signal.SIG_DFL)
+            env = dict(os.environ, MOCK_KEY="secret-key", TERM="xterm-256color")
+            env.update(env_extra or {})
+            argv = [colibri, "run", root, "--", "--cwd", proj, "--base-url", base,
+                    "--api-key-env", "MOCK_KEY", "--edit-mode", "replace", "--no-lsp",
+                    "--no-memory"] + extra_args
+            os.execvpe(colibri, argv, env)
+        try:
+            os.setpgid(job, job)
+            os.tcsetpgrp(0, job)
+        except OSError:
+            pass
+        os.write(sw, ("started %d\n" % job).encode())
+        os.set_blocking(cr, False)
+        while True:
+            p, status = os.waitpid(job, os.WNOHANG | os.WUNTRACED)
+            if p:
+                if os.WIFSTOPPED(status):
+                    os.tcsetpgrp(0, os.getpgrp())
+                    os.write(1, b"\r\n[1]+  Stopped   mora\r\nshell$ ls\r\nfile-a  file-b\r\nshell$ fg\r\n")
+                    os.write(sw, ("stopped %d\n" % os.WSTOPSIG(status)).encode())
+                else:
+                    os.write(sw, ("exited %d\n" % os.waitstatus_to_exitcode(status)).encode())
+                    os._exit(0)
+            try:
+                data = os.read(cr, 100)
+            except BlockingIOError:
+                data = b""
+            for cmd in data.split():
+                if cmd == b"cont":
+                    os.tcsetpgrp(0, job)
+                    os.killpg(job, signal.SIGCONT)
+                    os.write(sw, b"continued\n")
+                elif cmd == b"tstp":
+                    os.killpg(job, signal.SIGTSTP)
+            time.sleep(0.02)
+    os.close(cr)
+    os.close(sw)
+    fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
+    t = Term(pid, fd)
+    t.ctl, t.status, t.status_buf = cw, sr, b""
+    return t
+
+
+def job_status(t, prefix, timeout=10):
+    end = time.time() + timeout
+    while time.time() < end:
+        t.pump(0.05)
+        r, _, _ = select.select([t.status], [], [], 0)
+        if r:
+            t.status_buf += os.read(t.status, 4096)
+        for line in t.status_buf.decode().splitlines():
+            if line.startswith(prefix):
+                return line
+    return ""
+
+
+def job_state(t):
+    job = int(job_status(t, "started").split()[1])
+    with open("/proc/%d/stat" % job) as f:
+        return job, f.read().rsplit(")", 1)[1].split()[0]
+
+
+for how in ("ctrl+z", "kill -TSTP"):
+    t = start_job(["--model", "mock/default", "--no-session"])
+    t.wait_for("coding agent")
+    t.pump(0.3)
+    t.send("keep this")
+    t.pump(0.3)
+    mark = len(t.buf)
+    if how == "ctrl+z":
+        t.send("\x1a")
+    else:
+        os.write(t.ctl, b"tstp\n")
+    check(how + ": the job is stopped by SIGTSTP", job_status(t, "stopped") == "stopped %d" % signal.SIGTSTP)
+    t.pump(0.3)
+    job, state = job_state(t)
+    check(how + ": the process state is T", state == "T", state)
+    shown = t.buf[mark:]
+    # an outside stop cannot clear the live region first (the runtime gives the modes back)
+    check(how + ": the terminal is given back before the stop (paste off" + (", cursor shown)" if how == "ctrl+z" else ")"),
+          b"\x1b[?2004l" in shown and (how != "ctrl+z" or b"\x1b[?25h" in shown), repr(shown[:300]))
+    os.write(t.ctl, b"cont\n")
+    check(how + ": the job continues", job_status(t, "continued") == "continued")
+    t.pump(1.0)
+    job, state = job_state(t)
+    check(how + ": the process runs again", state in ("S", "R"), state)
+    vt = screen_of(t)
+    dump("after " + how, vt)
+    txt = "\n".join(vt.rows)
+    check(how + ": the composer is back on the last-but-one row", box_row(vt) == vt.h - 2, repr(vt.rows[-8:]))
+    check(how + ": the composer kept its text", "keep this" in txt, txt)
+    check(how + ": the shell's lines are gone from the repainted screen", "shell$ fg" not in txt, txt)
+    t.send("!")
+    t.pump(0.5)
+    check(how + ": typing works after the resume", "keep this!" in "\n".join(screen_of(t).rows), "\n".join(screen_of(t).rows))
+    t.send("\x03")
+    t.send("\x04")
+    code = t.finish()
+    check(how + ": mora exits cleanly afterwards", code == 0, str(code))
+
+
 sys.exit(0 if all(RESULTS) else 1)
