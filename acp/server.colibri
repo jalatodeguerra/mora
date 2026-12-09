@@ -119,6 +119,8 @@ pub struct Env {
     /// Which variables the commands do not inherit (see `util.envscrub`); applied to the
     /// command a client terminal runs as far as mora knows the names.
     pub env_policy: envscrub.Policy = envscrub.Policy {}
+    /// Seconds to wait for a killed terminal to report its exit before giving up on it.
+    pub kill_wait: float = 5.0
 }
 
 /// An answer to a request the agent sent. The JSON is kept as text because a `Channel` carries
@@ -390,6 +392,9 @@ pub class Server {
     out: fn(str)
     source: fn() -> str?
     sessions: Map[str, Session] = Map[str, Session]()
+    /// The directories this connection may list sessions of without naming one: where the server
+    /// started and the `cwd` of every session opened or loaded on this connection.
+    roots: List[str] = []
     pending: Map[str, Channel[Reply]] = Map[str, Channel[Reply]]()
     tasks: List[Coroutine[()]] = []
     next_id: int = 0
@@ -475,7 +480,11 @@ fn random_hex() -> str {
 
 impl Server {
     pub fn new(env: Env, out: fn(str), source: fn() -> str?) -> Server {
-        return Server { env: env, out: out, source: source }
+        let roots: List[str] = []
+        if let some(c) = os.cwd().ok() {
+            roots.push(c)
+        }
+        return Server { env: env, out: out, source: source, roots: roots }
     }
 
     fn send(self, line: str) {
@@ -730,6 +739,9 @@ impl Server {
         }
         s.used = self.tick()
         self.sessions[sid] = s
+        if !self.roots.contains(s.cwd) {
+            self.roots.push(s.cwd)
+        }
         self.evict_idle(sid)
         return s
     }
@@ -834,7 +846,8 @@ impl Server {
         self.announce_commands(s)
     }
 
-    /// `session/list`: the saved sessions (of `cwd` when given), newest first, in pages.
+    /// `session/list`: the saved sessions (of `cwd` when given; else only those under the directory
+    /// the server started in and the `cwd`s of this connection's sessions), newest first, in pages.
     fn on_list(self, id: json.Value, params: json.Value) {
         let cwd = jsonx.get_str(params, "cwd") or ""
         if !cwd.is_empty() && !path.is_absolute(cwd) {
@@ -846,7 +859,10 @@ impl Server {
             o.list("sessions", [])
             return self.reply_ok(id, o.build())
         }
-        self.reply_ok(id, sessions.list(home, cwd, cursor))
+        self.reply_ok(
+            id,
+            sessions.list_page(home, cwd, cursor, sessions.PAGE_SIZE, some(self.roots)),
+        )
     }
 
     /// The slash commands of a session: prompt templates and `skill:` commands.
@@ -1289,28 +1305,45 @@ impl Server {
         let co = go self.wait_terminal(sid, term, w)
         let started = time.now()
         let mut killed = false
+        let mut killed_at = 0.0
+        let mut gave_up = false
         let mut timed_out = false
         while !w.done {
             if !killed {
                 if ctx.abort.is_aborted() {
                     self.kill_terminal(sid, term)
                     killed = true
+                    killed_at = time.now()
                 } else if time.now() - started >= float(timeout) {
                     timed_out = true
                     self.kill_terminal(sid, term)
                     killed = true
+                    killed_at = time.now()
                 }
+            } else if time.now() - killed_at >= self.env.kill_wait {
+                // the client does not report the exit of a killed terminal: stop waiting, the
+                // caller releases it
+                gave_up = true
+                break
             }
             wait(0.02)
         }
-        let _ = co.join_result()
+        if gave_up {
+            co.cancel()
+        } else {
+            let _ = co.join_result()
+        }
         if ctx.abort.is_aborted() && !killed {
             self.kill_terminal(sid, term)
         }
         let op = jsonx.obj()
         op.str("sessionId", sid)
         op.str("terminalId", term)
-        let out = self.call_client("terminal/output", op.build(), none)
+        let out = if gave_up {
+            failed_reply("the terminal did not exit after it was killed")
+        } else {
+            self.call_client("terminal/output", op.build(), none)
+        }
         let ov = out.value() or jsonx.empty_obj()
         let output = jsonx.get_str(ov, "output") or ""
         let mut code = jsonx.get_int(w.reply.value() or jsonx.empty_obj(), "exitCode")

@@ -123,6 +123,7 @@ fn rig(
     sks: List[skills.Skill] = [],
     adv: advisor.Settings? = none,
     local_bash: bool = false,
+    kill_wait: float = 5.0,
 ) -> Rig {
     let lines: List[str] = []
     let inbox = Channel[str]()
@@ -131,6 +132,7 @@ fn rig(
         backend: backend,
         home: home,
         local_bash: local_bash,
+        kill_wait: kill_wait,
         max_steps: max_steps,
         known_provider: fn(id) => providers.is_empty() || providers.contains(id),
         engine: fn(cwd) => permissions.Engine.new(
@@ -1403,6 +1405,18 @@ test "session/list: newest first with title and updatedAt, filtered by cwd, page
     req(r, 9, "session/list", "\{\}")
     assert_eq((jsonx.get_list(result_of(response(r, 9)), "sessions") or []).len(), 3)
 
+    // a listing limited to some directories leaves the others out (the server passes the
+    // directory it started in and those of this connection's sessions)
+    let only_a = sessions.list_page(home, "", "", 20, some([a]))
+    assert_eq((jsonx.get_list(only_a, "sessions") or []).len(), 2)
+    assert_eq(
+        (sessions.list_page(home, "", "", 20, some([])).get("sessions") or json.Value.null())
+            .as_list()
+            .expect("l")
+            .len(),
+        0,
+    )
+
     // pages: one entry at a time, the cursor leads to the next
     let page1 = sessions.list_page(home, a, "", 1)
     assert_eq((jsonx.get_list(page1, "sessions") or []).len(), 1)
@@ -1790,6 +1804,34 @@ test "terminals: a non-zero exit is an error result with the exit code" {
     )
     assert_eq(done.len(), 1)
     assert(done[0].to_json().expect("json").contains("[exit code 3]"))
+    finish(r)
+}
+
+test "terminals: a killed terminal that never reports its exit is given up on and released" {
+    let dir = fs.make_temp_dir("mora-acp-tk-").expect("tmp")
+    defer fs.remove_tree(dir)
+    let local = DummyBash {}
+    let r = rig(
+        bash_script("\{\"command\":\"sleep 100\",\"timeout\":1\}"),
+        [local],
+        kill_wait: 0.3,
+    )
+    let sid = open(r, dir, TERMINAL)
+    req(r, 3, "session/set_mode", "\{\"sessionId\":\"{sid}\",\"modeId\":\"bypass\"\}")
+    let _ = response(r, 3)
+    prompt(r, 4, sid, "go")
+    answer(r, agent_request(r, "terminal/create"), "\{\"terminalId\":\"term-1\"\}")
+    let _ = agent_request(r, "terminal/wait_for_exit")
+    // the timeout kills it; the client answers the kill but never the wait
+    answer(r, agent_request(r, "terminal/kill"), "\{\}")
+    answer(r, agent_request(r, "terminal/release"), "\{\}")
+    assert_eq(stop_reason(response(r, 4)), "end_turn")
+    let done = updates(r).filter(
+        fn(u) => jsonx.get_str(u, "toolCallId") == some("t1:b1")
+            && jsonx.get_str(u, "status") == some("failed"),
+    )
+    assert_eq(done.len(), 1)
+    assert(done[0].to_json().expect("json").contains("timed out after 1s"))
     finish(r)
 }
 

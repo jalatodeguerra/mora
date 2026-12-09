@@ -91,10 +91,21 @@ pub fn list(home: str, cwd: str, cursor: str) -> json.Value => list_page(
 )
 
 /// `list` with the page size given.
-pub fn list_page(home: str, cwd: str, cursor: str, size: int) -> json.Value {
+/// With `only` given and no `cwd`, just the sessions whose directory is in `only`.
+pub fn list_page(
+    home: str,
+    cwd: str,
+    cursor: str,
+    size: int,
+    only: List[str]? = none,
+) -> json.Value {
     let root = "{home}/sessions"
     let dirs: List[str] = []
-    if cwd.is_empty() {
+    if cwd.is_empty() && only.is_some() {
+        for c in only or [] {
+            dirs.push("{root}/{jsonl.cwd_slug(c)}")
+        }
+    } else if cwd.is_empty() {
         for n in fs.list(root) or [] {
             if fs.is_dir("{root}/{n}") {
                 dirs.push("{root}/{n}")
@@ -123,6 +134,9 @@ pub fn list_page(home: str, cwd: str, cursor: str, size: int) -> json.Value {
         }
         let e = read_entry(d, n) or continue
         if !cwd.is_empty() && e.cwd != cwd {
+            continue
+        }
+        if cwd.is_empty() && only.is_some() && !(only or []).contains(e.cwd) {
             continue
         }
         items.push(proto.session_info(e.id, e.cwd, e.title, e.updated))
