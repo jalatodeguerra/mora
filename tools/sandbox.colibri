@@ -374,8 +374,17 @@ pub struct Missing {
 }
 
 /// Protected files and directories directly below the project root.
-const PROTECTED_FILES = [".mcp.json", ".envrc", ".gitmodules", ".env"]
-const PROTECTED_DIRS = [".mora", ".claude", ".vscode", ".husky"]
+const PROTECTED_FILES = [
+    ".mcp.json",
+    ".envrc",
+    ".gitmodules",
+    ".env",
+    ".gitconfig",
+    ".npmrc",
+    ".yarnrc",
+    ".yarnrc.yml",
+]
+const PROTECTED_DIRS = [".mora", ".claude", ".vscode", ".husky", ".idea", ".direnv"]
 
 fn placeholder_content(name: str) -> str {
     if name.ends_with(".json") {
@@ -426,7 +435,11 @@ pub fn protected_paths(
         }
     }
     for name in list(root) {
-        if (name.starts_with(".env") || PROTECTED_FILES.contains(name))
+        if (
+            name.starts_with(".env")
+                || name.starts_with(".yarnrc")
+                || PROTECTED_FILES.contains(name)
+        )
             && !out.contains("{root}/{name}") {
             out.push("{root}/{name}")
         }
@@ -437,6 +450,11 @@ pub fn protected_paths(
 /// The protected names that do not exist now.
 pub fn missing_paths(root: str, exists: fn(str) -> bool) -> List[Missing] {
     let out: List[Missing] = []
+    if !exists("{root}/.git") {
+        // a project that is not a repository (yet): a command must not create `.git/hooks`
+        // (`git init` fails inside the sandbox; run it outside or with the sandbox off)
+        out.push(Missing { path: "{root}/.git", dir: true, content: "" })
+    }
     for rel in PROTECTED_DIRS {
         if !exists("{root}/{rel}") {
             out.push(Missing { path: "{root}/{rel}", dir: true, content: "" })
@@ -689,17 +707,41 @@ const SB_MACH_NET = [
 ]
 
 /// Names (relative to the project) commands may never write, as regular expressions, so paths
-/// that do not exist yet are covered too.
+/// that do not exist yet are covered too. Matched case-insensitively (the default macOS file
+/// system is: `.MCP.json` is `.mcp.json`), see `ci_regex`.
 const SB_PROTECTED = [
-    "\\.git(/|$)",
-    "\\.mora(/|$)",
-    "\\.mcp\\.json$",
-    "\\.env[^/]*(/|$)",
-    "\\.gitmodules$",
-    "\\.vscode(/|$)",
-    "\\.husky(/|$)",
-    "\\.claude(/|$)",
+    ".git(/|$)",
+    ".mora(/|$)",
+    ".mcp.json$",
+    ".env[^/]*(/|$)",
+    ".envrc$",
+    ".gitmodules$",
+    ".gitconfig$",
+    ".npmrc$",
+    ".yarnrc[^/]*$",
+    ".vscode(/|$)",
+    ".idea(/|$)",
+    ".direnv(/|$)",
+    ".husky(/|$)",
+    ".claude(/|$)",
 ]
+
+/// `pat` with every letter turned into a class of both cases (`mcp` is `[Mm][Cc][Pp]`) and every
+/// `.` escaped; other characters are kept (they are regex syntax of the patterns above).
+pub fn ci_regex(pat: str) -> str {
+    let sb = StrBuilder()
+    for ch in pat.chars() {
+        if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') {
+            let t = ch.to_str()
+            sb.push("[{t.to_upper()}{t.to_lower()}]")
+        } else if ch == '.' {
+            sb.push("\\.")
+        } else {
+            sb.push_char(ch)
+        }
+    }
+    return sb.to_str()
+}
 
 /// The Seatbelt profile (SBPL; later rules win), after Codex's and Chromium's public profiles:
 /// everything denied by default, then process creation, reading files, a minimal set of system
@@ -738,7 +780,7 @@ pub fn seatbelt_profile(p: Plan) -> str {
         for r in sb_paths(p.root) {
             roots.push(re_escape(r))
         }
-        let alts = SB_PROTECTED.map(fn(n) => n)
+        let alts = SB_PROTECTED.map(fn(n) => ci_regex(n))
         let parts: List[str] = []
         for r in roots {
             for n in alts {
@@ -1154,10 +1196,22 @@ test "bwrap args: .git is bound read-only as a whole, protected paths after the 
     assert(index_of(a, "/w/app/.mora") > index_of(a, "/w/app"))
 }
 
+test "a project that is not a repository gets a .git placeholder" {
+    let m = missing_paths("/w/app", fn(x) => false)
+    assert(m.any(fn(x) => x.path == "/w/app/.git" && x.dir))
+    let n = missing_paths("/w/app", fn(x) => x == "/w/app/.git")
+    assert(!n.any(fn(x) => x.path == "/w/app/.git"))
+}
+
 test "protected names that do not exist are held by placeholders" {
     let p = fake_plan(Settings { enabled: true })
     let miss = p.missing.map(fn(m) => m.path)
     for n in [
+        ".idea",
+        ".direnv",
+        ".npmrc",
+        ".gitconfig",
+        ".yarnrc",
         ".vscode",
         ".husky",
         ".envrc",
@@ -1265,11 +1319,27 @@ test "seatbelt profile: deny by default, narrow allows, protected regexes, netwo
         ),
     )
     // names that do not exist yet are denied by regex, with unlink and rename
-    assert(prof.contains("(deny file-write* (regex #\"^/w/app/\\.git(/|$)\")"))
-    assert(prof.contains("(regex #\"^/w/app/\\.mcp\\.json$\")"))
-    assert(prof.contains("(regex #\"^/w/app/\\.env[^/]*(/|$)\")"))
-    assert(prof.contains("(regex #\"^/w/app/\\.claude(/|$)\")"))
-    assert(prof.contains("(regex #\"^/w/app/\\.mora(/|$)\")"))
+    assert(prof.contains("(deny file-write* (regex #\"^/w/app/\\.[Gg][Ii][Tt](/|$)\")"))
+    assert(prof.contains("(regex #\"^/w/app/\\.[Mm][Cc][Pp]\\.[Jj][Ss][Oo][Nn]$\")"))
+    assert(prof.contains("(regex #\"^/w/app/\\.[Ee][Nn][Vv][^/]*(/|$)\")"))
+    assert(prof.contains("(regex #\"^/w/app/\\.[Cc][Ll][Aa][Uu][Dd][Ee](/|$)\")"))
+    assert(prof.contains("(regex #\"^/w/app/\\.[Mm][Oo][Rr][Aa](/|$)\")"))
+    // every protected name is matched in any case, and nothing is left lower-case only
+    for n in [
+        "npmrc", "gitconfig", "idea", "direnv", "yarnrc", "gitmodules", "envrc", "vscode", "husky",
+    ] {
+        assert(prof.contains(ci_regex(n)), n)
+    }
+    assert_eq(ci_regex(".mcp.json$"), "\\.[Mm][Cc][Pp]\\.[Jj][Ss][Oo][Nn]$")
+    for line in prof.split("\n") {
+        if line.contains("(regex #") {
+            for n in [
+                "git", "mora", "mcp", "claude", "husky", "vscode", "idea", "direnv", "npmrc",
+            ] {
+                assert(!line.contains("\\.{n}"), line)
+            }
+        }
+    }
     assert(prof.contains("(deny file-write-unlink (regex"))
     assert(prof.contains("(deny file-write* (subpath \"/w/app/.git\")"))
     assert(prof.contains("(deny file-read* (subpath \"/w/app/secrets\"))"))

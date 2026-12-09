@@ -396,3 +396,151 @@ test "P2: read_denied tells the search tools what to leave out" {
     assert(!e.read_denied("/w/proj/src/a.rs"))
     assert(!eng(permissions.Mode.Default, [], []).read_denied("/w/proj/.env"))
 }
+
+fn read_deny_engine(mode: permissions.Mode) -> permissions.Engine {
+    return eng(mode, [], ["Read(./secret/**)"])
+}
+
+test "P0-1: cp and mv destination through an abbreviated or separate long option" {
+    let e = eng(permissions.Mode.AcceptEdits, [], [])
+    for bad in [
+        "cp --target=/home/me/.ssh authorized_keys",
+        "mv --targ=/etc a",
+        "cp --target-dir=/x a",
+        "cp --target-dir /x a",
+        "cp --target /etc a",
+        "cp --reflink=auto a b",
+        "cp -- a /etc/x",
+    ] {
+        assert_eq(b(e, bad), "ask")
+    }
+    assert_eq(b(e, "cp --target-directory=sub a"), "allow")
+    assert_eq(b(e, "cp --recursive --verbose a b"), "allow")
+    assert_eq(b(e, "mv a b"), "allow")
+}
+
+test "P0-2: environment assignments in front of cp, mv, mkdir, touch" {
+    let e = eng(permissions.Mode.AcceptEdits, [], [])
+    for bad in [
+        "PATH=bin:/usr/bin cp a b",
+        "LD_PRELOAD=./x.so mv a b",
+        "GIT_DIR=x touch a",
+        "BASH_ENV=./x mkdir d",
+    ] {
+        assert_eq(b(e, bad), "ask")
+    }
+    assert_eq(b(e, "LANG=C cp a b"), "allow")
+}
+
+test "P0-3: git is not read-only after a cd" {
+    let p = eng(permissions.Mode.Plan, [], [])
+    let d = eng(permissions.Mode.Default, [], [])
+    for bad in [
+        "cd evil && git status",
+        "cd evil; git status",
+        "pushd evil && git log",
+        "git -C evil status",
+        "git --git-dir=evil status",
+        "git --work-tree=evil status",
+        "GIT_DIR=evil git status",
+    ] {
+        assert_eq(b(p, bad), "deny")
+        assert_eq(b(d, bad), "ask")
+    }
+    assert_eq(b(d, "git status"), "allow")
+    assert_eq(b(d, "git status && cd sub"), "allow")
+    assert_eq(b(d, "cd sub && ls"), "allow")
+}
+
+test "P1-4: deny rules are not dodged by prefixes" {
+    for mode in [permissions.Mode.Default, permissions.Mode.AcceptEdits, permissions.Mode.Bypass] {
+        let e = eng(mode, [], ["Bash(rm *)", "Bash(git push *)"])
+        for bad in [
+            "env rm -rf x",
+            "env -i FOO=1 rm x",
+            "{{ git push; }}",
+            "! git push",
+            "exec git push",
+            "time -p git push",
+            "if true; then rm -rf x; fi",
+            "while true; do git push; done",
+            "xargs rm",
+            "xargs -0 rm",
+            "sudo rm x",
+            "doas rm x",
+            "command -p rm",
+            "nice --adjustment 5 rm x",
+            "nice -n 5 rm x",
+            "timeout --kill-after 5 10 rm x",
+            "timeout -s KILL 10 rm x",
+            "(rm x)",
+            "sudo -u root rm x",
+            "sudo env rm x",
+            "env -S 'rm x'",
+            "ionice -c 3 rm x",
+            "stdbuf -oL rm x",
+            "nohup rm x",
+            "/bin/rm x",
+        ] {
+            assert(b(e, bad) == "deny", "{mode.name()} {bad}")
+        }
+        assert_eq(b(e, "ls rm"), "allow")
+    }
+}
+
+test "P1-4: a keyword or wrapper part is not judgeable" {
+    let e = eng(permissions.Mode.Default, [], [])
+    for cmd in ["sudo make install", "env make", "xargs wc", "if true; then make; fi"] {
+        match e.decide(bash(cmd)) {
+            Ask(why, _) => assert(!permissions.judgeable(why), cmd)
+            _           => assert(false, cmd)
+        }
+    }
+    match e.decide(bash("make")) {
+        Ask(why, _) => assert(permissions.judgeable(why))
+        _           => assert(false, "make")
+    }
+}
+
+test "P1-5: Read deny rules and git, grep, diff, cp" {
+    for mode in [permissions.Mode.Default, permissions.Mode.AcceptEdits] {
+        let e = read_deny_engine(mode)
+        for bad in [
+            "git show HEAD:secret/a",
+            "git cat-file -p HEAD:secret/a",
+            "git log -p HEAD",
+            "git show HEAD",
+            "git diff HEAD~5 HEAD",
+            "grep -d recurse x .",
+            "grep --directories=recurse x",
+            "grep -drecurse x",
+            "diff -rN . /tmp/empty",
+            "diff --recursive . /tmp/empty",
+        ] {
+            assert_eq(b(e, bad) != "allow", true)
+        }
+    }
+    let e = read_deny_engine(permissions.Mode.AcceptEdits)
+    assert_eq(b(e, "cp secret/a b"), "deny")
+    assert_eq(b(e, "mv secret/a b"), "deny")
+    assert_eq(b(e, "cp -r secret out"), "deny")
+    assert_eq(b(e, "cp -r . out"), "ask")
+    assert_eq(b(e, "cp src/a b"), "allow")
+}
+
+test "P1-6: a .. segment after a symbolic link" {
+    let e = eng(permissions.Mode.AcceptEdits, [], [])
+    assert_eq(b(e, "cp a L/../.bashrc"), "ask")
+    assert_eq(b(e, "touch a/../b"), "ask")
+    assert_eq(b(e, "echo x > L/../.bashrc"), "ask")
+    assert_eq(decide(e, pcall("write", "L/../.bashrc")), "ask")
+    assert_eq(decide(e, pcall("write", "src/a.txt")), "allow")
+}
+
+test "P2: tree -R is not read-only" {
+    let p = eng(permissions.Mode.Plan, [], [])
+    assert_eq(b(p, "tree -R"), "deny")
+    assert_eq(b(p, "tree -o out"), "deny")
+    assert_eq(b(p, "tree --fromfile x"), "deny")
+    assert_eq(b(p, "tree -L 2"), "allow")
+}

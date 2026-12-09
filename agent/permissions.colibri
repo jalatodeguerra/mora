@@ -139,6 +139,20 @@ pub const NEEDS_APPROVAL = "needs your approval"
 /// Whether an ask with this `why` may be put to the safety judge (`smart` mode).
 pub fn judgeable(why: str) -> bool => why.ends_with(NEEDS_APPROVAL)
 
+/// The long options of `mkdir`, `touch`, `mv` and `cp` that do not name a path, spelled in full;
+/// any other long option (an abbreviation of `--target-directory`, `--reference`, ...) asks.
+const FS_LONG_OPTS = [
+    "--recursive",
+    "--parents",
+    "--force",
+    "--verbose",
+    "--no-clobber",
+    "--archive",
+    "--interactive",
+    "--update",
+    "--no-create",
+]
+
 /// The verdict on one call.
 pub enum Verdict {
     Allow
@@ -668,6 +682,12 @@ impl Engine {
                     suggestion: "",
                 )
             }
+            if permpath.has_dotdot(raw) && self.mode.name() != "bypass" {
+                return Verdict.Ask(
+                    why: "`{raw}` has a `..` segment, which may lead out of a symbolic link, so the file written is not the one named",
+                    suggestion: "",
+                )
+            }
             if permpath.odd(raw, self.windows) && self.mode.name() != "bypass" {
                 return Verdict.Ask(
                     why: "`{raw}` is a path form that cannot be judged (UNC, short name or stream)",
@@ -788,6 +808,14 @@ impl Engine {
             } else {
                 let p = self.resolve(w.raw)
                 v = self.write_verdict(edit, p, "writing {self.show(p)}")
+                if let Allow = v {
+                    if permpath.has_dotdot(w.raw) && mode != "bypass" {
+                        v = Verdict.Ask(
+                            why: "`{w.raw}` has a `..` segment, which may lead out of a symbolic link",
+                            suggestion: "",
+                        )
+                    }
+                }
                 if first_write.is_empty() {
                     first_write = self.show(p)
                 }
@@ -811,7 +839,7 @@ impl Engine {
         if !deny_reads.is_empty() {
             let mut moved = false
             for part in parsed.parts {
-                if permbash.is_read_only(part) {
+                if ro_after(part, moved) || permbash.is_copy(part) {
                     let v = self.read_deny_verdict(part, moved, read_rule)
                     if let Deny(_) = v {
                         return v
@@ -820,16 +848,22 @@ impl Engine {
                         read_ask = v
                     }
                 }
-                let w = permbash.command_words(part)
-                if !w.is_empty() && ["cd", "pushd", "popd"].contains(permbash.base_name(w[0])) {
+                if permbash.moves(part) {
                     moved = true
                 }
             }
         }
         if mode == "plan" {
-            let ro = !parsed.broken
-                && !parsed.subst
-                && parsed.parts.all(fn(p) => permbash.is_read_only(p))
+            let mut ro = !parsed.broken && !parsed.subst
+            let mut after_cd = false
+            for p in parsed.parts {
+                if !ro_after(p, after_cd) {
+                    ro = false
+                }
+                if permbash.moves(p) {
+                    after_cd = true
+                }
+            }
             if !ro {
                 return self.read_only_denial("this command (only read-only commands run)")
             }
@@ -869,12 +903,11 @@ impl Engine {
         }
         let mut moved = false
         for part in parsed.parts {
-            let w = permbash.command_words(part)
             let was_moved = moved
-            if !w.is_empty() && ["cd", "pushd", "popd"].contains(permbash.base_name(w[0])) {
+            if permbash.moves(part) {
                 moved = true
             }
-            if permbash.is_read_only(part) {
+            if ro_after(part, was_moved) {
                 continue
             }
             let by_rule = self.first_rule(
@@ -889,6 +922,13 @@ impl Engine {
                 continue
             }
             let rule_text = permbash.suggest(part)
+            if permbash.starts_with_wrapper(part) {
+                // what runs is not what the first word says: a person decides, not the judge
+                return Verdict.Ask(
+                    why: "`{part.text}` starts with a shell keyword or a wrapper, so a person must approve it",
+                    suggestion: if rule_text.is_empty() { "" } else { "Bash({rule_text})" },
+                )
+            }
             return Verdict.Ask(
                 why: "`{part.text}` {NEEDS_APPROVAL}",
                 suggestion: if rule_text.is_empty() { "" } else { "Bash({rule_text})" },
@@ -912,11 +952,20 @@ impl Engine {
             }
             i += 1
         }
+        if permbash.is_git(part) {
+            // `REV:path` names a file of a revision
+            for pr in paths.clone() {
+                if let some(ix) = pr.1.find(":") {
+                    paths.push((pr.0, pr.1[ix + 1..pr.1.len()]))
+                }
+            }
+        }
         for f in part.ins {
             paths.push((f, f))
         }
-        if walks && paths.len() <= 1 {
-            // no directory named: it searches the working directory
+        if walks && (paths.len() <= 1 || permbash.is_git(part)) {
+            // no directory named (or git, which reads revisions and whole trees): it searches
+            // the working directory
             paths.push((".", "."))
         }
         let deny_globs: List[str] = []
@@ -958,8 +1007,14 @@ impl Engine {
 
     /// `mkdir`, `touch`, `mv`, `cp` whose paths all lie in the workspace and are not protected
     /// (`moved`: a `cd` came before, so relative paths are unknown). The target of `-t DIR`,
-    /// `-tDIR` and `--target-directory[=]DIR` counts as a path.
+    /// `-tDIR` and `--target-directory[=]DIR` counts as a path (also when the option is
+    /// abbreviated). Only a few long options are understood; any other one, any assignment of a
+    /// variable that is not safe in front of the command, and any path with a `..` segment is not
+    /// auto-allowed.
     fn workspace_fs_command(self, part: permbash.Part, moved: bool) -> bool {
+        if permbash.unsafe_env(part) {
+            return false
+        }
         let w = permbash.command_words(part)
         let raws = permbash.command_raws(part)
         if w.is_empty() || !["mkdir", "touch", "mv", "cp"].contains(w[0]) {
@@ -967,9 +1022,41 @@ impl Engine {
         }
         let paths: List[(str, str)] = []
         let mut i = 1
+        let mut options = true
         while i < w.len() {
             let a = w[i]
-            if a == "-t" || a == "--target-directory" {
+            if !options || !a.starts_with("-") || a == "-" {
+                paths.push((raws[i], a))
+                i += 1
+                continue
+            }
+            if a == "--" {
+                options = false
+                i += 1
+                continue
+            }
+            if a.starts_with("--") {
+                if permbash.long_opt_is(a, "--target-directory") {
+                    if a.contains("=") {
+                        let v = a[a.find("=").expect("has =") + 1..a.len()]
+                        paths.push((v, v))
+                        i += 1
+                    } else {
+                        if i + 1 >= w.len() {
+                            return false
+                        }
+                        paths.push((raws[i + 1], w[i + 1]))
+                        i += 2
+                    }
+                    continue
+                }
+                if !FS_LONG_OPTS.contains(a) {
+                    return false
+                }
+                i += 1
+                continue
+            }
+            if a == "-t" {
                 if i + 1 >= w.len() {
                     return false
                 }
@@ -977,13 +1064,7 @@ impl Engine {
                 i += 2
                 continue
             }
-            if a.starts_with("--target-directory=") {
-                let v = a["--target-directory=".len()..a.len()]
-                paths.push((v, v))
-                i += 1
-                continue
-            }
-            if a.starts_with("-t") && !a.starts_with("--") && a.len() > 2 {
+            if a.starts_with("-t") && a.len() > 2 {
                 // `-tDIR` (or a bundle such as `-rtDIR`)
                 let k = a.find("t") or 1
                 if k == 1 || a[1..k].chars().all(fn(ch) => ch != 't') {
@@ -995,15 +1076,10 @@ impl Engine {
                 i += 1
                 continue
             }
-            if a.starts_with("-") {
-                i += 1
-                continue
-            }
-            paths.push((raws[i], a))
             i += 1
         }
         for pr in paths {
-            if self.unknown_path(pr.0, moved) {
+            if self.unknown_path(pr.0, moved) || permpath.has_dotdot(pr.1) {
                 return false
             }
             let p = self.resolve(pr.1)
@@ -1306,6 +1382,16 @@ pub fn domain_rule_matches(spec: str, host: str) -> bool {
     sb.push("$")
     let re = regex.compile(sb.to_str()) or return false
     return re.is_match(host)
+}
+
+/// Whether `part` is read-only given that a `cd` ran before it (`moved`): `git` is then not,
+/// because the directory may hold a repository planted for the purpose (its config can name a
+/// program git runs).
+fn ro_after(part: permbash.Part, moved: bool) -> bool {
+    if !permbash.is_read_only(part) {
+        return false
+    }
+    return !(moved && permbash.is_git(part))
 }
 
 /// Whether one rule pattern covers `part`: against the text as written and the text with

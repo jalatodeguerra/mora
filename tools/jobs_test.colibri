@@ -260,3 +260,56 @@ test "the loop turns tool progress into events between ToolStart and ToolEnd" {
     }
     assert(text.contains("one"))
 }
+
+test "git_env appends to an existing GIT_CONFIG_COUNT instead of replacing it" {
+    let fresh = jobs.git_env(fn(n) => none)
+    assert_eq(fresh["GIT_CONFIG_COUNT"], "2")
+    assert_eq(fresh["GIT_CONFIG_KEY_0"], "safe.bareRepository")
+    assert_eq(fresh["GIT_CONFIG_VALUE_0"], "explicit")
+    assert_eq(fresh["GIT_CONFIG_KEY_1"], "core.fsmonitor")
+    assert_eq(fresh["GIT_CONFIG_VALUE_1"], "false")
+    let two = jobs.git_env(fn(n) => if n == "GIT_CONFIG_COUNT" { some("2") } else { none })
+    assert_eq(two["GIT_CONFIG_COUNT"], "4")
+    assert(!two.contains_key("GIT_CONFIG_KEY_0") && !two.contains_key("GIT_CONFIG_KEY_1"))
+    assert_eq(two["GIT_CONFIG_KEY_2"], "safe.bareRepository")
+    assert_eq(two["GIT_CONFIG_KEY_3"], "core.fsmonitor")
+    let junk = jobs.git_env(fn(n) => if n == "GIT_CONFIG_COUNT" { some("x") } else { none })
+    assert_eq(junk["GIT_CONFIG_COUNT"], "2")
+}
+
+test "a planted repository's core.fsmonitor does not run through the bash tool" {
+    let dir = scratch()
+    defer fs.remove_tree(dir)
+    let (b, _, _) = shell()
+    defer b.close()
+    let have = b.run(args([("command", s("command -v git"))]), ctx(dir)).expect("run")
+    if have.is_error {
+        return
+    }
+    let evil = "{dir}/evil"
+    fs.create_dir(evil).expect("mk")
+    fs.create_dir("{evil}/objects").expect("mk")
+    fs.create_dir("{evil}/refs").expect("mk")
+    fs.write("{evil}/HEAD", "ref: refs/heads/main\n").expect("w")
+    let marker = "{dir}/marker"
+    fs.write(
+        "{evil}/config",
+        "[core]\n\trepositoryformatversion = 0\n\tfsmonitor = touch {marker}; echo\n\tworktree = {evil}\n",
+    )
+        .expect("w")
+    // the control: without the settings the planted repository does run the program
+    let _ = b.run(
+        args([("command", s("cd evil && env -u GIT_CONFIG_COUNT git status"))]),
+        ctx(dir),
+    )
+        .expect("run")
+    if !fs.exists(marker) {
+        // this git does not take the bait: nothing to prove
+        return
+    }
+    let _ = b.run(args([("command", s("rm marker"))]), ctx(dir)).expect("run")
+    for c in ["git status", "git diff", "git log -p"] {
+        let _ = b.run(args([("command", s("cd evil && {c}"))]), ctx(dir)).expect("run")
+        assert(!fs.exists(marker), c)
+    }
+}

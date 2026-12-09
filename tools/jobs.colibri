@@ -1,7 +1,9 @@
 /// Commands run by the `bash` tool as jobs: a process in its own group whose output is captured
 /// as it arrives, so a foreground command can show progress and a background one can be read,
 /// waited for and killed later.
+import os
 import process
+import str
 import time
 import tools.sandbox
 import util.platform
@@ -64,6 +66,30 @@ fn watch(job: Job) {
     job.give_back()
 }
 
+/// Settings every command's `git` gets through the environment, so a repository planted in the
+/// project (a bare repository with `core.fsmonitor`, a `config` that names a program) does not run
+/// anything: bare repositories are used only when named explicitly (`--git-dir`, `GIT_DIR`) and
+/// no file system monitor runs. They are appended after the entries of a `GIT_CONFIG_COUNT`
+/// already in the environment.
+pub fn git_env(lookup: fn(str) -> str?) -> Map[str, str] {
+    let out = Map[str, str]()
+    let mut n = 0
+    if let some(c) = lookup("GIT_CONFIG_COUNT") {
+        n = str.parse_int(c.trim()) or 0
+        if n < 0 || n > 1000 {
+            n = 0
+        }
+    }
+    let settings = [("safe.bareRepository", "explicit"), ("core.fsmonitor", "false")]
+    for (k, v) in settings {
+        out["GIT_CONFIG_KEY_{n}"] = k
+        out["GIT_CONFIG_VALUE_{n}"] = v
+        n += 1
+    }
+    out["GIT_CONFIG_COUNT"] = "{n}"
+    return out
+}
+
 impl Job {
     /// Starts `command` in the platform shell (`sh -c`, as the `bash` tool always did) in `cwd`,
     /// in a process group of its own, with standard error merged into standard output.
@@ -81,6 +107,9 @@ impl Job {
         // under bubblewrap the command runs inside it; killing the group kills bwrap, whose
         // --die-with-parent and PID namespace take the rest down
         let launch = sb.wrap(cwd, sh.program, argv)
+        for (k, v) in git_env(fn(n) => os.env(n)) {
+            opts.env[k] = v
+        }
         for (k, v) in launch.env {
             opts.env[k] = v
         }

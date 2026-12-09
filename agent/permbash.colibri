@@ -868,10 +868,208 @@ pub fn base_name(w: str) -> str {
     }
 }
 
+/// Shell keywords and prefix operators that may stand in front of a command in a part (`! cmd`,
+/// `{ cmd`, `(cmd`, `then cmd`, `do cmd`, `exec cmd`).
+const SHELL_PREFIX = [
+    "!",
+    "{{",
+    "(",
+    "((",
+    "if",
+    "then",
+    "else",
+    "elif",
+    "while",
+    "until",
+    "do",
+    "exec",
+    "coproc",
+]
+
+/// Commands that run another command given as their arguments.
+const WRAPPERS = [
+    "env",
+    "sudo",
+    "doas",
+    "xargs",
+    "time",
+    "command",
+    "builtin",
+    "nice",
+    "timeout",
+    "nohup",
+    "stdbuf",
+    "ionice",
+    "setsid",
+    "chroot",
+    "eval",
+    "watch",
+    "script",
+    "su",
+]
+
+/// Whether `part` starts with a shell keyword or a wrapper (after any assignments), so what it
+/// runs is not simply what its first word says: a safety judge must not decide on it.
+pub fn starts_with_wrapper(part: Part) -> bool {
+    let mut i = 0
+    while i < part.words.len() && is_assignment(part.words[i]) {
+        i += 1
+    }
+    if i >= part.words.len() {
+        return false
+    }
+    let n = base_name(part.words[i])
+    return SHELL_PREFIX.contains(n) || WRAPPERS.contains(n)
+}
+
+/// Options of the wrappers that take a value in the next word (`-u USER`, `--adjustment 5`).
+fn wrapper_takes_value(wrapper: str, a: str) -> bool {
+    if a.starts_with("--") {
+        if a.contains("=") {
+            return false
+        }
+        return match wrapper {
+            "env" => [
+                "--unset",
+                "--chdir",
+                "--split-string",
+                "--argv0",
+                "--block-signal",
+                "--default-signal",
+                "--ignore-signal",
+            ].contains(a)
+            "sudo" => [
+                "--user",
+                "--group",
+                "--host",
+                "--prompt",
+                "--chdir",
+                "--role",
+                "--type",
+                "--other-user",
+                "--close-from",
+                "--command-timeout",
+                "--chroot",
+            ].contains(a)
+            "xargs" => [
+                "--arg-file",
+                "--delimiter",
+                "--eof",
+                "--replace",
+                "--max-lines",
+                "--max-args",
+                "--max-procs",
+                "--max-chars",
+                "--process-slot-var",
+            ].contains(a)
+            "nice"    => a == "--adjustment"
+            "timeout" => a == "--signal" || a == "--kill-after"
+            "stdbuf"  => ["--input", "--output", "--error"].contains(a)
+            "ionice"  => ["--class", "--classdata", "--pid", "--pgid", "--uid"].contains(a)
+            _         => false
+        }
+    }
+    return match wrapper {
+        "env"     => a == "-u" || a == "-C" || a == "-S" || a == "-a"
+        "sudo"    => ["-u", "-g", "-h", "-p", "-C", "-D", "-R", "-T", "-r", "-t", "-U"].contains(a)
+        "doas"    => a == "-u" || a == "-C"
+        "xargs"   => ["-a", "-d", "-E", "-I", "-L", "-n", "-P", "-s"].contains(a)
+        "nice"    => a == "-n"
+        "timeout" => a == "-s" || a == "-k"
+        "stdbuf"  => a == "-i" || a == "-o" || a == "-e"
+        "ionice"  => ["-c", "-n", "-p", "-P", "-u", "-t"].contains(a)
+        _         => false
+    }
+}
+
+/// Like `strip_wrappers` but for deny and ask rules, so a rule is not dodged by a prefix: also
+/// skips `!`, `{`, `(`, `then`/`do`/`else`/`elif`/`if`/`while`/`until`, `exec`, `env` with its
+/// options, `sudo`/`doas`/`xargs` with their options, `time -p`, `command -p`, and the options
+/// (with values) of `nice`, `timeout`, `nohup`, `stdbuf`, `ionice`. Returns the index of the
+/// command word and whether every word was understood (false: the caller must match crudely).
+pub fn strip_restrictive(words: List[str]) -> (int, bool) {
+    let mut i = 0
+    let mut sure = true
+    while i < words.len() {
+        let w = words[i]
+        let n = base_name(w)
+        if is_assignment(w) || SHELL_PREFIX.contains(w) {
+            i += 1
+            continue
+        }
+        if n == "builtin" || n == "nohup" || n == "setsid" || n == "time" {
+            i += 1
+            while i < words.len() && is_flag(words[i]) && n != "builtin" {
+                i += 1
+            }
+            continue
+        }
+        if n == "command" {
+            if i + 1 < words.len() && (words[i + 1] == "-v" || words[i + 1] == "-V") {
+                break
+            }
+            i += 1
+            while i < words.len() && is_flag(words[i]) {
+                i += 1
+            }
+            continue
+        }
+        if n == "env"
+            || n == "sudo"
+            || n == "doas"
+            || n == "xargs"
+            || n == "nice"
+            || n == "timeout"
+            || n == "stdbuf"
+            || n == "ionice" {
+            i += 1
+            while i < words.len() {
+                let a = words[i]
+                if a == "--" {
+                    i += 1
+                    break
+                }
+                if !is_flag(a) {
+                    // `env` takes assignments, `nice -5`-style numbers are flags already
+                    if n == "env" && is_assignment(a) {
+                        i += 1
+                        continue
+                    }
+                    break
+                }
+                i += 1
+                if n == "env" && (a == "-S" || a.starts_with("--split")) {
+                    // a command line in one word
+                    sure = false
+                }
+                if wrapper_takes_value(n, a) {
+                    i += 1
+                }
+            }
+            if n == "timeout" && i < words.len() {
+                // the duration
+                i += 1
+            }
+            continue
+        }
+        break
+    }
+    if i < words.len()
+        && WRAPPERS.contains(base_name(words[i]))
+        && base_name(words[i]) != "command" {
+        // a wrapper left that was not unwrapped (`su -c`, `watch`, `eval`, `chroot`...)
+        sure = false
+    }
+    return (i, sure)
+}
+
 /// The texts rules are matched against for `part`: as written, and without wrappers and leading
 /// assignments. For allow rules (`restrictive` false) only safe variables are stripped. Deny and
-/// ask rules (`restrictive`) also see the unquoted words (`'rm' -rf`, `\rm`) and the command
-/// without its directory (`/bin/rm -rf x` is `rm -rf x`): a rule must not be dodged by spelling.
+/// ask rules (`restrictive`) also see the unquoted words (`'rm' -rf`, `\rm`), the command
+/// without its directory (`/bin/rm -rf x` is `rm -rf x`) and the command with every prefix a
+/// shell allows removed (`env -i rm x`, `{ git push`, `! git push`, `sudo rm`): a rule must not
+/// be dodged by spelling. Where a wrapper cannot be understood every tail of the words is a
+/// candidate.
 pub fn candidates(part: Part, restrictive: bool) -> List[str] {
     let out = [part.text]
     let k = strip_wrappers(part.words, restrictive)
@@ -883,18 +1081,39 @@ pub fn candidates(part: Part, restrictive: bool) -> List[str] {
         if !out.contains(plain) {
             out.push(plain)
         }
-        if k >= 0 && k < part.words.len() {
-            let tail = part.words[k..part.words.len()]
-            let t = tail.join(" ")
-            if !out.contains(t) {
-                out.push(t)
+        let r = strip_restrictive(part.words)
+        let ks = [k]
+        if r.0 != k {
+            ks.push(r.0)
+            if r.0 > 0 && r.0 < part.words.len() {
+                let rt = part.raws[r.0..part.raws.len()].join(" ")
+                if !out.contains(rt) {
+                    out.push(rt)
+                }
             }
-            let name = tail[0]
-            if base_name(name) != name {
-                tail[0] = base_name(name)
-                let b = tail.join(" ")
-                if !out.contains(b) {
-                    out.push(b)
+        }
+        if !r.1 {
+            // crude: any word may be the start of the command that runs
+            let mut j = 1
+            while j < part.words.len() {
+                ks.push(j)
+                j += 1
+            }
+        }
+        for kk in ks {
+            if kk >= 0 && kk < part.words.len() {
+                let tail = part.words[kk..part.words.len()]
+                let t = tail.join(" ")
+                if !out.contains(t) {
+                    out.push(t)
+                }
+                let name = tail[0]
+                if base_name(name) != name {
+                    tail[0] = base_name(name)
+                    let b = tail.join(" ")
+                    if !out.contains(b) {
+                        out.push(b)
+                    }
                 }
             }
         }
@@ -984,7 +1203,7 @@ const FIND_WRITERS = [
 
 /// Whether `a` is the long option `opt` or an abbreviation of it (at least `--x`), with or
 /// without `=value`.
-fn long_opt_is(a: str, opt: str) -> bool {
+pub fn long_opt_is(a: str, opt: str) -> bool {
     if !a.starts_with("--") {
         return false
     }
@@ -1004,6 +1223,9 @@ fn ro_index(part: Part) -> int {
     let k = strip_wrappers(part.words, false)
     return if k >= part.words.len() { -1 } else { k }
 }
+
+/// Whether an assignment of a variable that is not safe stands in front of the command of `part`.
+pub fn unsafe_env(part: Part) -> bool => strip_wrappers(part.words, false) < 0
 
 /// The index of the command word of `part` (after wrappers and assignments), or `-1`.
 fn command_index(part: Part) -> int {
@@ -1096,6 +1318,7 @@ pub fn is_read_only(part: Part) -> bool {
     if name == "tree" {
         return !args.any(
             fn(a) => short_has(a, "o")
+                || short_has(a, "R")
                 || long_opt_is(a, "--fromfile")
                 || long_opt_is(a, "--output"),
         )
@@ -1132,6 +1355,24 @@ pub fn is_read_only(part: Part) -> bool {
         )
     }
     return false
+}
+
+/// Whether `part` is a `git` command.
+pub fn is_git(part: Part) -> bool {
+    let w = command_words(part)
+    return !w.is_empty() && base_name(w[0]) == "git"
+}
+
+/// Whether `part` is `cp` or `mv`: it reads its sources, so a `Read` deny rule applies to them.
+pub fn is_copy(part: Part) -> bool {
+    let w = command_words(part)
+    return !w.is_empty() && ["cp", "mv"].contains(base_name(w[0]))
+}
+
+/// Whether `part` changes the shell's directory (`cd`, `pushd`, `popd`).
+pub fn moves(part: Part) -> bool {
+    let w = command_words(part)
+    return !w.is_empty() && ["cd", "pushd", "popd"].contains(base_name(w[0]))
 }
 
 /// The path-like arguments of a read-only command (everything that is not a flag).
@@ -1183,7 +1424,36 @@ pub fn walks(part: Part) -> bool {
     if name == "rg" || name == "find" || name == "tree" || name == "du" || name == "git" {
         return true
     }
+    if name == "cp" || name == "mv" {
+        return args.any(
+            fn(a) => long_opt_is(a, "--recursive")
+                || long_opt_is(a, "--archive")
+                || short_has(a, "r")
+                || short_has(a, "R")
+                || short_has(a, "a"),
+        )
+    }
+    if name == "diff" {
+        return args.any(fn(a) => long_opt_is(a, "--recursive") || short_has(a, "r"))
+    }
     if name == "grep" || name == "egrep" || name == "fgrep" {
+        let mut j = 0
+        while j < args.len() {
+            // `-d recurse`, `-drecurse`, `--directories=recurse` (also abbreviated)
+            let a = args[j]
+            let mut v = ""
+            if a == "-d" || (long_opt_is(a, "--directories") && !a.contains("=")) {
+                v = if j + 1 < args.len() { args[j + 1] } else { "" }
+            } else if a.starts_with("-d") && !a.starts_with("--") {
+                v = a[2..a.len()]
+            } else if long_opt_is(a, "--directories") {
+                v = a[a.find("=").expect("has =") + 1..a.len()]
+            }
+            if v.len() >= 3 && "recurse".starts_with(v) {
+                return true
+            }
+            j += 1
+        }
         return args.any(
             fn(a) => long_opt_is(a, "--recursive")
                 || long_opt_is(a, "--dereference-recursive")

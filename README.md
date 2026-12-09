@@ -634,24 +634,28 @@ default). Turn it on in `$MORA_HOME/config.json` or per run with `--sandbox` (`-
 - Network: off unless `"network": true`.
 - Read-only even inside the project: the whole `.git` (not just hooks and config: a writable `.git` could
   be renamed and replaced by one with `core.fsmonitor`, which the next host-side `git` would run), `.mora`,
-  `.claude` (settings, commands, agents), `.mcp.json`, `.env*`, `.envrc`, `.gitmodules`, `.vscode` and
-  `.husky`. **Git write operations (commit, checkout, add, ...) therefore fail inside the sandbox**: run
+  `.claude` (settings, commands, agents), `.mcp.json`, `.env*`, `.envrc`, `.gitmodules`, `.gitconfig`,
+  `.npmrc`, `.yarnrc*`, `.vscode`, `.idea`, `.direnv` and `.husky` (the permission engine's protected
+  names, at the project top). **Git write operations (commit, checkout, add, ...) therefore fail inside the sandbox**: run
   them outside it (`--no-sandbox`, or the TUI's `!` shell) or give the repository an `allow_write` entry
   for `.git` at your own risk. When `.git` is a file (worktree, submodule) the file and the git directory it
   names are read-only. Names that do not exist yet cannot be created either: for every missing protected
-  name mora puts an empty read-only placeholder (a file; `{}` for `.mcp.json`; a directory for `.mora`,
-  `.claude`, `.vscode`, `.husky`) in place for the length of the command and removes it afterwards
+  name mora puts an empty read-only placeholder (a file; `{}` for `.mcp.json`; a directory for `.git`,
+  `.mora`, `.claude`, `.vscode`, `.idea`, `.direnv`, `.husky`) in place for the length of the command and removes it afterwards
   (placeholders are reference counted across concurrent jobs and removed again when mora exits). An
   `.env.*` file the command still manages to create (the wildcard cannot be held in advance) is renamed to
-  `<name>.mora-blocked-<time>` and the output says so. Not covered: a `.git` that does not exist at all
-  (`git init` inside the sandbox works) and the same names in sub-directories. `deny_read` paths are
+  `<name>.mora-blocked-<time>` and the output says so. A project that is not a
+  repository therefore gets a `.git` placeholder too, so a command cannot plant `.git/hooks`:
+  **`git init` fails inside the sandbox** in such a project (run it outside, with `--no-sandbox` or the
+  TUI's `!` shell). Not covered: the same names in sub-directories. `deny_read` paths are
   hidden: directories are replaced by an empty tmpfs, files by an empty file.
 - Host sockets: `/run`, `/var/run`, `/var/tmp` and `$XDG_RUNTIME_DIR` are replaced by an empty read-only
   tmpfs (no docker.sock, user D-Bus, systemd-resolved or nscd); with the network on, only the file
   `/etc/resolv.conf` points at under `/run` stays. `SSH_AUTH_SOCK`, `DBUS_SESSION_BUS_ADDRESS`,
   `DOCKER_HOST`, `GPG_AGENT_INFO` and `XDG_RUNTIME_DIR` are removed from the command's environment. No
-  seccomp filter: with `"network": true`, abstract unix sockets of the host and unix sockets in
-  writable or readable places outside those directories remain reachable.
+  seccomp filter: with `"network": true` the network namespace is shared, so **abstract unix sockets of
+  the host** (X11, some D-Bus and container daemons) are reachable, as are unix sockets in writable or
+  readable places outside those directories. Leave `network` off when that matters.
 - Linux: [bubblewrap](https://github.com/containers/bubblewrap) (`bwrap`): `--ro-bind / /`, `--dev /dev`,
   `--proc /proc`, `--unshare-pid --unshare-ipc --unshare-uts --unshare-cgroup-try`, `--unshare-net`,
   `--cap-drop ALL`, `--die-with-parent`, `--new-session` (no TIOCSTI), then the binds above. Killing a
@@ -661,8 +665,9 @@ default). Turn it on in `$MORA_HOME/config.json` or per run with `--sandbox` (`-
   (after Codex's and Chromium's profiles): process exec/fork, `file-read*`, a minimal `mach-lookup`
   allowlist (no AppleEvents, LaunchServices or launchd), `file-write*` only for the project, the session
   temp directory, the per-user temp directory (`getconf DARWIN_USER_TEMP_DIR`, `$TMPDIR`), `/dev/null` and
-  `allow_write`; regex denies for `.git`, `.mora`, `.claude`, `.mcp.json`, `.env*`, `.gitmodules`,
-  `.vscode` and `.husky` that also cover names that do not exist yet (write, unlink and rename); `deny_read`
+  `allow_write`; regex denies for the protected names above that also cover names that do not exist yet
+  (write, unlink and rename) and are case-insensitive (`.MCP.json` is `.mcp.json` on the default macOS
+  file system); `deny_read`
   paths unreadable; no network and no name-lookup services unless enabled. No `/dev/tty` access. Not tested
   on real macOS yet; the profile text is unit tested. Not run under `setsid`: a new session would leave
   the process group `bash_kill` ends.
@@ -872,7 +877,12 @@ the leading `NAME=value` and the wrappers `timeout`, `time`, `nice`, `nohup`, `s
 `PYTHONUNBUFFERED`) may precede a command that an allow rule or the read-only list lets through;
 `GIT_*`, `LD_*`, `PATH`, `PAGER`, `BASH_ENV`... make the command ask (a suggested "always" rule is
 never offered for it). A deny or ask rule also matches the unquoted words and the command without its
-directory: `'rm' -rf`, `\rm` and `/bin/rm -rf` match `Bash(rm *)`. An *allow* needs every part allowed
+directory: `'rm' -rf`, `\rm` and `/bin/rm -rf` match `Bash(rm *)`, and the command with everything a shell
+allows in front of it removed: `!`, `{`, `(`, `if`/`then`/`do`/`else`/`while`..., `exec`, `env` with its
+options and assignments, `sudo`/`doas`/`xargs` with their options, `time -p`, `command -p`, and `nice`,
+`timeout`, `nohup`, `stdbuf`, `ionice` with their option values (`env rm x`, `{ git push; }`, `xargs -0 rm`,
+`timeout -s KILL 10 rm x`); where a wrapper's options cannot be understood, every word that may start the
+command is tried. A part that starts with such a keyword or wrapper is never put to the `smart` judge. An *allow* needs every part allowed
 (a rule, or a read-only command); any part matching a *deny* denies, and an *ask* rule asks. What the
 parser does not model exactly makes the line *unanalysable*: command substitution (`$(`, backticks,
 `<(`), subshells, unbalanced quotes, a dangling operator or redirect, `$'...\...'` (escapes), `${x:-..}`
@@ -882,18 +892,25 @@ still sees the commands inside (for an unanalysable line, every piece split at a
 character). Redirects (`> f`, `>> f`, `&> f`, `>| f`, and `>&WORD`/`<&WORD` unless WORD is a number or
 `-`) and `tee f` are writes to that path: they go through the `Edit` rules and the protected paths; a
 path that cannot be told in advance (`$X`, a glob, `{a,b}`, `~user`, a UNC path) asks, and so does any
-relative path after a `cd`, `pushd` or `popd` in the same command. In `accept_edits`, `mkdir`, `touch`,
-`mv` and `cp` run when all their paths (also `-t DIR`, `-tDIR`, `--target-directory[=]DIR`) are in the
-workspace, not protected and not behind a symbolic link.
+relative path after a `cd`, `pushd` or `popd` in the same command; so does any written path with a `..`
+segment (`L/../x` leaves the project when `L` is a link). In `accept_edits`, `mkdir`, `touch`,
+`mv` and `cp` run when all their paths (also `-t DIR`, `-tDIR`, `--target-directory[=]DIR`, abbreviated or
+not) are in the workspace, not protected, without `..` and not behind a symbolic link, with no variable
+assignment but the harmless ones in front, and with no long option other than `--recursive`, `--parents`,
+`--force`, `--verbose`, `--no-clobber`, `--archive`, `--interactive`, `--update`, `--no-create`.
 
 *Read-only* commands, each reviewed (`permbash.colibri` says why): `ls`, `cat`, `head`, `tail`, `nl`,
 `cut`, `wc`, `grep`/`egrep`/`fgrep`, `which`, `pwd`, `stat`, `du`, `basename`, `dirname`, `realpath`,
 `readlink`, `echo`, `true`, `false`, `whoami`, `uname`, `cd`, `diff` (not `--output`), `rg` (not `--pre*`,
 `--hostname-bin*`, `-z`, `--search-zip`), `find` (not `-exec*`, `-ok*`, `-delete`, `-fprint*`, `-fls`),
-`tree` (not `-o`, `--fromfile`), `date` (only `+FORMAT`), `uniq` (one file), and `git status|diff|log|show|
+`tree` (not `-o`, `-R`, `--fromfile`), `date` (only `+FORMAT`), `uniq` (one file), and `git status|diff|log|show|
 blame|ls-files|ls-tree|rev-parse|describe|shortlog|cat-file|show-ref|grep` (not `-c`, `--output*`,
 `--ext-diff`, `--textconv`, `--open-files-in-pager`, `-O`, also abbreviated; nothing before the
-subcommand). Not read-only, whatever they are given: `sed`, `awk`, `sort`, `tee`, `less`/`more`/`man`,
+subcommand; and no `git` at all after a `cd`, `pushd` or `popd` earlier on the line, as the directory may hold
+a repository planted to run a program through its config. The `bash` tool also sets
+`safe.bareRepository=explicit` and `core.fsmonitor=false` for every `git` it runs, through
+`GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_n`/`GIT_CONFIG_VALUE_n`, appended after any entries already in the
+environment). Not read-only, whatever they are given: `sed`, `awk`, `sort`, `tee`, `less`/`more`/`man`,
 `xargs`, `env`, `watch`, `curl`/`wget`, `git config|branch|tag|stash|checkout`. A command whose name or
 argument expands (`$X`) is not judged read-only (except `echo`), nor is `git`, `rg` or `find` with a
 glob argument (it may expand to a file named like an option). They run in `default` and
@@ -904,7 +921,8 @@ security boundary around a program (`sh -c`, `git -C . push` are other spellings
 **Read deny rules** also hide files from the `grep`, `find` and `ls` tools (denied files are left out of
 their results; a denied file given to `grep` is an error), and from bash: `cat .env` is denied; with a
 `Read` deny rule present, a search that could reach a denied file (`grep -r`, `rg`, `find`, `tree`, `du`,
-`ls -R`, `git grep|log|show|...`) asks, and so does a read-only command whose path cannot be told in
+`ls -R`, `grep -d recurse`, `diff -r`, `cp -r`, any `git` command, whose `REV:path` arguments are also
+checked) asks, and `cp`/`mv` sources are checked like `cat`'s files, and so does a read-only command whose path cannot be told in
 advance (`cat *`, `cat $F`). A symbolic link in the workspace on the way to a file also asks when such
 a rule exists. `web_fetch` follows redirects one hop at a time and checks every address against the
 `WebFetch` rules; a hop that is denied or would ask is not followed (the model can fetch it directly,
@@ -1109,7 +1127,8 @@ type `api` are used (OAuth entries are ignored). Keys are never printed or logge
 mora runs natively on Windows. The `bash` tool picks its shell like this: `$MORA_SHELL` (or `shell` in
 `config.json`), else Git Bash (`bash.exe` / `sh.exe` under `%ProgramFiles%\Git`, `%ProgramFiles(x86)%\Git`
 or `%LOCALAPPDATA%\Programs\Git`; never WSL's `C:\Windows\System32\bash.exe`), else
-`powershell -NoProfile -Command`. On Unix it is `sh -c`. The tool description tells the model which shell
+`powershell -NoProfile -Command`. On Unix it is `bash -c` when a bash is installed (the permission engine
+parses commands as bash does), else `sh -c`. The tool description tells the model which shell
 it got, so it writes the right syntax. The home directory is `$HOME`, else `%USERPROFILE%`. The e2e script
 runs under Git Bash and skips the Ctrl-C scenario there (signals cannot reach native programs).
 
