@@ -10,6 +10,10 @@ pub enum ToolDecision {
     AllowWith(arguments: str)
     /// Skip the call; the model gets `reason` as an error result.
     Deny(reason: str)
+    /// The user has to confirm the call (`reason` says why), with the call's arguments replaced
+    /// by `arguments` when given. A hook that cannot reach the user leaves it to the later hooks
+    /// (`Hooks.before_tool_asked`); a `Chain` turns an unanswered one into a denial.
+    Ask(reason: str, arguments: str?)
 }
 
 /// A `on_prompt` verdict (the user prompt about to start a run).
@@ -52,6 +56,17 @@ pub enum AfterTool {
 pub interface Hooks {
     /// Called before a tool runs; may deny it.
     fn before_tool(self, call: types.ToolCall) -> ToolDecision => ToolDecision.Allow
+
+    /// Called instead of `before_tool` for the hooks after one that returned `Ask`: `Allow`
+    /// means the user confirmed, `Ask` that this hook cannot ask (the default), `Deny` refuses.
+    fn before_tool_asked(
+        self,
+        call: types.ToolCall,
+        reason: str,
+    ) -> ToolDecision => ToolDecision.Ask(
+        reason: reason,
+        arguments: none,
+    )
 
     /// Called after a tool ran; may replace the result or stop the run.
     fn after_tool(
@@ -109,15 +124,38 @@ impl Hooks for Chain {
     fn before_tool(self, call: types.ToolCall) -> ToolDecision {
         let mut verdict = ToolDecision.Allow
         let mut current = call
+        let mut pending: str? = none
         for h in self.items {
-            match h.before_tool(current) {
-                Allow => {}
+            let d = match pending {
+                some(r) => h.before_tool_asked(current, r)
+                none    => h.before_tool(current)
+            }
+            match d {
+                Allow => {
+                    // after an `Ask`, `Allow` is the user's yes
+                    pending = none
+                }
                 AllowWith(a) => {
                     verdict = ToolDecision.AllowWith(arguments: a)
                     current = types.ToolCall { arguments: a, ..current }
+                    pending = none
+                }
+                Ask(r, a) => {
+                    if let some(x) = a {
+                        verdict = ToolDecision.AllowWith(arguments: x)
+                        current = types.ToolCall { arguments: x, ..current }
+                    }
+                    if pending.is_none() {
+                        pending = some(r)
+                    }
                 }
                 Deny(r) => return ToolDecision.Deny(reason: r)
             }
+        }
+        if let some(r) = pending {
+            return ToolDecision.Deny(
+                reason: "{r} (confirmation is not available, the call was refused)",
+            )
         }
         return verdict
     }
@@ -368,4 +406,57 @@ test "chain: first stop continuation wins, prompt contexts are joined" {
     }
     assert(chain.on_session_start("startup").is_none())
     assert(chain.on_pre_compact("auto", "").is_none())
+}
+
+class AsksThenDenies {
+    deny: bool
+}
+
+impl Hooks for AsksThenDenies {
+    fn before_tool_asked(self, call: types.ToolCall, reason: str) -> ToolDecision {
+        if self.deny {
+            return ToolDecision.Deny(reason: "user said no")
+        }
+        return ToolDecision.Allow
+    }
+}
+
+class SeesArguments {
+    seen: List[str]
+}
+
+impl Hooks for SeesArguments {
+    fn before_tool_asked(self, call: types.ToolCall, reason: str) -> ToolDecision {
+        self.seen.push(call.arguments)
+        return ToolDecision.Allow
+    }
+}
+
+test "chain: an Ask is answered by a later hook, else the call is refused" {
+    let call = types.ToolCall { id: "1", name: "bash", arguments: "a" }
+    // nobody can ask: refused, and the reason says so
+    match (Chain { items: [Asker {}, NoHooks {}] }).before_tool(call) {
+        Deny(r) => assert(r.contains("sure?") && r.contains("not available"))
+        _       => assert(false)
+    }
+    // a later hook that can ask resolves it and sees the rewritten arguments
+    let seen = SeesArguments { seen: [] }
+    match (Chain { items: [Asker {}, seen] }).before_tool(call) {
+        AllowWith(a) => assert_eq(a, "rewritten")
+        _            => assert(false)
+    }
+    assert_eq(seen.seen, ["rewritten"])
+    match (Chain { items: [Asker {}, AsksThenDenies { deny: true }] }).before_tool(call) {
+        Deny(r) => assert_eq(r, "user said no")
+        _       => assert(false)
+    }
+}
+
+class Asker {}
+
+impl Hooks for Asker {
+    fn before_tool(self, call: types.ToolCall) -> ToolDecision => ToolDecision.Ask(
+        reason: "sure?",
+        arguments: some("rewritten"),
+    )
 }

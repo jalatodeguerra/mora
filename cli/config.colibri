@@ -198,8 +198,11 @@ pub fn load(home: str) -> Result[Config] {
 /// The config file as a raw JSON object, so that edits keep every key mora does not know. A
 /// missing file is an empty object; invalid JSON, or JSON that is not an object, is an error (the
 /// file is then never overwritten).
-pub fn read_raw(home: str) -> Result[json.Value] {
-    let file = "{home}/config.json"
+pub fn read_raw(home: str) -> Result[json.Value] => read_json_file("{home}/config.json")
+
+/// A JSON file as a raw object (a missing file is an empty object; invalid JSON or a non-object
+/// is an error and the file is never overwritten).
+pub fn read_json_file(file: str) -> Result[json.Value] {
     if !fs.exists(file) {
         return ok(jsonx.empty_obj())
     }
@@ -218,8 +221,12 @@ pub fn read_raw(home: str) -> Result[json.Value] {
 /// place, so dotfile setups keep their link. Creates `home` when missing.
 pub fn write_raw(home: str, v: json.Value) -> Result[()] {
     fs.create_dir(home)?
+    return write_json_file("{home}/config.json", v)
+}
+
+/// `write_raw` for any JSON file: the same atomic, mode-keeping write (the directory must exist).
+pub fn write_json_file(file: str, v: json.Value) -> Result[()] {
     let text = "{json.pretty(v)?}\n"
-    let file = "{home}/config.json"
     if let ok(st) = fs.stat(file) {
         if st.kind == "symlink" {
             return fs.write(file, text)

@@ -188,22 +188,25 @@ impl hooks.Hooks for CmdHooks {
         if let some(r) = v.stop_reason {
             return hooks.ToolDecision.Deny(reason: r)
         }
+        if !v.context.is_empty() {
+            self.pending[call.id] = v.context
+        }
+        let rewritten = if let some(u) = v.updated {
+            some(self.undo_synthetic(call, u))
+        } else {
+            none
+        }
         if v.ask {
-            // The prompt of the front end is not reachable from here: refuse, and say why.
+            // `permissionDecision: ask`: the permission prompt (a later hook) puts it to the user
             let why = if v.notes.is_empty() {
                 "a hook asked for confirmation"
             } else {
                 v.notes.join("; ")
             }
-            return hooks.ToolDecision.Deny(
-                reason: "{why} (confirmation is not available, the call was refused)",
-            )
+            return hooks.ToolDecision.Ask(reason: why, arguments: rewritten)
         }
-        if !v.context.is_empty() {
-            self.pending[call.id] = v.context
-        }
-        if let some(u) = v.updated {
-            return hooks.ToolDecision.AllowWith(arguments: self.undo_synthetic(call, u))
+        if let some(u) = rewritten {
+            return hooks.ToolDecision.AllowWith(arguments: u)
         }
         return hooks.ToolDecision.Allow
     }

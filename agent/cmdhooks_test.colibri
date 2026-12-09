@@ -99,7 +99,7 @@ test "PreToolUse: updatedInput replaces the arguments" {
     }
 }
 
-test "PreToolUse: JSON deny and ask both refuse the call" {
+test "PreToolUse: JSON deny refuses, ask goes to the permission prompt" {
     let dir = sandbox()
     defer fs.remove_tree(dir)
     let deny = "echo '{{\"hookSpecificOutput\":{{\"permissionDecision\":\"deny\",\"permissionDecisionReason\":\"policy\"}}}}'\n"
@@ -111,8 +111,8 @@ test "PreToolUse: JSON deny and ask both refuse the call" {
     let ask = "echo '{{\"hookSpecificOutput\":{{\"permissionDecision\":\"ask\",\"permissionDecisionReason\":\"sure?\"}}}}'\n"
     let h2 = make(config("PreToolUse", "", script(dir, "a.sh", ask)), dir)
     match h2.before_tool(bash_call("x")) {
-        Deny(r) => assert(r.contains("sure?"))
-        _       => assert(false)
+        Ask(r, _) => assert(r.contains("sure?"))
+        _         => assert(false)
     }
 }
 

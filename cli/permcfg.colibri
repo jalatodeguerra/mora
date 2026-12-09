@@ -1,0 +1,216 @@
+/// Where permission rules come from, and how a rule is saved.
+///
+/// ```json
+/// {"permissions": {
+///   "mode": "default",
+///   "allow": ["Bash(npm run *)", "Edit(/src/**)"],
+///   "ask": ["Bash(git push *)"],
+///   "deny": ["Read(.env)", "WebFetch(domain:evil.example)"],
+///   "additional_directories": ["~/shared"]
+/// }}
+/// ```
+///
+/// Sources, lowest priority first: `$MORA_HOME/config.json`, the project's `.mora/settings.json`
+/// and `.claude/settings.json`, then the command line (`--permission-mode`, `--allow`, `--deny`).
+/// A project is repo-supplied, so its `allow` and `ask` rules, `mode` and
+/// `additional_directories` (they only loosen things) are read only when the project is trusted;
+/// its `deny` rules always load. Any `deny` anywhere wins over every `allow`.
+import fs
+import json
+import path
+import agent.permissions
+import cli.config
+import util.jsonx
+
+/// The project files with a `permissions` key, relative to the project root.
+pub const PROJECT_FILES = [".mora/settings.json", ".claude/settings.json"]
+
+/// What was read.
+pub class Loaded {
+    pub mode: permissions.Mode? = none
+    pub rules: List[permissions.Rule] = []
+    pub additional: List[str] = []
+    pub warnings: List[str] = []
+    /// Project files whose loosening settings were ignored because the project is not trusted.
+    pub skipped: List[str] = []
+}
+
+fn rule_list(
+    v: json.Value,
+    key: str,
+    kind: permissions.Kind,
+    source: str,
+    out: Loaded,
+) {
+    let items = jsonx.get_list(v, key) or return
+    for it in items {
+        let text = it.as_str() or {
+            out.warnings.push("{source}: permissions.{key} must list strings")
+            continue
+        }
+        match permissions.parse_rule(text, kind, source) {
+            ok(r)  => out.rules.push(r)
+            err(e) => out.warnings.push("{source}: {e.message()}")
+        }
+    }
+}
+
+/// Reads one `permissions` object. With `restrict_only`, only the `deny` rules count.
+pub fn read_object(v: json.Value, source: str, restrict_only: bool, out: Loaded) {
+    rule_list(v, "deny", permissions.Kind.Deny, source, out)
+    if restrict_only {
+        return
+    }
+    rule_list(v, "ask", permissions.Kind.Ask, source, out)
+    rule_list(v, "allow", permissions.Kind.Allow, source, out)
+    if let some(m) = jsonx.get_str(v, "mode") {
+        match permissions.Mode.parse(m) {
+            some(mode) => out.mode = some(mode)
+            none       => out.warnings.push("{source}: unknown permissions.mode `{m}`")
+        }
+    }
+    for d in jsonx.get_list(v, "additional_directories") or [] {
+        if let some(s) = d.as_str() {
+            out.additional.push(s)
+        }
+    }
+}
+
+fn read_file(file: str, source: str, restrict_only: bool, out: Loaded) {
+    if !fs.exists(file) {
+        return
+    }
+    let text = fs.read(file) or {
+        out.warnings.push("{source}: cannot read {file}")
+        return
+    }
+    let v = json.parse(text) or {
+        out.warnings.push("{source}: {file} is not valid JSON")
+        return
+    }
+    let p = v.get("permissions") or return
+    if p.kind() != "map" {
+        out.warnings.push("{source}: `permissions` must be an object")
+        return
+    }
+    let loosening = !(jsonx.get_list(p, "allow") or []).is_empty()
+        || !(jsonx.get_list(p, "ask") or []).is_empty()
+        || jsonx.get_str(p, "mode").is_some()
+        || !(jsonx.get_list(p, "additional_directories") or []).is_empty()
+    if restrict_only && loosening {
+        out.skipped.push(source)
+    }
+    read_object(p, source, restrict_only, out)
+}
+
+/// The settings of `home` and of the project at `root` (`trusted`: its loosening settings count).
+pub fn load(home: str, root: str, trusted: bool) -> Loaded {
+    let out = Loaded {}
+    read_file("{home}/config.json", "config.json", false, out)
+    for rel in PROJECT_FILES {
+        read_file("{root}/{rel}", rel, !trusted, out)
+    }
+    return out
+}
+
+/// The values of the option `--name VALUE` / `--name=VALUE` in `argv`, in order (it repeats).
+pub fn option_values(argv: List[str], name: str) -> List[str] {
+    let out: List[str] = []
+    let mut i = 0
+    while i < argv.len() {
+        let a = argv[i]
+        if a == "--" {
+            break
+        }
+        if a == "--{name}" {
+            if i + 1 < argv.len() {
+                out.push(argv[i + 1])
+            }
+            i += 1
+        } else if a.starts_with("--{name}=") {
+            out.push(a["--{name}=".len()..a.len()])
+        }
+        i += 1
+    }
+    return out
+}
+
+/// Adds the rules of `--allow` / `--deny` (`values`) to `out`.
+pub fn add_cli_rules(values: List[str], kind: permissions.Kind, out: Loaded) {
+    for v in values {
+        match permissions.parse_rule(v, kind, "--{kind.name()}") {
+            ok(r)  => out.rules.push(r)
+            err(e) => out.warnings.push("--{kind.name()}: {e.message()}")
+        }
+    }
+}
+
+/// Where "always" saves a rule: the project's `.mora/settings.json` when the project is trusted,
+/// else `$MORA_HOME/config.json`.
+pub fn save_target(home: str, root: str, trusted: bool) -> str {
+    return if trusted { "{root}/.mora/settings.json" } else { "{home}/config.json" }
+}
+
+/// Adds `rule` to the `permissions.<kind>` list of the JSON file `file` (created if missing; the
+/// rest of the file is kept; an invalid file is never overwritten). Does nothing when the rule is
+/// already there.
+pub fn save_rule(file: str, kind: permissions.Kind, rule: str) -> Result[()] {
+    let doc = config.read_json_file(file)?
+    let existing = doc.get("permissions") or jsonx.empty_obj()
+    if existing.kind() != "map" {
+        return err("{file}: `permissions` is not an object; fix it first")
+    }
+    let items: List[json.Value] = jsonx.get_list(existing, kind.name()) or []
+    if items.any(fn(x) => (x.as_str() or "") == rule) {
+        return ok(())
+    }
+    items.push(json.Value.str(rule))
+    let perms = copy_with(existing, kind.name(), json.Value.list(items))
+    let updated = copy_with(doc, "permissions", perms)
+    if let some(dir) = path.parent(file) {
+        if !dir.is_empty() {
+            fs.create_dir(dir)?
+        }
+    }
+    return config.write_json_file(file, updated)
+}
+
+fn copy_with(v: json.Value, key: str, val: json.Value) -> json.Value {
+    let m = Map[str, json.Value]()
+    for k in v.keys() {
+        if let some(x) = v.get(k) {
+            m[k] = x
+        }
+    }
+    m[key] = val
+    return json.Value.map(m)
+}
+
+test "read_object: rules, mode and directories; restrict_only keeps deny" {
+    let v = json.parse(
+        "{{\"mode\": \"acceptEdits\", \"allow\": [\"Bash(ls *)\", 5], \"ask\": [\"Edit\"], \"deny\": [\"Read(.env)\", \"Bash(\"], \"additional_directories\": [\"~/x\"]}}",
+    )
+        .expect("json")
+    let all = Loaded {}
+    read_object(v, "config.json", false, all)
+    assert_eq(all.mode.map(fn(m) => m.name()), some("accept_edits"))
+    assert_eq(all.rules.map(fn(r) => r.raw), ["Read(.env)", "Edit", "Bash(ls *)"])
+    assert_eq(all.additional, ["~/x"])
+    assert_eq(all.warnings.len(), 2)
+    let only = Loaded {}
+    read_object(v, ".mora/settings.json", true, only)
+    assert_eq(only.rules.map(fn(r) => r.raw), ["Read(.env)"])
+    assert(only.mode.is_none())
+    assert(only.additional.is_empty())
+}
+
+test "option_values finds repeated and = forms and stops at --" {
+    assert_eq(
+        option_values(
+            ["--allow", "A", "-p", "x", "--allow=B", "--deny", "C", "--", "--allow", "Z"],
+            "allow",
+        ),
+        ["A", "B"],
+    )
+    assert_eq(option_values(["--deny"], "deny"), [])
+}
