@@ -24,6 +24,7 @@ import agent.tool
 import agent.store
 import ai.keystore
 import ai.providers
+import ai.usage
 import ai.types
 import lsp.setup
 import cli.acp_cmd
@@ -33,6 +34,7 @@ import cli.listing
 import cli.permcfg
 import cli.prompt
 import cli.render
+import cli.secrets
 import resources.context
 import resources.skills
 import resources.templates
@@ -48,8 +50,11 @@ import tools.all
 import tools.ask_user
 import tools.memory as memtools
 import tools.sandbox
+import tools.web_fetch
 import tools.web_search
+import util.envscrub
 import util.platform
+import util.redact
 
 /// Model run in print mode when nothing else is configured: see `config.DEFAULT_MODEL`.
 pub const MAX_STEPS_DEFAULT = 50
@@ -347,12 +352,17 @@ pub fn run(front: fn(Wiring) -> int) -> int {
         err(e) => return fail("{e}")
     }
     let sb = sandbox.start(sandbox_settings)
+    sb.env = config.env_policy(cfg)
     defer sb.close()
+    let redactor = secrets.redactor(reg, home)
     if !sb.notice.is_empty() {
         io.eprintln("mora: warning: {sb.notice}")
     }
     let tool_list = match all.tools_with(edit_mode, sb) {
-        ok(t)  => web_search.configure(t, cfg.web_search)
+        ok(t) => web_fetch.configure(
+            web_search.configure(t, cfg.web_search),
+            cfg.web_fetch_allow_private,
+        )
         err(e) => return fail("{e}")
     }
     if is_subcommand(positional, parsed.option("prompt"), "config", 99)
@@ -413,6 +423,8 @@ pub fn run(front: fn(Wiring) -> int) -> int {
                 orchestrator: orch,
                 argv: args.list(),
                 permission_mode: parsed.option("permission-mode"),
+                redactor: redactor,
+                pricing: cfg.pricing,
             },
         )
     }
@@ -605,6 +617,7 @@ pub fn build(
         os.set_env(providers.SESSION_OVERRIDE_ENV, providers.project_routing_id(cwd))
     }
     let verbose = parsed.flag("verbose")
+    let redactor = secrets.redactor(reg, home)
     let files = prompt.load_context_files(home, cwd)
     let found_skills: List[skills.Skill] = if parsed.flag("no-skills") {
         []
@@ -756,6 +769,9 @@ pub fn build(
             items: [cmd_hooks.child_hooks(), perms.hooks.child(), lsp_setup.hooks],
         },
         vision_cfg,
+        config.env_policy(cfg),
+        redactor,
+        cfg.pricing,
     )
     // after the `task` tool took its copy of the tool list: subagents cannot ask the user
     if let some(a) = asker {
@@ -785,6 +801,8 @@ pub fn build(
         vision: vision_cfg,
         orchestrator: orch,
         memories: memory_notes,
+        redactor: redactor,
+        pricing: cfg.pricing,
     }
     let agent = loop.Agent.new(agent_cfg)
     let built = Built {
@@ -1022,6 +1040,9 @@ fn add_ecosystem_tools(
     memory_notes: str,
     child_hooks: fn() -> hooks.Hooks,
     vision_cfg: vision.Settings,
+    env_policy: envscrub.Policy,
+    redactor: redact.Redactor,
+    pricing: Map[str, usage.Price],
 ) -> (List[mcp_client.Client], int) {
     let clients: List[mcp_client.Client] = []
     let mut blocked = 0
@@ -1032,7 +1053,7 @@ fn add_ecosystem_tools(
             io.eprintln("mora: warning: {w}")
         }
         if !loaded.servers.is_empty() {
-            let conn = mcp_tools.connect_all(loaded.servers)
+            let conn = mcp_tools.connect_all(loaded.servers, env_policy)
             for w in conn.warnings {
                 io.eprintln("mora: warning: {w}")
             }
@@ -1074,6 +1095,8 @@ fn add_ecosystem_tools(
                     compaction: settings,
                     memories: memory_notes,
                     vision: vision_cfg,
+                    redactor: redactor,
+                    pricing: pricing,
                 },
             ),
         )

@@ -34,6 +34,8 @@ import subagent.task_tool
 import tools.all
 import tools.ask_user
 import util.platform
+import util.redact
+import ai.usage
 
 /// What the command needs from `cli.app` (which owns the flag handling).
 pub struct Options {
@@ -64,6 +66,9 @@ pub struct Options {
     /// The command line, for `--allow` / `--deny`, and `--permission-mode`.
     pub argv: List[str] = []
     pub permission_mode: str? = none
+    /// Masks secrets (see `util.redact`); patterns only by default.
+    pub redactor: redact.Redactor = redact.Redactor.new()
+    pub pricing: Map[str, usage.Price] = Map[str, usage.Price]()
 }
 
 /// Token budget of the saved notes block of a session.
@@ -143,7 +148,7 @@ fn build_session(o: Options, a: server.BuildArgs) -> server.Built {
         servers.push(s)
     }
     if !servers.is_empty() {
-        let conn = mcp_tools.connect_all(servers)
+        let conn = mcp_tools.connect_all(servers, o.sandbox.env)
         for w in conn.warnings {
             warnings.push(w)
         }
@@ -198,6 +203,8 @@ fn build_session(o: Options, a: server.BuildArgs) -> server.Built {
                     compaction: o.settings,
                     memories: memory_notes,
                     vision: o.vision,
+                    redactor: o.redactor,
+                    pricing: o.pricing,
                 },
             ),
         )
@@ -239,6 +246,7 @@ pub fn run(o: Options) -> int {
         max_steps: o.max_steps,
         version: providers.VERSION,
         known_provider: fn(id) => o.registry.get(id).is_some(),
+        redactor: o.redactor,
         build: fn(a) => build_session(o, a),
         engine: fn(cwd) {
             return match permcfg.build_engine(o.home, cwd, o.argv, o.permission_mode) {

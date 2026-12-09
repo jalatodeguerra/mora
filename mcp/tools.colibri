@@ -5,6 +5,7 @@ import agent.tool
 import mcp.client
 import mcp.config
 import tools.support
+import util.envscrub
 import util.jsonx
 import util.text
 
@@ -94,8 +95,11 @@ pub struct Connected {
     pub warnings: List[str] = []
 }
 
-fn connect_one(cfg: config.ServerConfig) -> Result[(client.Client, List[tool.Tool])] {
-    let c = client.Client.connect(cfg)?
+fn connect_one(
+    cfg: config.ServerConfig,
+    env_policy: envscrub.Policy,
+) -> Result[(client.Client, List[tool.Tool])] {
+    let c = client.Client.connect(cfg, env_policy)?
     let infos = match c.list_tools() {
         ok(i) => i
         err(e) => {
@@ -109,9 +113,12 @@ fn connect_one(cfg: config.ServerConfig) -> Result[(client.Client, List[tool.Too
 /// Connects all servers in parallel coroutines. A server that fails is skipped and reported in
 /// `warnings`; the others stay usable. Tools are sorted by name so the tool list (and so the
 /// provider prompt cache) is stable, and a name collision keeps the first tool.
-pub fn connect_all(servers: List[config.ServerConfig]) -> Connected {
+pub fn connect_all(
+    servers: List[config.ServerConfig],
+    env_policy: envscrub.Policy = envscrub.Policy {},
+) -> Connected {
     let out = Connected {}
-    let handles = servers.map(fn(s) => go connect_one(s))
+    let handles = servers.map(fn(s) => go connect_one(s, env_policy))
     let all: List[tool.Tool] = []
     for (i, h) in handles.iter().enumerate() {
         match h.join_result() {

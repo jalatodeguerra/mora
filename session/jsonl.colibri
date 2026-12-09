@@ -19,6 +19,7 @@ import agent.store
 import ai.types
 import util.jsonx
 import util.platform
+import util.redact
 
 /// Format version written into the header.
 pub const VERSION = 1
@@ -67,6 +68,8 @@ pub class JsonlStore {
     /// until the first assistant message is recorded.
     pub started: bool = true
     pub pending: List[str] = []
+    /// Masks secrets in every line written (patterns only until the agent sets known values).
+    pub redactor: redact.Redactor = redact.Redactor.new()
 }
 
 impl JsonlStore {
@@ -178,6 +181,10 @@ impl JsonlStore {
 }
 
 impl store.SessionStore for JsonlStore {
+    fn set_redactor(self, r: redact.Redactor) {
+        self.redactor = r
+    }
+
     fn checkpoint_dir(self) -> str {
         return "{path.parent(self.path) or "."}/{self.id}.d/checkpoints"
     }
@@ -194,7 +201,9 @@ impl store.SessionStore for JsonlStore {
         } else {
             o.val("data", entry.data)
         }
-        let line = "{jsonx.stable_encode(o.build())}\n"
+        // masked in the encoded line: the masks are plain text, and key shapes have no characters
+        // that JSON escapes
+        let line = "{self.redactor.apply(jsonx.stable_encode(o.build()))}\n"
         if self.started {
             fs.append(self.path, line)?
             return ok(id)

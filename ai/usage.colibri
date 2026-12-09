@@ -1,0 +1,400 @@
+/// Token usage and cost: the per-turn `usage` entries of a session file, the optional `pricing`
+/// table of config.json, and the totals `mora usage` and `/usage` print.
+///
+/// Every model call of an agent appends a `custom` entry with `custom_type` `usage` and a `value`
+/// `{"model", "input", "output", "cache_read", "cache_write", "cost"?}` (`cost` in dollars, only
+/// when the model has a price). Usage of the advisor, the vision model and the planner is not in
+/// them; a subagent's calls are in its own session file under `subagents/`, which is scanned too.
+/// Forks copy entries with their ids, so entries are counted once by id.
+import datetime
+import fs
+import json
+import ai.types
+import str
+import util.jsonx
+
+/// `custom_type` of the usage entries.
+pub const CUSTOM_TYPE = "usage"
+
+/// Dollars per million tokens of one model.
+pub struct Price {
+    pub input: float = 0.0
+    pub output: float = 0.0
+    pub cache_read: float = 0.0
+    pub cache_write: float = 0.0
+}
+
+/// The `pricing` section: `{"provider/model": {"input": 3.0, "output": 15.0, "cache_read": 0.3,
+/// "cache_write": 3.75}}`. `cache_read` and `cache_write` default to 0 when absent.
+pub fn parse_pricing(v: json.Value?) -> Result[Map[str, Price]] {
+    let out = Map[str, Price]()
+    let sec = v or return ok(out)
+    if sec.kind() != "map" {
+        return err("`pricing` must be an object of model -> {{input, output, cache_read}}")
+    }
+    for model in sec.keys() {
+        let e = sec.get(model) or continue
+        if e.kind() != "map" {
+            return err("`pricing.{model}` must be an object")
+        }
+        let mut p = Price {}
+        for (k, slot) in [("input", 0), ("output", 1), ("cache_read", 2), ("cache_write", 3)] {
+            let n = match e.get(k) {
+                some(x) => x.as_float() or return err("`pricing.{model}.{k}` must be a number")
+                none    => 0.0
+            }
+            if n < 0.0 {
+                return err("`pricing.{model}.{k}` must not be negative")
+            }
+            match slot {
+                0 => p.input = n
+                1 => p.output = n
+                2 => p.cache_read = n
+                _ => p.cache_write = n
+            }
+        }
+        out[model] = p
+    }
+    return ok(out)
+}
+
+/// Estimated dollars for `u` at price `p`.
+pub fn cost_of(p: Price, u: types.Usage) -> float {
+    return (
+        float(u.input) * p.input +
+            float(u.output) * p.output +
+            float(u.cache_read) * p.cache_read +
+            float(u.cache_write) * p.cache_write
+    ) /
+        1000000.0
+}
+
+/// The `data` of the usage entry of one model call.
+pub fn entry_data(model: str, u: types.Usage, cost: float?) -> json.Value {
+    let v = jsonx.obj()
+    v.str("model", model)
+    v.int("input", u.input)
+    v.int("output", u.output)
+    v.int("cache_read", u.cache_read)
+    v.int("cache_write", u.cache_write)
+    if let some(c) = cost {
+        v.val("cost", json.Value.float(c))
+    }
+    let d = jsonx.obj()
+    d.str("custom_type", CUSTOM_TYPE)
+    d.val("value", v.build())
+    return d.build()
+}
+
+/// Sums for one model or one day.
+pub class Totals {
+    pub usage: types.Usage = types.Usage {}
+    pub turns: int = 0
+    /// Dollars of the turns that have a price.
+    pub cost: float = 0.0
+    /// Turns without a price (their tokens are in `usage`, their cost is not in `cost`).
+    pub unpriced: int = 0
+}
+
+impl Totals {
+    fn add(self, u: types.Usage, cost: float?) {
+        self.usage = self.usage + u
+        self.turns += 1
+        match cost {
+            some(c) => self.cost += c
+            none    => self.unpriced += 1
+        }
+    }
+}
+
+/// What a scan found.
+pub class Report {
+    pub total: Totals = Totals {}
+    pub by_model: Map[str, Totals] = Map[str, Totals]()
+    pub by_day: Map[str, Totals] = Map[str, Totals]()
+    pub files: int = 0
+    seen: Map[str, bool] = Map[str, bool]()
+}
+
+fn bucket(m: Map[str, Totals], key: str) -> Totals {
+    if let some(t) = m.get(key) {
+        return t
+    }
+    let t = Totals {}
+    m[key] = t
+    return t
+}
+
+/// Adds the usage entries of the session file text `text` to `rep`. `since` is a unix time:
+/// older entries are skipped. `pricing` prices entries that carry no cost of their own.
+pub fn scan_text(rep: Report, text: str, since: float?, pricing: Map[str, Price]) {
+    for line in text.lines() {
+        // cheap filter before parsing: most lines are messages
+        if !line.contains("\"usage\"") || !line.contains("custom_type") {
+            continue
+        }
+        let v = json.parse(line) or continue
+        if (jsonx.get_str(v, "type") or "") != "custom" {
+            continue
+        }
+        let data = v.get("data") or continue
+        if (jsonx.get_str(data, "custom_type") or "") != CUSTOM_TYPE {
+            continue
+        }
+        let val = data.get("value") or continue
+        let ts = jsonx.get_str(v, "ts") or ""
+        if let some(limit) = since {
+            let t = datetime.parse_iso(ts) or continue
+            if t.to_unix() < limit {
+                continue
+            }
+        }
+        let id = jsonx.get_str(v, "id") or ""
+        if !id.is_empty() {
+            if rep.seen.get(id).is_some() {
+                continue
+            }
+            rep.seen[id] = true
+        }
+        let u = types.Usage {
+            input: jsonx.get_int(val, "input") or 0,
+            output: jsonx.get_int(val, "output") or 0,
+            cache_read: jsonx.get_int(val, "cache_read") or 0,
+            cache_write: jsonx.get_int(val, "cache_write") or 0,
+        }
+        let model = jsonx.get_str(val, "model") or "unknown"
+        let mut cost = jsonx.get_float(val, "cost")
+        if cost.is_none() {
+            if let some(p) = pricing.get(model) {
+                cost = some(cost_of(p, u))
+            }
+        }
+        let day = if ts.len() >= 10 { ts[0..10] } else { "unknown" }
+        rep.total.add(u, cost)
+        bucket(rep.by_model, model).add(u, cost)
+        bucket(rep.by_day, day).add(u, cost)
+    }
+}
+
+/// Scans one session file.
+pub fn scan_file(rep: Report, path: str, since: float?, pricing: Map[str, Price]) {
+    let text = fs.read(path) or return
+    rep.files += 1
+    scan_text(rep, text, since, pricing)
+}
+
+/// Scans every `.jsonl` file under `<home>/sessions` (subagent sessions included).
+pub fn scan_home(home: str, since: float?, pricing: Map[str, Price]) -> Report {
+    let rep = Report {}
+    let dir = "{home}/sessions"
+    if !fs.is_dir(dir) {
+        return rep
+    }
+    for rel in fs.walk(dir) or [] {
+        if rel.ends_with(".jsonl") {
+            scan_file(rep, "{dir}/{rel}", since, pricing)
+        }
+    }
+    return rep
+}
+
+/// Seconds in a span like `7d`, `12h`, `30m`, `2w`.
+pub fn parse_span(s: str) -> Result[float] {
+    let t = s.trim().to_lower()
+    if t.len() < 2 {
+        return err("`{s}` is not a time span (use 7d, 12h, 30m, 2w)")
+    }
+    let unit = t[t.len() - 1..t.len()]
+    let n = str.parse_int(t[0..t.len() - 1]) or return err(
+        "`{s}` is not a time span (use 7d, 12h, 30m, 2w)",
+    )
+    let mult = match unit {
+        "m" => 60.0
+        "h" => 3600.0
+        "d" => 86400.0
+        "w" => 604800.0
+        _   => return err("`{s}` is not a time span (use 7d, 12h, 30m, 2w)")
+    }
+    if n < 0 {
+        return err("`{s}` is not a time span (use 7d, 12h, 30m, 2w)")
+    }
+    return ok(float(n) * mult)
+}
+
+fn compact(n: int) -> str {
+    if n >= 1000000 {
+        return "{float(n) / 1000000.0:.2}M"
+    }
+    if n >= 10000 {
+        return "{float(n) / 1000.0:.1}k"
+    }
+    return "{n}"
+}
+
+fn money(t: Totals) -> str {
+    if t.turns == 0 || t.unpriced == t.turns {
+        return "-"
+    }
+    let s = "${t.cost:.4}"
+    return if t.unpriced > 0 { "{s}+" } else { s }
+}
+
+fn pad(s: str, w: int) -> str {
+    let n = s.char_count()
+    return if n >= w { s } else { "{s}{" ".repeat(w - n)}" }
+}
+
+fn lpad(s: str, w: int) -> str {
+    let n = s.char_count()
+    return if n >= w { s } else { "{" ".repeat(w - n)}{s}" }
+}
+
+fn table(title: str, rows: Map[str, Totals]) -> str {
+    let keys = rows.keys().sorted()
+    let mut w = title.char_count()
+    for k in keys {
+        if k.char_count() > w {
+            w = k.char_count()
+        }
+    }
+    let sb = StrBuilder()
+    sb.push(
+        "{pad(title, w)}  {lpad("turns", 6)}  {lpad("input", 9)}  {lpad("output", 9)}  {lpad("cache rd", 9)}  {lpad("cache wr", 9)}  {lpad("cost", 10)}\n",
+    )
+    for k in keys {
+        let t = rows[k]
+        sb.push(
+            "{pad(k, w)}  {lpad("{t.turns}", 6)}  {lpad(compact(t.usage.input), 9)}  {lpad(compact(t.usage.output), 9)}  {lpad(compact(t.usage.cache_read), 9)}  {lpad(compact(t.usage.cache_write), 9)}  {lpad(money(t), 10)}\n",
+        )
+    }
+    return sb.to_str()
+}
+
+/// The report as text: totals, then a table by model and one by day.
+pub fn render(rep: Report) -> str {
+    if rep.total.turns == 0 {
+        return "No usage recorded.\n"
+    }
+    let all = Map[str, Totals]()
+    all["total"] = rep.total
+    let sb = StrBuilder()
+    sb.push(table("model", rep.by_model))
+    sb.push("\n")
+    sb.push(table("day", rep.by_day))
+    sb.push("\n")
+    sb.push(table("all", all))
+    if rep.total.unpriced > 0 {
+        sb.push(
+            "\n(cost covers only models with a price in config.json `pricing`; `+` marks a partial sum)\n",
+        )
+    }
+    return sb.to_str()
+}
+
+fn totals_json(t: Totals) -> json.Value {
+    let v = jsonx.obj()
+    v.int("turns", t.turns)
+    v.int("input", t.usage.input)
+    v.int("output", t.usage.output)
+    v.int("cache_read", t.usage.cache_read)
+    v.int("cache_write", t.usage.cache_write)
+    v.val("cost", json.Value.float(t.cost))
+    v.int("unpriced_turns", t.unpriced)
+    return v.build()
+}
+
+fn map_json(m: Map[str, Totals]) -> json.Value {
+    let o = jsonx.obj()
+    for k in m.keys() {
+        o.val(k, totals_json(m[k]))
+    }
+    return o.build()
+}
+
+/// The report as JSON: `{"total", "by_model", "by_day", "files"}`.
+pub fn to_json(rep: Report) -> str {
+    let o = jsonx.obj()
+    o.val("total", totals_json(rep.total))
+    o.val("by_model", map_json(rep.by_model))
+    o.val("by_day", map_json(rep.by_day))
+    o.int("files", rep.files)
+    return jsonx.stable_encode(o.build())
+}
+
+fn entry_line(id: str, ts: str, model: str, u: types.Usage, cost: float?) -> str {
+    let o = jsonx.obj()
+    o.str("type", "custom")
+    o.str("id", id)
+    o.str("ts", ts)
+    o.val("data", entry_data(model, u, cost))
+    return "{jsonx.stable_encode(o.build())}\n"
+}
+
+test "pricing parses, validates and prices a turn" {
+    let p = parse_pricing(
+        some(json.parse(r#"{"p/m":{"input":3,"output":15.5,"cache_read":0.3}}"#).expect("json")),
+    ).expect("pricing")
+    let price = p["p/m"]
+    assert_eq(price.cache_write, 0.0)
+    let c = cost_of(price, types.Usage { input: 1000000, output: 100000, cache_read: 2000000 })
+    assert(c > 5.14 && c < 5.16)
+    assert(parse_pricing(some(json.parse(r#"{"p/m":{"input":"x"}}"#).expect("json"))).is_err())
+    assert(parse_pricing(some(json.parse(r#"{"p/m":{"input":-1}}"#).expect("json"))).is_err())
+    assert(parse_pricing(some(json.parse("[]").expect("json"))).is_err())
+    assert(parse_pricing(none).expect("none").is_empty())
+}
+
+test "scan sums by model and day, dedupes by id, prices what it can, honours since" {
+    let pricing = Map[str, Price]()
+    pricing["p/a"] = Price { input: 1.0, output: 2.0 }
+    let text = StrBuilder()
+    text.push(r#"{"type":"session","id":"s"}"# + "\n")
+    text.push(r#"{"type":"message","id":"m1","message":{"usage":1}}"# + "\n")
+    let u1 = types.Usage { input: 1000000, output: 500000, cache_read: 10, cache_write: 5 }
+    let u2 = types.Usage { input: 20, output: 30 }
+    text.push(entry_line("u1", "2026-03-01T10:00:00Z", "p/a", u1, none))
+    text.push(entry_line("u2", "2026-03-02T10:00:00Z", "p/b", u2, none))
+    text.push(entry_line("u3", "2026-03-02T11:00:00Z", "p/a", u2, none))
+    // the same entry again (a fork copies ids)
+    text.push(entry_line("u3", "2026-03-02T11:00:00Z", "p/a", u2, none))
+    let rep = Report {}
+    scan_text(rep, text.to_str(), none, pricing)
+    assert_eq(rep.total.turns, 3)
+    assert_eq(rep.total.usage.input, 1000040)
+    assert_eq(rep.by_model.len(), 2)
+    assert_eq(rep.by_model["p/a"].turns, 2)
+    assert_eq(rep.by_model["p/b"].unpriced, 1)
+    assert_eq(rep.by_day.len(), 2)
+    assert_eq(rep.by_day["2026-03-02"].turns, 2)
+    // 1M input at $1 and 0.5M output at $2, plus a few tokens
+    assert(rep.by_model["p/a"].cost > 1.99 && rep.by_model["p/a"].cost < 2.01)
+    let later = Report {}
+    let cutoff = datetime.parse_iso("2026-03-02T00:00:00Z").expect("iso").to_unix()
+    scan_text(later, text.to_str(), some(cutoff), pricing)
+    assert_eq(later.total.turns, 2)
+    let shown = render(rep)
+    assert(shown.contains("p/a"))
+    assert(shown.contains("2026-03-02"))
+    assert(shown.contains("partial"))
+    assert(to_json(rep).contains("\"by_model\""))
+    assert_eq(render(Report {}), "No usage recorded.\n")
+}
+
+test "a stored cost wins over the price table" {
+    let u = types.Usage { input: 1000000 }
+    let text = entry_line("c1", "2026-03-01T10:00:00Z", "p/a", u, some(7.0))
+    let pricing = Map[str, Price]()
+    pricing["p/a"] = Price { input: 1.0 }
+    let rep = Report {}
+    scan_text(rep, text, none, pricing)
+    assert(rep.total.cost > 6.99 && rep.total.cost < 7.01)
+}
+
+test "spans" {
+    assert_eq(parse_span("7d").expect("span"), 604800.0)
+    assert_eq(parse_span("12h").expect("span"), 43200.0)
+    assert_eq(parse_span("2w").expect("span"), 1209600.0)
+    assert(parse_span("x").is_err())
+    assert(parse_span("7y").is_err())
+    assert(parse_span("d").is_err())
+}
