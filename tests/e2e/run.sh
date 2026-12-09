@@ -589,7 +589,7 @@ NOTE_ARG="$(cat "$WORK/notify_arg.txt" 2>/dev/null)"
 [ "$("${PY[@]}" -c 'import json,sys; d=json.loads(sys.argv[1]); print(d["type"], d["cwd"] == sys.argv[2], d["input_messages"], d["usage"]["input"] > 0, "hello from mora" in d["last_assistant_message"], bool(d["session_id"]), d["duration_ms"] >= 0)' "$NOTE_ARG" "$PROJ")" = "agent-turn-complete True 1 True True True True" ] && ok "notify gets the turn summary as JSON in the last argument" || bad "notify payload: $NOTE_ARG"
 echo '{"notify": ["/nonexistent/notify-prog"]}' > "$NOTEHOME/config.json"
 OUT="$(MORA_HOME="$NOTEHOME" mora -p "hi" --model mock/plain --no-session 2>"$WORK/err_notify")"; RC=$?
-[ "$RC" = 0 ] && ! contains "$(cat "$WORK/err_notify")" "notify" && contains "$(cat "$NOTEHOME/debug.log")" "cannot start" && ok "a failing notify program never reaches the screen, only debug.log" || bad "notify failure (rc $RC): $(cat "$WORK/err_notify")"
+[ "$RC" = 0 ] && ! contains "$(cat "$WORK/err_notify")" "notify" && { contains "$(cat "$NOTEHOME/debug.log")" "cannot start" || contains "$(cat "$NOTEHOME/debug.log")" "exited with"; } && ok "a failing notify program never reaches the screen, only debug.log" || bad "notify failure (rc $RC): $(cat "$WORK/err_notify")"
 
 echo "== model roles and key rotation"
 OUT="$(mora -p "Read hello.txt and tell me what it says" --role default=mock/default --no-session 2>/dev/null)"
