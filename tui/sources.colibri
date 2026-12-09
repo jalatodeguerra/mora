@@ -86,15 +86,63 @@ pub fn file_items(files: List[str]) -> List[commands.MenuItem] {
     return files.map(fn(f) => commands.MenuItem { value: f, label: f })
 }
 
-/// The current git branch of `cwd`, empty outside a repository.
-pub fn git_branch(cwd: str) -> str {
-    let mut opts = process.options()
-    opts.cwd = some(cwd)
-    let o = process.run_with("git", ["rev-parse", "--abbrev-ref", "HEAD"], opts) or return ""
-    if o.status != 0 {
+/// The branch named by the text of a `HEAD` file: `ref: refs/heads/x` is `x`, a detached HEAD
+/// (a bare object id) its first 7 characters, anything else empty.
+pub fn parse_head(text: str) -> str {
+    let t = text.trim()
+    if t.starts_with("ref:") {
+        let r = (t.get(4..t.len()) or "").trim()
+        let pre = "refs/heads/"
+        if r.starts_with(pre) {
+            return r.get(pre.len()..r.len()) or ""
+        }
+        return r
+    }
+    if t.len() >= 7 && t.chars().all(fn(c) => (c.is_digit() || "abcdefABCDEF".contains("{c}"))) {
+        return t.get(0..7) or ""
+    }
+    return ""
+}
+
+/// The git directory behind a `.git` entry in `dir`: the folder itself, or the target of a
+/// `gitdir: <path>` file (worktrees, submodules; a relative path is relative to `dir`). Empty
+/// when there is none.
+pub fn git_dir_in(dir: str) -> str {
+    let g = "{dir}/.git"
+    if !fs.exists(g) {
         return ""
     }
-    return o.stdout.trim()
+    let text = fs.read(g) or return g
+    let t = text.trim()
+    if !t.starts_with("gitdir:") {
+        return g
+    }
+    let p = (t.get(7..t.len()) or "").trim()
+    if p.starts_with("/") || (p.len() > 1 && p.get(1..2) == some(":")) {
+        return p
+    }
+    return "{dir}/{p}"
+}
+
+/// The current git branch of `cwd` (or of a parent folder), read from `.git/HEAD` without
+/// running git; empty outside a repository.
+pub fn git_branch(cwd: str) -> str {
+    let mut dir = cwd
+    let mut guard = 0
+    while guard < 64 {
+        guard += 1
+        let g = git_dir_in(dir)
+        if !g.is_empty() {
+            let head = fs.read("{g}/HEAD") or return ""
+            return parse_head(head)
+        }
+        let up = dir.rsplit_once("/") or return ""
+        if up.0.is_empty() || up.0 == dir {
+            return ""
+        }
+        dir = up.0
+    }
+    return ""
 }
 
 /// Rows of the `/` menu: built-in commands, prompt templates, skills (`/skill:name`).
@@ -310,4 +358,34 @@ test "walk_limited skips heavy directories and honours the file cap" {
     assert_eq(walk_limited(d, 100, 5.0), ["b.txt", "src/a.txt"])
     assert_eq(walk_limited(d, 1, 5.0).len(), 1)
     let _ = fs.remove_tree(d)
+}
+
+test "parse_head reads a branch, a detached sha and nothing else" {
+    assert_eq(parse_head("ref: refs/heads/main\n"), "main")
+    assert_eq(parse_head("ref: refs/heads/feat/x-1"), "feat/x-1")
+    assert_eq(parse_head("0123456789abcdef0123456789abcdef01234567\n"), "0123456")
+    assert_eq(parse_head(""), "")
+    assert_eq(parse_head("garbage"), "")
+}
+
+test "git_branch follows .git folders, worktree gitdir files, parents and missing repos" {
+    let dir = fs.make_temp_dir("mora-head-").expect("tmp")
+    defer fs.remove_tree(dir)
+    fs.create_dir("{dir}/a/.git").expect("d")
+    fs.create_dir("{dir}/a/sub/deep").expect("d")
+    fs.write("{dir}/a/.git/HEAD", "ref: refs/heads/dev\n").expect("w")
+    assert_eq(git_branch("{dir}/a"), "dev")
+    assert_eq(git_branch("{dir}/a/sub/deep"), "dev")
+    fs.write("{dir}/a/.git/HEAD", "abcdef0123456789abcdef0123456789abcdef01\n").expect("w")
+    assert_eq(git_branch("{dir}/a"), "abcdef0")
+    // worktree: `.git` is a file pointing at a private git dir (relative, then absolute)
+    fs.create_dir("{dir}/main/.git/worktrees/w").expect("d")
+    fs.write("{dir}/main/.git/worktrees/w/HEAD", "ref: refs/heads/wt\n").expect("w")
+    fs.create_dir("{dir}/w").expect("d")
+    fs.write("{dir}/w/.git", "gitdir: ../main/.git/worktrees/w\n").expect("w")
+    assert_eq(git_branch("{dir}/w"), "wt")
+    fs.write("{dir}/w/.git", "gitdir: {dir}/main/.git/worktrees/w\n").expect("w")
+    assert_eq(git_branch("{dir}/w"), "wt")
+    fs.create_dir("{dir}/none").expect("d")
+    assert_eq(git_branch("{dir}/none/x"), "")
 }

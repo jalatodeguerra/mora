@@ -856,6 +856,13 @@ OpenCode CLI's auth store (what `opencode auth login` writes): `$XDG_DATA_HOME/o
 file is `{"<provider id>": {"type": "api", "key": "..."}}`; the entries `opencode-go`, then `opencode`, of
 type `api` are used (OAuth entries are ignored). Keys are never printed or logged.
 
+Keys saved by mora itself go to `<MORA_HOME>/auth.json`, written atomically through a private temporary
+folder. On Unix the folder is `chmod 700` and the file `chmod 600` before the key is written. On Windows
+mora runs `icacls <path> /inheritance:r /grant:r <user>:F` (`<user>:(OI)(CI)F` on the folder) on the
+folder and the empty temporary file before the key is written, and again on the final `auth.json`, where
+`<user>` is `%USERDOMAIN%\%USERNAME%` (just `%USERNAME%` without a domain). If `USERNAME` is unset or
+`icacls` fails, the key is not saved.
+
 ### Windows
 
 mora runs natively on Windows. The `bash` tool picks its shell like this: `$MORA_SHELL` (or `shell` in

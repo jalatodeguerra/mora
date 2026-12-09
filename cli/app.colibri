@@ -484,6 +484,9 @@ pub class Built {
     /// The configuration `agent` was made from; `fresh_agent` derives new agents from it.
     pub agent_cfg: loop.AgentConfig
     mcp_clients: List[mcp_client.Client]
+    /// MCP servers started for this session, and project servers the trust gate kept out.
+    pub mcp_started: int
+    pub mcp_blocked: int
     lsp_setup: setup.Installed
 }
 
@@ -666,7 +669,7 @@ pub fn build(
         }
     }
     let agent_hooks = hooks.Chain { items: [cmd_hooks.hooks, lsp_setup.hooks] }
-    let mcp_clients = add_ecosystem_tools(
+    let (mcp_clients, mcp_blocked) = add_ecosystem_tools(
         tool_list,
         parsed,
         home,
@@ -729,6 +732,8 @@ pub fn build(
         parsed: parsed,
         agent_cfg: agent_cfg,
         mcp_clients: mcp_clients,
+        mcp_started: mcp_clients.len(),
+        mcp_blocked: mcp_blocked,
         lsp_setup: lsp_setup,
     }
     if resume {
@@ -927,7 +932,8 @@ fn ask_trust(parsed: args.Parsed, home: str) {
 }
 
 /// Appends MCP tools (unless `--no-mcp`) and the `task` tool (unless `--subagent-depth 0`) to
-/// `tool_list`. Returns the MCP clients to close at exit.
+/// `tool_list`. Returns the MCP clients to close at exit and how many servers the trust gate
+/// blocked.
 fn add_ecosystem_tools(
     tool_list: List[tool.Tool],
     parsed: args.Parsed,
@@ -944,10 +950,12 @@ fn add_ecosystem_tools(
     memory_notes: str,
     child_hooks: fn() -> hooks.Hooks,
     vision_cfg: vision.Settings,
-) -> List[mcp_client.Client] {
+) -> (List[mcp_client.Client], int) {
     let clients: List[mcp_client.Client] = []
+    let mut blocked = 0
     if !parsed.flag("no-mcp") {
         let loaded = mcp_config.load_trusted(home, cwd, fn(n) { io.eprintln(n) })
+        blocked = loaded.skipped.len()
         for w in loaded.warnings {
             io.eprintln("mora: warning: {w}")
         }
@@ -998,7 +1006,7 @@ fn add_ecosystem_tools(
             ),
         )
     }
-    return clients
+    return (clients, blocked)
 }
 
 fn watch_interrupts(ch: Channel[str], agent: loop.Agent) {

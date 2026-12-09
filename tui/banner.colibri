@@ -114,6 +114,18 @@ pub fn render(info: Info, w: int, st: viewkit.Style) -> List[str] {
     return out
 }
 
+/// `1 MCP server`, `2 MCP servers`, `2 MCP servers (1 blocked)`; empty when there are none at all.
+pub fn mcp_label(started: int, blocked: int) -> str {
+    if started <= 0 && blocked <= 0 {
+        return ""
+    }
+    let mut t = "{started} MCP server{if started == 1 { "" } else { "s" }}"
+    if blocked > 0 {
+        t = "{t} ({blocked} blocked)"
+    }
+    return t
+}
+
 fn sample() -> Info {
     return Info {
         version: "0.1.0",
@@ -190,4 +202,15 @@ test "without colour no splash line carries a colour escape (bold and dim stay)"
             assert(!l.contains("m●"))
         }
     }
+}
+
+test "the MCP server count reads naturally" {
+    assert_eq(mcp_label(0, 0), "")
+    assert_eq(mcp_label(1, 0), "1 MCP server")
+    assert_eq(mcp_label(3, 0), "3 MCP servers")
+    assert_eq(mcp_label(2, 1), "2 MCP servers (1 blocked)")
+    assert_eq(mcp_label(0, 2), "0 MCP servers (2 blocked)")
+    let info = Info { project_extra: "AGENTS.md · 4 skills · {mcp_label(1, 0)}", ..sample() }
+    let ls = plain(render(info, 100, viewkit.Style {}))
+    assert(ls.contains("project  ~/mora  · AGENTS.md · 4 skills · 1 MCP server"))
 }
