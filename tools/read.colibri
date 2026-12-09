@@ -39,13 +39,17 @@ pub fn format_lines(text: str, offset: int, limit: int) -> str {
     return sb.to_str()
 }
 
-/// An image file as a tool result: the text `[image path, N KB]` plus the image itself.
-pub fn read_image(full: str, shown: str) -> tool.ToolResult {
+/// An image file as a tool result: the text `[image path, N KB]` plus the image itself. `none`
+/// when the content is no image at all (a text file with an image extension): read it as text.
+pub fn read_image(full: str, shown: str) -> tool.ToolResult? {
     let loaded = image.load(full) or |e| {
-        return tool.ToolResult.error("Cannot read image: {e.message()}")
+        if image.is_not_an_image(e.message()) {
+            return none
+        }
+        return some(tool.ToolResult.error("Cannot read image: {e.message()}"))
     }
     let im = types.Image { media_type: loaded.media_type, data: loaded.data, name: shown }
-    return tool.ToolResult.with_images(im.label(), [im])
+    return some(tool.ToolResult.with_images(im.label(), [im]))
 }
 
 impl tool.Tool for ReadTool {
@@ -78,7 +82,9 @@ impl tool.Tool for ReadTool {
             return ok(tool.ToolResult.error("`{p}` is a directory; use the ls tool."))
         }
         if image.has_image_extension(full) {
-            return ok(read_image(full, p))
+            if let some(r) = read_image(full, p) {
+                return ok(r)
+            }
         }
         let text = match fs.read(full) {
             ok(t)  => t

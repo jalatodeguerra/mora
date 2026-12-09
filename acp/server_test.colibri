@@ -109,6 +109,7 @@ fn rig(
     closed: List[str] = [],
     providers: List[str] = [],
     with_ask: bool = false,
+    wrapped: List[tool.Tool] = [],
 ) -> Rig {
     let lines: List[str] = []
     let inbox = Channel[str]()
@@ -120,6 +121,9 @@ fn rig(
         known_provider: fn(id) => providers.is_empty() || providers.contains(id),
         build: fn(a) {
             let mine = tools.map(fn(t) => a.wrap(t))
+            for t in mine {
+                wrapped.push(t)
+            }
             if with_ask {
                 mine.push(ask_user.AskUserTool { asker: a.asker })
             }
@@ -1108,5 +1112,54 @@ test "session/cancel releases a pending question" {
         "\{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":\{\"sessionId\":\"{sid}\"\}\}",
     )
     assert_eq(stop_reason(response(r, 3)), "cancelled")
+    finish(r)
+}
+
+/// Records SessionEnd.
+class EndProbe {
+    ended: List[str]
+}
+
+impl hooks.Hooks for EndProbe {
+    fn on_session_end(self, reason: str) {
+        self.ended.push(reason)
+    }
+}
+
+test "shutdown ends the sessions for the hooks" {
+    let probe = EndProbe { ended: [] }
+    let r = rig(Script { steps: [] }, [], extra: probe)
+    let _ = open(r, here())
+    finish(r)
+    assert_eq(probe.ended, ["exit"])
+}
+
+test "client write checkpoints the file first; client read leaves images to the local tool" {
+    let dir = fs.make_temp_dir("mora-acp-h-").expect("tmp")
+    defer fs.remove_tree(dir)
+    fs.write_bytes("{dir}/pic.png", image.tiny_png()).expect("png")
+    let wrapped: List[tool.Tool] = []
+    let r = rig(Script { steps: [] }, [read.ReadTool {}, write.WriteTool {}], wrapped: wrapped)
+    let _ = open(r, dir, "\{\"fs\":\{\"readTextFile\":true,\"writeTextFile\":true\}\}")
+    let seen: List[str] = []
+    let ctx = tool.ToolContext {
+        cwd: dir,
+        abort: abort.Abort.new(),
+        before_write: fn(p) { seen.push(p) },
+    }
+    // an image is read locally: no request goes to the client
+    let rd = wrapped[0]
+        .run(json.parse("\{\"path\":\"pic.png\"\}").expect("json"), ctx)
+        .expect("read")
+    assert_eq(rd.images.len(), 1)
+    let h = go wrapped[1].run(
+        json.parse("\{\"path\":\"doc.txt\",\"content\":\"new\"\}").expect("json"),
+        ctx,
+    )
+    let wr = agent_request(r, "fs/write_text_file")
+    assert_eq(seen, ["{dir}/doc.txt"])
+    answer(r, wr, "\{\}")
+    let res = h.join().expect("join")
+    assert(!res.is_error)
     finish(r)
 }

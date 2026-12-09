@@ -335,7 +335,9 @@ request is retried once instead of the session failing for good. An image is sto
 (`images` list with `media_type`, `data`, `name` in the session JSONL), so sessions stay self-contained
 and old session files without it still load. Ways in:
 
-- **`read`** on an image file returns the text `[image path, N KB]` plus the image.
+- **`read`** on an image file returns the text `[image path, N KB]` plus the image (a file with an image
+  extension whose bytes are not an image is read as text). Over ACP the client's text buffers are used
+  for text files only; images are always read from disk.
 - **MCP** tool results with `image` blocks become images of the tool result.
 - **Print mode**: `mora -p "what is wrong here?" --image shot.png --image other.jpg`.
 - **Interactive UI**: `@path/to/img.png` (Tab-completing an image path in the `@` menu, or typing it)

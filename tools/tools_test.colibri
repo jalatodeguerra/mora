@@ -265,13 +265,14 @@ test "read returns an image file as an image part" {
     assert_eq(r.images[0].data, base64.encode(image.tiny_png()))
 }
 
-test "read reports a fake image and a missing one as errors" {
+test "read falls back to text for a fake image and reports a missing one as an error" {
     let dir = sandbox()
     defer fs.remove_tree(dir)
     fs.write("{dir}/fake.png", "just text").expect("w")
     let r = read.ReadTool {}.run(args([("path", s("fake.png"))]), ctx(dir)).expect("run")
-    assert(r.is_error)
-    assert(r.content.contains("not a PNG, JPEG, GIF or WebP"))
+    assert(!r.is_error)
+    assert(r.images.is_empty())
+    assert(r.content.contains("just text"))
     let m = read.ReadTool {}.run(args([("path", s("none.png"))]), ctx(dir)).expect("run")
     assert(m.is_error)
 }

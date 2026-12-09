@@ -17,6 +17,7 @@ import agent.provider
 import agent.store
 import agent.tool
 import acp.proto
+import ai.image
 import ai.types
 import mcp.config as mcp_config
 import session.jsonl
@@ -194,6 +195,10 @@ impl tool.Tool for ClientReadTool {
             return ok(r)
         }
         let full = support.resolve(ctx.cwd, p)
+        // the client reads text buffers; images (and files that only claim to be) are mora's
+        if image.has_image_extension(full) {
+            return self.inner.run(args, ctx)
+        }
         let params = jsonx.obj()
         params.str("sessionId", self.sid)
         params.str("path", proto.native_path(full))
@@ -247,9 +252,12 @@ impl tool.Tool for ClientWriteTool {
         let content = support.arg_str(args, "content") or |r| {
             return ok(r)
         }
+        let full = support.resolve(ctx.cwd, p)
+        // the client writes the file, so the checkpoint is taken here, as the local tool would
+        ctx.before_write(full)
         let params = jsonx.obj()
         params.str("sessionId", self.sid)
-        params.str("path", proto.native_path(support.resolve(ctx.cwd, p)))
+        params.str("path", proto.native_path(full))
         params.str("content", content)
         let reply = self.server.call_client("fs/write_text_file", params.build(), none)
         if reply.success() {
@@ -381,6 +389,7 @@ impl Server {
         }
         for sid in self.sessions.keys() {
             if let some(s) = self.sessions.get(sid) {
+                s.agent.end("exit")
                 let close = s.built.close
                 close()
             }
