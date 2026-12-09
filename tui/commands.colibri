@@ -388,7 +388,7 @@ impl Menu {
             out.push(viewkit.fit(viewkit.paint(st, viewkit.Tone.Bold, "  {self.title}"), w))
         }
         if self.shown.is_empty() {
-            out.push(viewkit.paint(st, viewkit.Tone.Dim, "  no match"))
+            out.push(viewkit.fit(viewkit.paint(st, viewkit.Tone.Dim, "  no match"), w))
             return out
         }
         let n = self.shown.len()
@@ -423,7 +423,7 @@ impl Menu {
         }
         let hint = scroll_hint(from, to, n)
         if !hint.is_empty() {
-            out.push(viewkit.paint(st, viewkit.Tone.Dim, "  {hint}"))
+            out.push(viewkit.fit(viewkit.paint(st, viewkit.Tone.Dim, "  {hint}"), w))
         }
         return out
     }
@@ -540,7 +540,6 @@ pub struct Footer {
     pub cwd: str = ""
     pub branch: str = ""
     pub model: str = ""
-    pub working: bool = false
     /// A question of the model is open: the footer says the run waits for the user.
     pub waiting: bool = false
     pub frame: int = 0
@@ -842,7 +841,7 @@ test "footer: pieces, percentages and width" {
     assert(mid.ends_with("ctx ▰▰▰▰▱▱▱▱▱▱ 38%"))
     assert(!mid.contains("cache"))
     assert(footer_line(f, 60, nc).strip_ansi().ends_with("ctx 38%"))
-    let busy = Footer { working: true, cwd: "/x", subagents: 2 }
+    let busy = Footer { cwd: "/x", subagents: 2 }
     assert_eq(footer_extras(busy), ["2 subagents"])
     assert(footer_line(busy, 60, nc).strip_ansi().ends_with("2 subagents"))
     assert_eq(footer_extras(Footer {}), [])
@@ -989,4 +988,21 @@ test "fit_rows keeps 3..cap item rows and render shows the hint" {
     m.end()
     let ls2 = m.render(40, viewkit.Style {})
     assert(ls2[ls2.len() - 2].contains("↑ "))
+}
+
+test "boxed picker lines fit at the narrowest box widths, hint and no-match rows included" {
+    let names = (0..60).to_list().map(fn(i) => "model-{i}-with-a-rather-long-label")
+    for w in [24, 25, 26, 27, 28] {
+        let m = Menu.new(MenuKind.Model, "pick", items(names))
+        for _ in 0..30 {
+            m.down()
+        }
+        for l in m.render(w, viewkit.Style {}) {
+            assert(viewkit.width(l) <= w)
+        }
+        m.set_query("zzzzzz")
+        for l in m.render(w, viewkit.Style {}) {
+            assert(viewkit.width(l) <= w)
+        }
+    }
 }

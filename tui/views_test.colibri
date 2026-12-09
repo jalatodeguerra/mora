@@ -438,7 +438,11 @@ test "thinking: collapsed line and expanded text" {
     let live = transcript.Live.new()
     let _ = transcript.apply(live, events.Event.ThinkingDelta(text: "let me think"), 10.0)
     let items = transcript.apply(live, events.Event.TextDelta(text: "answer"), 12.0)
-    assert_eq(plain(transcript.render_item(items[0], 60, ST)), ["∴ thought for 2s"])
+    assert_eq(
+        plain(transcript.render_item(items[0], 60, ST)),
+        ["∴ thought for 2s{" ".repeat(60 - 16 - 6)}ctrl+t"],
+    )
+    assert_eq(plain(transcript.render_item(items[0], 20, ST)), ["∴ thought for 2s"])
     live.show_thinking = true
     let _ = transcript.apply(
         live,
@@ -736,4 +740,38 @@ test "orchestrator hand-offs and the running line" {
     let l2 = plain(transcript.render_live(live, 60, ST, 3, 138.0))
     assert(l2[l2.len() - 1].starts_with("⠸ thinking  · 38s"))
     assert_fits(transcript.render_live(live, 20, ST, 3, 138.0), 20)
+}
+
+test "a !cmd or compaction job shows the running line with spinner, elapsed time and esc to stop" {
+    let l = transcript.busy_line("running !make test", 100.0, 60, ST, 3, 107.0)
+    let p = l.strip_ansi()
+    assert(p.starts_with("{viewkit.spinner(3)} running !make test  · 7.0s"))
+    assert(p.ends_with("esc to stop"))
+    assert_eq(viewkit.width(p), 60)
+    for w in [5, 20, 30] {
+        assert(viewkit.width(transcript.busy_line("compacting", 0.0, w, ST, 0, 1.0)) <= w)
+    }
+}
+
+test "the diff gutter widens for line numbers of four digits and the text still fits" {
+    let live = transcript.Live.new()
+    let _ = run_tool(
+        live,
+        "1",
+        "hashline_edit",
+        r#"{"path":"p.txt","edits":[{"op":"replace","start":"1000:abc","end":"1001:def","text":"new one\nnew two"}]}"#,
+        tool.ToolResult.text("Edited p.txt (1 edit(s))."),
+        0.0,
+    )
+    let items = transcript.apply(live, outcome(types.StopReason.Stop, none), 1.0)
+    for w in [44, 80] {
+        let exp = plain(transcript.render_expanded(tools_of(items, 0), w, ST)).map(
+            fn(l) => l.trim_end(),
+        )
+        assert(exp.any(fn(l) => l.contains("│ 1000 - 2 line(s) at 1000:abc")))
+        assert(exp.any(fn(l) => l.contains("│ 1001 + new two")))
+        for l in exp {
+            assert(viewkit.width(l) <= w)
+        }
+    }
 }

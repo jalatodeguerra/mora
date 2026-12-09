@@ -649,13 +649,21 @@ fn tool_right(st: viewkit.Style, r: ToolRec, cap: int) -> (str, str) {
 /// The key that opens the tool details, shown faint at the right end of a collapsed group.
 pub const DETAILS_HINT = "ctrl+o"
 
+/// The key that shows or hides the thinking, shown faint at the right end of the collapsed line.
+pub const THINKING_HINT = "ctrl+t"
+
 /// `line` with the faint `ctrl+o` flush right when there is room for it.
 fn with_details_hint(st: viewkit.Style, line: str, w: int) -> str {
-    let room = w - viewkit.width(line) - 2 - DETAILS_HINT.len()
+    return with_key_hint(st, line, w, DETAILS_HINT)
+}
+
+/// `line` with the faint `key` flush right when there is room for it.
+fn with_key_hint(st: viewkit.Style, line: str, w: int, key: str) -> str {
+    let room = w - viewkit.width(line) - 2 - key.len()
     if room < 1 {
         return line
     }
-    return "{line}{viewkit.spaces(room + 2)}{viewkit.paint(st, viewkit.Tone.Faint, DETAILS_HINT)}"
+    return "{line}{viewkit.spaces(room + 2)}{viewkit.paint(st, viewkit.Tone.Faint, key)}"
 }
 
 fn group_header(st: viewkit.Style, tools: List[ToolRec], expanded: bool, w: int) -> str {
@@ -756,16 +764,20 @@ fn diff_lines(st: viewkit.Style, r: ToolRec, w: int) -> List[str] {
     out.push(viewkit.fit(head, w))
     let cap = 12
     let mut i = 0
-    let tw = (w - 8).max(1)
+    let mut gw = 3
+    for d in rows {
+        gw = gw.max("{d.n}".len())
+    }
+    let tw = (w - gw - 5).max(1)
     for d in rows {
         if i >= cap {
             out.push("  {dim("│ ")}{dim("… {rows.len() - cap} more")}")
             break
         }
         let num = if d.n > 0 {
-            "{viewkit.spaces(3 - "{d.n}".len())}{d.n}"
+            "{viewkit.spaces(gw - "{d.n}".len())}{d.n}"
         } else {
-            "   "
+            viewkit.spaces(gw)
         }
         let t = "{if d.add { "+" } else { "-" }} {d.text.replace("\t", "    ")}"
         let body = viewkit.fit(t, tw)
@@ -896,10 +908,11 @@ pub fn render_item(item: Item, w: int, st: viewkit.Style) -> List[str] {
             let t = if secs < 1 { "<1s" } else { "{secs}s" }
             if !expanded {
                 [
-                    viewkit.paint(
+                    with_key_hint(
                         st,
-                        viewkit.Tone.DimItalic,
-                        "∴ thought for {t}",
+                        viewkit.paint(st, viewkit.Tone.DimItalic, "∴ thought for {t}"),
+                        w,
+                        THINKING_HINT,
                     ),
                 ]
             } else {
@@ -1105,8 +1118,24 @@ pub fn running_line(live: Live, w: int, st: viewkit.Style, frame: int, now: floa
     } else {
         ""
     }
-    let secs = viewkit.dur((now - live.run_start).max(0.0))
-    let left = "{viewkit.paint(st, viewkit.Tone.Accent, viewkit.spinner(frame))} {doing(live)}  {viewkit.paint(st, viewkit.Tone.Dim, "· {role}{secs}")}"
+    return status_line(doing(live), role, now - live.run_start, w, st, frame)
+}
+
+/// The running line of a job that is not an agent run (`!cmd`, `/compact`).
+pub fn busy_line(
+    label: str,
+    start: float,
+    w: int,
+    st: viewkit.Style,
+    frame: int,
+    now: float,
+) -> str {
+    return status_line(label, "", now - start, w, st, frame)
+}
+
+fn status_line(what: str, role: str, elapsed: float, w: int, st: viewkit.Style, frame: int) -> str {
+    let secs = viewkit.dur(elapsed.max(0.0))
+    let left = "{viewkit.paint(st, viewkit.Tone.Accent, viewkit.spinner(frame))} {what}  {viewkit.paint(st, viewkit.Tone.Dim, "· {role}{secs}")}"
     let stop = "esc to stop"
     let room = w - viewkit.width(left) - 2 - stop.len()
     if room < 0 {

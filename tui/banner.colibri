@@ -26,9 +26,16 @@ pub struct Info {
     pub resume_hint: bool = true
 }
 
+fn shade_dot(st: viewkit.Style, i: int) -> str {
+    if !st.color {
+        return "●"
+    }
+    return "{viewkit.ESC}[{ansi.shade_code(i, st.tc)}m●{viewkit.RESET}"
+}
+
 /// The berry rows: leading spaces, then the shade index of each dot. Row 0 is the leaf.
 fn berry_rows(st: viewkit.Style) -> List[str] {
-    let dot = fn(i: int) => "{viewkit.ESC}[{ansi.shade_code(i, st.tc)}m●{viewkit.RESET}"
+    let dot = fn(i: int) => shade_dot(st, i)
     let paintc = fn(
         shades: List[int],
         pad: int,
@@ -69,7 +76,7 @@ fn key_hints(st: viewkit.Style) -> str {
 pub fn render(info: Info, w: int, st: viewkit.Style) -> List[str] {
     let dim = fn(s: str) => viewkit.paint(st, viewkit.Tone.Dim, s)
     if w < TINY_WIDTH {
-        let dots = "{viewkit.ESC}[{ansi.shade_code(5, st.tc)}m●{viewkit.RESET}{viewkit.ESC}[{ansi.shade_code(2, st.tc)}m●{viewkit.RESET}"
+        let dots = "{shade_dot(st, 5)}{shade_dot(st, 2)}"
         return [viewkit.fit("{dots} mora {info.version}", w)]
     }
     let mark1 = viewkit.paint(st, viewkit.Tone.AccentBold, "█▀▄▀█ █▀█ █▀█ ▄▀█")
@@ -174,4 +181,14 @@ test "a resumed session says so and leaves out the hint" {
     i.resume_hint = false
     let ls = plain(render(i, 100, viewkit.Style {}))
     assert(ls.contains("session  resumed 12 messages"))
+}
+
+test "without colour no splash line carries a colour escape (bold and dim stay)" {
+    for w in [10, 20, 29, 30, 40, 60, 100, 120] {
+        for l in render(sample(), w, viewkit.Style { color: false }) {
+            assert(!l.contains("38;"))
+            assert(!l.contains("48;"))
+            assert(!l.contains("m●"))
+        }
+    }
 }

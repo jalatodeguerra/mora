@@ -115,6 +115,9 @@ class Ui {
     running: bool = false
     /// `compact` or `shell` while one of those jobs runs, else empty.
     busy: str = ""
+    /// What the busy job shows in the running line (`running !ls`, `compacting`), and when it began.
+    busy_label: str = ""
+    busy_start: float = 0.0
     menu: commands.Menu? = none
     frame: int = 0
     tick_pending: bool = false
@@ -403,7 +406,6 @@ impl Ui {
             cwd: commands.short_cwd(self.b.cwd, self.home_dir),
             branch: self.branch,
             model: self.model_name,
-            working: self.running || !self.busy.is_empty(),
             waiting: self.asking.is_some(),
             frame: self.frame,
             ctx_tokens: self.ctx_tokens,
@@ -462,6 +464,18 @@ impl Ui {
     fn live_frame(self) -> (List[str], (int, int)?) {
         let now = time.now()
         let lines: List[str] = transcript.render_live(self.live, self.w, self.st, self.frame, now)
+        if !self.running && !self.busy.is_empty() && self.live.compacting.is_empty() {
+            lines.push(
+                transcript.busy_line(
+                    self.busy_label,
+                    self.busy_start,
+                    self.w,
+                    self.st,
+                    self.frame,
+                    now,
+                ),
+            )
+        }
         let below: List[str] = self.q.render(self.w, self.st)
         if let some(m) = self.menu {
             // as many rows as fit above the editor box (3 rows) and the footer
@@ -473,7 +487,11 @@ impl Ui {
         }
         let working = self.running || !self.busy.is_empty()
         let border = self.theme.code(if working { ansi.Hue.Border } else { ansi.Hue.Berry })
-        let mut hint = if working { "⏎ steer · alt+⏎ queue" } else { "⏎ send · ⇧⏎ newline" }
+        let mut hint = if self.running {
+            "⏎ steer · alt+⏎ queue"
+        } else {
+            "⏎ send · ctrl+j newline"
+        }
         let mut ph = "Ask mora to build, fix or explain…"
         if let some(p) = self.asking {
             // rows left for the panel: the editor box (at least 3) and the footer stay
@@ -1266,6 +1284,8 @@ impl Ui {
             "compact" => {
                 if self.need_idle("/compact") {
                     self.busy = "compact"
+                    self.busy_label = "compacting"
+                    self.busy_start = time.now()
                     self.compact_events = false
                     let _ = go compact_job(self.agent, args, self.ch)
                 }
@@ -2193,6 +2213,8 @@ impl Ui {
             return
         }
         self.busy = "shell"
+        self.busy_label = "running !{cmd}"
+        self.busy_start = time.now()
         let ab = abort.Abort.new()
         self.shell_abort = some(ab)
         self.pending.push(
@@ -2318,7 +2340,6 @@ fn run(b: cli_app.Built, ch: Channel[Msg]) -> int {
     ui.commit_items([transcript.Item.Splash(info: ui.banner_info(b.agent.messages().len()))])
     if !b.agent.messages().is_empty() {
         ui.replay(b.agent.messages(), 12)
-        ui.notice(transcript.Level.Dim, "resumed {b.agent.messages().len()} messages")
     }
     ui.draw()
 
