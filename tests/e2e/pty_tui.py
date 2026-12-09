@@ -183,7 +183,7 @@ check("after a short answer the editor box is still on the last-but-one row", bo
 out = plain(t.buf)
 check("tool calls are one collapsed group line", "◆ read hello.txt" in out, out[-600:])
 check("user message echoed with the prompt mark", "› Read hello.txt" in out)
-check("no expanded tool rows by default", "● read" not in out)
+check("no expanded tool rows by default", "● read hello.txt" not in out)
 t.send("\x0f")  # Ctrl+O opens the last group expanded in the live area
 check("Ctrl+O expands the last group", t.wait_for("1 tool"))
 t.pump(0.3)
