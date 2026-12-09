@@ -580,7 +580,11 @@ pub fn run(front: fn(Wiring) -> int) -> int {
     // Ctrl-C aborts the run (kills the stream and any running command) instead of the process.
     let interrupts = os.interrupted()
     let watcher = go watch_interrupts(interrupts, agent)
-    let notifier = notify.Notifier.new(cfg.notify, fn(l) { notify.debug_log(home, l) })
+    let notifier = notify.Notifier.new(
+        cfg.notify,
+        fn(l) { notify.debug_log(home, l) },
+        config.env_policy(cfg),
+    )
     let started = time.now()
     let mut structured_failed = false
     let outcome = if let some(sch) = schema {
@@ -1036,7 +1040,14 @@ pub fn build(
     }
 
     let settings = compaction_settings(parsed, cfg, window_model(cfg, models, orch))?
-    let lsp_setup = setup.install(tool_list, cfg.lsp, cwd, parsed.flag("no-lsp"), hooks.NoHooks {})?
+    let lsp_setup = setup.install(
+        tool_list,
+        cfg.lsp,
+        cwd,
+        parsed.flag("no-lsp"),
+        hooks.NoHooks {},
+        config.env_policy(cfg),
+    )?
     let cmd_hooks = cmdhooks.install(
         home,
         cwd,
@@ -1047,6 +1058,7 @@ pub fn build(
                 io.eprintln(m)
             }
         },
+        config.env_policy(cfg),
     )
     for w in cmd_hooks.warnings {
         io.eprintln("mora: warning: hooks: {w}")

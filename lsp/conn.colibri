@@ -13,6 +13,7 @@ import time
 import lsp.frame
 import lsp.uri
 import mcp.jsonrpc
+import util.envscrub
 import util.jsonx
 import util.proc
 import util.text
@@ -52,6 +53,8 @@ pub struct StartSpec {
     /// Seconds to wait for `initialize`.
     pub startup_timeout: float = 10.0
     pub windows: bool = false
+    /// Which variables of mora's environment the server does not inherit.
+    pub env_policy: envscrub.Policy = envscrub.Policy {}
 }
 
 /// `languageId` of a file, from its extension.
@@ -131,7 +134,13 @@ impl Connection {
         opts.piped = true
         opts.cwd = some(spec.root)
         opts.env = spec.env
-        let child = process.spawn_with(spec.command, spec.args, opts).map_err(
+        let (program, spawn_args) = envscrub.apply(
+            spec.command,
+            spec.args,
+            opts.env,
+            spec.env_policy,
+        )
+        let child = process.spawn_with(program, spawn_args, opts).map_err(
             fn(e) => error("cannot start `{spec.command}`: {e.message()}"),
         )?
         c.child = some(child)

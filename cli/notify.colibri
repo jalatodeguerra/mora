@@ -16,11 +16,13 @@
 /// read from the user's config only (there is no project-level config to trust).
 import fs
 import json
+import os
 import process
 import time
 import agent.events
 import agent.rewind
 import ai.types
+import util.envscrub
 import util.jsonx
 import util.proc
 
@@ -77,12 +79,20 @@ pub class Notifier {
     /// The program and its arguments from the config; empty: no notifications.
     argv: List[str]
     log: fn(str)
+    /// Which variables of mora's environment the program does not inherit.
+    env_policy: envscrub.Policy = envscrub.Policy {}
     group: CoGroup = CoGroup()
 }
 
 impl Notifier {
     /// A notifier for `argv`. `log` receives failures (and only failures).
-    pub fn new(argv: List[str], log: fn(str)) -> Notifier => Notifier { argv: argv, log: log }
+    pub fn new(
+        argv: List[str],
+        log: fn(str),
+        env_policy: envscrub.Policy = envscrub.Policy {},
+    ) -> Notifier {
+        return Notifier { argv: argv, log: log, env_policy: env_policy }
+    }
 
     /// Whether anything is configured.
     pub fn enabled(self) -> bool => !self.argv.is_empty()
@@ -92,7 +102,7 @@ impl Notifier {
         if !self.enabled() {
             return
         }
-        self.group.go(run_one(self.argv, json_arg, self.log))
+        self.group.go(run_one(self.argv, json_arg, self.log, self.env_policy))
     }
 
     /// Waits up to `secs` for the programs started so far (print mode, before the process ends).
@@ -131,7 +141,7 @@ fn kill_later(child: process.Child, secs: float) {
     proc.kill_tree(child)
 }
 
-fn run_one(argv: List[str], json_arg: str, log: fn(str)) {
+fn run_one(argv: List[str], json_arg: str, log: fn(str), policy: envscrub.Policy) {
     let args: List[str] = []
     for i in 1..argv.len() {
         args.push(argv[i])
@@ -139,7 +149,8 @@ fn run_one(argv: List[str], json_arg: str, log: fn(str)) {
     args.push(json_arg)
     let mut opts = process.options()
     opts.group = true
-    let child = match process.spawn_with(argv[0], args, opts) {
+    let (program, spawn_args) = envscrub.apply(argv[0], args, opts.env, policy)
+    let child = match process.spawn_with(program, spawn_args, opts) {
         ok(c) => c
         err(e) => {
             log("notify: cannot start `{argv[0]}`: {e.message()}")
@@ -183,6 +194,20 @@ test "the payload is JSON with the documented fields and a clipped message" {
     assert_eq(clip("héllo"), "héllo")
 }
 
+test "the notify program does not inherit secrets of mora's environment" {
+    let dir = fs.make_temp_dir("mora-notify-").expect("tmp")
+    defer fs.remove_tree(dir)
+    os.set_env("NOTIFYSCRUB_TOKEN", "notify-secret-value-123")
+    defer os.unset_env("NOTIFYSCRUB_TOKEN")
+    let n = Notifier.new(
+        ["sh", "-c", "printf '[%s]' \"$NOTIFYSCRUB_TOKEN\" > \"{dir}/out.txt\"", "x"],
+        fn(l) {},
+    )
+    n.fire("{{}}")
+    n.drain(10.0)
+    assert_eq(fs.read("{dir}/out.txt").expect("out"), "[]")
+}
+
 test "the program gets its arguments plus the JSON, and failures only reach the log" {
     let dir = fs.make_temp_dir("mora-notify-").expect("tmp")
     defer fs.remove_tree(dir)
@@ -200,7 +225,8 @@ test "the program gets its arguments plus the JSON, and failures only reach the 
     missing.fire("{{}}")
     missing.drain(5.0)
     assert_eq(logged.len(), 1)
-    assert(logged[0].contains("cannot start"))
+    // (through `env` when secrets are scrubbed, the failure is `env`'s exit status instead)
+    assert(logged[0].contains("cannot start") || logged[0].contains("exited with"))
     let failing = Notifier.new(["sh", "-c", "echo oops >&2; exit 3", "x"], fn(l) { logged.push(l) })
     failing.fire("{{}}")
     failing.drain(10.0)

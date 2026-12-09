@@ -2,9 +2,11 @@
 /// its stdout may be a JSON object; exit 2 blocks with stderr as the reason; any other exit code
 /// is a non-blocking error.
 import json
+import os
 import process
 import agent.hookcfg
 import util.abort
+import util.envscrub
 import util.jsonx
 import util.platform
 import util.proc
@@ -79,6 +81,7 @@ pub fn run(
     cwd: str,
     project_dir: str,
     ab: abort.Abort,
+    policy: envscrub.Policy = envscrub.Policy {},
 ) -> Ran {
     let mut opts = process.options()
     opts.cwd = some(cwd)
@@ -94,7 +97,9 @@ pub fn run(
         argv.push(a)
     }
     argv.push(h.command)
-    let child = match process.spawn_with(sh.program, argv, opts) {
+    // provider keys and other secrets of mora's environment stay out of the hook
+    let (program, spawn_args) = envscrub.apply(sh.program, argv, opts.env, policy)
+    let child = match process.spawn_with(program, spawn_args, opts) {
         ok(c) => c
         err(e) => return Ran {
             status: -1,
@@ -218,6 +223,22 @@ test "run: stdin, env, exit code and stderr" {
     assert_eq(r.stdout, "in/proj /proj\n")
     assert_eq(r.stderr, "bad\n")
     assert(!r.timed_out)
+}
+
+test "run: secrets of mora's environment are not inherited by a hook" {
+    os.set_env("HOOKSCRUB_API_KEY", "hook-secret-value-123")
+    defer os.unset_env("HOOKSCRUB_API_KEY")
+    let r = exec("echo \"[$HOOKSCRUB_API_KEY]\"", "")
+    assert_eq(r.stdout, "[]\n")
+    let allowed = run(
+        handler("echo \"[$HOOKSCRUB_API_KEY]\""),
+        "",
+        ".",
+        "/proj",
+        abort.Abort.new(),
+        envscrub.Policy { allow: ["HOOKSCRUB_API_KEY"] },
+    )
+    assert_eq(allowed.stdout, "[hook-secret-value-123]\n")
 }
 
 test "run: a slow hook is killed at its timeout" {
