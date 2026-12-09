@@ -12,6 +12,7 @@ import agent.events
 import agent.loop
 import agent.store
 import agent.tool
+import ai.keystore
 import ai.providers
 import ai.types
 import cli.app as cli_app
@@ -161,6 +162,14 @@ class Ui {
     cat_loading: Set[str] = Set[str]()
     /// `/provider`: the "add a custom provider" form in progress.
     form: provider.Form? = none
+    /// `/provider`: the key or base URL being typed for a provider.
+    entry: provider.Entry? = none
+    /// Provider whose action menu is open.
+    action_id: str = ""
+    /// Provider whose catalog is being fetched to check the key just saved, and the HTTP status
+    /// of a rejection that fetch survived by dropping the key.
+    key_check: str = ""
+    key_rejected: str? = none
     /// Provider a pending `/provider remove` confirmation is about.
     confirm_id: str = ""
     /// The question of the model on screen, where its answer goes, and what the editor held
@@ -502,6 +511,7 @@ impl Ui {
             ph = if p.typing { p.placeholder() } else { "Answer the question above" }
             hint = ""
         }
+        self.ed.masked = self.secret_input()
         if let some(f) = self.form {
             ph = f.placeholder()
             hint = ""
@@ -510,6 +520,20 @@ impl Ui {
                     viewkit.fit(viewkit.paint(self.st, viewkit.Tone.Dim, "  {f.header()}"), self.w),
                 )
             }
+        }
+        if let some(en) = self.entry {
+            hint = ""
+            if en.kind == provider.EntryKind.ApiKey {
+                ph = "paste the API key"
+            } else {
+                ph = "base URL"
+            }
+            below.push(
+                viewkit.fit(
+                    viewkit.paint(self.st, viewkit.Tone.Dim, "  {self.entry_header(en)}"),
+                    self.w,
+                ),
+            )
         }
         if self.set_input {
             ph = "value, or empty"
@@ -596,7 +620,7 @@ impl Ui {
                 self.files_loaded = true
                 self.update_menu()
             }
-            Warn(text)    => self.notice(transcript.Level.Warn, text)
+            Warn(text)    => self.on_warn(text)
             Ask(q, reply) => self.open_question(q, reply)
             ProviderModels(id, items, windows, error, added) => {
                 self.on_provider_models(id, items, windows, error, added)
@@ -660,6 +684,9 @@ impl Ui {
             }
             AgentEnd(o) => {
                 self.last_failed = o.stop == types.StopReason.Error
+                if self.last_failed {
+                    self.hint_key_error(o.reason)
+                }
                 self.tok_in += o.usage.input
                 self.tok_out += o.usage.output
                 self.cache_read += o.usage.cache_read
@@ -720,6 +747,10 @@ impl Ui {
             self.cancel_setting_input()
             return
         }
+        if self.entry.is_some() && k.code == .Esc {
+            self.cancel_entry()
+            return
+        }
         if self.form.is_some() && k.code == .Esc {
             self.cancel_form()
             return
@@ -747,6 +778,9 @@ impl Ui {
             CtrlC => self.ctrl_c()
             CtrlD => self.quit = true
             HistoryPrev => {
+                if self.secret_input() {
+                    return
+                }
                 if let some(t) = self.hist.prev(self.ed.text()) {
                     self.ed.set_text(t)
                     // a recalled `/cmd` or `@file` must not open a menu that would take Up/Down
@@ -754,6 +788,9 @@ impl Ui {
                 }
             }
             HistoryNext => {
+                if self.secret_input() {
+                    return
+                }
                 if let some(t) = self.hist.next() {
                     self.ed.set_text(t)
                     self.menu = none
@@ -783,6 +820,10 @@ impl Ui {
     fn ctrl_c(self) {
         if self.set_input {
             self.cancel_setting_input()
+            return
+        }
+        if self.entry.is_some() {
+            self.cancel_entry()
             return
         }
         if self.form.is_some() {
@@ -971,6 +1012,7 @@ impl Ui {
                 }
                 self.pick = none
                 self.confirm_id = ""
+                self.action_id = ""
                 // back to the panel (when a row of it opened this menu)
                 self.set_key = ""
                 if self.form.is_some() {
@@ -1084,7 +1126,7 @@ impl Ui {
                 if it.value == provider.ADD_ROW {
                     self.start_form()
                 } else {
-                    self.pick_provider(it.value)
+                    self.open_actions(it.value)
                 }
             }
             Choice => {
@@ -1109,7 +1151,7 @@ impl Ui {
     /// Opens, updates or closes the slash / file menu to match the editor text. Pickers (model,
     /// session) filter by the editor text instead.
     fn update_menu(self) {
-        if self.set_input {
+        if self.set_input || self.secret_input() {
             // a value such as `/bin/zsh` is not a command
             self.menu = none
             return
@@ -1177,6 +1219,10 @@ impl Ui {
         self.menu = none
         if self.set_input {
             self.setting_submit(text)
+            return
+        }
+        if self.entry.is_some() {
+            self.entry_submit(text)
             return
         }
         if self.form.is_some() {
@@ -1819,6 +1865,9 @@ impl Ui {
             self.windows[k] = v
         }
         self.cat_loading.remove(id)
+        if self.key_check == id {
+            self.report_key_check(id, items, error)
+        }
         let one = if let some(spec) = self.pick { spec.scope == id } else { false }
         if let some(e) = error {
             self.cat_err[id] = e
@@ -1826,7 +1875,7 @@ impl Ui {
             if added {
                 self.notice(
                     transcript.Level.Warn,
-                    "could not list the models of {id} ({e}); the provider is saved anyway. Check the base URL, the wire and ${self.key_hint(id)}",
+                    "could not list the models of {id} ({e}); the provider is saved anyway. Check the base URL, the wire and the API key (/provider → {id} → Set API key…)",
                 )
             } else if one {
                 self.notice(
@@ -1849,11 +1898,6 @@ impl Ui {
     fn clear_catalogs(self) {
         self.cat_rows = Map[str, List[commands.MenuItem]]()
         self.cat_err = Map[str, str]()
-    }
-
-    fn key_hint(self, id: str) -> str {
-        let spec = self.b.registry.get(id) or return "the key variable"
-        return spec.key_envs.first() or "the key variable"
     }
 
     /// Switches to `value` (`provider/model`) and saves it as `default_model`.
@@ -1883,6 +1927,264 @@ impl Ui {
                 )
                 return false
             }
+        }
+    }
+
+    // ---- API keys ----
+
+    /// Whether what is typed is a secret (an API key): drawn as dots, kept out of the history
+    /// and of the slash and file menus.
+    fn secret_input(self) -> bool {
+        if let some(en) = self.entry {
+            if en.kind == provider.EntryKind.ApiKey {
+                return true
+            }
+        }
+        if let some(f) = self.form {
+            return f.masked()
+        }
+        return false
+    }
+
+    /// The first environment variable of `id` that is set (it wins over a saved key).
+    fn env_in_use(self, id: str) -> str? {
+        let spec = self.b.registry.get(id)?
+        for name in spec.key_envs {
+            if let some(v) = os.env(name) {
+                if !v.trim().is_empty() {
+                    return some(name)
+                }
+            }
+        }
+        return none
+    }
+
+    fn entry_header(self, en: provider.Entry) -> str {
+        return match en.kind {
+            ApiKey => provider.key_header(
+                en.id,
+                self.ed.text().graphemes().len(),
+                self.env_in_use(en.id),
+            )
+            BaseUrl => {
+                let spec = self.b.registry.get(en.id)
+                let url = if let some(sp) = spec {
+                    if sp.openai_base.is_empty() { sp.anthropic_base } else { sp.openai_base }
+                } else {
+                    ""
+                }
+                provider.url_header(en.id, url)
+            }
+        }
+    }
+
+    fn is_custom(self, id: str) -> bool {
+        return match config.read_raw(self.b.home) {
+            ok(raw) => config.provider_ids(raw).contains(id)
+            err(_)  => false
+        }
+    }
+
+    /// The action menu of provider `id` (Enter on its row of `/provider`).
+    fn open_actions(self, id: str) {
+        let spec = self.b.registry.get(id) or return
+        let source = self.b.registry.key_source(spec)
+        self.action_id = id
+        self.menu = some(
+            commands.Menu.new(
+                commands.MenuKind.Choice,
+                provider.actions_title(spec, source),
+                provider.actions(spec, source, self.is_custom(id)),
+            ),
+        )
+    }
+
+    fn on_action(self, id: str, value: str) {
+        if value == provider.ACT_MODELS {
+            self.pick_provider(id)
+        } else if value == provider.ACT_SET_KEY {
+            self.start_entry(provider.EntryKind.ApiKey, id)
+        } else if value == provider.ACT_REMOVE_KEY {
+            self.remove_saved_key(id)
+        } else if value == provider.ACT_EDIT_URL {
+            self.start_entry(provider.EntryKind.BaseUrl, id)
+        } else if value == provider.ACT_REMOVE_PROVIDER {
+            self.ask_remove(id)
+        }
+    }
+
+    fn start_entry(self, kind: provider.EntryKind, id: str) {
+        self.entry = some(provider.Entry { kind: kind, id: id })
+        self.menu = none
+        self.ed.clear()
+    }
+
+    fn cancel_entry(self) {
+        let en = self.entry or return
+        self.entry = none
+        self.ed.clear()
+        self.ed.masked = false
+        self.notice(
+            transcript.Level.Dim,
+            if en.kind == provider.EntryKind.ApiKey {
+                "set API key: cancelled"
+            } else {
+                "edit base URL: cancelled"
+            },
+        )
+    }
+
+    fn entry_submit(self, text: str) {
+        let en = self.entry or return
+        match en.kind {
+            ApiKey  => self.save_key(en.id, text)
+            BaseUrl => self.save_url(en.id, text)
+        }
+    }
+
+    /// Forgets what was cached for `id` (its working key, its catalog) after its key or URL
+    /// changed, so the next request and the model picker use the new state.
+    fn refresh_provider(self, id: str) {
+        self.b.registry.refresh_key(id)
+        self.cat_rows.remove(id)
+        self.cat_err.remove(id)
+    }
+
+    /// Saves the typed key in mora's key store, then fetches the provider's catalog to see
+    /// whether the key works (the answer arrives as `ProviderModels`). The key is never shown.
+    fn save_key(self, id: str, text: str) {
+        let key = text.trim()
+        if let some(e) = provider.check_key(key) {
+            self.notice(transcript.Level.Error, e)
+            return
+        }
+        self.entry = none
+        self.ed.clear()
+        self.ed.masked = false
+        let path = keystore.path_in(self.b.home)
+        match keystore.set(path, id, key) {
+            ok(_) => {}
+            err(e) => {
+                self.notice(transcript.Level.Error, "key not saved: {e}")
+                return
+            }
+        }
+        self.refresh_provider(id)
+        if let some(name) = self.env_in_use(id) {
+            self.notice(
+                transcript.Level.Warn,
+                "${name} is set and still takes precedence over the saved key",
+            )
+        }
+        self.key_check = id
+        self.key_rejected = none
+        self.cat_loading.add(id)
+        let _ = go load_provider_models(self.b.registry, id, false, self.ch)
+    }
+
+    /// The catalog fetch after a saved key ended: say whether the key works.
+    fn report_key_check(self, id: str, items: List[commands.MenuItem], error: str?) {
+        let rejected = self.key_rejected
+        self.key_check = ""
+        self.key_rejected = none
+        let n = items.filter(fn(i) => !i.skip).len()
+        let (good, text) = provider.key_check_message(id, n, error, rejected)
+        self.notice(if good { transcript.Level.Dim } else { transcript.Level.Warn }, text)
+    }
+
+    /// A warning of a background job; the "key rejected, retrying without it" one of the check
+    /// that follows a saved key is folded into the result of that check.
+    fn on_warn(self, text: str) {
+        if !self.key_check.is_empty() && text.contains("`{self.key_check}`") {
+            if let some(st) = provider.warned_rejection(text) {
+                self.key_rejected = some(st)
+                return
+            }
+        }
+        self.notice(transcript.Level.Warn, text)
+    }
+
+    fn remove_saved_key(self, id: str) {
+        match keystore.remove(keystore.path_in(self.b.home), id) {
+            ok(true) => {}
+            ok(false) => {
+                self.notice(transcript.Level.Dim, "no key of {id} is saved in mora")
+                return
+            }
+            err(e) => {
+                self.notice(transcript.Level.Error, "key not removed: {e}")
+                return
+            }
+        }
+        self.refresh_provider(id)
+        self.notice(transcript.Level.Dim, "removed the saved key of {id}")
+        if let some(spec) = self.b.registry.get(id) {
+            let src = self.b.registry.key_source(spec)
+            if src != providers.KeySource.None {
+                self.notice(
+                    transcript.Level.Dim,
+                    "{id} still has a key: {provider.key_label(spec, src)}",
+                )
+            }
+        }
+    }
+
+    fn save_url(self, id: str, text: str) {
+        let url = text.trim()
+        if let some(e) = provider.check_url(url) {
+            self.notice(transcript.Level.Error, e)
+            return
+        }
+        self.entry = none
+        self.ed.clear()
+        match config.read_raw(self.b.home) {
+            ok(raw) => {
+                if !config.provider_ids(raw).contains(id) {
+                    self.notice(transcript.Level.Error, "`{id}` is not a provider of config.json")
+                    return
+                }
+            }
+            err(e) => {
+                self.notice(transcript.Level.Error, "{e}")
+                return
+            }
+        }
+        match config.update(
+            self.b.home,
+            fn(raw) {
+                let (w, _) = config.with_provider_url(raw, id, url)
+                return w
+            },
+        ) {
+            ok(_) => {}
+            err(e) => {
+                self.notice(transcript.Level.Error, "base URL not saved: {e}")
+                return
+            }
+        }
+        match config.load(self.b.home) {
+            ok(c) => {
+                for spec in c.providers {
+                    if spec.id == id {
+                        self.b.registry.add(spec)
+                    }
+                }
+            }
+            err(e) => self.notice(transcript.Level.Warn, "config.json saved, but not reloaded: {e}")
+        }
+        self.refresh_provider(id)
+        self.notice(
+            transcript.Level.Dim,
+            "base URL of {id} is {url} (saved in {self.b.home}/config.json)",
+        )
+    }
+
+    /// After a failed run: when the error is about the API key, say where to set it.
+    fn hint_key_error(self, reason: str?) {
+        let r = reason or return
+        let cur = self.model_ref or self.b.models[0]
+        if let some(h) = provider.key_error_hint(r, cur.provider) {
+            self.notice(transcript.Level.Dim, h)
         }
     }
 
@@ -1957,6 +2259,21 @@ impl Ui {
             transcript.Level.Dim,
             "added provider {f.id} ({wire}, {f.base_url}) to {self.b.home}/config.json",
         )
+        if !f.api_key.is_empty() {
+            match keystore.set(keystore.path_in(self.b.home), f.id, f.api_key) {
+                ok(_) => {
+                    self.b.registry.refresh_key(f.id)
+                    self.notice(
+                        transcript.Level.Dim,
+                        "saved the key of {f.id} in {keystore.path_in(self.b.home)}",
+                    )
+                }
+                err(e) => self.notice(
+                    transcript.Level.Error,
+                    "the provider was added, but its key was not saved: {e}",
+                )
+            }
+        }
         if !f.key_env.is_empty() && os.env(f.key_env).is_none() {
             self.notice(
                 transcript.Level.Warn,
@@ -1968,6 +2285,12 @@ impl Ui {
     }
 
     fn on_choice(self, value: str) {
+        if value.starts_with(provider.ACT_PREFIX) && !self.action_id.is_empty() {
+            let id = self.action_id
+            self.action_id = ""
+            self.on_action(id, value)
+            return
+        }
         if self.form.is_some() {
             let f = self.form or return
             if let some(e) = f.accept(value, []) {
