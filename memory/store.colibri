@@ -317,21 +317,27 @@ const LOCK_WAIT = 5.0
 
 fn lock_file(file: str) -> str => "{file}.lock"
 
-/// Takes the lock of `file`: a symbolic link made next to it (making one fails when it exists,
-/// so only one process gets it). Retries for `LOCK_WAIT` seconds; a lock older than `LOCK_STALE`
-/// seconds is removed.
+/// Takes the lock of `file`: a folder made next to it by renaming a ready-made, non-empty
+/// folder to the lock name. A rename onto an existing non-empty folder fails on every platform,
+/// so only one process gets the lock (no symbolic links, which Windows reserves for
+/// administrators). Retries for `LOCK_WAIT` seconds; a lock older than `LOCK_STALE` seconds is
+/// removed.
 fn lock(file: str) -> Result[()] {
     let parent = path.parent(file) or "."
     fs.create_dir(parent)?
     let lk = lock_file(file)
     let start = time.now()
     while true {
-        if fs.symlink("{time.unix()}", lk).is_ok() {
+        let tmp = "{lk}.new{rand.int(0, 16777215):06x}"
+        fs.create_dir(tmp)?
+        let _ = fs.write("{tmp}/owner", "{time.unix()}")
+        if fs.rename(tmp, lk).is_ok() {
             return ok(())
         }
+        let _ = fs.remove_tree(tmp)
         if let ok(st) = fs.stat(lk) {
             if time.unix() - st.modified > LOCK_STALE {
-                let _ = fs.remove(lk)
+                let _ = fs.remove_tree(lk)
                 continue
             }
         }
@@ -343,7 +349,7 @@ fn lock(file: str) -> Result[()] {
 }
 
 fn unlock(file: str) {
-    let _ = fs.remove(lock_file(file))
+    let _ = fs.remove_tree(lock_file(file))
 }
 
 /// Writes `text` to `file` as a whole: a temporary file next to it, renamed over it.

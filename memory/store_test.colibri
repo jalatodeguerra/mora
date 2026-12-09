@@ -144,12 +144,11 @@ test "touch does not rewrite the notes file; the stamp lives in a separate file"
 test "a lock held by another writer is waited for, and a stale one is broken" {
     let p = sandbox()
     let a = mem.save(p, "alpha fact about builds", [], mem.PROJECT, false).expect("a")
-    // a fresh lock left by a live writer would block: simulate a stale one by a link whose
-    // modification time is old (a link made now is fresh, so only the free path is tested here)
-    fs.symlink("0", "{p.project}.lock").expect("lock")
-    let st = fs.stat("{p.project}.lock").expect("stat")
-    assert_eq(st.kind, "symlink")
-    fs.remove("{p.project}.lock").expect("rm")
+    // a lock left by a crashed writer (a folder with an old modification time) is broken
+    let lk = "{p.project}.lock"
+    fs.create_dir(lk).expect("lock")
+    fs.write("{lk}/owner", "0").expect("owner")
+    fs.set_modified(lk, 1.0).expect("old")
     assert_eq(mem.update(p, a.id, "alpha fact about builds, changed", none, none).is_ok(), true)
     assert(!fs.exists("{p.project}.lock"))
 }

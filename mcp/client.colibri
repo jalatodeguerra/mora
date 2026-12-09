@@ -77,7 +77,13 @@ impl Client {
                 opts.group = true
                 opts.piped = true
                 opts.cwd = cwd
-                opts.env = env
+                // a copy: on Windows `apply` blanks scrubbed names in it, and the config's own map
+                // must stay as written (a later connect may use another policy)
+                let own_env = Map[str, str]()
+                for k in env.keys() {
+                    own_env[k] = env.get(k) or ""
+                }
+                opts.env = own_env
                 // secrets of this process are not handed on, except what the entry sets itself
                 let (program, spawn_args) = envscrub.apply(command, args, opts.env, env_policy)
                 let child = process.spawn_with(program, spawn_args, opts).map_err(

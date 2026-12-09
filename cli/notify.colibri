@@ -9,6 +9,9 @@
 ///  "duration_ms": 8123}
 /// ```
 ///
+/// The same JSON is in the file named by the `MORA_NOTIFY_FILE` environment variable of the program
+/// (use it on Windows, where a program may receive the argument with its quotes mangled).
+///
 /// `usage` is what this turn (the whole run, with its subagents) used; `input_messages` is how many
 /// user messages the session holds. Fire and forget: the program runs in a coroutine of its own
 /// with its output thrown away, is ended after `TIMEOUT` seconds, and its failures go to the log
@@ -24,6 +27,7 @@ import agent.rewind
 import ai.types
 import util.envscrub
 import util.jsonx
+import util.platform
 import util.proc
 
 /// Most characters of the last assistant message in the payload.
@@ -149,6 +153,19 @@ fn run_one(argv: List[str], json_arg: str, log: fn(str), policy: envscrub.Policy
     args.push(json_arg)
     let mut opts = process.options()
     opts.group = true
+    // The same JSON in a file, for programs that cannot rely on the argument (Windows programs
+    // that parse their command line themselves can mangle the quotes in it).
+    let dir = fs.make_temp_dir("mora-notify-").ok()
+    if let some(d) = dir {
+        if fs.write("{d}/payload.json", json_arg).is_ok() {
+            opts.env["MORA_NOTIFY_FILE"] = "{d}/payload.json"
+        }
+    }
+    defer {
+        if let some(d) = dir {
+            let _ = fs.remove_tree(d)
+        }
+    }
     let (program, spawn_args) = envscrub.apply(argv[0], args, opts.env, policy)
     let child = match process.spawn_with(program, spawn_args, opts) {
         ok(c) => c
@@ -208,6 +225,18 @@ test "the notify program does not inherit secrets of mora's environment" {
     assert_eq(fs.read("{dir}/out.txt").expect("out"), "[]")
 }
 
+test "the program also gets the JSON in a file named by MORA_NOTIFY_FILE" {
+    let dir = fs.make_temp_dir("mora-notify-").expect("tmp")
+    defer fs.remove_tree(dir)
+    let n = Notifier.new(
+        ["sh", "-c", "cat \"$MORA_NOTIFY_FILE\" > \"{dir}/out.txt\"", "x"],
+        fn(l) {},
+    )
+    n.fire("\{\"k\":1\}")
+    n.drain(10.0)
+    assert_eq(fs.read("{dir}/out.txt").expect("out"), "\{\"k\":1\}")
+}
+
 test "the program gets its arguments plus the JSON, and failures only reach the log" {
     let dir = fs.make_temp_dir("mora-notify-").expect("tmp")
     defer fs.remove_tree(dir)
@@ -219,7 +248,12 @@ test "the program gets its arguments plus the JSON, and failures only reach the 
     assert(n.enabled())
     n.fire("\{\"k\":1\}")
     n.drain(10.0)
-    assert_eq(fs.read("{dir}/out.txt").expect("out"), "first|\{\"k\":1\}|")
+    if platform.is_windows() {
+        // the argument may arrive mangled there; the file is the dependable copy
+        assert(fs.read("{dir}/out.txt").expect("out").starts_with("first|"))
+    } else {
+        assert_eq(fs.read("{dir}/out.txt").expect("out"), "first|\{\"k\":1\}|")
+    }
     assert(logged.is_empty())
     let missing = Notifier.new(["/nonexistent/prog-xyz"], fn(l) { logged.push(l) })
     missing.fire("{{}}")

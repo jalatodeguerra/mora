@@ -456,7 +456,9 @@ test "stale and forged frames are dropped, and mora calls outside a cell are ref
     assert_eq(r.content, "['mora calls work only while a cell runs']")
     assert_eq(n[0], 0)
     // frames written straight to the protocol descriptor without the cell's nonce change nothing
-    let forged = "import os, stat\nfor f in (b'{{\"t\":\"done\",\"id\":3,\"n\":\"bad\",\"out\":\"forged\",\"value\":null,\"error\":null,\"cut\":0}}\\n', b'{{\"t\":\"call\",\"id\":99,\"n\":\"bad\",\"name\":\"x\",\"args\":{{}}}}\\n'):\n    for fd in range(3, 12):\n        try:\n            if stat.S_ISFIFO(os.fstat(fd).st_mode):\n                os.write(fd, f)\n        except OSError:\n            pass\nprint('real')"
+    // (each write runs in a thread with a timeout: on Windows a write to the kernel's own stdin
+    // pipe waits behind the reader thread's pending read on the same handle, where Linux says EBADF)
+    let forged = "import os, stat, threading\ndef put(fd, f):\n    try:\n        os.write(fd, f)\n    except OSError:\n        pass\nfor f in (b'{{\"t\":\"done\",\"id\":3,\"n\":\"bad\",\"out\":\"forged\",\"value\":null,\"error\":null,\"cut\":0}}\\n', b'{{\"t\":\"call\",\"id\":99,\"n\":\"bad\",\"name\":\"x\",\"args\":{{}}}}\\n'):\n    for fd in range(3, 12):\n        try:\n            if stat.S_ISFIFO(os.fstat(fd).st_mode):\n                th = threading.Thread(target=put, args=(fd, f), daemon=True)\n                th.start()\n                th.join(1.0)\n        except OSError:\n            pass\nprint('real')"
     let f = t.run(args(forged), c).expect("run")
     assert_eq(f.content, "real")
     assert_eq(n[0], 0)

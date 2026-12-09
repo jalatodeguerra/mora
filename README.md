@@ -70,7 +70,8 @@ $ colibri build . -o mora && ./mora -p "..."                      # one executab
 **Print mode does not ask.** A call that needs approval (an edit, a command that no rule allows) is
 refused: the model is told, and stderr names the rule to add or the mode to pass. Run with `--allow`
 rules, `--permission-mode accept_edits` or `--permission-mode bypass` for tools to work unattended
-(see [Permissions](#permissions)).
+(see [Permissions](#permissions)). The process still exits 0 when a call was refused for that reason (as
+Claude Code does); read stderr or use a mode that allows the work.
 
 Tool activity goes to stderr (`[read] src/main.colibri`, `  ok: ...`), assistant text to stdout. Exit
 code: 0 normal, 1 error, 2 usage, 130 aborted (Ctrl-C aborts the stream and kills a running command
@@ -764,9 +765,11 @@ language and `eval` suggests a shell or JavaScript `eval`; rules spell it `Pytho
   call starts a fresh session. Only time spent waiting for you (permission questions, `ask_user`) does not
   count; a long command run through `mora.bash` does, and a cell is interrupted after 3 times its
   timeout whatever it waited for. A cell may make at most 500 bridged calls (then it is interrupted with
-  a message). Ctrl-C / an ACP cancel interrupt the cell the same way. On Windows there is no way to
-  deliver the interrupt to code that is not at a Python statement boundary, so a timeout there more
-  often ends with the kernel killed (state lost).
+  a message). Ctrl-C / an ACP cancel interrupt the cell the same way. On Windows the interrupt also
+  wakes the interpreter's wait on its SIGINT event, so `time.sleep` ends; other blocking calls (lock and
+  queue waits) cannot be interrupted, so a timeout there may still end with the kernel killed (state
+  lost). Colibri cannot start a child in a process group of its own on Windows, so no console control event
+  is used (it could reach mora itself). Captured output has `\r\n` turned into `\n` on Windows.
 - **The `mora` module** runs mora's tools from the cell: `mora.read(path, offset=None, limit=None)`
   (the exact text of the file, at most 10 MB; `offset` and `limit` count lines. It asks the same Read
   question as the `read` tool, honours `Read` deny rules, and masks secrets), `mora.grep(pattern, path=".", glob=None, ignore_case=False)`,
@@ -924,7 +927,9 @@ and the interactive UI; not for subagents, not for an aborted run) with one extr
 characters), "input_messages" (user messages in the session), "usage": {input, output, cache_read,
 cache_write} (of this run, subagents included), "duration_ms"}`. It is fire and forget (own coroutine,
 output discarded, ended after 30 s); failures are written to `$MORA_HOME/debug.log` and never to the
-screen. Print mode waits up to 5 s for it before exiting. `config.json` is the user's own file (there
+screen. The same JSON is also written to a temporary file whose path is in the program's environment as
+`MORA_NOTIFY_FILE` (the file is removed when the program ends); use it on Windows, where a program that
+parses its own command line may receive the argument with its quotes mangled. Print mode waits up to 5 s for it before exiting. `config.json` is the user's own file (there
 is no project-level config), so there is nothing to gate by project trust; `mora acp` does not notify.
 
 Every model call appends a `custom` entry `usage` to the session file: `{model, input, output,
@@ -1487,6 +1492,10 @@ or `%LOCALAPPDATA%\Programs\Git`; never WSL's `C:\Windows\System32\bash.exe`), e
 parses commands as bash does), else `sh -c`. The tool description tells the model which shell
 it got, so it writes the right syntax. The home directory is `$HOME`, else `%USERPROFILE%`. The e2e script
 runs under Git Bash and skips the Ctrl-C scenario there (signals cannot reach native programs).
+Memory notes are locked with a folder renamed into place (`memory.jsonl.lock`), which needs no symlink
+rights. Windows cannot remove a variable from a child's environment, so secrets are set to empty
+strings there (the Python kernel deletes them itself). Tests that need symbolic links skip that part when
+Windows refuses to make one (needs administrator rights or Developer Mode).
 
 Both wires are streaming SSE: OpenAI content / `reasoning_content`+`reasoning` / tool-call deltas
 accumulated by index / `stream_options.include_usage`; Anthropic `message_start`, `content_block_*`
