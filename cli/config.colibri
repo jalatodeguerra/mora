@@ -9,6 +9,7 @@
 ///   "context_windows": {"opencode-go/deepseek-v4.1-flash": 200000},
 ///   "compaction": {"enabled": true, "reserve_tokens": 16384, "keep_recent_tokens": 20000},
 ///   "advisor": {"model": "opencode-go/glm-5.4", "every": "turn", "prompt": "..."},
+///   "review": {"model": "opencode-go/glm-5.4"},
 ///   "vision": {"model": "openrouter/google/gemini-2.5-flash", "models": {"opencode-go/glm-5.1": false}},
 ///   "tui": {"show_thinking": false},
 ///   "sandbox": {"enabled": false, "network": false, "allow_write": [], "deny_read": []},
@@ -58,6 +59,9 @@ pub struct Config {
     pub advisor_model: str? = none
     pub advisor_every: str? = none
     pub advisor_prompt: str? = none
+    /// `review.model` (`provider/model[,fallback]`): the model `/review` and `mora review` use;
+    /// default the advisor model, else the current model.
+    pub review_model: str? = none
     /// `vision.model` (`provider/model`): the model that describes images for models that cannot
     /// see them; `vision.models`: `provider/model` -> whether that model takes images.
     pub vision_model: str? = none
@@ -171,6 +175,7 @@ pub fn parse(text: str) -> Result[Config] {
             advisor_model: jsonx.get_str(adv, "model"),
             advisor_every: jsonx.get_str(adv, "every"),
             advisor_prompt: jsonx.get_str(adv, "prompt"),
+            review_model: jsonx.get_str(v.get("review") or jsonx.empty_obj(), "model"),
             vision_model: jsonx.get_str(vis, "model"),
             vision_models: vision_models,
             orchestrator_planner: jsonx.get_str(orch, "planner"),
@@ -446,6 +451,11 @@ test "config keeps the sandbox section and rejects a bad one" {
             .expect("d").enabled,
     )
     assert(parse(r#"{"sandbox":{"deny_read":[1]}}"#).is_err())
+}
+
+test "config reads the review model" {
+    assert_eq(parse(r#"{"review":{"model":"p/m"}}"#).expect("parses").review_model, some("p/m"))
+    assert_eq(parse("{{}}").expect("parses").review_model, none)
 }
 
 test "config reads the advisor section" {
