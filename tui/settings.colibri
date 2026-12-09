@@ -70,6 +70,40 @@ fn nested_str(raw: json.Value, a: str, b: str) -> str? {
     return jsonx.get_str(o, b)
 }
 
+/// The chain of role `name` in the `models` section (a string, or a list joined with commas).
+fn role_value(raw: json.Value, name: str) -> str? {
+    let o = raw.get("models")?
+    let v = o.get(name)?
+    if let some(t) = v.as_str() {
+        return some(t)
+    }
+    let l = v.as_list()?
+    let items: List[str] = []
+    for x in l {
+        if let some(t) = x.as_str() {
+            items.push(t)
+        }
+    }
+    return if items.is_empty() { none } else { some(items.join(",")) }
+}
+
+/// What an unset role shows.
+pub const ROLE_UNSET = "not set"
+
+fn role_row(raw: json.Value, name: str, desc: str) -> Row {
+    let v = role_value(raw, name)
+    return Row {
+        key: "models.{name}",
+        name: "Role {name}",
+        value: v or ROLE_UNSET,
+        unset: v.is_none(),
+        desc: desc,
+        next: true,
+        kind: Kind.Advisor,
+        stored: v or "",
+    }
+}
+
 fn nested_int(raw: json.Value, a: str, b: str) -> int? {
     let o = raw.get(a)?
     return jsonx.get_int(o, b)
@@ -286,6 +320,14 @@ pub fn build_rows(raw: json.Value, env: Env) -> List[Row] {
             kind: Kind.Advisor,
             stored: vis or "",
         },
+        role_row(
+            raw,
+            "smol",
+            "cheap model: subagents, compaction summaries, permission judge",
+        ),
+        role_row(raw, "slow", "strong model: the orchestrator's planner"),
+        role_row(raw, "vision", "describes images (vision.model wins)"),
+        role_row(raw, "commit", "reserved for commit messages"),
         toggle_row(
             "tui.show_thinking",
             "Show thinking",
@@ -546,6 +588,9 @@ pub fn off_desc(key: str) -> str {
     if key.starts_with("vision.") {
         return "no vision model"
     }
+    if key.starts_with("models.") {
+        return "role not set"
+    }
     return "no advisor"
 }
 
@@ -568,6 +613,9 @@ pub fn section(r: Row) -> str {
     }
     if r.key.starts_with("vision.") {
         return "Vision"
+    }
+    if r.key.starts_with("models.") {
+        return "Roles"
     }
     if r.key.starts_with("tui.") {
         return "Interface"
@@ -909,20 +957,27 @@ pub fn change_for(
             let ref = check_model_ref(t, ids)?
             return ok(set_str(["advisor", "model"], ref.to_str(), true))
         }
-        "orchestrator.planner" | "orchestrator.executor" => {
-            let path = key.split(".")
-            if t.is_empty() || t == "off" {
-                return ok(Change { path: path, val: none, shown: SAME_AS_MODEL, next: true })
-            }
-            // a fallback chain: provider/model[,provider/model...]
-            let refs: List[str] = []
-            for part in t.split(",") {
-                refs.push(check_model_ref(part.trim(), ids)?.to_str())
-            }
-            return ok(set_str(path, refs.join(","), true))
+        "orchestrator.planner" | "orchestrator.executor" | "models.smol" | "models.slow" => {
+            return chain_change(key, t, ids)
         }
-        _ => return err("`{key}` has no editor")
+        "models.vision" | "models.commit" => return chain_change(key, t, ids)
+        _                                 => return err("`{key}` has no editor")
     }
+}
+
+/// A model chain setting (`orchestrator.*` and the `models.*` roles); empty or `off` unsets it.
+fn chain_change(key: str, t: str, ids: List[str]) -> Result[Change] {
+    let path = key.split(".")
+    if t.is_empty() || t == "off" {
+        let shown = if key.starts_with("models.") { ROLE_UNSET } else { SAME_AS_MODEL }
+        return ok(Change { path: path, val: none, shown: shown, next: true })
+    }
+    // a fallback chain: provider/model[,provider/model...]
+    let refs: List[str] = []
+    for part in t.split(",") {
+        refs.push(check_model_ref(part.trim(), ids)?.to_str())
+    }
+    return ok(set_str(path, refs.join(","), true))
 }
 
 /// The question above the editor for a text or number row.
@@ -987,8 +1042,8 @@ test "rows show defaults dim and stored values, and mark the next-start ones" {
 test "selection skips the info rows and wraps" {
     let rows = build_rows(json.parse("{{}}").expect("p"), env())
     assert_eq(step(rows, 0, 1), 1)
-    assert_eq(step(rows, 0, -1), 15)
-    assert_eq(step(rows, 15, 1), 0)
+    assert_eq(step(rows, 0, -1), 19)
+    assert_eq(step(rows, 19, 1), 0)
 }
 
 test "number editor takes positive whole numbers, empty unsets, reserve stays below the window" {
@@ -1191,7 +1246,17 @@ test "rows sit under section headers in the documented order" {
     }
     assert_eq(
         secs,
-        ["Model", "Agent", "Compaction", "Advisor", "Orchestrator", "Vision", "Interface", "Info"],
+        [
+            "Model",
+            "Agent",
+            "Compaction",
+            "Advisor",
+            "Orchestrator",
+            "Vision",
+            "Roles",
+            "Interface",
+            "Info",
+        ],
     )
 }
 
@@ -1209,18 +1274,18 @@ test "the panel never exceeds the rows it is given and scrolls with the selectio
             }
         }
     }
-    let one = render(rows, 15, 80, 1, st, View {})
+    let one = render(rows, 19, 80, 1, st, View {})
     assert_eq(one.len(), 1)
     assert(one[0].contains("Show thinking"))
-    let small = render(rows, 15, 80, 7, st, View {})
+    let small = render(rows, 19, 80, 7, st, View {})
     assert_eq(small.len(), 7)
     assert(small[small.len() - 1].contains("Esc close"))
     assert(small[small.len() - 2].contains("start with the thinking expanded"))
     assert(small.join("\n").contains("Show thinking"))
-    // everything fits: title, 8 headers, 21 rows, description and hint
+    // everything fits: title, 9 headers, 21 rows, description and hint
     let all = render(rows, 0, 80, 40, st, View {})
     // plus the top and bottom border of the box
-    assert_eq(all.len(), rows.len() + 8 + 3 + 2)
+    assert_eq(all.len(), rows.len() + 9 + 3 + 2)
     assert(all[0].starts_with("╭"))
     assert(all[all.len() - 1].starts_with("╰"))
     assert(all[2].starts_with("│ MODEL ─"))
@@ -1312,4 +1377,23 @@ test "the boxed panel: border, accent section caps, the path at the right, the s
     assert(!out[4].contains("48;2;30;24;48"))
     let nc = render(rows, 0, 60, 40, viewkit.Style { color: false }, View {})
     assert(nc[3].strip_ansi().contains("▌ Model"))
+}
+
+test "roles show in a Roles section, as strings or chains, and edit like the planner" {
+    let rows = rows_of(r#"{"models":{"smol":"a/b","slow":["a/x","c/y"]}}"#)
+    assert_eq(row_of(rows, "models.smol").value, "a/b")
+    assert_eq(row_of(rows, "models.slow").value, "a/x,c/y")
+    assert(!row_of(rows, "models.slow").unset)
+    assert_eq(shown_value(row_of(rows, "models.commit")), "default (not set)")
+    assert(row_of(rows, "models.smol").kind == Kind.Advisor)
+    assert_eq(section(row_of(rows, "models.smol")), "Roles")
+    assert_eq(off_desc("models.smol"), "role not set")
+    assert(is_act(react(row_of(rows, "models.smol"), Input.Enter, lim()), "advisor"))
+    let ids = ["a", "c"]
+    let c = change_for("models.smol", "a/b,c/d", 1000, 100, 100, ids).expect("ok")
+    assert_eq(c.path, ["models", "smol"])
+    assert_eq(c.shown, "a/b,c/d")
+    assert(change_for("models.smol", "off", 1000, 100, 100, ids).expect("ok").val.is_none())
+    assert(change_for("models.slow", "nomodel", 1000, 100, 100, ids).is_err())
+    assert(change_for("models.commit", "ghost/x", 1000, 100, 100, ids).is_err())
 }

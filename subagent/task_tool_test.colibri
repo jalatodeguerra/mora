@@ -240,6 +240,69 @@ test "agent types restrict tools, set the prompt and the model" {
     assert(r3.content.contains("[subagent t3 (general)"))
 }
 
+fn with_roles(c: task_tool.TaskConfig, pairs: List[(str, str)]) -> task_tool.TaskConfig {
+    let m = Map[str, str]()
+    for (k, v) in pairs {
+        m[k] = v
+    }
+    return task_tool.TaskConfig { roles: m, ..c }
+}
+
+test "roles: an agent file's `model: smol` resolves, and children default to smol" {
+    let b = simple_brain()
+    let evs: List[events.Event] = []
+    let cheap = agents.AgentDef {
+        name: "cheap",
+        description: "c",
+        model: some("smol"),
+        prompt: "p",
+    }
+    let strong = agents.AgentDef {
+        name: "strong",
+        description: "s",
+        model: some("slow"),
+        prompt: "p",
+    }
+    let tt = task_tool.TaskTool.new(
+        with_roles(
+            config(b, evs, defs: [agents.general(), cheap, strong]),
+            [("smol", "r/small,r/small2"), ("slow", "r/big")],
+        ),
+    )
+    assert(!tt.run(args("x", [("agent", "cheap")]), ctx()).expect("run").is_error)
+    assert_eq(b.requests[0].model.to_str(), "r/small")
+    assert(!tt.run(args("x", [("agent", "strong")]), ctx()).expect("run").is_error)
+    assert_eq(b.requests[1].model.to_str(), "r/big")
+    // no model named: the smol role, not the parent's model
+    assert(!tt.run(args("x"), ctx()).expect("run").is_error)
+    assert_eq(b.requests[2].model.to_str(), "r/small")
+    // an explicit model argument beats the role; a role name works there too
+    assert(!tt.run(args("x", [("model", "a/b")]), ctx()).expect("run").is_error)
+    assert_eq(b.requests[3].model.to_str(), "a/b")
+    assert(!tt.run(args("x", [("model", "slow")]), ctx()).expect("run").is_error)
+    assert_eq(b.requests[4].model.to_str(), "r/big")
+}
+
+test "roles: an unset role inherits for an agent file, and is an error for a call" {
+    let b = simple_brain()
+    let evs: List[events.Event] = []
+    let cheap = agents.AgentDef {
+        name: "cheap",
+        description: "c",
+        model: some("smol"),
+        prompt: "p",
+    }
+    let tt = task_tool.TaskTool.new(config(b, evs, defs: [agents.general(), cheap]))
+    assert(!tt.run(args("x", [("agent", "cheap")]), ctx()).expect("run").is_error)
+    assert_eq(b.requests[0].model.to_str(), "p/parent-model")
+    let r = tt.run(args("x", [("model", "slow")]), ctx()).expect("run")
+    assert(r.is_error)
+    assert(r.content.contains("role `slow` is not set"))
+    // without roles children keep using the parent's models
+    assert(!tt.run(args("x"), ctx()).expect("run").is_error)
+    assert_eq(b.requests[1].model.to_str(), "p/parent-model")
+}
+
 test "bad input becomes an error result" {
     let b = simple_brain()
     let tt = task_tool.TaskTool.new(config(b, []))
