@@ -215,7 +215,12 @@ test "P1-2: a symbolic link in the workspace is not the file it names" {
     let dir = fs.make_temp_dir("permlink").expect("temp dir")
     fs.create_dir("{dir}/.git").expect("mkdir")
     fs.write("{dir}/.git/config", "x").expect("write")
-    fs.symlink("{dir}/.git/config", "{dir}/cfg").expect("symlink")
+    // Creating a symlink needs admin rights or Developer Mode on Windows: skip when refused.
+    if fs.symlink("{dir}/.git/config", "{dir}/cfg").is_err() {
+        print("skipped: cannot create symbolic links here")
+        let _ = fs.remove_tree(dir)
+        return
+    }
     fs.create_dir("{dir}/real").expect("mkdir")
     fs.symlink("{dir}/.git", "{dir}/real/g").expect("symlink")
     let e = make(permissions.Mode.AcceptEdits, [], [], settings(dir, "/home/me"))

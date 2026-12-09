@@ -481,14 +481,20 @@ test "resource_link: size limit, symlinks, the read check and the redactor" {
     fs.write("{dir}/.env", "A=1").expect("w")
     fs.create_dir("{dir}/real").expect("d")
     fs.write("{dir}/real/f.txt", "inside").expect("w")
-    fs.symlink("{dir}/real", "{dir}/viaLink").expect("symlink")
-    fs.symlink("{dir}/a.txt", "{dir}/ln.txt").expect("symlink")
+    // Symlinks need admin rights or Developer Mode on Windows: skip those checks when refused.
+    let links = fs.symlink("{dir}/real", "{dir}/viaLink").is_ok()
+        && fs.symlink("{dir}/a.txt", "{dir}/ln.txt").is_ok()
+    if !links {
+        print("skipped: cannot create symbolic links here")
+    }
     let mask = fn(t: str) => t.replace("hunter2hunter2", "[REDACTED]")
     assert_eq(proto.link_text("{dir}/a.txt", dir, fn(p) => true, mask), some("hello [REDACTED]"))
     assert_eq(proto.link_text("{dir}/real/f.txt", dir), some("inside"))
     assert_eq(proto.link_text("{dir}/big.txt", dir), none)
-    assert_eq(proto.link_text("{dir}/viaLink/f.txt", dir), none)
-    assert_eq(proto.link_text("{dir}/ln.txt", dir), none)
+    if links {
+        assert_eq(proto.link_text("{dir}/viaLink/f.txt", dir), none)
+        assert_eq(proto.link_text("{dir}/ln.txt", dir), none)
+    }
     assert_eq(proto.link_text("{dir}/a.txt", dir, fn(p) => false), none)
     assert_eq(proto.link_text("{dir}/../etc/passwd", dir), none)
 }
