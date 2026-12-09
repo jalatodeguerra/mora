@@ -20,6 +20,10 @@ pub fn norm(p: str, windows: bool) -> str {
     let mut s = p
     if windows {
         s = s.replace("\\", "/")
+        // `\\?\C:\x` and `\\.\C:\x` are `C:\x`
+        if (s.starts_with("//?/") || s.starts_with("//./")) && has_drive(s[4..s.len()]) {
+            s = s[4..s.len()]
+        }
     }
     let mut prefix = ""
     if windows
@@ -64,6 +68,85 @@ pub fn norm(p: str, windows: bool) -> str {
     return if joined.is_empty() { "." } else { joined }
 }
 
+fn has_drive(s: str) -> bool {
+    return s.len() >= 2
+        && s[1..2] == ":"
+        && s[0..1].is_ascii()
+        && s[0..1].to_upper() != s[0..1].to_lower()
+}
+
+/// Whether `p` is a path form the engine cannot judge: on Windows a UNC path (`\\host\share`,
+/// `\\localhost\C$\x`), a `\\?\` or `\\.\` path that is not a drive path, an 8.3 short name
+/// (`PROGRA~1`) or an alternate data stream (`file:stream`). Such a path always asks.
+pub fn odd(p: str, windows: bool) -> bool {
+    if !windows {
+        return false
+    }
+    let s = p.replace("\\", "/")
+    let mut rest = s
+    if s.starts_with("//") {
+        if (s.starts_with("//?/") || s.starts_with("//./")) && has_drive(s[4..s.len()]) {
+            rest = s[4..s.len()]
+        } else {
+            return true
+        }
+    }
+    let segs = rest.split("/")
+    for (i, seg) in segs.iter().enumerate() {
+        if seg.contains(":") && !(i == 0 && has_drive(seg) && seg.len() == 2) {
+            return true
+        }
+        if short_name(seg) {
+            return true
+        }
+    }
+    return false
+}
+
+/// `NAME~1`, `NAME~12.EXT`: an 8.3 short name.
+fn short_name(seg: str) -> bool {
+    let cs = seg.chars().to_list()
+    let mut i = 0
+    while i < cs.len() {
+        if cs[i] == '~' && i + 1 < cs.len() && cs[i + 1] >= '0' && cs[i + 1] <= '9' {
+            let mut j = i + 1
+            while j < cs.len() && cs[j] >= '0' && cs[j] <= '9' {
+                j += 1
+            }
+            if j == cs.len() || cs[j] == '.' {
+                return true
+            }
+        }
+        i += 1
+    }
+    return false
+}
+
+/// The form of `p` (comparison form) protected paths and deny rules are checked in: lower case
+/// (file systems on macOS and Windows ignore case), without alternate data streams (`f::$DATA`)
+/// and without the trailing dots and spaces Windows drops from a name (`.git.`, `.git `).
+pub fn guard(p: str) -> str {
+    let out: List[str] = []
+    for seg in p.split("/") {
+        if seg.is_empty() {
+            continue
+        }
+        let mut t = seg
+        if let some(i) = t.find("::") {
+            t = t[0..i]
+        }
+        while t.ends_with(".") || t.ends_with(" ") {
+            t = t[0..t.len() - 1]
+        }
+        if t.is_empty() {
+            continue
+        }
+        out.push(t.to_lower())
+    }
+    let joined = out.join("/")
+    return if p.starts_with("/") { "/{joined}" } else { joined }
+}
+
 /// Whether `p` is absolute in the form `norm` produces (or a Windows drive path before it).
 pub fn is_abs(p: str, windows: bool) -> bool {
     if p.starts_with("/") {
@@ -106,6 +189,28 @@ pub fn base(p: str) -> str {
     return match p.rsplit_once("/") {
         some(pair) => pair.1
         none       => p
+    }
+}
+
+/// The directory a glob (comparison form) starts in: everything before its first wildcard, cut
+/// at the last `/`. A glob without wildcards stands for the path itself.
+pub fn static_dir(g: str) -> str {
+    let sb = StrBuilder()
+    let mut wild = false
+    for c in g.chars() {
+        if c == '*' || c == '?' || c == '[' {
+            wild = true
+            break
+        }
+        sb.push_char(c)
+    }
+    let head = sb.to_str()
+    if !wild {
+        return head
+    }
+    return match head.rsplit_once("/") {
+        some(pair) => if pair.0.is_empty() { "/" } else { pair.0 }
+        none       => "/"
     }
 }
 
@@ -315,4 +420,28 @@ test "Windows patterns and paths are case-insensitive and accept backslashes" {
     assert(
         glob_match(pattern_glob(a, "~/.ssh/**", false), resolve(a, "C:\\Users\\ME\\.SSH\\id_rsa")),
     )
+}
+
+test "guard folds case and drops Windows name tricks" {
+    assert_eq(guard("/w/.GIT/Config"), "/w/.git/config")
+    assert_eq(guard("/w/.git./config"), "/w/.git/config")
+    assert_eq(guard("/w/.git /config"), "/w/.git/config")
+    assert_eq(guard("/w/.git::$INDEX_ALLOCATION/config"), "/w/.git/config")
+    assert_eq(guard("/w/.env::$DATA"), "/w/.env")
+    assert_eq(guard("/w/.../x"), "/w/x")
+}
+
+test "odd Windows path forms" {
+    assert(odd("\\\\localhost\\C$\\x", true))
+    assert(odd("\\\\server\\share\\x", true))
+    assert(odd("\\\\?\\UNC\\server\\share", true))
+    assert(odd("\\\\?\\Volume{{1}}\\x", true))
+    assert(odd("C:\\PROGRA~1\\x", true))
+    assert(odd("C:\\x\\f.txt:stream", true))
+    assert(!odd("\\\\?\\C:\\Users\\me", true))
+    assert(!odd("C:\\Users\\me", true))
+    assert(!odd("a~b\\c", true))
+    assert(!odd("\\\\server\\share", false))
+    assert_eq(norm("\\\\?\\C:\\Users\\Me", true), "/c/users/me")
+    assert_eq(norm("\\\\.\\D:\\x", true), "/d/x")
 }

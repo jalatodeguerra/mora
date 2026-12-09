@@ -338,7 +338,14 @@ fn read_double(cs: List[char], from: int, cur: Cur, depth: int, res: Parsed) -> 
 /// Scans the command line `cs` from `from`: splits it into the simple commands of `res`. With
 /// `stop_paren` (the body of `$(`, `<(`, `>(`) it stops at the `)` that closes it. Returns the
 /// index after that `)` (or the end) and whether the `)` was found.
-fn run(cs: List[char], from: int, stop_paren: bool, depth: int, nested: bool, res: Parsed) -> (int, bool) {
+fn run(
+    cs: List[char],
+    from: int,
+    stop_paren: bool,
+    depth: int,
+    nested: bool,
+    res: Parsed,
+) -> (int, bool) {
     if depth > MAX_DEPTH {
         res.broken = true
         return (cs.len(), false)
@@ -577,7 +584,16 @@ fn read_delimiter(cs: List[char], from: int) -> (int, str, bool, bool) {
     let mut plain = true
     while i < cs.len() {
         let c = cs[i]
-        if c == ' ' || c == '\t' || c == '\n' || c == ';' || c == '&' || c == '|' || c == '(' || c == ')' || c == '<' || c == '>' {
+        if c == ' '
+            || c == '\t'
+            || c == '\n'
+            || c == ';'
+            || c == '&'
+            || c == '|'
+            || c == '('
+            || c == ')'
+            || c == '<'
+            || c == '>' {
             break
         }
         if c == '\'' {
@@ -687,7 +703,6 @@ fn read_heredocs(cs: List[char], from: int, docs: List[Heredoc], res: Parsed) ->
     docs.clear()
     return i
 }
-
 
 // ---- rule patterns --------------------------------------------------------------------------------
 
@@ -846,7 +861,7 @@ pub fn strip_wrappers(words: List[str], any_env: bool) -> int {
 }
 
 /// The last segment of a command name given as a path (`/bin/rm` is `rm`).
-fn base_name(w: str) -> str {
+pub fn base_name(w: str) -> str {
     return match w.rsplit_once("/") {
         some(pair) => if pair.1.is_empty() { w } else { pair.1 }
         none       => w
@@ -1079,7 +1094,11 @@ pub fn is_read_only(part: Part) -> bool {
     // a glob or brace in an argument may expand to a file named like an option
     let globbed = raws[1..raws.len()].any(fn(r) => dynamic(r))
     if name == "tree" {
-        return !args.any(fn(a) => short_has(a, "o") || long_opt_is(a, "--fromfile") || long_opt_is(a, "--output"))
+        return !args.any(
+            fn(a) => short_has(a, "o")
+                || long_opt_is(a, "--fromfile")
+                || long_opt_is(a, "--output"),
+        )
     }
     if name == "date" {
         return args.all(fn(a) => a.starts_with("+"))
@@ -1108,7 +1127,9 @@ pub fn is_read_only(part: Part) -> bool {
         if args.is_empty() || !READ_ONLY_GIT.contains(args[0]) || globbed {
             return false
         }
-        return !args.any(fn(a) => GIT_DANGEROUS.any(fn(o) => long_opt_is(a, o)) || short_has(a, "O"))
+        return !args.any(
+            fn(a) => GIT_DANGEROUS.any(fn(o) => long_opt_is(a, o)) || short_has(a, "O"),
+        )
     }
     return false
 }
@@ -1138,6 +1159,71 @@ pub fn command_words(part: Part) -> List[str] {
         return []
     }
     return part.words[k..part.words.len()]
+}
+
+/// The words of `command_words` as written (quotes kept), one per word.
+pub fn command_raws(part: Part) -> List[str] {
+    let k = command_index(part)
+    if k < 0 {
+        return []
+    }
+    return part.raws[k..part.raws.len()]
+}
+
+/// Whether the read-only `part` looks through directory trees or repository history, so a file a
+/// deny rule hides may be among what it reads: `rg`, `find`, `tree`, `du`, a recursive `grep`,
+/// `ls -R`, and `git` (`grep`, `log`, `show`, `diff`, ...).
+pub fn walks(part: Part) -> bool {
+    let w = command_words(part)
+    if w.is_empty() {
+        return false
+    }
+    let name = base_name(w[0])
+    let args = w[1..w.len()]
+    if name == "rg" || name == "find" || name == "tree" || name == "du" || name == "git" {
+        return true
+    }
+    if name == "grep" || name == "egrep" || name == "fgrep" {
+        return args.any(
+            fn(a) => long_opt_is(a, "--recursive")
+                || long_opt_is(a, "--dereference-recursive")
+                || short_has(a, "r")
+                || short_has(a, "R"),
+        )
+    }
+    if name == "ls" {
+        return args.any(fn(a) => long_opt_is(a, "--recursive") || short_has(a, "R"))
+    }
+    return false
+}
+
+/// The pieces of a command line that cannot be parsed reliably, split crudely at every operator
+/// character, so a deny or ask rule can still be matched against what may run.
+pub fn crude_parts(cmd: str) -> List[str] {
+    let sb = StrBuilder()
+    for c in cmd.chars() {
+        if c == ';'
+            || c == '&'
+            || c == '|'
+            || c == '\n'
+            || c == '('
+            || c == ')'
+            || c == '`'
+            || c == '{'
+            || c == '}' {
+            sb.push_char('\n')
+        } else {
+            sb.push_char(c)
+        }
+    }
+    let out: List[str] = []
+    for line in sb.to_str().split("\n") {
+        let t = line.trim()
+        if !t.is_empty() {
+            out.push(t)
+        }
+    }
+    return out
 }
 
 // ---- suggested rules ------------------------------------------------------------------------------

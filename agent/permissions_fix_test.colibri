@@ -1,0 +1,377 @@
+/// Regression tests for the permission engine: each bash and path test uses the exact input that
+/// got past an earlier version.
+import fs
+import agent.permissions
+import ai.types
+
+fn settings(cwd: str = "/w/proj", home: str = "/home/me") -> permissions.Settings {
+    return permissions.Settings {
+        cwd: cwd,
+        root: cwd,
+        home: home,
+        mora_home: "{home}/.mora",
+        additional: [],
+    }
+}
+
+fn rule(kind: permissions.Kind, text: str) -> permissions.Rule {
+    return permissions.parse_rule(text, kind, "test").expect("rule parses")
+}
+
+fn make(
+    mode: permissions.Mode,
+    allow: List[str],
+    deny: List[str],
+    s: permissions.Settings,
+) -> permissions.Engine {
+    let rules: List[permissions.Rule] = []
+    for t in allow {
+        rules.push(rule(permissions.Kind.Allow, t))
+    }
+    for t in deny {
+        rules.push(rule(permissions.Kind.Deny, t))
+    }
+    return permissions.Engine.new(s, mode, rules)
+}
+
+fn eng(mode: permissions.Mode, allow: List[str], deny: List[str]) -> permissions.Engine {
+    return make(mode, allow, deny, settings())
+}
+
+fn json_str(s: str) -> str {
+    return "\"{s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n")}\""
+}
+
+fn bash(cmd: str) -> types.ToolCall {
+    return types.ToolCall { id: "c", name: "bash", arguments: "{{\"command\": {json_str(cmd)}}}" }
+}
+
+fn pcall(name: str, p: str) -> types.ToolCall {
+    return types.ToolCall { id: "c", name: name, arguments: "{{\"path\": {json_str(p)}}}" }
+}
+
+fn kind_of(v: permissions.Verdict) -> str {
+    return match v {
+        Allow     => "allow"
+        Ask(_, _) => "ask"
+        Deny(_)   => "deny"
+    }
+}
+
+fn decide(e: permissions.Engine, c: types.ToolCall) -> str => kind_of(e.decide(c))
+
+fn b(e: permissions.Engine, cmd: str) -> str => decide(e, bash(cmd))
+
+test "P0-1: a comment hides its line, a quote in it opens nothing" {
+    let e = eng(permissions.Mode.Default, ["Bash(ls *)"], [])
+    assert_eq(b(e, "ls # '\ntouch pwned\n'"), "ask")
+    assert_eq(b(e, "ls # fine"), "allow")
+    let d = eng(permissions.Mode.Default, ["Bash(ls *)"], ["Bash(touch *)"])
+    assert_eq(b(d, "ls # '\ntouch pwned\n'"), "deny")
+    let p = eng(permissions.Mode.Plan, [], [])
+    assert_eq(b(p, "ls # '\ntouch pwned\n'"), "deny")
+}
+
+test "P0-2: here-document delimiters" {
+    let e = eng(permissions.Mode.Default, ["Bash(cat *)"], [])
+    assert_eq(b(e, "cat <<\"A B\"\n\"\nA B\ntouch pwned3\n"), "ask")
+    let d = eng(permissions.Mode.Default, ["Bash(cat *)"], ["Bash(touch *)"])
+    assert_eq(b(d, "cat <<\"A B\"\n\"\nA B\ntouch pwned3\n"), "deny")
+    assert_eq(b(e, "cat <<EOF\nhello\nEOF\n"), "allow")
+    assert_eq(b(e, "cat <<EOF\nhello\n"), "ask")
+}
+
+test "P0-3: ANSI-C quotes" {
+    let e = eng(permissions.Mode.Default, ["Bash(ls *)"], [])
+    assert_eq(b(e, "ls $'\\'' ; touch pwned ; #'"), "ask")
+    let d = eng(permissions.Mode.Default, ["Bash(ls *)"], ["Bash(touch *)"])
+    assert_eq(b(d, "ls $'\\'' ; touch pwned ; #'"), "deny")
+    assert_eq(b(e, "ls $\"a ; touch b\""), "allow")
+}
+
+test "P0-4: >&WORD and &>WORD write the file" {
+    let e = eng(permissions.Mode.AcceptEdits, ["Bash(echo *)"], [])
+    assert_eq(b(e, "echo x >&.git/config"), "ask")
+    assert_eq(b(e, "echo x &>.git/config"), "ask")
+    assert_eq(b(e, "echo x &>>.git/config"), "ask")
+    assert_eq(b(e, "echo x >&out.txt"), "allow")
+    assert_eq(b(e, "echo x 2>&1"), "allow")
+    let p = eng(permissions.Mode.Plan, [], [])
+    assert_eq(b(p, "echo x >&.git/config"), "deny")
+    assert_eq(b(p, "echo x 2>&1"), "allow")
+    let d = eng(permissions.Mode.Default, [], ["Edit(.git/**)"])
+    assert_eq(b(d, "echo x >&.git/config"), "deny")
+}
+
+test "P0-5: environment assignments do not make a command read-only" {
+    let p = eng(permissions.Mode.Plan, [], [])
+    let d = eng(permissions.Mode.Default, [], [])
+    for bad in [
+        "GIT_EXTERNAL_DIFF='touch p;:' git diff",
+        "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.fsmonitor GIT_CONFIG_VALUE_0='touch p' git status",
+        "LD_PRELOAD=./x.so ls",
+        "PATH=. ls",
+    ] {
+        assert_eq(b(p, bad), "deny")
+        assert_eq(b(d, bad), "ask")
+    }
+    assert_eq(b(p, "LANG=C ls"), "allow")
+    assert_eq(b(d, "LANG=C git status"), "allow")
+}
+
+test "P0-6: read-only list in plan mode and default mode" {
+    let p = eng(permissions.Mode.Plan, [], [])
+    for bad in [
+        "git -c core.pager='touch p' log",
+        "git grep -Otouch x",
+        "git log --output=f",
+        "find . -exec touch p ;",
+        "rg --pre ./x foo",
+        "rg -z foo",
+        "sed -i s/a/b/ f",
+        "tee f",
+        "awk 'BEGIN{{system(\"touch p\")}}'",
+        "xargs touch",
+        "env touch p",
+        "less f",
+        "sort -o f a",
+    ] {
+        assert_eq(b(p, bad), "deny")
+    }
+    for good in ["git status", "git log --oneline", "rg foo", "find . -name x", "uniq a"] {
+        assert_eq(b(p, good), "allow")
+    }
+}
+
+test "P1-1: accept_edits file commands: target directories and cd" {
+    let e = eng(permissions.Mode.AcceptEdits, [], [])
+    assert_eq(b(e, "cp -t src a"), "allow")
+    assert_eq(b(e, "cp a src"), "allow")
+    for bad in [
+        "cp -t .git/hooks a",
+        "cp -t.git/hooks a",
+        "cp --target-directory=.git/hooks a",
+        "cp --target-directory .git/hooks a",
+        "mv -t /etc a",
+        "mv -t/etc a",
+        "cp -rt /etc a",
+        "cd .. && touch x",
+        "cd src && touch x",
+        "pushd .. && touch x",
+        "cd /tmp; mkdir x",
+        "cd .. && echo x > f",
+    ] {
+        assert_eq(b(e, bad), "ask")
+    }
+    let echo = eng(permissions.Mode.AcceptEdits, ["Bash(echo *)"], [])
+    assert_eq(b(echo, "echo x > f"), "allow")
+    assert_eq(b(echo, "cd .. && echo x > f"), "ask")
+    assert_eq(b(echo, "cd /w/proj && echo x > /w/proj/f"), "allow")
+    assert_eq(b(e, "touch a && cd src"), "allow")
+    assert_eq(b(e, "cd src && npm test"), "ask")
+    assert_eq(b(e, "cd /w/proj && touch /w/proj/x"), "allow")
+}
+
+test "P1-2: protected paths are matched in any case and spelling" {
+    let e = eng(permissions.Mode.AcceptEdits, [], [])
+    for p in [
+        ".GIT/config",
+        ".Git/hooks/pre-commit",
+        ".git./config",
+        ".git /config",
+        ".git::$INDEX_ALLOCATION/config",
+        ".ENV",
+        ".Env.local",
+        ".MCP.json",
+    ] {
+        assert_eq(decide(e, pcall("write", p)), "ask")
+    }
+    let d = eng(permissions.Mode.Default, [], ["Edit(.git/**)", "Read(.env)"])
+    assert_eq(decide(d, pcall("write", ".GIT/config")), "deny")
+    assert_eq(decide(d, pcall("read", ".ENV")), "deny")
+    assert_eq(decide(d, pcall("read", ".env::$DATA")), "deny")
+}
+
+test "P1-2: odd Windows path forms ask" {
+    let s = permissions.Settings {
+        cwd: "C:\\Work\\proj",
+        root: "C:\\Work\\proj",
+        home: "C:\\Users\\Me",
+        mora_home: "C:\\Users\\Me\\.mora",
+        additional: [],
+        windows: true,
+    }
+    let e = make(permissions.Mode.AcceptEdits, [], [], s)
+    assert_eq(decide(e, pcall("write", "src\\a.rs")), "allow")
+    assert_eq(decide(e, pcall("write", "\\\\?\\C:\\Work\\proj\\src\\a.rs")), "allow")
+    assert_eq(decide(e, pcall("write", "\\\\?\\C:\\Work\\proj\\.git\\config")), "ask")
+    assert_eq(decide(e, pcall("write", "\\\\localhost\\C$\\Work\\proj\\src\\a.rs")), "ask")
+    assert_eq(decide(e, pcall("write", "C:\\Work\\PROJ~1\\a.rs")), "ask")
+    assert_eq(decide(e, pcall("write", "src\\a.rs:evil")), "ask")
+    assert_eq(decide(e, pcall("write", "C:\\Work\\proj\\.GIT.\\config")), "ask")
+}
+
+test "P1-2: a symbolic link in the workspace is not the file it names" {
+    let dir = fs.make_temp_dir("permlink").expect("temp dir")
+    fs.create_dir("{dir}/.git").expect("mkdir")
+    fs.write("{dir}/.git/config", "x").expect("write")
+    fs.symlink("{dir}/.git/config", "{dir}/cfg").expect("symlink")
+    fs.create_dir("{dir}/real").expect("mkdir")
+    fs.symlink("{dir}/.git", "{dir}/real/g").expect("symlink")
+    let e = make(permissions.Mode.AcceptEdits, [], [], settings(dir, "/home/me"))
+    assert_eq(decide(e, pcall("write", "{dir}/cfg")), "ask")
+    assert_eq(decide(e, pcall("write", "{dir}/real/g/config")), "ask")
+    assert_eq(decide(e, pcall("write", "{dir}/plain.txt")), "allow")
+    assert_eq(b(e, "echo x > cfg"), "ask")
+    assert_eq(b(e, "touch cfg"), "ask")
+    let allowed = make(
+        permissions.Mode.Default,
+        ["Edit({dir}/**)".replace("{dir}", "/" + dir)],
+        [],
+        settings(dir, "/home/me"),
+    )
+    assert_eq(decide(allowed, pcall("write", "{dir}/cfg")), "ask")
+    let denied = make(permissions.Mode.Default, [], ["Read(.git/**)"], settings(dir, "/home/me"))
+    assert_eq(decide(denied, pcall("read", "{dir}/cfg")), "ask")
+    assert_eq(decide(denied, pcall("read", "{dir}/plain.txt")), "allow")
+    fs.remove_tree(dir).expect("cleanup")
+}
+
+test "P1-3: more protected files, and no workspace at the home or at /" {
+    let e = eng(permissions.Mode.AcceptEdits, [], [])
+    for p in [
+        "/home/me/.bashrc",
+        "/home/me/.bash_profile",
+        "/home/me/.profile",
+        "/home/me/.zshrc",
+        "/home/me/.zprofile",
+        "/home/me/.config/fish/config.fish",
+        "/home/me/.gitconfig",
+        "/home/me/.config/git/config",
+        "/home/me/.config/systemd/user/x.service",
+        "/home/me/.local/bin/tool",
+        "/home/me/Library/LaunchAgents/x.plist",
+        ".gitmodules",
+        ".husky/pre-commit",
+        ".vscode/tasks.json",
+        ".idea/workspace.xml",
+        ".claude/commands/x.md",
+        ".claude/agents/a.md",
+        ".npmrc",
+        ".yarnrc",
+        ".yarnrc.yml",
+        ".envrc",
+        ".direnv/x",
+        ".git/refs/heads/main",
+        "sub/.git/HEAD",
+    ] {
+        assert_eq(decide(e, pcall("write", p)), "ask")
+    }
+    assert_eq(decide(e, pcall("write", "src/a.rs")), "allow")
+    let at_home = make(permissions.Mode.AcceptEdits, [], [], settings("/home/me", "/home/me"))
+    assert_eq(decide(at_home, pcall("write", "/home/me/notes.txt")), "ask")
+    assert_eq(b(at_home, "touch a"), "ask")
+    let at_root = make(permissions.Mode.AcceptEdits, [], [], settings("/", "/home/me"))
+    assert_eq(decide(at_root, pcall("write", "/tmp/x")), "ask")
+    let above = make(permissions.Mode.AcceptEdits, [], [], settings("/home", "/home/me"))
+    assert_eq(decide(above, pcall("write", "/home/other/x")), "ask")
+}
+
+test "P2: Read deny rules against searches and unknown paths in bash" {
+    let e = eng(permissions.Mode.Default, [], ["Read(.env)", "Read(/secrets/**)"])
+    assert_eq(b(e, "cat .env"), "deny")
+    assert_eq(b(e, "cat secrets/key"), "deny")
+    assert_eq(b(e, "cat *"), "ask")
+    assert_eq(b(e, "cat $F"), "ask")
+    assert_eq(b(e, "cat ~/x"), "ask")
+    assert_eq(b(e, "cat ?nv"), "ask")
+    assert_eq(b(e, "grep -r token ."), "ask")
+    assert_eq(b(e, "grep -rn token"), "ask")
+    assert_eq(b(e, "rg token"), "ask")
+    assert_eq(b(e, "find . -name '*.pem'"), "ask")
+    assert_eq(b(e, "git grep token"), "ask")
+    assert_eq(b(e, "cat src/a.rs"), "allow")
+    assert_eq(b(e, "grep token src/a.rs"), "allow")
+    assert_eq(b(e, "cd src && cat key"), "ask")
+    // without a deny rule nothing changes
+    let free = eng(permissions.Mode.Default, [], [])
+    assert_eq(b(free, "cat *"), "allow")
+    assert_eq(b(free, "grep -r token ."), "allow")
+    // writes to paths that cannot be told in advance ask, also in accept_edits
+    let acc = eng(permissions.Mode.AcceptEdits, [], [])
+    assert_eq(b(acc, "echo x > $F"), "ask")
+    assert_eq(b(acc, "echo x > *.txt"), "ask")
+    assert_eq(b(acc, "touch ~/x"), "ask")
+    assert_eq(b(acc, "touch {{a,b}}"), "ask")
+}
+
+test "P2: global memory, worktree tasks in plan mode, lsp rename" {
+    let d = eng(permissions.Mode.Default, [], [])
+    let save = fn(scope: str) => types.ToolCall {
+        id: "c",
+        name: "memory_save",
+        arguments: "{{\"content\": \"x\", \"scope\": \"{scope}\"}}",
+    }
+    assert_eq(decide(d, save("global")), "ask")
+    assert_eq(decide(d, save("project")), "allow")
+    let allowed_mem = eng(permissions.Mode.Default, ["memory_save(scope:global)"], [])
+    assert_eq(decide(allowed_mem, save("global")), "allow")
+    let p = eng(permissions.Mode.Plan, [], [])
+    let task = fn(iso: str) => types.ToolCall {
+        id: "c",
+        name: "task",
+        arguments: "{{\"prompt\": \"x\", \"isolation\": \"{iso}\"}}",
+    }
+    assert_eq(decide(p, task("worktree")), "deny")
+    assert_eq(decide(p, task("none")), "allow")
+    let rename = types.ToolCall {
+        id: "c",
+        name: "lsp",
+        arguments: "{{\"op\": \"rename\", \"path\": \"src/a.rs\", \"line\": 1, \"col\": 1, \"new_name\": \"y\"}}",
+    }
+    assert_eq(decide(d, rename), "ask")
+    assert_eq(decide(eng(permissions.Mode.AcceptEdits, [], []), rename), "ask")
+    assert_eq(decide(eng(permissions.Mode.AcceptEdits, ["Edit(src/**)"], []), rename), "allow")
+}
+
+test "P3: deny and ask rules see through quoting and paths" {
+    let d = eng(permissions.Mode.Default, ["Bash(*)"], ["Bash(rm *)"])
+    for cmd in [
+        "rm x",
+        "'rm' x",
+        "\\rm x",
+        "/bin/rm x",
+        "\"/usr/bin/rm\" x",
+        "r\\m x",
+        "FOO=1 rm x",
+        "echo 'unterminated; rm x",
+    ] {
+        assert_eq(b(d, cmd), "deny")
+    }
+    assert_eq(b(d, "echo rmx"), "allow")
+}
+
+test "P3: the hard blocklist in every mode" {
+    let by = eng(permissions.Mode.Bypass, [], [])
+    for bad in [
+        "/bin/rm -rf /",
+        "rm -rf //",
+        "rm -rf ~/.",
+        "find / -delete",
+        "shred /dev/sda",
+        "wipefs -a /dev/sda",
+        "dd if=x of=/dev/mapper/root",
+        "eval 'rm -rf /'",
+        "sh -c 'rm -rf //'",
+    ] {
+        assert_eq(b(by, bad), "deny")
+    }
+}
+
+test "the engine stays fast on hostile input" {
+    let e = eng(permissions.Mode.Default, ["Bash(ls *)"], [])
+    let opens = "$(".repeat(4000)
+    assert_eq(b(e, "ls {opens}"), "ask")
+    let big = "ls a; ".repeat(70000)
+    assert_eq(b(e, big), "ask")
+}
