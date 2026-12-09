@@ -7,6 +7,7 @@ import io
 import json
 import os
 import ai.errors
+import ai.keystore
 import util.jsonx
 import util.platform
 
@@ -263,42 +264,109 @@ pub fn read_opencode_key(path: str, ids: List[str]) -> str? {
     return ks.first()
 }
 
-/// All candidate API keys for `spec`, best first and without duplicates: env vars, the auth
-/// file, then the OpenCode CLI's auth store (which may hold several, one of them stale).
-pub fn resolve_api_keys(spec: ProviderSpec) -> List[str] {
-    let out: List[str] = []
+/// Where a provider's API key comes from.
+pub enum KeySource {
+    /// The environment variable `name`.
+    Env(name: str)
+    /// mora's own key store (`<MORA_HOME>/auth.json`).
+    Mora
+    /// The provider's own auth file (`path`, relative to `$HOME`).
+    AuthFile(path: str)
+    /// The OpenCode CLI's login.
+    OpenCode
+    /// No key found.
+    None
+}
+
+/// A candidate key and where it came from.
+pub struct SourcedKey {
+    pub key: str
+    pub source: KeySource
+}
+
+fn add_key(out: List[SourcedKey], key: str, source: KeySource) {
+    for c in out {
+        if c.key == key {
+            return
+        }
+    }
+    out.push(SourcedKey { key: key, source: source })
+}
+
+/// The candidate API keys for `spec`, best first and without duplicates: env vars, mora's key
+/// store (`store`, the path of its `auth.json`, or empty for none), the provider's auth file,
+/// then the OpenCode CLI's auth store (which may hold several, one of them stale). `lookup`
+/// reads the environment and `home` is the user's home directory, so tests can inject both.
+pub fn sourced_keys_in(
+    spec: ProviderSpec,
+    lookup: fn(str) -> str?,
+    home: str,
+    store: str,
+) -> List[SourcedKey] {
+    let out: List[SourcedKey] = []
     for name in spec.key_envs {
-        if let some(k) = os.env(name) {
-            if !k.trim().is_empty() && !out.contains(k.trim()) {
-                out.push(k.trim())
+        if let some(k) = lookup(name) {
+            if !k.trim().is_empty() {
+                add_key(out, k.trim(), KeySource.Env(name))
             }
         }
     }
-    if !spec.auth_file.is_empty() {
-        let home = platform.user_home()
-        if !home.is_empty() {
-            if let some(k) = read_auth_file("{home}/{spec.auth_file}") {
-                if !out.contains(k) {
-                    out.push(k)
-                }
-            }
+    if let some(k) = keystore.get(store, spec.id) {
+        add_key(out, k, KeySource.Mora)
+    }
+    if !spec.auth_file.is_empty() && !home.is_empty() {
+        if let some(k) = read_auth_file("{home}/{spec.auth_file}") {
+            add_key(out, k, KeySource.AuthFile(spec.auth_file))
         }
     }
     if !spec.opencode_auth_ids.is_empty() {
-        for p in opencode_auth_paths(fn(n) => os.env(n), platform.user_home()) {
+        for p in opencode_auth_paths(lookup, home) {
             for k in read_opencode_keys(p, spec.opencode_auth_ids) {
-                if !out.contains(k) {
-                    out.push(k)
-                }
+                add_key(out, k, KeySource.OpenCode)
             }
         }
     }
     return out
 }
 
+/// `sourced_keys_in` without the keys.
+pub fn resolve_api_keys_in(
+    spec: ProviderSpec,
+    lookup: fn(str) -> str?,
+    home: str,
+    store: str,
+) -> List[str] {
+    return sourced_keys_in(spec, lookup, home, store).map(fn(c) => c.key)
+}
+
+/// Where the best key of `spec` comes from (`KeySource.None` when there is none).
+pub fn key_source_in(
+    spec: ProviderSpec,
+    lookup: fn(str) -> str?,
+    home: str,
+    store: str,
+) -> KeySource {
+    let all = sourced_keys_in(spec, lookup, home, store)
+    if all.is_empty() {
+        return KeySource.None
+    }
+    return all[0].source
+}
+
+/// All candidate API keys for `spec` from the environment, the provider's auth file and the
+/// OpenCode CLI's auth store (not mora's key store: that needs a `Registry`).
+pub fn resolve_api_keys(spec: ProviderSpec) -> List[str] {
+    return resolve_api_keys_in(spec, fn(n) => os.env(n), platform.user_home(), "")
+}
+
 /// Finds the API key for `spec`: the best of `resolve_api_keys`.
 pub fn resolve_api_key(spec: ProviderSpec) -> str? {
     return resolve_api_keys(spec).first()
+}
+
+/// Where the key of `spec` comes from, without mora's key store (see `Registry.key_source`).
+pub fn key_source(spec: ProviderSpec) -> KeySource {
+    return key_source_in(spec, fn(n) => os.env(n), platform.user_home(), "")
 }
 
 /// Chooses the wire for a model. Order: the catalog's `supported_endpoints` (when it names
@@ -499,6 +567,60 @@ pub fn fetch_models_with(
     return parse_models(r.body)
 }
 
+/// What a test of one key against the model catalog found.
+pub struct KeyProbe {
+    /// HTTP status of the request with the key (0: no reply).
+    pub status: int
+    /// Models listed by the request with the key.
+    pub models: int
+    /// The catalog also answered without any key: it proves nothing about the key.
+    pub public: bool
+    /// Why the check could not run or failed (not an HTTP rejection); empty when it ran.
+    pub error: str
+}
+
+impl KeyProbe {
+    /// The key was refused (401/403).
+    pub fn rejected(self) -> bool => self.status == 401 || self.status == 403
+
+    /// The catalog accepted the key and refuses requests without one: the key is valid.
+    pub fn verified(self) -> bool {
+        return self.error.is_empty() && self.status >= 200 && self.status < 300 && !self.public
+    }
+}
+
+/// Tests ONLY `key` (never another candidate, never the saved ones) against the catalog of
+/// `spec`: one request with the key, and, when that works, one without, to see whether the
+/// catalog is public (then a 200 says nothing about the key). `get` is the transport.
+pub fn probe_key_with(
+    spec: ProviderSpec,
+    key: str,
+    get: fn(str, Map[str, str]) -> Result[Reply],
+) -> KeyProbe {
+    if spec.models_url.is_empty() {
+        return KeyProbe { status: 0, models: 0, public: false, error: "it has no model list URL" }
+    }
+    let r = get(spec.models_url, catalog_headers(spec, some(key))) or |e| {
+        return KeyProbe { status: 0, models: 0, public: false, error: "{e}" }
+    }
+    if r.status == 401 || r.status == 403 {
+        return KeyProbe { status: r.status, models: 0, public: false, error: "" }
+    }
+    if r.status < 200 || r.status >= 300 {
+        let e = errors.from_http(r.status, r.body)
+        return KeyProbe { status: r.status, models: 0, public: false, error: "{e}" }
+    }
+    let n = (parse_models(r.body) or []).len()
+    let mut public = false
+    if let ok(r2) = get(spec.models_url, catalog_headers(spec, none)) {
+        public = r2.status >= 200 && r2.status < 300
+    }
+    return KeyProbe { status: r.status, models: n, public: public, error: "" }
+}
+
+/// `probe_key_with` over the network.
+pub fn probe_key(spec: ProviderSpec, key: str) -> KeyProbe => probe_key_with(spec, key, http_get)
+
 /// The set of known providers, with a per-provider catalog cache.
 pub class Registry {
     specs: Map[str, ProviderSpec]
@@ -509,6 +631,8 @@ pub class Registry {
     pub wire_override: Wire? = none
     /// Where catalog warnings go; `none` is stderr (the interactive UI installs its own).
     warn_sink: (fn(str))? = none
+    /// Path of mora's key store (`<MORA_HOME>/auth.json`); empty: none.
+    key_store: str = ""
 }
 
 impl Registry {
@@ -528,6 +652,31 @@ impl Registry {
     /// Sends the warnings of catalog fetches to `f` instead of stderr.
     pub fn set_warn_sink(self, f: fn(str)) {
         self.warn_sink = some(f)
+    }
+
+    /// Uses the keys saved in the file `path` (mora's `auth.json`) for every provider.
+    pub fn set_key_store(self, path: str) {
+        self.key_store = path
+    }
+
+    /// The path of mora's key store, or empty.
+    pub fn key_store_path(self) -> str => self.key_store
+
+    /// Forgets what is cached for provider `id` after its key was saved or removed: the key that
+    /// worked last and the model catalog (fetched again with the new key).
+    pub fn refresh_key(self, id: str) {
+        self.working.remove(id)
+        self.catalogs.remove(id)
+    }
+
+    /// Where the best key of `spec` comes from (`KeySource.None` when there is none).
+    pub fn key_source(self, spec: ProviderSpec) -> KeySource {
+        return key_source_in(spec, fn(n) => os.env(n), platform.user_home(), self.key_store)
+    }
+
+    /// Candidate keys for `spec`, best first (see `sourced_keys_in`).
+    fn resolve(self, spec: ProviderSpec) -> List[str] {
+        return resolve_api_keys_in(spec, fn(n) => os.env(n), platform.user_home(), self.key_store)
     }
 
     fn warn(self, m: str) {
@@ -562,7 +711,7 @@ impl Registry {
 
     /// Candidate keys for `spec`, the one that worked before (if any) first.
     pub fn keys_for(self, spec: ProviderSpec) -> List[str] {
-        let all = resolve_api_keys(spec)
+        let all = self.resolve(spec)
         if let some(w) = self.working.get(spec.id) {
             if all.contains(w) {
                 let out = [w]
@@ -587,7 +736,7 @@ impl Registry {
         if let some(c) = self.catalogs.get(spec.id) {
             return ok(c)
         }
-        let c = fetch_models_with(spec, resolve_api_keys(spec), http_get, fn(m) { self.warn(m) })?
+        let c = fetch_models_with(spec, self.resolve(spec), http_get, fn(m) { self.warn(m) })?
         self.catalogs[spec.id] = c
         return ok(c)
     }

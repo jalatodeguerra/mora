@@ -46,8 +46,6 @@ pub enum EditorAction {
     Tab
     /// Ctrl+T.
     ToggleThinking
-    /// Ctrl+O.
-    ExpandTools
     /// Alt+Up: pull queued messages back into the editor.
     PullQueue
 }
@@ -97,6 +95,8 @@ pub class Editor {
     wrap_w: int = 0
     scroll: int = 0
     killed: str = ""
+    /// Draw every character as `•` (an API key is being typed). The text itself is unchanged.
+    pub masked: bool = false
 }
 
 impl Editor {
@@ -163,6 +163,15 @@ impl Editor {
         self.row = 0
         self.col = 0
         self.insert(s)
+    }
+
+    /// Switches the masked (secret) mode; the kill buffer is dropped either way, so a secret
+    /// can never be yanked back after the mode changed.
+    pub fn set_masked(self, on: bool) {
+        if self.masked != on {
+            self.killed = ""
+        }
+        self.masked = on
     }
 
     /// Empties the buffer.
@@ -282,7 +291,9 @@ impl Editor {
     fn splice(self, a: int, b: int) {
         let line = self.lines[self.row]
         let removed = line[a..b]
-        self.killed = self.line_str(removed, true)
+        if !self.masked {
+            self.killed = self.line_str(removed, true)
+        }
         let kept = line[0..a]
         kept.extend(line[b..])
         self.lines[self.row] = kept
@@ -681,7 +692,6 @@ impl Editor {
                 'c' => .CtrlC
                 'd' => if self.is_empty() { .CtrlD } else { self.edited(self.delete_fwd()) }
                 't' => .ToggleThinking
-                'o' => .ExpandTools
                 _   => .None
             }
         }
@@ -758,7 +768,11 @@ impl Editor {
                 let line = self.lines[r]
                 for k in a..b {
                     let u = line[k]
-                    content.push(if self.pastes.contains_key(u) { theme.accent(u) } else { u })
+                    if self.masked {
+                        content.push("•")
+                    } else {
+                        content.push(if self.pastes.contains_key(u) { theme.accent(u) } else { u })
+                    }
                 }
             }
             let shown = content.to_str()

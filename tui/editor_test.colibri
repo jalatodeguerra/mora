@@ -236,7 +236,6 @@ test "keys for the app" {
     assert_eq(ed.handle_key(ctrl('c')), editor.EditorAction.CtrlC)
     assert_eq(ed.handle_key(ctrl('d')), editor.EditorAction.CtrlD)
     assert_eq(ed.handle_key(ctrl('t')), editor.EditorAction.ToggleThinking)
-    assert_eq(ed.handle_key(ctrl('o')), editor.EditorAction.ExpandTools)
     assert_eq(ed.handle_key(alt(.Up)), editor.EditorAction.PullQueue)
     assert_eq(ed.handle_key(key(.F(1))), editor.EditorAction.None)
     typed(ed, "ab")
@@ -475,4 +474,39 @@ test "the hint sits at the right of the first row only when it fits after the te
     let c = short.render(40, ansi.Theme.colour(), ansi.GREY_SGR, hint: "⏎ send")
     assert(c.lines[1].contains("\u{1b}[1m\u{1b}[38;2;177;151;252m› "))
     assert(c.lines[1].contains("\u{1b}[38;2;140;134;163m⏎ send"))
+}
+
+test "a masked editor draws a dot per character and keeps the text" {
+    let ed = mk("sk-secret")
+    ed.masked = true
+    let v = ed.render(20, ansi.Theme.plain(), ansi.GREY_SGR)
+    let shown = v.lines.map(fn(l) => l.strip_ansi()).join("\n")
+    assert(shown.contains("•••••••••"))
+    assert(!shown.contains("secret"))
+    assert_eq(ed.text(), "sk-secret")
+    assert_eq(v.cursor_col, 13)
+    ed.masked = false
+    assert(ed.render(20, ansi.Theme.plain(), ansi.GREY_SGR).lines[1].contains("sk-secret"))
+}
+
+test "a masked editor never fills the kill buffer, and drops it when the mode changes" {
+    let ed = mk("sk-secret")
+    ed.set_masked(true)
+    ed.handle_key(ctrl('u'))
+    assert_eq(ed.text(), "")
+    ed.set_masked(false)
+    ed.handle_key(ctrl('y'))
+    assert_eq(ed.text(), "")
+    // a kill made before the masked mode is gone too
+    let e2 = mk("plain text")
+    e2.handle_key(ctrl('u'))
+    e2.set_masked(true)
+    e2.set_masked(false)
+    e2.handle_key(ctrl('y'))
+    assert_eq(e2.text(), "")
+    // the normal mode still yanks
+    let e3 = mk("abc")
+    e3.handle_key(ctrl('u'))
+    e3.handle_key(ctrl('y'))
+    assert_eq(e3.text(), "abc")
 }

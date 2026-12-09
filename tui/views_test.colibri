@@ -260,11 +260,14 @@ test "grouping: consecutive tools form one group, text and steer close it" {
             3.0,
         ),
     )
-    assert_eq(all.len(), 0)
+    // each call was committed on its own as it finished; the batch records stay
+    assert_eq(all.len(), 3)
     assert_eq(live.group.len(), 3)
+    assert_eq(tools_of(all, 2)[0].id, "3")
     add(transcript.apply(live, events.Event.TextDelta(text: "Fixed it."), 4.0))
-    assert_eq(all.len(), 1)
-    assert_eq(tools_of(all, 0).len(), 3)
+    assert_eq(all.len(), 3)
+    assert_eq(live.group.len(), 0)
+    assert_eq(live.last.len(), 3)
     add(
         transcript.apply(
             live,
@@ -272,7 +275,7 @@ test "grouping: consecutive tools form one group, text and steer close it" {
             4.5,
         ),
     )
-    assert_eq(all.len(), 2)
+    assert_eq(all.len(), 4)
     // a new group after the text, closed by a steer message
     add(
         run_tool(
@@ -285,21 +288,21 @@ test "grouping: consecutive tools form one group, text and steer close it" {
         ),
     )
     add(transcript.push_steer(live, "also lexer", 6.0))
-    assert_eq(all.len(), 4)
-    assert_eq(tools_of(all, 2).len(), 1)
+    assert_eq(all.len(), 6)
+    assert_eq(tools_of(all, 4).len(), 1)
     // user message closes an open group too
     add(run_tool(live, "5", "ls", r#"{"path":"."}"#, tool.ToolResult.text("a\nb"), 7.0))
     add(transcript.push_user(live, "next", 8.0))
-    assert_eq(all.len(), 6)
+    assert_eq(all.len(), 8)
     // thinking closes the group and is committed as one item
     add(run_tool(live, "6", "ls", r#"{"path":"."}"#, tool.ToolResult.text("a"), 9.0))
     add(transcript.apply(live, events.Event.ThinkingDelta(text: "hmm"), 10.0))
-    assert_eq(all.len(), 7)
+    assert_eq(all.len(), 9)
     add(transcript.apply(live, events.Event.ThinkingDelta(text: " ok"), 11.0))
     add(transcript.apply(live, events.Event.TextDelta(text: "done"), 12.0))
-    assert_eq(all.len(), 8)
+    assert_eq(all.len(), 10)
     add(transcript.apply(live, outcome(types.StopReason.Stop, none), 13.0))
-    assert_eq(all.len(), 9)
+    assert_eq(all.len(), 11)
     assert(!live.running)
 }
 
@@ -355,12 +358,77 @@ test "summaries per tool kind and failed counts" {
         1.0,
     )
     let _ = run_tool(live, "3", "read", r#"{"path":"b"}"#, tool.ToolResult.text("1:a|x"), 2.0)
-    let items = transcript.apply(live, outcome(types.StopReason.Stop, none), 3.0)
-    let line = plain(transcript.render_item(items[0], 80, ST))
-    assert_eq(line.len(), 1)
-    assert(line[0].starts_with("◆ 3 tools  read ×2 · bash   ✗ 1 failed  ✓ 2"))
-    assert(line[0].ends_with("  ctrl+o"))
-    assert_eq(viewkit.width(line[0]), 80)
+    let _ = transcript.apply(live, outcome(types.StopReason.Stop, none), 3.0)
+    assert_eq(live.last.len(), 3)
+    // no collapsed group line any more; the details header keeps the counts
+    let head = plain(transcript.render_item(transcript.Item.Details(tools: live.last), 80, ST))
+    assert(head[0].starts_with("◆ 3 tools  read ×2 · bash   ✗ 1 failed  ✓ 2"))
+    assert_eq(viewkit.width(head[0].trim_end()), viewkit.width(head[0].trim_end()))
+}
+
+test "each finished call is its own committed line: ok, failed, edit summary" {
+    let live = transcript.Live.new()
+    let a = run_tool(
+        live,
+        "1",
+        "read",
+        r#"{"path":"ai/parser.colibri"}"#,
+        tool.ToolResult.text("a\nb\nc"),
+        0.0,
+    )
+    assert_eq(a.len(), 1)
+    assert_eq(plain(transcript.render_item(a[0], 80, ST)), ["◆ read ai/parser.colibri   ✓ 3 lines"])
+    let f = run_tool(
+        live,
+        "2",
+        "bash",
+        r#"{"command":"colibri test . --filter resize"}"#,
+        tool.ToolResult.error("1 failed\n[exit code 1]"),
+        1.0,
+    )
+    let fl = plain(transcript.render_item(f[0], 80, ST))
+    assert_eq(fl.len(), 1)
+    assert(fl[0].starts_with("◆ bash colibri test . --filter resize   ✗ exit 1"))
+    assert(transcript.render_item(f[0], 80, ST)[0].contains("\u{1b}"))
+    let e = run_tool(
+        live,
+        "3",
+        "edit",
+        r#"{"path":"p.colibri","old_string":"a","new_string":"b\nc"}"#,
+        tool.ToolResult.text("Edited"),
+        2.0,
+    )
+    assert_eq(plain(transcript.render_item(e[0], 80, ST)), ["◆ edit p.colibri   ✓ +2 -1"])
+    for w in [10, 24, 36] {
+        assert_fits(transcript.render_item(a[0], w, ST), w)
+        assert_fits(transcript.render_item(f[0], w, ST), w)
+    }
+}
+
+test "each result is committed as its ToolEnd arrives" {
+    let live = transcript.Live.new()
+    let _ = transcript.apply(live, events.Event.AgentStart, 0.0)
+    let c1 = call("1", "read", r#"{"path":"a"}"#)
+    let c2 = call("2", "read", r#"{"path":"b"}"#)
+    let _ = transcript.apply(live, events.Event.ToolStart(call: c1), 1.0)
+    let _ = transcript.apply(live, events.Event.ToolStart(call: c2), 1.0)
+    let first = transcript.apply(
+        live,
+        events.Event.ToolEnd(call: c2, result: tool.ToolResult.text("x")),
+        2.0,
+    )
+    assert_eq(first.len(), 1)
+    assert_eq(tools_of(first, 0)[0].id, "2")
+    // while "1" still runs the status line talks about it only
+    let ls = plain(transcript.render_live(live, 80, ST, 0, 2.5))
+    assert_eq(ls.len(), 1)
+    assert(ls[0].contains("read a"))
+    let second = transcript.apply(
+        live,
+        events.Event.ToolEnd(call: c1, result: tool.ToolResult.text("x")),
+        3.0,
+    )
+    assert_eq(tools_of(second, 0)[0].id, "1")
 }
 
 test "collapsed single tool, collapsed vs expanded group" {
@@ -373,15 +441,7 @@ test "collapsed single tool, collapsed vs expanded group" {
         tool.ToolResult.text("a\nb\nc"),
         0.0,
     )
-    let single = transcript.apply(live, outcome(types.StopReason.Stop, none), 1.0)
-    let one = plain(transcript.render_item(single[0], 80, ST))
-    assert(one[0].starts_with("◆ read ai/parser.colibri   ✓ 3 lines"))
-    assert(one[0].ends_with("  ctrl+o"))
-    // no room for the hint: it is left out
-    assert_eq(
-        plain(transcript.render_item(single[0], 36, ST)),
-        ["◆ read ai/parser.colibri   ✓ 3 lines"],
-    )
+    let _ = transcript.apply(live, outcome(types.StopReason.Stop, none), 1.0)
 
     let _ = run_tool(
         live,
@@ -399,10 +459,8 @@ test "collapsed single tool, collapsed vs expanded group" {
         tool.ToolResult.error("error: x\nline2\n[exit code 1]"),
         3.0,
     )
-    let items = transcript.apply(live, outcome(types.StopReason.Stop, none), 4.0)
-    let col = transcript.render_item(items[0], 80, ST)
-    assert_eq(col.len(), 1)
-    let exp = plain(transcript.render_expanded(tools_of(items, 0), 80, ST)).map(
+    let _ = transcript.apply(live, outcome(types.StopReason.Stop, none), 4.0)
+    let exp = plain(transcript.render_item(transcript.Item.Details(tools: live.last), 80, ST)).map(
         fn(l) => l.trim_end(),
     )
     assert(exp[0].starts_with("◆ 2 tools"))
@@ -414,7 +472,7 @@ test "collapsed single tool, collapsed vs expanded group" {
     assert(exp.contains("  │     + c"))
     assert(exp.contains("  ╰─"))
     assert(exp.contains("      error: x"))
-    assert_fits(transcript.render_expanded(tools_of(items, 0), 20, ST), 20)
+    assert_fits(transcript.render_item(transcript.Item.Details(tools: live.last), 20, ST), 20)
     // diff capped at 12 lines
     let big = "x\n".repeat(30)
     let live2 = transcript.Live.new()
@@ -426,8 +484,10 @@ test "collapsed single tool, collapsed vs expanded group" {
         tool.ToolResult.text("Wrote"),
         0.0,
     )
-    let it2 = transcript.apply(live2, outcome(types.StopReason.Stop, none), 1.0)
-    let e2 = plain(transcript.render_expanded(tools_of(it2, 0), 60, ST)).map(fn(l) => l.trim_end())
+    let _ = transcript.apply(live2, outcome(types.StopReason.Stop, none), 1.0)
+    let e2 = plain(transcript.render_item(transcript.Item.Details(tools: live2.last), 60, ST)).map(
+        fn(l) => l.trim_end(),
+    )
     assert(e2.contains("  │ … 18 more"))
     assert(e2.contains("  │   1 + x"))
 }
@@ -470,9 +530,17 @@ test "live area: running group, subagents, thinking and answer tail" {
     )
     transcript.set_tail(live, "2", "building\nerror: nope\nfine")
     let ls = plain(transcript.render_live(live, 80, ST, 0, 2.4))
-    assert_eq(ls[0], "◆ 3 tools  read  now: bash sleep 5 0.4s (+1)")
-    assert_eq(ls[1], "    building")
-    assert_eq(ls[2], "    error: nope")
+    // no group header: the live output tail, then the one running line (finished calls are
+    // already in the scrollback)
+    assert_eq(ls[0], "    building")
+    assert_eq(ls[1], "    error: nope")
+    assert_eq(ls[2], "    fine")
+    // "3" is queued (no output yet): not counted, and the time runs from the start of "2"
+    assert(ls[3].starts_with("{viewkit.spinner(0)} bash sleep 5  · 0.4s"))
+    assert(ls[3].ends_with("esc to stop"))
+    assert_eq(ls.len(), 4)
+    assert(ls.all(fn(l) => !l.contains("◆") && !l.contains("tools")))
+    assert_fits(transcript.render_live(live, 30, ST, 0, 2.4), 30)
 
     let sub = events.Event.Subagent(
         task_id: "t1",
@@ -602,7 +670,10 @@ test "every rendered line fits the width (CJK, emoji)" {
         for it in items {
             assert_fits(transcript.render_item(it, w, ST), w)
         }
-        assert_fits(transcript.render_expanded(tools_of(items, 0), w, ST), w)
+        assert_fits(
+            transcript.render_item(transcript.Item.Details(tools: tools_of(items, 0)), w, ST),
+            w,
+        )
         assert_fits(
             transcript.render_item(transcript.Item.User(text: "日本語 🎉 hello world\nsecond"), w, ST),
             w,
@@ -648,21 +719,22 @@ test "an aborted run commits the partly streamed answer before the notice" {
 
 test "hashline_edit shows +a -b and a diff in the expanded group" {
     let live = transcript.Live.new()
-    let _ = run_tool(
+    let items = run_tool(
         live,
-        "1",
+        "2",
         "hashline_edit",
         r#"{"path":"p.txt","edits":[{"op":"replace","start":"3:abc","end":"4:def","text":"new one\nnew two\nnew three"}]}"#,
         tool.ToolResult.text("Edited p.txt (1 edit(s))."),
         0.0,
     )
-    let items = transcript.apply(live, outcome(types.StopReason.Stop, none), 1.0)
     assert(
         plain(transcript.render_item(items[0], 80, ST))[0].starts_with(
             "◆ hashline_edit p.txt   ✓ +3 -2",
         ),
     )
-    let exp = plain(transcript.render_expanded(tools_of(items, 0), 80, ST)).map(
+    let exp = plain(
+        transcript.render_item(transcript.Item.Details(tools: tools_of(items, 0)), 80, ST),
+    ).map(
         fn(l) => l.trim_end(),
     )
     assert(exp.contains("  ╭─ p.txt  +3 −2"))
@@ -697,10 +769,11 @@ test "tool progress shows the last five lines under the running tool and clears 
     )
     let _ = transcript.apply(live, events.Event.ToolProgress(call_id: "1", text: "ial\n"), 1.3)
     let ls = plain(transcript.render_live(live, 80, ST, 0, 1.5))
-    // the tool group line, five tail lines, then the running line
-    assert_eq(ls.len(), 7)
-    assert_eq(ls[1], "    l3")
-    assert_eq(ls[5], "    partial")
+    // five tail lines, then the running line
+    assert_eq(ls.len(), 6)
+    assert_eq(ls[0], "    l3")
+    assert_eq(ls[4], "    partial")
+    assert(ls[5].contains("bash make"))
     let _ = transcript.apply(live, events.Event.ToolProgress(call_id: "zz", text: "x"), 1.6)
     let _ = transcript.apply(
         live,
@@ -817,7 +890,7 @@ test "a !cmd or compaction job shows the running line with spinner, elapsed time
 
 test "the diff gutter widens for line numbers of four digits and the text still fits" {
     let live = transcript.Live.new()
-    let _ = run_tool(
+    let items = run_tool(
         live,
         "1",
         "hashline_edit",
@@ -825,9 +898,10 @@ test "the diff gutter widens for line numbers of four digits and the text still 
         tool.ToolResult.text("Edited p.txt (1 edit(s))."),
         0.0,
     )
-    let items = transcript.apply(live, outcome(types.StopReason.Stop, none), 1.0)
     for w in [44, 80] {
-        let exp = plain(transcript.render_expanded(tools_of(items, 0), w, ST)).map(
+        let exp = plain(
+            transcript.render_item(transcript.Item.Details(tools: tools_of(items, 0)), w, ST),
+        ).map(
             fn(l) => l.trim_end(),
         )
         assert(exp.any(fn(l) => l.contains("│ 1000 - 2 line(s) at 1000:abc")))
@@ -836,4 +910,117 @@ test "the diff gutter widens for line numbers of four digits and the text still 
             assert(viewkit.width(l) <= w)
         }
     }
+}
+
+test "Ctrl+O details item prints the expanded batch, with diffs" {
+    let live = transcript.Live.new()
+    let _ = run_tool(
+        live,
+        "1",
+        "edit",
+        r#"{"path":"p.colibri","old_string":"a","new_string":"b"}"#,
+        tool.ToolResult.text("Edited"),
+        0.0,
+    )
+    let ls = plain(transcript.render_item(transcript.Item.Details(tools: live.group), 60, ST))
+    assert(ls[0].starts_with("◆ 1 tool"))
+    assert(ls.any(fn(l) => l.contains("╭─ p.colibri  +1 −1")))
+    assert_fits(transcript.render_item(transcript.Item.Details(tools: live.group), 12, ST), 12)
+}
+
+fn committed_count(items: List[transcript.Item]) -> int {
+    let mut n = 0
+    for it in items {
+        match it {
+            Tools(ts) => n += ts.len()
+            _         => {}
+        }
+    }
+    return n
+}
+
+test "mid-batch notice then ToolEnd commits each call exactly once" {
+    let live = transcript.Live.new()
+    let _ = transcript.apply(live, events.Event.AgentStart, 0.0)
+    let c1 = call("1", "read", r#"{"path":"a"}"#)
+    let _ = transcript.apply(live, events.Event.ToolStart(call: c1), 1.0)
+    let n = transcript.apply(live, events.Event.Warning(text: "careful"), 1.5)
+    assert_eq(committed_count(n), 0)
+    let e = transcript.apply(
+        live,
+        events.Event.ToolEnd(call: c1, result: tool.ToolResult.text("x")),
+        2.0,
+    )
+    assert_eq(committed_count(e), 1)
+    assert_eq(tools_of(e, 0)[0].status, transcript.Status.Ok)
+    let end = transcript.apply(live, outcome(types.StopReason.Stop, none), 3.0)
+    assert_eq(committed_count(end), 0)
+}
+
+test "text after tool_use does not interrupt running calls; the run end does" {
+    let live = transcript.Live.new()
+    let _ = transcript.apply(live, events.Event.AgentStart, 0.0)
+    let c1 = call("1", "read", r#"{"path":"a"}"#)
+    let c2 = call("2", "read", r#"{"path":"b"}"#)
+    let _ = transcript.apply(live, events.Event.ToolStart(call: c1), 1.0)
+    let _ = transcript.apply(live, events.Event.ToolStart(call: c2), 1.0)
+    let t = transcript.apply(live, events.Event.TextDelta(text: "hi"), 1.2)
+    assert_eq(committed_count(t), 0)
+    let e1 = transcript.apply(
+        live,
+        events.Event.ToolEnd(call: c1, result: tool.ToolResult.text("x")),
+        2.0,
+    )
+    assert_eq(committed_count(e1), 1)
+    // aborted before "2" finished: committed once, as interrupted
+    let end = transcript.apply(live, outcome(types.StopReason.Aborted, none), 3.0)
+    let ints = end.filter(
+        fn(it) => match it {
+            Tools(ts) => ts[0].summary == "interrupted"
+            _         => false
+        },
+    )
+    assert_eq(ints.len(), 1)
+    assert_eq(tools_of(ints, 0)[0].id, "2")
+}
+
+test "ToolStart with the real id adopts the pending record of the same name" {
+    let live = transcript.Live.new()
+    let _ = transcript.apply(live, events.Event.AgentStart, 0.0)
+    let _ = transcript.apply(live, events.Event.ToolCallStart(id: "tmp-0", name: "read"), 0.5)
+    let c = call("real", "read", r#"{"path":"a"}"#)
+    let _ = transcript.apply(live, events.Event.ToolStart(call: c), 1.0)
+    assert_eq(live.group.len(), 1)
+    assert_eq(live.group[0].id, "real")
+    assert_eq(live.group[0].status, transcript.Status.Running)
+    let e = transcript.apply(
+        live,
+        events.Event.ToolEnd(call: c, result: tool.ToolResult.text("x")),
+        2.0,
+    )
+    assert_eq(committed_count(e), 1)
+    assert_eq(live.group.len(), 1)
+}
+
+test "elapsed time and (+n) run from the first output, not from the batch announce" {
+    let live = transcript.Live.new()
+    let _ = transcript.apply(live, events.Event.AgentStart, 0.0)
+    let c1 = call("1", "bash", r#"{"command":"a"}"#)
+    let c2 = call("2", "bash", r#"{"command":"b"}"#)
+    let _ = transcript.apply(live, events.Event.ToolStart(call: c1), 1.0)
+    let _ = transcript.apply(live, events.Event.ToolStart(call: c2), 1.0)
+    let _ = transcript.apply(live, events.Event.ToolProgress(call_id: "1", text: "x\n"), 4.0)
+    let l1 = plain(transcript.render_live(live, 80, ST, 0, 5.0))
+    assert(l1[l1.len() - 1].contains("bash a  · 1.0s"))
+    let _ = transcript.apply(live, events.Event.ToolProgress(call_id: "2", text: "y\n"), 4.5)
+    let l2 = plain(transcript.render_live(live, 80, ST, 0, 5.0))
+    assert(l2[l2.len() - 1].contains("bash a (+1)"))
+}
+
+test "details fall back to the last batch once the group is closed" {
+    let live = transcript.Live.new()
+    let _ = run_tool(live, "1", "read", r#"{"path":"a"}"#, tool.ToolResult.text("x"), 0.0)
+    let _ = transcript.apply(live, events.Event.TextDelta(text: "answer"), 1.0)
+    assert(live.group.is_empty())
+    assert_eq(live.last.len(), 1)
 }

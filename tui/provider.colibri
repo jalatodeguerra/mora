@@ -1,5 +1,6 @@
 /// The pure parts of `/provider`: the provider rows, the guided "add a custom provider" form and
 /// its validation. Nothing here touches the terminal, the network or the config file.
+import ai.keystore
 import ai.providers
 import tui.commands
 
@@ -47,6 +48,20 @@ pub fn check_url(url: str) -> str? {
     for c in url.graphemes() {
         if c == " " || c == "\t" {
             return some("the base URL cannot contain spaces")
+        }
+    }
+    return none
+}
+
+/// Why `text` cannot be an API key, or `none`. The rejected input is never echoed.
+pub fn check_key(text: str) -> str? {
+    let t = text.trim()
+    if t.is_empty() {
+        return some("the key is empty (Esc cancels)")
+    }
+    for c in t.graphemes() {
+        if c.is_empty() || c == " " || c == "\t" || c == "\n" || c == "\r" {
+            return some("a key has no spaces or line breaks; paste only the key")
         }
     }
     return none
@@ -100,6 +115,18 @@ pub fn check_model(model: str) -> str? {
     return none
 }
 
+/// What a one-line input of the provider menu is for.
+pub enum EntryKind {
+    ApiKey
+    BaseUrl
+}
+
+/// An input of the provider menu in progress (`Set API key…`, `Edit base URL…`).
+pub struct Entry {
+    pub kind: EntryKind
+    pub id: str
+}
+
 /// What the form is asking.
 pub enum Step {
     Id
@@ -117,6 +144,8 @@ pub class Form {
     pub wire: providers.Wire = providers.Wire.OpenAi
     pub base_url: str = ""
     pub key_env: str = ""
+    /// An API key typed in the key step (saved in mora's key store, not in config.json).
+    pub api_key: str = ""
     /// Optional default model id (bare, without the provider prefix).
     pub model: str = ""
 }
@@ -141,7 +170,7 @@ impl Form {
             Id      => "provider id (letters, digits, - _)"
             Wire    => "wire: openai or anthropic"
             BaseUrl => "base URL (http:// or https://, e.g. http://localhost:11434/v1)"
-            KeyEnv  => "API key environment variable NAME (empty: no key needed; never the key itself)"
+            KeyEnv  => "API key, or $ENV_VAR to read one from the environment; hidden as typed (empty: none)"
             Model   => "default model id (optional, Enter to skip)"
             Done    => ""
         }
@@ -153,7 +182,7 @@ impl Form {
             Id      => "provider id"
             Wire    => "openai or anthropic"
             BaseUrl => "base URL"
-            KeyEnv  => "key variable name, or empty"
+            KeyEnv  => "API key or $VAR name, or empty"
             Model   => "model id, or empty"
             Done    => ""
         }
@@ -164,9 +193,14 @@ impl Form {
         return "add provider ({self.number()}/5): {self.prompt()}  (Esc cancels)"
     }
 
+    /// Whether what is typed in the current step may be a secret (drawn as dots).
+    pub fn masked(self) -> bool => self.step == Step.KeyEnv
+
     /// Takes the answer of the current step. `taken` are the provider ids in use. Returns the
     /// reason when it is not acceptable (the step stays), else `none` and the form moves on.
-    pub fn accept(self, text: str, taken: List[str]) -> str? {
+    /// `env_set` tells whether an environment variable is set (a bare NAME in the key step
+    /// counts as a variable name only if it is; `$NAME` is the explicit form).
+    pub fn accept(self, text: str, taken: List[str], env_set: fn(str) -> bool) -> str? {
         let t = text.trim()
         match self.step {
             Id => {
@@ -191,10 +225,29 @@ impl Form {
                 self.step = Step.KeyEnv
             }
             KeyEnv => {
-                if let some(e) = check_key_env(t) {
-                    return some(e)
+                let mut env = ""
+                let mut key = ""
+                if t.starts_with("$") {
+                    env = t.get(1..t.len()) or ""
+                    if env.is_empty() || check_key_env(env).is_some() {
+                        return some(
+                            "after $ goes the NAME of an environment variable, like $GROQ_API_KEY",
+                        )
+                    }
+                } else if !t.is_empty() {
+                    // a bare NAME is an environment variable only when it is set right now;
+                    // anything else is a key (and is never echoed)
+                    if check_key_env(t).is_none() && env_set(t) {
+                        env = t
+                    } else {
+                        if let some(e) = check_key(t) {
+                            return some(e)
+                        }
+                        key = t
+                    }
                 }
-                self.key_env = t
+                self.key_env = env
+                self.api_key = key
                 self.step = Step.Model
             }
             Model => {
@@ -245,37 +298,215 @@ pub fn wires_of(spec: providers.ProviderSpec) -> str {
     return if b { "anthropic" } else { "openai" }
 }
 
-/// `key set`, `no key: set $VAR` or `no key needed`.
-pub fn key_status(spec: providers.ProviderSpec, has_key: bool) -> str {
-    if !spec.requires_key {
-        return "no key needed"
+/// What a provider row says about the key: `key from $X_API_KEY`, `key saved in mora`, `key from
+/// OpenCode login`, `key from ~/.commandcode/auth.json`, `no key` or `no key needed`.
+pub fn key_label(spec: providers.ProviderSpec, source: providers.KeySource) -> str {
+    return match source {
+        Env(name)      => "key from ${name}"
+        Mora           => "key saved in mora"
+        AuthFile(path) => "key from ~/{path}"
+        OpenCode       => "key from OpenCode login"
+        None           => if spec.requires_key { "no key" } else { "no key needed" }
     }
-    if has_key {
-        return "key set"
-    }
-    let name = spec.key_envs.first() or "an API key"
-    return "no key: set ${name}"
 }
 
 /// One row of the provider picker.
-pub fn provider_row(spec: providers.ProviderSpec, has_key: bool) -> commands.MenuItem {
+pub fn provider_row(
+    spec: providers.ProviderSpec,
+    source: providers.KeySource,
+) -> commands.MenuItem {
     let url = if spec.openai_base.is_empty() { spec.anthropic_base } else { spec.openai_base }
     return commands.MenuItem {
         value: spec.id,
         label: spec.id,
-        desc: "{wires_of(spec)}  {short_url(url, 36)}  {key_status(spec, has_key)}",
+        desc: "{key_label(spec, source)}  {wires_of(spec)}  {short_url(url, 36)}",
     }
+}
+
+/// The rows of `/provider` with the key sources `source_of` finds.
+pub fn provider_rows_with(
+    reg: providers.Registry,
+    source_of: fn(providers.ProviderSpec) -> providers.KeySource,
+) -> List[commands.MenuItem] {
+    let out: List[commands.MenuItem] = []
+    for id in reg.ids() {
+        let spec = reg.get(id) or continue
+        out.push(provider_row(spec, source_of(spec)))
+    }
+    out.push(commands.MenuItem { value: ADD_ROW, label: "+ Add a custom provider…" })
+    return out
 }
 
 /// The rows of `/provider`: every provider of the registry, then the "add" row.
 pub fn provider_rows(reg: providers.Registry) -> List[commands.MenuItem] {
-    let out: List[commands.MenuItem] = []
-    for id in reg.ids() {
-        let spec = reg.get(id) or continue
-        out.push(provider_row(spec, providers.resolve_api_key(spec).is_some()))
+    return provider_rows_with(reg, fn(spec) => reg.key_source(spec))
+}
+
+/// Prefix of the values of the action menu (to tell them from the other `Choice` menus).
+pub const ACT_PREFIX = "act:"
+pub const ACT_MODELS = "act:models"
+pub const ACT_SET_KEY = "act:setkey"
+pub const ACT_REMOVE_KEY = "act:rmkey"
+pub const ACT_EDIT_URL = "act:editurl"
+pub const ACT_REMOVE_PROVIDER = "act:rmprov"
+
+/// The action menu of one provider. `custom`: the provider is an entry of config.json (its base
+/// URL can be edited and it can be removed).
+pub fn actions(
+    spec: providers.ProviderSpec,
+    source: providers.KeySource,
+    custom: bool,
+    saved: bool,
+) -> List[commands.MenuItem] {
+    let out = [
+        commands.MenuItem {
+            value: ACT_MODELS,
+            label: "Pick a model",
+            desc: "from the models {spec.id} lists",
+        },
+        commands.MenuItem {
+            value: ACT_SET_KEY,
+            label: if saved { "Replace API key…" } else { "Set API key…" },
+            desc: key_label(spec, source),
+        },
+    ]
+    if saved {
+        out.push(
+            commands.MenuItem {
+                value: ACT_REMOVE_KEY,
+                label: "Remove saved key",
+                desc: "from mora's auth.json",
+            },
+        )
     }
-    out.push(commands.MenuItem { value: ADD_ROW, label: "+ Add a custom provider…" })
+    if custom {
+        out.push(
+            commands.MenuItem {
+                value: ACT_EDIT_URL,
+                label: "Edit base URL…",
+                desc: "in config.json",
+            },
+        )
+        out.push(
+            commands.MenuItem {
+                value: ACT_REMOVE_PROVIDER,
+                label: "Remove provider",
+                desc: "from config.json",
+            },
+        )
+    }
     return out
+}
+
+/// The title of the action menu of `spec`.
+pub fn actions_title(spec: providers.ProviderSpec, source: providers.KeySource) -> str {
+    return "{spec.id}: {key_label(spec, source)}"
+}
+
+/// The line above the editor while a key is typed: the id, how many characters so far (never
+/// the characters), and a warning when an environment variable would win over the key.
+pub fn key_header(id: str, typed: int, env: str?) -> str {
+    let count = if typed == 0 { "" } else { " · {keystore.dots(typed.min(8))} ({typed} chars)" }
+    let note = if let some(name) = env { "  (${name} is set and takes precedence)" } else { "" }
+    return "API key for {id}{count}  Enter saves · Esc cancels{note}"
+}
+
+/// The line above the editor while a new base URL is typed.
+pub fn url_header(id: str, current: str) -> str {
+    return "base URL for {id} (now {current})  Enter saves · Esc cancels"
+}
+
+/// `key saved for openrouter · 312 models`.
+pub fn key_saved_message(id: str, models: int) -> str {
+    return "key saved for {id} · {models} {if models == 1 { "model" } else { "models" }}"
+}
+
+/// What to say once the test of a saved key ended. `env` is the variable that takes precedence
+/// over the saved key (then nothing was tested). A 401/403 means the key was rejected; a public
+/// model list proves nothing about the key.
+pub fn key_check_message(id: str, probe: providers.KeyProbe, env: str?) -> (bool, str) {
+    if let some(name) = env {
+        return (
+            false,
+            "key saved for {id}, but ${name} is set and is the one in use; the saved key was not tested",
+        )
+    }
+    if probe.rejected() {
+        return (false, "key saved, but {id} rejected it ({probe.status})")
+    }
+    if !probe.error.is_empty() {
+        return (false, "key saved for {id}, but its model list failed: {probe.error}")
+    }
+    if probe.public {
+        return (true, "key saved for {id} (not verified: its model list is public)")
+    }
+    return (true, "{key_saved_message(id, probe.models)} (accepted)")
+}
+
+/// The host of `url` (lower case, without scheme, user info, port and path).
+pub fn url_host(url: str) -> str {
+    let mut s = url.trim()
+    for p in ["https://", "http://"] {
+        if s.starts_with(p) {
+            s = s.get(p.len()..s.len()) or s
+            break
+        }
+    }
+    for sep in ["/", "?", "#"] {
+        if let some(parts) = s.split_once(sep) {
+            s = parts.0
+        }
+    }
+    if let some(parts) = s.rsplit_once("@") {
+        s = parts.1
+    }
+    if s.starts_with("[") {
+        if let some(parts) = s.split_once("]") {
+            return (parts.0.get(1..parts.0.len()) or "").to_lower()
+        }
+    }
+    if let some(parts) = s.split_once(":") {
+        s = parts.0
+    }
+    return s.to_lower()
+}
+
+/// Whether `host` is this machine (a key sent there does not leave it).
+pub fn is_local_host(host: str) -> bool => host == "localhost"
+    || host == "127.0.0.1"
+    || host == "::1"
+
+/// Warnings when the base URL of a provider that has a saved key changes from `old` to `new`:
+/// the key now goes to another host, and over plain HTTP to a remote one.
+pub fn key_url_warnings(id: str, old: str, new: str) -> List[str] {
+    let out: List[str] = []
+    let h = url_host(new)
+    if h != url_host(old) {
+        out.push("the saved key of {id} will now be sent to {h}")
+    }
+    if new.trim().starts_with("http://") && !is_local_host(h) {
+        out.push("{h} is plain http://: the saved key of {id} would travel unencrypted")
+    }
+    return out
+}
+
+/// A hint for a failed request: when `reason` says the key is missing or refused, how to set one.
+/// The failing provider is not known here, so none is named.
+pub fn key_error_hint(reason: str) -> str? {
+    let low = reason.to_lower()
+    let markers = [
+        "no api key",
+        "http 401",
+        "http 403",
+        "invalid api key",
+        "incorrect api key",
+        "invalid_api_key",
+        "unauthorized",
+    ]
+    if markers.any(fn(m) => low.contains(m)) {
+        return some("check the API key: /provider → pick the provider → Set API key…")
+    }
+    return none
 }
 
 // ---- tests ------------------------------------------------------------------------------------
@@ -325,17 +556,17 @@ test "in_use_by names the model or advisor that needs the provider" {
 test "the form walks its steps and keeps a step on bad input" {
     let f = Form.new()
     assert_eq(f.number(), 1)
-    assert(f.accept("opencode-go", ["opencode-go"]).is_some())
+    assert(f.accept("opencode-go", ["opencode-go"], no_env).is_some())
     assert_eq(f.number(), 1)
-    assert(f.accept(" local ", ["opencode-go"]).is_none())
+    assert(f.accept(" local ", ["opencode-go"], no_env).is_none())
     assert_eq(f.id, "local")
-    assert(f.accept("smtp", []).is_some())
-    assert(f.accept("anthropic", []).is_none())
-    assert(f.accept("localhost:1", []).is_some())
-    assert(f.accept("http://localhost:1/v1/", []).is_none())
-    assert(f.accept("sk-secret", []).is_some())
-    assert(f.accept("", []).is_none())
-    assert(f.accept("local/qwen", []).is_none())
+    assert(f.accept("smtp", [], no_env).is_some())
+    assert(f.accept("anthropic", [], no_env).is_none())
+    assert(f.accept("localhost:1", [], no_env).is_some())
+    assert(f.accept("http://localhost:1/v1/", [], no_env).is_none())
+    assert(f.accept("has space", [], no_env).is_some())
+    assert(f.accept("", [], no_env).is_none())
+    assert(f.accept("local/qwen", [], no_env).is_none())
     assert_eq(f.model, "qwen")
     assert(f.step == Step.Done)
     let s = f.spec()
@@ -345,7 +576,7 @@ test "the form walks its steps and keeps a step on bad input" {
     assert(f.header().contains("5/5"))
 }
 
-test "provider rows show id, wire, short url and key status" {
+test "provider rows show the key state, id, wire and short url" {
     let reg = providers.Registry.new()
     reg.add(providers.custom("loc", providers.Wire.OpenAi, "http://localhost:11434/v1"))
     reg.add(
@@ -356,26 +587,234 @@ test "provider rows show id, wire, short url and key status" {
             "NEEDS_KEY_ZZ",
         ),
     )
-    let rows = provider_rows(reg)
+    let sources = Map[str, providers.KeySource]()
+    sources["opencode-go"] = providers.KeySource.OpenCode
+    sources["command-code"] = providers.KeySource.Mora
+    let rows = provider_rows_with(
+        reg,
+        fn(spec) => sources.get(spec.id) or providers.KeySource.None,
+    )
     assert_eq(rows[rows.len() - 1].value, ADD_ROW)
     assert_eq(rows[rows.len() - 1].label, "+ Add a custom provider…")
     let by = Map[str, commands.MenuItem]()
     for r in rows {
         by[r.value] = r
     }
+    assert(by["loc"].desc.starts_with("no key needed"))
     assert(by["loc"].desc.contains("openai"))
     assert(by["loc"].desc.contains("localhost:11434/v1"))
-    assert(by["loc"].desc.contains("no key needed"))
+    assert(by["needs"].desc.starts_with("no key  "))
     assert(by["needs"].desc.contains("anthropic"))
-    assert(by["needs"].desc.contains("no key: set $NEEDS_KEY_ZZ"))
+    assert(by["opencode-go"].desc.starts_with("key from OpenCode login"))
     assert(by["opencode-go"].desc.contains("openai+anthropic"))
-    assert(by.contains_key("command-code"))
+    assert(by["command-code"].desc.starts_with("key saved in mora"))
+    // two custom, three built-in (opencode-go, command-code, openrouter) and the add row
+    assert_eq(rows.len(), 6)
+    assert(by["openrouter"].desc.starts_with("no key"))
+    // the real registry lookup does not fail either
+    assert_eq(provider_rows(reg).len(), 6)
 }
 
-test "key_status and short_url" {
-    let s = providers.custom("k", providers.Wire.OpenAi, "http://h", "K")
-    assert_eq(key_status(s, true), "key set")
-    assert_eq(key_status(s, false), "no key: set $K")
+test "key_label names every source" {
+    let keyed = providers.custom("k", providers.Wire.OpenAi, "http://h", "X_API_KEY")
+    let local = providers.custom("l", providers.Wire.OpenAi, "http://h")
+    assert_eq(key_label(keyed, providers.KeySource.Env("X_API_KEY")), "key from $X_API_KEY")
+    assert_eq(key_label(keyed, providers.KeySource.Mora), "key saved in mora")
+    assert_eq(
+        key_label(keyed, providers.KeySource.AuthFile(".commandcode/auth.json")),
+        "key from ~/.commandcode/auth.json",
+    )
+    assert_eq(key_label(keyed, providers.KeySource.OpenCode), "key from OpenCode login")
+    assert_eq(key_label(keyed, providers.KeySource.None), "no key")
+    assert_eq(key_label(local, providers.KeySource.None), "no key needed")
+    assert_eq(key_label(local, providers.KeySource.Mora), "key saved in mora")
+}
+
+test "the action menu depends on a saved key and on custom providers" {
+    let builtin = providers.opencode_go()
+    let labels = fn(items: List[commands.MenuItem]) => items.map(fn(i) => i.label)
+    assert_eq(
+        labels(actions(builtin, providers.KeySource.None, false, false)),
+        ["Pick a model", "Set API key…"],
+    )
+    assert_eq(
+        labels(actions(builtin, providers.KeySource.OpenCode, false, false)),
+        ["Pick a model", "Set API key…"],
+    )
+    assert_eq(
+        labels(actions(builtin, providers.KeySource.Mora, false, true)),
+        ["Pick a model", "Replace API key…", "Remove saved key"],
+    )
+    let custom = providers.custom("c", providers.Wire.OpenAi, "http://h")
+    assert_eq(
+        labels(actions(custom, providers.KeySource.None, true, false)),
+        ["Pick a model", "Set API key…", "Edit base URL…", "Remove provider"],
+    )
+    assert_eq(
+        labels(actions(custom, providers.KeySource.Mora, true, true)),
+        [
+            "Pick a model",
+            "Replace API key…",
+            "Remove saved key",
+            "Edit base URL…",
+            "Remove provider",
+        ],
+    )
+    // a saved key is offered for removal even when an environment variable wins
+    assert_eq(
+        labels(actions(builtin, providers.KeySource.Env("X_KEY"), false, true)),
+        ["Pick a model", "Replace API key…", "Remove saved key"],
+    )
+    let vals = actions(custom, providers.KeySource.Mora, true, true).map(fn(i) => i.value)
+    assert(vals.all(fn(v) => v.starts_with(ACT_PREFIX)))
+}
+
+test "check_key refuses empty input and whitespace without echoing it" {
+    assert(check_key("sk-or-v1-abc").is_none())
+    assert(check_key("  sk-abc  ").is_none())
+    assert(check_key("").is_some())
+    assert(check_key("   ").is_some())
+    assert(check_key("sk abc").is_some())
+    assert(check_key("sk-abc\ndef").is_some())
+    assert(!(check_key("sk-SECRET part") or "").contains("SECRET"))
+}
+
+fn no_env(n: str) -> bool => false
+
+fn only_env(n: str) -> bool => n == "GROQ_API_KEY"
+
+test "a bare NAME is an env var only when it is set, else it is the key" {
+    let walk = fn(answer: str, set: fn(str) -> bool) -> Form {
+        let f = Form.new()
+        let _ = f.accept("p", [], no_env)
+        let _ = f.accept("openai", [], no_env)
+        let _ = f.accept("http://h/v1", [], no_env)
+        let _ = f.accept(answer, [], set)
+        return f
+    }
+    let a = walk("GROQ_API_KEY", only_env)
+    assert_eq(a.key_env, "GROQ_API_KEY")
+    assert_eq(a.api_key, "")
+    // an upper-case secret that is no variable of this environment is a key
+    let b = walk("ABCDEF123456", only_env)
+    assert_eq(b.key_env, "")
+    assert_eq(b.api_key, "ABCDEF123456")
+    let c = walk("GROQ_API_KEY", no_env)
+    assert_eq(c.key_env, "")
+    assert_eq(c.api_key, "GROQ_API_KEY")
+    // the explicit form may name an unset variable
+    let d = walk("$NOT_SET_ANYWHERE", no_env)
+    assert_eq(d.key_env, "NOT_SET_ANYWHERE")
+    assert_eq(d.api_key, "")
+    // a rejected bare value is never echoed
+    let f = Form.new()
+    let _ = f.accept("p", [], no_env)
+    let _ = f.accept("openai", [], no_env)
+    let _ = f.accept("http://h/v1", [], no_env)
+    let e = f.accept("SECRET KEY", [], only_env) or ""
+    assert(!e.contains("SECRET"))
+}
+
+test "the key step takes a key, a $NAME or nothing" {
+    let walk = fn(answer: str) -> Form {
+        let f = Form.new()
+        assert(f.accept("p", [], no_env).is_none())
+        assert(f.accept("openai", [], no_env).is_none())
+        assert(f.accept("http://h/v1", [], no_env).is_none())
+        assert(f.masked())
+        let _ = f.accept(answer, [], no_env)
+        return f
+    }
+    let a = walk("sk-or-v1-abc")
+    assert_eq(a.api_key, "sk-or-v1-abc")
+    assert_eq(a.key_env, "")
+    assert(a.step == Step.Model)
+    let b = walk("$GROQ_API_KEY")
+    assert_eq(b.key_env, "GROQ_API_KEY")
+    assert_eq(b.api_key, "")
+    let d = walk("")
+    assert_eq(d.key_env, "")
+    assert_eq(d.api_key, "")
+    assert(d.step == Step.Model)
+    let e = walk("$bad name")
+    assert(e.step == Step.KeyEnv)
+    let f = walk("two words")
+    assert(f.step == Step.KeyEnv)
+    assert(!f.masked() == false)
+    let g = walk("$")
+    assert(g.step == Step.KeyEnv)
+    assert(!a.masked())
+}
+
+test "key header counts characters and never shows them" {
+    assert(key_header("openrouter", 0, none).contains("API key for openrouter"))
+    let h = key_header("openrouter", 12, none)
+    assert(h.contains("12 chars"))
+    assert(h.contains("••••"))
+    assert(!key_header("x", 3, some("X_KEY")).contains("sk"))
+    assert(key_header("x", 3, some("X_KEY")).contains("$X_KEY is set and takes precedence"))
+    assert(!key_header("x", 3, none).contains("precedence"))
+}
+
+test "key check messages: verified, public, rejected, failed, shadowed" {
+    let mk = fn(status: int, models: int, public: bool, error: str) -> providers.KeyProbe {
+        return providers.KeyProbe {
+            status: status,
+            models: models,
+            public: public,
+            error: error,
+        }
+    }
+    assert_eq(
+        key_check_message("openrouter", mk(200, 312, false, ""), none),
+        (true, "key saved for openrouter · 312 models (accepted)"),
+    )
+    assert_eq(
+        key_check_message("p", mk(200, 3, true, ""), none),
+        (true, "key saved for p (not verified: its model list is public)"),
+    )
+    assert_eq(
+        key_check_message("p", mk(403, 0, false, ""), none),
+        (false, "key saved, but p rejected it (403)"),
+    )
+    let (ok_, text) = key_check_message("p", mk(0, 0, false, "connection refused"), none)
+    assert(!ok_)
+    assert(text.contains("model list failed: connection refused"))
+    let (sh, t2) = key_check_message("p", mk(0, 0, false, ""), some("P_KEY"))
+    assert(!sh)
+    assert(t2.contains("$P_KEY is set and is the one in use"))
+    assert(t2.contains("not tested"))
+}
+
+test "a missing or refused key gets a hint to /provider" {
+    let a = key_error_hint("no API key for provider `openrouter`: set OPENROUTER_API_KEY")
+    assert(a.is_some())
+    assert((a or "").contains("/provider → pick the provider → Set API key…"))
+    assert(key_error_hint("HTTP 401: Invalid API key").is_some())
+    assert(key_error_hint("HTTP 403: forbidden").is_some())
+    assert(key_error_hint("HTTP 500: boom").is_none())
+    assert(key_error_hint("context length exceeded").is_none())
+}
+
+test "short_url" {
     assert_eq(short_url("https://api.example.com/a/very/long/path/indeed/", 16), "api.example.com…")
     assert_eq(short_url("http://h:1/v1/", 30), "h:1/v1")
+}
+
+test "url_host and the warnings of a changed base URL" {
+    assert_eq(url_host("https://API.Example.com:8443/v1/x"), "api.example.com")
+    assert_eq(url_host("http://user:pw@host.io/v1"), "host.io")
+    assert_eq(url_host("http://[::1]:11434/v1"), "::1")
+    assert_eq(url_host("http://localhost:1/v1"), "localhost")
+    assert_eq(key_url_warnings("p", "https://a.com/v1", "https://a.com/v2"), [])
+    assert_eq(
+        key_url_warnings("p", "https://a.com/v1", "https://b.com/v1"),
+        ["the saved key of p will now be sent to b.com"],
+    )
+    let w = key_url_warnings("p", "https://a.com/v1", "http://b.com/v1")
+    assert_eq(w.len(), 2)
+    assert(w[1].contains("unencrypted"))
+    assert_eq(key_url_warnings("p", "https://a.com", "http://localhost:1/v1").len(), 1)
+    assert_eq(key_url_warnings("p", "http://127.0.0.1:1", "http://[::1]:2").len(), 1)
+    assert_eq(key_url_warnings("p", "http://127.0.0.1:1", "http://127.0.0.1:2"), [])
 }

@@ -31,7 +31,7 @@ pub enum Status {
     Failed
 }
 
-/// One tool call of a group (a class: the reducer updates it as events arrive).
+/// One tool call of a batch (a class: the reducer updates it as events arrive).
 pub class ToolRec {
     pub id: str
     pub name: str
@@ -45,6 +45,9 @@ pub class ToolRec {
     pub result: List[str] = []
     pub started: float = 0.0
     pub ended: float = 0.0
+    /// When it first reported output (0 until then): `ToolStart` is emitted for the whole batch
+    /// before anything runs, so `started` can include time spent queued.
+    pub begun: float = 0.0
     /// Last lines of live output, when the app can supply it (`set_tail`).
     pub tail: str = ""
 }
@@ -67,7 +70,10 @@ pub enum Item {
     Steer(text: str)
     /// `expanded`: show the text instead of one collapsed line.
     Thinking(text: str, secs: int, expanded: bool)
+    /// Finished tool calls: one call per item (rendered one line each).
     Tools(tools: List[ToolRec])
+    /// The expanded details of finished tool calls (Ctrl+O).
+    Details(tools: List[ToolRec])
     /// Answer text; the first `skip` blocks were already committed with `drain_stable`.
     Assistant(text: str, skip: int)
     Notice(level: Level, text: str)
@@ -81,7 +87,11 @@ pub enum Item {
 
 /// The live state: the open tool group, streaming thinking and answer, running subagents.
 pub class Live {
+    /// The records of the current batch of tool calls, finished ones included (each finished
+    /// call was already committed as its own line; the records stay for Ctrl+O).
     pub group: List[ToolRec] = []
+    /// The records of the last closed batch.
+    pub last: List[ToolRec] = []
     pub thinking: str = ""
     pub think_start: float = 0.0
     pub text: str = ""
@@ -295,18 +305,31 @@ fn find_rec(live: Live, id: str) -> ToolRec? {
     return none
 }
 
-fn close_group(live: Live, out: List[Item]) {
+/// Moves the finished calls of the group to `last`. Calls still being written or run stay (their
+/// `ToolEnd` commits them) unless the run is over (`final`): then they are committed as
+/// interrupted, so every call is committed exactly once.
+fn close_group(live: Live, out: List[Item], final: bool) {
     if live.group.is_empty() {
         return
     }
-    for r in live.group {
-        if r.status == Status.Pending || r.status == Status.Running {
-            r.status = Status.Failed
-            r.summary = "interrupted"
+    let open = fn(r: ToolRec) => r.status == Status.Pending || r.status == Status.Running
+    if final {
+        for r in live.group {
+            if open(r) {
+                r.status = Status.Failed
+                r.summary = "interrupted"
+                out.push(Item.Tools(tools: [r]))
+            }
         }
+        live.last = live.group
+        live.group = []
+        return
     }
-    out.push(Item.Tools(tools: live.group))
-    live.group = []
+    let done = live.group.filter(fn(r) => !open(r))
+    if !done.is_empty() {
+        live.last = done
+        live.group = live.group.filter(open)
+    }
 }
 
 fn close_thinking(live: Live, now: float, out: List[Item]) {
@@ -334,14 +357,14 @@ fn close_text(live: Live, out: List[Item]) {
     live.committed = 0
 }
 
-fn close_all(live: Live, now: float, out: List[Item]) {
+fn close_all(live: Live, now: float, out: List[Item], final: bool) {
     close_thinking(live, now, out)
     close_text(live, out)
-    close_group(live, out)
+    close_group(live, out, final)
 }
 
 fn notice(live: Live, now: float, out: List[Item], level: Level, text: str) {
-    close_all(live, now, out)
+    close_all(live, now, out, false)
     out.push(Item.Notice(level: level, text: text))
 }
 
@@ -404,14 +427,14 @@ pub fn apply(live: Live, ev: events.Event, now: float) -> List[Item] {
         TextDelta(t) => {
             if !t.is_empty() {
                 close_thinking(live, now, out)
-                close_group(live, out)
+                close_group(live, out, false)
                 live.text = "{live.text}{t}"
             }
         }
         ThinkingDelta(t) => {
             if !t.is_empty() {
                 close_text(live, out)
-                close_group(live, out)
+                close_group(live, out, false)
                 if live.thinking.is_empty() {
                     live.think_start = now
                 }
@@ -429,9 +452,22 @@ pub fn apply(live: Live, ev: events.Event, now: float) -> List[Item] {
             close_thinking(live, now, out)
             close_text(live, out)
             let r = find_rec(live, c.id) or {
-                let n = ToolRec { id: c.id, name: c.name }
-                live.group.push(n)
-                n
+                // a gateway may send the name before the id: the call was announced under a
+                // synthesized id, adopt that record
+                let mut adopted: ToolRec? = none
+                for p in live.group {
+                    if adopted.is_none() && p.status == Status.Pending && p.name == c.name {
+                        adopted = some(p)
+                    }
+                }
+                if let some(p) = adopted {
+                    p.id = c.id
+                    p
+                } else {
+                    let n = ToolRec { id: c.id, name: c.name }
+                    live.group.push(n)
+                    n
+                }
             }
             r.name = c.name
             r.args = c.arguments
@@ -456,9 +492,15 @@ pub fn apply(live: Live, ev: events.Event, now: float) -> List[Item] {
             r.summary = summarize(c.name, r.args, res.content, res.is_error)
             r.result = first_n(res.content.lines(), 12)
             r.tail = ""
+            // committed as its own line the moment it finishes (the loop reports results in call order, so lines appear in call order
+            // when the parallel unit ends)
+            out.push(Item.Tools(tools: [r]))
         }
         ToolProgress(id, text) => {
             if let some(r) = find_rec(live, id) {
+                if r.begun == 0.0 {
+                    r.begun = now
+                }
                 r.tail = append_tail(r.tail, text)
             }
         }
@@ -512,7 +554,7 @@ pub fn apply(live: Live, ev: events.Event, now: float) -> List[Item] {
         )
         Warning(text) => notice(live, now, out, Level.Warn, first_line(text))
         Phase(phase, reason, model) => {
-            close_all(live, now, out)
+            close_all(live, now, out, true)
             live.phase = phase
             let text = if reason == "handoff" || reason == "ask_planner" {
                 live.switch_text
@@ -524,7 +566,7 @@ pub fn apply(live: Live, ev: events.Event, now: float) -> List[Item] {
         }
         Subagent(task_id, agent, inner) => on_subagent(live, task_id, agent, inner)
         AgentEnd(o) => {
-            close_all(live, now, out)
+            close_all(live, now, out, true)
             live.running = false
             live.compacting = ""
             live.subs = []
@@ -539,7 +581,7 @@ pub fn apply(live: Live, ev: events.Event, now: float) -> List[Item] {
 /// Items for a user message typed or sent from the editor: closes whatever is open first.
 pub fn push_user(live: Live, text: str, now: float) -> List[Item] {
     let out: List[Item] = []
-    close_all(live, now, out)
+    close_all(live, now, out, true)
     out.push(Item.User(text: text))
     return out
 }
@@ -548,7 +590,7 @@ pub fn push_user(live: Live, text: str, now: float) -> List[Item] {
 /// partly streamed answer and a dim `stopped` notice.
 pub fn stop_now(live: Live, now: float) -> List[Item] {
     let out: List[Item] = []
-    close_all(live, now, out)
+    close_all(live, now, out, true)
     out.push(Item.Notice(level: Level.Dim, text: "stopped"))
     live.running = false
     return out
@@ -557,7 +599,7 @@ pub fn stop_now(live: Live, now: float) -> List[Item] {
 /// Items for a steering message injected into the run: closes the open group first.
 pub fn push_steer(live: Live, text: str, now: float) -> List[Item] {
     let out: List[Item] = []
-    close_all(live, now, out)
+    close_all(live, now, out, false)
     out.push(Item.Steer(text: text))
     return out
 }
@@ -729,16 +771,8 @@ fn tool_right(st: viewkit.Style, r: ToolRec, cap: int) -> (str, str) {
     return (plain, styled)
 }
 
-/// The key that opens the tool details, shown faint at the right end of a collapsed group.
-pub const DETAILS_HINT = "ctrl+o"
-
 /// The key that shows or hides the thinking, shown faint at the right end of the collapsed line.
 pub const THINKING_HINT = "ctrl+t"
-
-/// `line` with the faint `ctrl+o` flush right when there is room for it.
-fn with_details_hint(st: viewkit.Style, line: str, w: int) -> str {
-    return with_key_hint(st, line, w, DETAILS_HINT)
-}
 
 /// `line` with the faint `key` flush right when there is room for it.
 fn with_key_hint(st: viewkit.Style, line: str, w: int, key: str) -> str {
@@ -749,19 +783,10 @@ fn with_key_hint(st: viewkit.Style, line: str, w: int, key: str) -> str {
     return "{line}{viewkit.spaces(room + 2)}{viewkit.paint(st, viewkit.Tone.Faint, key)}"
 }
 
-fn group_header(st: viewkit.Style, tools: List[ToolRec], expanded: bool, w: int) -> str {
+/// Header of the expanded details: `◆ 3 tools  read ×2 · bash   ✗ 1 failed  ✓ 2`.
+fn group_header(st: viewkit.Style, tools: List[ToolRec], w: int) -> str {
     let lead = "{viewkit.paint(st, viewkit.Tone.Accent, "◆")} "
     let (good, bad) = counts(tools)
-    let hint_room = if expanded { 0 } else { DETAILS_HINT.len() + 2 }
-    if tools.len() == 1 && !expanded {
-        let r = tools[0]
-        let (plain, styled) = tool_right(st, r, (w / 2).max(10))
-        return with_details_hint(
-            st,
-            lr(st, lead, r.name, r.target, plain, styled, w),
-            w,
-        )
-    }
     let parts_plain: List[str] = []
     let parts: List[str] = []
     if bad > 0 {
@@ -775,12 +800,12 @@ fn group_header(st: viewkit.Style, tools: List[ToolRec], expanded: bool, w: int)
     let right_plain = parts_plain.join("  ")
     let right = parts.join("  ")
     let count = "{tools.len()} tool{if tools.len() == 1 { "" } else { "s" }}"
-    let room = w - 2 - count.len() - viewkit.width(right_plain) - 5 - hint_room
+    let room = w - 2 - count.len() - viewkit.width(right_plain) - 5
     let names = viewkit.fit(names_of(tools), room.max(0))
     let nm = if names.is_empty() { "" } else { "  {viewkit.paint(st, viewkit.Tone.Dim, names)}" }
     let left = "{lead}{count}{nm}"
     let line = if right_plain.is_empty() { left } else { "{left}   {right}" }
-    return if expanded { line } else { with_details_hint(st, line, w) }
+    return line
 }
 
 /// One row of an edit: added or removed, its text, and the line number (0 when unknown).
@@ -874,12 +899,20 @@ fn diff_lines(st: viewkit.Style, r: ToolRec, w: int) -> List[str] {
     return out
 }
 
-/// A finished group, collapsed (one line) or expanded (header, one line per tool, diffs, errors).
-pub fn render_group(tools: List[ToolRec], w: int, st: viewkit.Style, expanded: bool) -> List[str] {
-    let out: List[str] = [group_header(st, tools, expanded, w)]
-    if !expanded {
-        return out
+/// One committed line per finished tool: `◆ read path   ✓ 412 lines`.
+fn tool_lines(tools: List[ToolRec], w: int, st: viewkit.Style) -> List[str] {
+    let lead = "{viewkit.paint(st, viewkit.Tone.Accent, "◆")} "
+    let out: List[str] = []
+    for r in tools {
+        let (plain, styled) = tool_right(st, r, (w / 2).max(10))
+        out.push(lr(st, lead, r.name, r.target, plain, styled, w))
     }
+    return out
+}
+
+/// A batch expanded (header, one line per tool, diffs, errors): what Ctrl+O prints.
+pub fn render_group(tools: List[ToolRec], w: int, st: viewkit.Style) -> List[str] {
+    let out: List[str] = [group_header(st, tools, w)]
     for r in tools {
         let lead = "  {status_mark(st, r.status)} "
         let (plain, styled) = tool_right(st, r, (w / 2).max(10))
@@ -1010,7 +1043,8 @@ pub fn render_item(item: Item, w: int, st: viewkit.Style) -> List[str] {
                 ls
             }
         }
-        Tools(tools)          => render_group(tools, w, st, false)
+        Tools(tools)          => tool_lines(tools, w, st)
+        Details(tools)        => render_group(tools, w, st)
         Assistant(text, skip) => markdown.render_from(text, w, st, skip)
         Notice(level, text) => {
             let tone = tone_of(level)
@@ -1057,11 +1091,6 @@ pub fn render_item(item: Item, w: int, st: viewkit.Style) -> List[str] {
     return viewkit.clamp(lines, w)
 }
 
-/// The group re-printed expanded (Ctrl+O).
-pub fn render_expanded(tools: List[ToolRec], w: int, st: viewkit.Style) -> List[str] {
-    return viewkit.clamp(render_group(tools, w, st, true), w)
-}
-
 fn tail_lines(st: viewkit.Style, text: str, w: int) -> List[str] {
     let ls = clean_output(text).lines()
     let from = if ls.len() > 5 { ls.len() - 5 } else { 0 }
@@ -1084,37 +1113,13 @@ pub const LIVE_TEXT_MAX = 30
 pub fn render_live(live: Live, w: int, st: viewkit.Style, frame: int, now: float) -> List[str] {
     let out: List[str] = []
     let spin = viewkit.paint(st, viewkit.Tone.Accent, viewkit.spinner(frame))
-    if !live.group.is_empty() {
-        let tools = live.group
-        let n = tools.len()
-        let done: List[ToolRec] = []
-        let running: List[ToolRec] = []
-        for r in tools {
-            if r.status == Status.Ok || r.status == Status.Failed {
-                done.push(r)
-            } else {
-                running.push(r)
+    // finished calls are already in the scrollback; the running one is the status line below,
+    // here only its live output tail
+    if let some(r) = active_tool(live) {
+        if r.status == Status.Running && !r.tail.is_empty() {
+            for l in tail_lines(st, r.tail, w) {
+                out.push(l)
             }
-        }
-        let mut line = "{viewkit.paint(st, viewkit.Tone.Accent, "◆")} {n} tool{if n == 1 { "" } else { "s" }}"
-        let dn = names_of(done)
-        if !dn.is_empty() {
-            line = "{line}  {viewkit.paint(st, viewkit.Tone.Dim, dn)}"
-        }
-        if !running.is_empty() {
-            let r = running[0]
-            let nm = if r.name.is_empty() { "…" } else { r.name }
-            let el = if r.status == Status.Running { " {viewkit.dur(now - r.started)}" } else { "" }
-            let more = if running.len() > 1 { " (+{running.len() - 1})" } else { "" }
-            line = "{line}  {viewkit.paint(st, viewkit.Tone.Dim, "now: {nm} {r.target}{el}{more}")}"
-            out.push(viewkit.fit(line, w))
-            if r.status == Status.Running && !r.tail.is_empty() {
-                for l in tail_lines(st, r.tail, w) {
-                    out.push(l)
-                }
-            }
-        } else {
-            out.push(viewkit.fit(line, w))
         }
     }
     for s in live.subs {
@@ -1175,12 +1180,40 @@ pub fn render_live(live: Live, w: int, st: viewkit.Style, frame: int, now: float
     return viewkit.clamp(out, w)
 }
 
-/// What the run is doing now, in a few words.
-fn doing(live: Live) -> str {
+/// The tool the status line talks about: the first running call, else the first still being
+/// written.
+fn active_tool(live: Live) -> ToolRec? {
     for r in live.group {
         if r.status == Status.Running {
-            return "running {if r.name.is_empty() { "a tool" } else { r.name }}"
+            return some(r)
         }
+    }
+    for r in live.group {
+        if r.status == Status.Pending {
+            return some(r)
+        }
+    }
+    return none
+}
+
+/// What the run is doing now, in a few words (`bash cargo test (+1)` while a tool runs).
+fn doing(live: Live) -> str {
+    if let some(r) = active_tool(live) {
+        let nm = if r.name.is_empty() { "a tool" } else { r.name }
+        // queued calls (no output yet) are not counted, they have not begun
+        let n = live.group
+            .filter(
+                fn(x) => x.status == r.status
+                    && x.id != r.id
+                    && (r.status != Status.Running || x.begun > 0.0),
+            )
+            .len()
+        let more = if n > 0 { " (+{n})" } else { "" }
+        let head = if r.status == Status.Running { nm } else { "preparing {nm}" }
+        return "{head}{if r.target.is_empty() { "" } else { " {r.target}" }}{more}".replace(
+            "\n",
+            " ",
+        )
     }
     if !live.text.is_empty() {
         return "writing"
@@ -1191,8 +1224,9 @@ fn doing(live: Live) -> str {
     return "working"
 }
 
-/// `⠹ running bash  · executor · 38s            esc to stop`: the spinner in the accent, what is
-/// happening, the role (orchestrator mode only) and the time, `esc to stop` flush right.
+/// `⠹ bash colibri test …  · 12s            esc to stop`: the spinner in the accent, what is
+/// happening (the running tool and its time), the role (orchestrator mode only), `esc to stop`
+/// flush right.
 pub fn running_line(live: Live, w: int, st: viewkit.Style, frame: int, now: float) -> str {
     let role = if live.phase == "plan" {
         "planner · "
@@ -1201,7 +1235,13 @@ pub fn running_line(live: Live, w: int, st: viewkit.Style, frame: int, now: floa
     } else {
         ""
     }
-    return status_line(doing(live), role, now - live.run_start, w, st, frame)
+    let mut since = live.run_start
+    if let some(r) = active_tool(live) {
+        if r.status == Status.Running {
+            since = if r.begun > 0.0 { r.begun } else { r.started }
+        }
+    }
+    return status_line(doing(live), role, now - since, w, st, frame)
 }
 
 /// The running line of a job that is not an agent run (`!cmd`, `/compact`).
@@ -1218,8 +1258,10 @@ pub fn busy_line(
 
 fn status_line(what: str, role: str, elapsed: float, w: int, st: viewkit.Style, frame: int) -> str {
     let secs = viewkit.dur(elapsed.max(0.0))
-    let left = "{viewkit.paint(st, viewkit.Tone.Accent, viewkit.spinner(frame))} {what}  {viewkit.paint(st, viewkit.Tone.Dim, "· {role}{secs}")}"
     let stop = "esc to stop"
+    let tail = "· {role}{secs}"
+    let cap = (w - 2 - 2 - viewkit.width(tail) - 2 - stop.len()).max(6)
+    let left = "{viewkit.paint(st, viewkit.Tone.Accent, viewkit.spinner(frame))} {viewkit.fit(what, cap)}  {viewkit.paint(st, viewkit.Tone.Dim, tail)}"
     let room = w - viewkit.width(left) - 2 - stop.len()
     if room < 0 {
         return viewkit.fit(left, w)

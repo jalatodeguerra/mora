@@ -301,6 +301,25 @@ pub fn with_provider(
     return with_key(v, "providers", json.Value.list(out))
 }
 
+/// `v` with the `base_url` of the `providers` entry `id` replaced; every other field of that entry
+/// (headers, key variable, ...) and every other entry stay. The flag says whether there was one.
+pub fn with_provider_url(v: json.Value, id: str, base_url: str) -> (json.Value, bool) {
+    let out: List[json.Value] = []
+    let mut found = false
+    for p in provider_entries(v) {
+        if (jsonx.get_str(p, "id") or "") == id {
+            found = true
+            out.push(with_key(p, "base_url", json.Value.str(base_url)))
+        } else {
+            out.push(p)
+        }
+    }
+    if !found {
+        return (v, false)
+    }
+    return (with_key(v, "providers", json.Value.list(out)), true)
+}
+
 /// `v` without the `providers` entry `id`; the flag says whether there was one.
 pub fn without_provider(v: json.Value, id: str) -> (json.Value, bool) {
     let out: List[json.Value] = []
@@ -455,6 +474,23 @@ test "raw edits keep unknown keys and other providers" {
     let (_, missing) = without_provider(d, "nope")
     assert(!missing)
     assert_eq(jsonx.get_str(with_default_model(d, "p1/m"), "default_model"), some("p1/m"))
+}
+
+test "with_provider_url changes only the base_url of one entry" {
+    let v = json.parse(
+        r#"{"theme":1,"providers":[{"id":"a","base_url":"http://a/v1","headers":{"X":"1"},"api_key_env":"K"},{"id":"b","base_url":"http://b/v1"}]}"#,
+    )
+        .expect("parses")
+    let (w, found) = with_provider_url(v, "a", "http://new/v1")
+    assert(found)
+    let c = parse(json.pretty(w).expect("pretty")).expect("parses")
+    assert_eq(c.providers[0].openai_base, "http://new/v1")
+    assert_eq(c.providers[0].headers["X"], "1")
+    assert_eq(c.providers[0].key_envs, ["K"])
+    assert_eq(c.providers[1].openai_base, "http://b/v1")
+    assert(w.get("theme").is_some())
+    let (_, none_found) = with_provider_url(v, "zz", "http://x")
+    assert(!none_found)
 }
 
 test "config reads tui.show_thinking" {

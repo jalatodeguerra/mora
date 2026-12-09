@@ -1,5 +1,6 @@
 import fs
 import os
+import ai.keystore
 import ai.providers
 
 test "model ids parse into catalog entries with endpoints" {
@@ -219,4 +220,120 @@ test "model listing retries without the key when it is rejected" {
     )
     assert(none_key.is_err())
     assert_eq(warnings.len(), 1)
+}
+
+fn all_sources_spec() -> providers.ProviderSpec {
+    let mut s = providers.custom("prov", providers.Wire.OpenAi, "http://h/v1", "PROV_KEY")
+    s.auth_file = ".prov/auth.json"
+    s.opencode_auth_ids = ["prov"]
+    return s
+}
+
+test "key lookup order is env, mora's store, the auth file, then OpenCode's store" {
+    let dir = fs.make_temp_dir("mora-order-").expect("tmp")
+    defer fs.remove_tree(dir)
+    fs.create_dir("{dir}/.prov").expect("mk")
+    fs.create_dir("{dir}/.local/share/opencode").expect("mk")
+    fs.write("{dir}/.prov/auth.json", r#"{"apiKey":"k-file"}"#).expect("w")
+    fs.write(
+        "{dir}/.local/share/opencode/auth.json",
+        r#"{"prov":{"type":"api","key":"k-oc"}}"#,
+    )
+        .expect("w")
+    let store = "{dir}/mora/auth.json"
+    assert(keystore.set(store, "prov", "k-mora").is_ok())
+    let spec = all_sources_spec()
+    let with_env = fn(n: str) => if n == "PROV_KEY" { some("k-env") } else { none }
+    let no_env = fn(n: str) => none
+    let keys = providers.resolve_api_keys_in(spec, with_env, dir, store)
+    assert_eq(keys, ["k-env", "k-mora", "k-file", "k-oc"])
+    assert_eq(providers.resolve_api_keys_in(spec, no_env, dir, store), ["k-mora", "k-file", "k-oc"])
+    assert_eq(providers.resolve_api_keys_in(spec, no_env, dir, ""), ["k-file", "k-oc"])
+    assert_eq(providers.resolve_api_keys_in(spec, no_env, "", ""), [])
+    // the same key from two places is listed once, under the best source
+    assert(keystore.set(store, "prov", "k-env").is_ok())
+    let sk = providers.sourced_keys_in(spec, with_env, dir, store)
+    assert_eq(sk.len(), 3)
+    assert(sk[0].source == providers.KeySource.Env("PROV_KEY"))
+}
+
+test "key_source names where the best key comes from" {
+    let dir = fs.make_temp_dir("mora-source-").expect("tmp")
+    defer fs.remove_tree(dir)
+    fs.create_dir("{dir}/.prov").expect("mk")
+    let store = "{dir}/auth.json"
+    let spec = all_sources_spec()
+    let with_env = fn(n: str) => if n == "PROV_KEY" { some("k-env") } else { none }
+    let no_env = fn(n: str) => none
+    assert(providers.key_source_in(spec, no_env, dir, store) == providers.KeySource.None)
+    fs.create_dir("{dir}/.local/share/opencode").expect("mk")
+    fs.write(
+        "{dir}/.local/share/opencode/auth.json",
+        r#"{"prov":{"type":"api","key":"k-oc"}}"#,
+    )
+        .expect("w")
+    assert(providers.key_source_in(spec, no_env, dir, store) == providers.KeySource.OpenCode)
+    fs.write("{dir}/.prov/auth.json", r#"{"apiKey":"k-file"}"#).expect("w")
+    assert(
+        providers.key_source_in(spec, no_env, dir, store) ==
+            providers.KeySource.AuthFile(".prov/auth.json"),
+    )
+    assert(keystore.set(store, "prov", "k-mora").is_ok())
+    assert(providers.key_source_in(spec, no_env, dir, store) == providers.KeySource.Mora)
+    assert(
+        providers.key_source_in(spec, with_env, dir, store) == providers.KeySource.Env("PROV_KEY"),
+    )
+}
+
+test "a registry with a key store uses it, and refresh_key forgets the cached key and catalog" {
+    let dir = fs.make_temp_dir("mora-regstore-").expect("tmp")
+    defer fs.remove_tree(dir)
+    let store = "{dir}/auth.json"
+    let reg = providers.Registry.new()
+    let spec = providers.custom("kv-unset-zz", providers.Wire.OpenAi, "http://h/v1")
+    reg.add(spec)
+    assert_eq(reg.keys_for(spec), [])
+    reg.set_key_store(store)
+    assert(keystore.set(store, "kv-unset-zz", "k1").is_ok())
+    assert_eq(reg.keys_for(spec), ["k1"])
+    assert(reg.key_source(spec) == providers.KeySource.Mora)
+    reg.remember_key("kv-unset-zz", "k1")
+    reg.set_catalog("kv-unset-zz", [providers.ModelInfo { id: "m", name: "m" }])
+    reg.refresh_key("kv-unset-zz")
+    assert(reg.catalogs.is_empty())
+    assert(keystore.remove(store, "kv-unset-zz").is_ok())
+    assert_eq(reg.keys_for(spec), [])
+}
+
+test "probe_key tests only the given key and notices a public catalog" {
+    let spec = providers.opencode_go()
+    let seen: List[str] = []
+    let get = fn(url: str, h: Map[str, str]) -> Result[providers.Reply] {
+        seen.push(h.get("authorization") or "-")
+        let a = h.get("authorization") or ""
+        if a == "Bearer good" || a == "Bearer old" {
+            return ok(providers.Reply { status: 200, body: r#"{"data":[{"id":"m"}]}"# })
+        }
+        if a == "" {
+            return ok(providers.Reply { status: 401, body: "no" })
+        }
+        return ok(providers.Reply { status: 403, body: "no" })
+    }
+    let good = providers.probe_key_with(spec, "good", get)
+    assert(good.verified())
+    assert_eq(good.models, 1)
+    assert_eq(seen, ["Bearer good", "-"])
+    let bad = providers.probe_key_with(spec, "bad", get)
+    assert(bad.rejected())
+    assert(!bad.verified())
+    let public = providers.probe_key_with(
+        spec,
+        "whatever",
+        fn(url, h) => ok(providers.Reply { status: 200, body: r#"{"data":[{"id":"m"}]}"# }),
+    )
+    assert(public.public)
+    assert(!public.verified())
+    let down = providers.probe_key_with(spec, "k", fn(url, h) => err("connection refused"))
+    assert(!down.error.is_empty())
+    assert(!down.verified())
 }
