@@ -111,6 +111,9 @@ class Handler(BaseHTTPRequestHandler):
             # a key containing "slowkey" gets its catalog after 15 s (tests that quit meanwhile)
             if "slowkey" in (self.headers.get("authorization", "") + self.headers.get("x-api-key", "")):
                 time.sleep(15)
+            # a key containing "rejectme" is refused (401), whatever the endpoint
+            if "rejectme" in (self.headers.get("authorization", "") + self.headers.get("x-api-key", "")):
+                return self.send_json(401, {"error": {"message": "invalid api key"}})
             data = [
                 {"id": "mock-a", "context_length": 1000, "supported_endpoints": ["/chat/completions"]},
                 {"id": "mock-b", "supported_endpoints": ["/messages"]},
