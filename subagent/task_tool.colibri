@@ -17,6 +17,7 @@ import agent.tool
 import agent.vision
 import ai.types
 import subagent.agents
+import subagent.registry
 import subagent.sessions
 import subagent.worktree
 import tools.support
@@ -63,6 +64,8 @@ pub struct TaskConfig {
     /// The model roles (see `agent.roles`): `model: smol` of an agent file or of a call names one,
     /// and children that name no model use the `smol` role when it is set.
     pub roles: Map[str, str] = Map[str, str]()
+    /// Running children, for a UI that kills or steers one (shared by nested tools).
+    pub controls: registry.Controls = registry.Controls.new()
 }
 
 /// The tool. `depth` is the nesting level of the agent that owns this instance (0 at the top).
@@ -88,6 +91,9 @@ impl TaskTool {
             gate: self.gate,
         }
     }
+
+    /// The registry of running children.
+    pub fn controls(self) -> registry.Controls => self.cfg.controls
 
     fn find_agent(self, name: str) -> agents.AgentDef? {
         return self.cfg.agents.find(fn(a) => a.name == name)
@@ -348,6 +354,23 @@ impl tool.Tool for TaskTool {
             },
         )
         let token = ctx.abort.on_abort(fn() { child.abort() })
+        let handle = registry.Handle.new(
+            registry.Info {
+                id: task_id,
+                agent: def.name,
+                description: description,
+                model: (models.first() or types.ModelRef { provider: "", model: "" }).to_str(),
+                worktree: match wt {
+                    some(w) => w.path
+                    none    => ""
+                },
+                prompt: prompt,
+            },
+            fn() { child.abort() },
+            fn(t: str) { child.steer(t) },
+        )
+        self.cfg.controls.add(handle)
+        defer self.cfg.controls.remove(task_id)
         // The token is removed however this call ends. The worktree is wrapped up on the normal
         // path (below), where its report goes into the result; when this coroutine is cancelled
         // (the agent loop cancels a task that outlives the grace period after an abort) the
@@ -393,6 +416,14 @@ impl tool.Tool for TaskTool {
             "(the subagent produced no output)"
         } else {
             outcome.text
+        }
+        if handle.killed {
+            let partial = if outcome.text.trim().is_empty() {
+                ""
+            } else {
+                "\nPartial output: {outcome.text}"
+            }
+            return fail("cancelled by the user{partial}\n{note}{tree}")
         }
         if schema.is_some() {
             if let some(v) = structured_value {

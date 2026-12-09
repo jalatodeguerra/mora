@@ -1,0 +1,745 @@
+/// `/agents`: an on-demand panel over the subagents of this session. Pure state and drawing, like
+/// `tui.question`: `tui.app` feeds it the events of the agent (`feed`), its keys (`key`) and acts
+/// on the `Step` it returns (kill and steer go through `subagent.registry`).
+///
+/// Two views: the list (running first, then finished, most recent first) and the read-only
+/// transcript of one subagent, kept from its events in a capped buffer. Nothing here is drawn
+/// unless the panel is open.
+import term
+import agent.events
+import subagent.registry
+import util.text as textutil
+import tui.ansi
+import tui.transcript
+import tui.viewkit
+
+/// Entries kept per subagent; the oldest are dropped first (the task text, entry 0, stays).
+pub const ENTRY_CAP = 400
+/// Characters kept of one streaming text.
+const TEXT_CAP = 20000
+/// Rows of the panel at least for the boxed form.
+const BOX_MIN_ROWS = 8
+
+pub enum State {
+    Running
+    Done
+    Failed
+    Cancelled
+}
+
+impl State {
+    pub fn label(self) -> str {
+        return match self {
+            Running   => "running"
+            Done      => "done"
+            Failed    => "failed"
+            Cancelled => "cancelled"
+        }
+    }
+}
+
+/// One line of a subagent's transcript.
+pub class Entry {
+    /// `task`, `text`, `tool`, `steer` or `note`.
+    pub kind: str
+    pub text: str
+    /// `tool`: the call id, so its end finds it.
+    pub id: str = ""
+    /// `tool`: 0 running, 1 ok, 2 failed.
+    pub status: int = 0
+    pub summary: str = ""
+}
+
+/// A subagent as the panel knows it.
+pub class Rec {
+    /// Event key: `t1`, nested ones `t1/t2`.
+    pub key: str
+    pub agent: str
+    pub description: str = ""
+    pub model: str = ""
+    pub worktree: str = ""
+    pub state: State = State.Running
+    pub started: float = 0.0
+    pub ended: float = 0.0
+    pub steps: int = 0
+    pub tok_in: int = 0
+    pub tok_out: int = 0
+    /// The error of a failed run.
+    pub error: str = ""
+    /// Order of creation, for ties.
+    pub seq: int = 0
+    pub entries: List[Entry] = []
+    /// The text being streamed, not yet an entry.
+    pub cur: str = ""
+    /// The user asked to kill it: an aborted end then reads `cancelled`.
+    pub killed: bool = false
+}
+
+impl Rec {
+    pub fn running(self) -> bool => self.state == State.Running
+
+    /// Seconds it ran (until now while it runs).
+    pub fn elapsed(self, now: float) -> float {
+        let end = if self.running() { now } else { self.ended }
+        return (end - self.started).max(0.0)
+    }
+
+    fn push(self, e: Entry) {
+        self.entries.push(e)
+        if self.entries.len() > ENTRY_CAP {
+            // keep the task text, drop the oldest after it
+            self.entries.remove(1)
+        }
+    }
+
+    /// Turns the streaming text into an entry.
+    fn flush(self) {
+        if !self.cur.trim().is_empty() {
+            self.push(Entry { kind: "text", text: self.cur.trim() })
+        }
+        self.cur = ""
+    }
+}
+
+pub enum Mode {
+    List
+    Detail
+}
+
+/// What a key led to.
+pub enum Step {
+    Idle
+    Close
+    /// Abort this child (`key`).
+    Kill(key: str)
+    /// The editor takes a steering line for this child now.
+    AskSteer(key: str)
+    /// The steering line was typed.
+    Send(key: str, text: str)
+}
+
+pub class Hub {
+    pub open: bool = false
+    pub recs: List[Rec] = []
+    pub mode: Mode = Mode.List
+    /// The selected row (by key, so a reorder keeps it), and the child shown in the detail view.
+    pub sel_key: str = ""
+    pub detail_key: str = ""
+    /// Non-empty while a steering line is typed for this child.
+    pub steer_key: str = ""
+    /// A one-line note under the rows (`not running`, `kill sent`).
+    pub msg: str = ""
+    next_seq: int = 0
+    /// Detail scroll: first shown line, or follow the end.
+    top: int = 0
+    follow: bool = true
+    cap: int = 10
+    total: int = 0
+}
+
+impl Hub {
+    pub fn new() -> Hub => Hub {}
+
+    /// Forgets every subagent (`/new`, `/resume`).
+    pub fn clear(self) {
+        self.recs = []
+        self.close()
+    }
+
+    pub fn show(self) {
+        self.open = true
+        self.mode = Mode.List
+        self.steer_key = ""
+        self.msg = ""
+        self.detail_key = ""
+        let o = self.ordered()
+        if self.find(self.sel_key).is_none() {
+            self.sel_key = if o.is_empty() { "" } else { o[0].key }
+        }
+    }
+
+    pub fn close(self) {
+        self.open = false
+        self.steer_key = ""
+        self.mode = Mode.List
+        self.msg = ""
+    }
+
+    pub fn find(self, key: str) -> Rec? {
+        for r in self.recs {
+            if r.key == key {
+                return some(r)
+            }
+        }
+        return none
+    }
+
+    pub fn running_count(self) -> int {
+        let mut n = 0
+        for r in self.recs {
+            if r.running() {
+                n += 1
+            }
+        }
+        return n
+    }
+
+    /// Running first (oldest start first), then finished, most recently ended first.
+    pub fn ordered(self) -> List[Rec] {
+        let run: List[Rec] = []
+        let done: List[Rec] = []
+        for r in self.recs {
+            if r.running() {
+                run.push(r)
+            } else {
+                done.push(r)
+            }
+        }
+        run.sort_by(fn(a: Rec, b: Rec) => a.seq - b.seq)
+        done.sort_by(
+            fn(a: Rec, b: Rec) => if a.ended > b.ended {
+                -1
+            } else if a.ended < b.ended {
+                1
+            } else {
+                b.seq - a.seq
+            },
+        )
+        run.extend(done)
+        return run
+    }
+
+    fn rec_for(self, key: str, agent: str, now: float, ctl: registry.Controls?) -> Rec {
+        if let some(r) = self.find(key) {
+            return r
+        }
+        self.next_seq += 1
+        let r = Rec { key: key, agent: agent, started: now, seq: self.next_seq }
+        if let some(c) = ctl {
+            if let some(h) = c.get(registry.id_of(key)) {
+                r.description = h.info.description
+                r.model = h.info.model
+                r.worktree = h.info.worktree
+                if !h.info.prompt.is_empty() {
+                    r.push(Entry { kind: "task", text: h.info.prompt })
+                }
+            }
+        }
+        self.recs.push(r)
+        return r
+    }
+
+    /// An event of the agent: only those of subagents matter. `ctl` supplies the description,
+    /// model and worktree when a child first shows up.
+    pub fn feed(self, ev: events.Event, now: float, ctl: registry.Controls?) {
+        match ev {
+            Subagent(id, agent, inner) => self.sub(id, agent, inner, now, ctl)
+            _                          => {}
+        }
+    }
+
+    fn sub(self, key: str, agent: str, ev: events.Event, now: float, ctl: registry.Controls?) {
+        if let Subagent(id2, agent2, inner) = ev {
+            self.sub("{key}/{id2}", agent2, inner, now, ctl)
+            return
+        }
+        let r = self.rec_for(key, agent, now, ctl)
+        match ev {
+            AgentStart => {
+                if !r.running() {
+                    // a second run of the same child (a structured retry)
+                    r.state = State.Running
+                    r.ended = 0.0
+                    r.killed = false
+                }
+            }
+            TextDelta(t) => {
+                r.cur = "{r.cur}{t}"
+                if r.cur.len() > TEXT_CAP {
+                    r.cur = r.cur[r.cur.len() - TEXT_CAP..]
+                }
+            }
+            ToolStart(c) => {
+                r.flush()
+                r.push(
+                    Entry {
+                        kind: "tool",
+                        text: "{c.name} {transcript.target_of(c.name, c.arguments)}".trim(),
+                        id: c.id,
+                    },
+                )
+            }
+            ToolEnd(c, res) => {
+                for e in r.entries {
+                    if e.kind == "tool" && e.id == c.id && e.status == 0 {
+                        e.status = if res.is_error { 2 } else { 1 }
+                        e.summary = transcript.summarize(
+                            c.name,
+                            c.arguments,
+                            res.content,
+                            res.is_error,
+                        )
+                        break
+                    }
+                }
+            }
+            TurnEnd(_, usage) => {
+                r.flush()
+                r.steps += 1
+                r.tok_in += usage.input
+                r.tok_out += usage.output
+            }
+            Retry(model, attempt, _, reason) => {
+                r.push(Entry { kind: "note", text: "retry {attempt} on {model}: {reason}" })
+            }
+            Warning(t) => r.push(Entry { kind: "note", text: t })
+            AgentEnd(o) => {
+                r.flush()
+                r.ended = now
+                r.steps = r.steps.max(o.steps)
+                r.tok_in = r.tok_in.max(o.usage.input)
+                r.tok_out = r.tok_out.max(o.usage.output)
+                match o.stop {
+                    Aborted => r.state = State.Cancelled
+                    Error | Length => {
+                        r.state = State.Failed
+                        r.error = o.reason or "error"
+                        r.push(Entry { kind: "note", text: "failed: {r.error}" })
+                    }
+                    _ => r.state = State.Done
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Notes that the user asked to kill `key` (an aborted end then reads `cancelled`).
+    pub fn mark_killed(self, key: str) {
+        if let some(r) = self.find(key) {
+            r.killed = true
+            r.push(Entry { kind: "note", text: "kill requested" })
+        }
+    }
+
+    /// Records a steering line sent to `key`.
+    pub fn mark_steered(self, key: str, text: str) {
+        if let some(r) = self.find(key) {
+            r.flush()
+            r.push(Entry { kind: "steer", text: text })
+        }
+    }
+
+    /// The row the keys act on: the open transcript's, else the selected row's.
+    pub fn target(self) -> Rec? {
+        if self.mode == Mode.Detail {
+            return self.find(self.detail_key)
+        }
+        return self.find(self.sel_key)
+    }
+
+    // ---- keys ----
+
+    fn move_sel(self, to: int) {
+        let o = self.ordered()
+        if o.is_empty() {
+            return
+        }
+        let mut i = 0
+        for (j, r) in o.enumerate() {
+            if r.key == self.sel_key {
+                i = j
+            }
+        }
+        let n = (i + to).max(0).min(o.len() - 1)
+        self.sel_key = o[n].key
+    }
+
+    pub fn key(self, k: term.Key) -> Step {
+        if k.ctrl || k.alt {
+            return Step.Idle
+        }
+        self.msg = ""
+        match k.code {
+            .Esc => {
+                if self.mode == Mode.Detail {
+                    self.mode = Mode.List
+                    return Step.Idle
+                }
+                return Step.Close
+            }
+            .Char(c) => {
+                if c == 'k' {
+                    return self.ask_kill()
+                }
+                if c == 's' {
+                    return self.ask_steer()
+                }
+                if c == 'q' {
+                    return Step.Close
+                }
+            }
+            _ => {}
+        }
+        if self.mode == Mode.Detail {
+            self.scroll_key(k)
+            return Step.Idle
+        }
+        match k.code {
+            .Up       => self.move_sel(-1)
+            .Down     => self.move_sel(1)
+            .PageUp   => self.move_sel(-5)
+            .PageDown => self.move_sel(5)
+            .Home     => self.move_sel(-100000)
+            .End      => self.move_sel(100000)
+            .Enter => {
+                if self.find(self.sel_key).is_some() {
+                    self.detail_key = self.sel_key
+                    self.mode = Mode.Detail
+                    self.follow = true
+                    self.top = 0
+                }
+            }
+            _ => {}
+        }
+        return Step.Idle
+    }
+
+    fn ask_kill(self) -> Step {
+        let r = self.target() or return Step.Idle
+        if !r.running() {
+            self.msg = "{r.key} is not running"
+            return Step.Idle
+        }
+        return Step.Kill(key: r.key)
+    }
+
+    fn ask_steer(self) -> Step {
+        let r = self.target() or return Step.Idle
+        if !r.running() {
+            self.msg = "{r.key} is not running"
+            return Step.Idle
+        }
+        self.steer_key = r.key
+        return Step.AskSteer(key: r.key)
+    }
+
+    /// The steering line was submitted; empty text sends nothing.
+    pub fn submit_steer(self, text: str) -> Step {
+        let key = self.steer_key
+        self.steer_key = ""
+        let t = text.trim()
+        if t.is_empty() || key.is_empty() {
+            return Step.Idle
+        }
+        return Step.Send(key: key, text: t)
+    }
+
+    /// Carries out a `Kill` or `Send` step through `ctl`; the note to show (empty for others).
+    pub fn act(self, step: Step, ctl: registry.Controls) -> str {
+        match step {
+            Kill(key) => {
+                if ctl.kill(registry.id_of(key)) {
+                    self.mark_killed(key)
+                    return "killing {key}"
+                }
+                return "{key} already ended"
+            }
+            Send(key, text) => {
+                if ctl.steer(registry.id_of(key), text) {
+                    self.mark_steered(key, text)
+                    return "steering {key}"
+                }
+                return "{key} already ended"
+            }
+            _ => return ""
+        }
+    }
+
+    pub fn cancel_steer(self) {
+        self.steer_key = ""
+    }
+
+    fn scroll_key(self, k: term.Key) {
+        let last = (self.total - self.cap).max(0)
+        let cur = if self.follow { last } else { self.top.min(last) }
+        let mut to = cur
+        match k.code {
+            .Up       => to = cur - 1
+            .Down     => to = cur + 1
+            .PageUp   => to = cur - self.cap.max(1)
+            .PageDown => to = cur + self.cap.max(1)
+            .Home     => to = 0
+            .End      => to = last
+            _         => return
+        }
+        to = to.max(0).min(last)
+        self.top = to
+        self.follow = to >= last
+    }
+
+    // ---- drawing ----
+
+    /// The panel as at most `room` rows of at most `w` columns.
+    pub fn render(
+        self,
+        w: int,
+        room: int,
+        st: viewkit.Style,
+        frame: int,
+        now: float,
+    ) -> List[str] {
+        if room < 1 {
+            return []
+        }
+        let boxed = room >= BOX_MIN_ROWS && w >= 40
+        let bw = w.min(110)
+        let inner = if boxed { bw - 4 } else { w }
+        let mut body: List[str] = []
+        let mut sel_line = 0
+        let mut title = ""
+        let mut hint = ""
+        let mut head: List[str] = []
+        if self.mode == Mode.Detail {
+            let r = self.find(self.detail_key)
+            if let some(rec) = r {
+                title = "{rec.key} {rec.agent}{if rec.description.is_empty() { "" } else { " · {rec.description}" }}"
+                head = self.detail_head(rec, inner, st, frame, now)
+                body = detail_lines(rec, inner, st)
+            }
+        } else {
+            let o = self.ordered()
+            title = "agents  {self.running_count()} running, {o.len() - self.running_count()} finished"
+            if o.is_empty() {
+                body.push(viewkit.paint(st, viewkit.Tone.Dim, "no subagents in this session yet"))
+            } else {
+                head.push(list_header(inner, st))
+                for r in o {
+                    if r.key == self.sel_key {
+                        sel_line = body.len()
+                    }
+                    for l in row_lines(r, r.key == self.sel_key, inner, st, frame, now) {
+                        body.push(l)
+                    }
+                }
+            }
+        }
+        if !self.steer_key.is_empty() {
+            hint = "type a message for {self.steer_key} · Enter sends · Esc cancels"
+        } else if self.mode == Mode.Detail {
+            hint = "↑↓ PgUp PgDn scroll · k kill · s steer · Esc back"
+        } else {
+            hint = "↑↓ select · Enter transcript · k kill · s steer · Esc close"
+        }
+        if !self.msg.is_empty() {
+            hint = self.msg
+        }
+        let chrome = if boxed { 4 } else { 2 } + head.len()
+        let cap = (room - chrome).max(1)
+        let mut from = 0
+        if self.mode == Mode.Detail {
+            self.cap = cap
+            self.total = body.len()
+            let last = (body.len() - cap).max(0)
+            from = if self.follow { last } else { self.top.min(last) }
+        } else if body.len() > cap {
+            from = (sel_line - cap / 2).max(0).min(body.len() - cap)
+        }
+        let to = (from + cap).min(body.len())
+        let more = if body.len() > cap {
+            let up = if from > 0 { "↑ {from} " } else { "" }
+            let down = if to < body.len() { "↓ {body.len() - to}" } else { "" }
+            "  {up}{down}".trim_end()
+        } else {
+            ""
+        }
+        let out: List[str] = []
+        if !boxed {
+            out.push(
+                viewkit.fit(viewkit.paint(st, viewkit.Tone.Bold, "  {title}{more}"), w),
+            )
+            for l in head {
+                out.push(viewkit.fit(l, w))
+            }
+            for i in from..to {
+                out.push(viewkit.fit(body[i], w))
+            }
+            out.push(viewkit.fit(viewkit.paint(st, viewkit.Tone.Dim, "  {hint}"), w))
+            return out
+        }
+        let bar = viewkit.paint(st, viewkit.Tone.Border, "│")
+        let line = fn(c: str) => "{bar} {viewkit.pad_to(viewkit.fit(c, inner), inner)} {bar}"
+        let rule = "─".repeat(bw - 2)
+        out.push(viewkit.paint(st, viewkit.Tone.Border, "╭{rule}╮"))
+        out.push(
+            line(
+                "{viewkit.paint(st, viewkit.Tone.Bold, viewkit.fit(title, inner - 2))}{viewkit.paint(st, viewkit.Tone.Dim, more)}",
+            ),
+        )
+        for l in head {
+            out.push(line(l))
+        }
+        for i in from..to {
+            out.push(line(body[i]))
+        }
+        out.push(line(viewkit.paint(st, viewkit.Tone.Dim, hint)))
+        out.push(viewkit.paint(st, viewkit.Tone.Border, "╰{rule}╯"))
+        return out
+    }
+
+    fn detail_head(
+        self,
+        r: Rec,
+        inner: int,
+        st: viewkit.Style,
+        frame: int,
+        now: float,
+    ) -> List[str] {
+        let out: List[str] = [
+            "{state_cell(r, st, frame)}  {viewkit.dur(r.elapsed(now))}  {r.steps} steps  {viewkit.tokens(r.tok_in)} in / {viewkit.tokens(r.tok_out)} out{if r.model.is_empty() { "" } else { "  {r.model}" }}",
+        ]
+        if !r.worktree.is_empty() {
+            out.push(viewkit.paint(st, viewkit.Tone.Dim, "worktree {r.worktree}"))
+        }
+        return out
+    }
+}
+
+// ---- rows ---------------------------------------------------------------------------------------
+
+const STATE_W = 11
+const AGENT_W = 9
+const MODEL_W = 14
+const TIME_W = 6
+const STEPS_W = 5
+const TOK_W = 11
+
+fn state_cell(r: Rec, st: viewkit.Style, frame: int) -> str {
+    return match r.state {
+        Running   => viewkit.paint(st, viewkit.Tone.Accent, "{viewkit.spinner(frame)} running")
+        Done      => viewkit.paint(st, viewkit.Tone.Ok, "✓ done")
+        Failed    => viewkit.paint(st, viewkit.Tone.Err, "✗ failed")
+        Cancelled => viewkit.paint(st, viewkit.Tone.Warn, "⊘ cancelled")
+    }
+}
+
+fn short_model(m: str) -> str {
+    let parts = m.split("/")
+    return parts[parts.len() - 1]
+}
+
+fn right(s: str, w: int) -> str => viewkit.pad_to("", w - viewkit.width(s)) + s
+
+/// Whether the model column fits next to a task column of at least 10.
+fn with_model(inner: int) -> bool => inner -
+    (2 + STATE_W + 1 + AGENT_W + 1 + TIME_W + 1 + STEPS_W + 1 + TOK_W + 1 + MODEL_W + 1) >=
+    10
+
+fn list_header(inner: int, st: viewkit.Style) -> str {
+    let m = with_model(inner)
+    let fixed = 2 + STATE_W + 1 + AGENT_W + 1 + TIME_W + 1 + STEPS_W + 1 + TOK_W + 1 + if m {
+        MODEL_W + 1
+    } else {
+        0
+    }
+    let task_w = (inner - fixed).max(4)
+    let h = "  {viewkit.pad_to("state", STATE_W)} {viewkit.pad_to("agent", AGENT_W)} {viewkit.pad_to("task", task_w)} {if m { viewkit.pad_to("model", MODEL_W) + " " } else { "" }}{right("time", TIME_W)} {right("steps", STEPS_W)} {right("in/out", TOK_W)}"
+    return viewkit.paint(st, viewkit.Tone.Dim, viewkit.fit(h, inner))
+}
+
+fn row_lines(
+    r: Rec,
+    selected: bool,
+    inner: int,
+    st: viewkit.Style,
+    frame: int,
+    now: float,
+) -> List[str] {
+    let m = with_model(inner)
+    let fixed = 2 + STATE_W + 1 + AGENT_W + 1 + TIME_W + 1 + STEPS_W + 1 + TOK_W + 1 + if m {
+        MODEL_W + 1
+    } else {
+        0
+    }
+    let task_w = (inner - fixed).max(4)
+    let mark = if selected { viewkit.paint(st, viewkit.Tone.Accent, "▌") } else { " " }
+    let desc = textutil.display_safe(if r.description.is_empty() { r.agent } else { r.description })
+    let tok = "{viewkit.tokens(r.tok_in)}/{viewkit.tokens(r.tok_out)}"
+    let cells = "{viewkit.pad_to(state_cell(r, st, frame), STATE_W)} {viewkit.pad_to(viewkit.fit(textutil.display_safe(r.agent), AGENT_W), AGENT_W)} {viewkit.pad_to(viewkit.fit(desc, task_w), task_w)} {if m { viewkit.pad_to(viewkit.fit(short_model(r.model), MODEL_W), MODEL_W) + " " } else { "" }}{right(viewkit.dur(r.elapsed(now)), TIME_W)} {right("{r.steps}", STEPS_W)} {right(tok, TOK_W)}"
+    let row = viewkit.fit("{mark} {cells}", inner)
+    let out: List[str] = []
+    if selected {
+        out.push(viewkit.band(st, ansi.Hue.Select, row, inner))
+    } else {
+        out.push(row)
+    }
+    if !r.worktree.is_empty() {
+        out.push(
+            viewkit.fit(viewkit.paint(st, viewkit.Tone.Dim, "    ⎇ {r.worktree}"), inner),
+        )
+    }
+    return out
+}
+
+/// The transcript of one subagent, wrapped to `w` columns.
+pub fn detail_lines(r: Rec, w: int, st: viewkit.Style) -> List[str] {
+    let out: List[str] = []
+    let para = fn(text: str, first: str, rest: str, tone: viewkit.Tone, max: int) {
+        let mut n = 0
+        let mut lead = first
+        for p in textutil.display_safe(text).split("\n") {
+            for l in viewkit.wrap(p, (w - viewkit.width(first)).max(4)) {
+                if n >= max {
+                    return
+                }
+                out.push(viewkit.fit("{lead}{viewkit.paint(st, tone, l)}", w))
+                lead = rest
+                n += 1
+            }
+        }
+    }
+    for e in r.entries {
+        match e.kind {
+            "task" => para(
+                e.text,
+                viewkit.paint(st, viewkit.Tone.AccentBold, "▸ "),
+                "  ",
+                viewkit.Tone.Dim,
+                6,
+            )
+            "text" => para(e.text, "  ", "  ", viewkit.Tone.Plain, 200)
+            "steer" => para(
+                e.text,
+                viewkit.paint(st, viewkit.Tone.Info, "» steer: "),
+                "         ",
+                viewkit.Tone.Info,
+                4,
+            )
+            "tool" => {
+                let (glyph, tone) = match e.status {
+                    1 => ("✓", viewkit.Tone.Ok)
+                    2 => ("✗", viewkit.Tone.Err)
+                    _ => ("⏵", viewkit.Tone.Accent)
+                }
+                let tail = if e.summary.is_empty() {
+                    ""
+                } else {
+                    "  {viewkit.paint(st, viewkit.Tone.Dim, textutil.display_safe(e.summary))}"
+                }
+                out.push(
+                    viewkit.fit(
+                        "  {viewkit.paint(st, tone, glyph)} {textutil.display_safe(e.text)}{tail}",
+                        w,
+                    ),
+                )
+            }
+            _ => para(e.text, "  ", "  ", viewkit.Tone.Dim, 4)
+        }
+    }
+    if !r.cur.trim().is_empty() {
+        para(r.cur.trim(), "  ", "  ", viewkit.Tone.Plain, 200)
+    }
+    if out.is_empty() {
+        out.push(viewkit.paint(st, viewkit.Tone.Dim, "nothing yet"))
+    }
+    return out
+}
