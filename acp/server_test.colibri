@@ -1312,3 +1312,22 @@ test "reject_always adds a deny rule for the suggested rule" {
     assert(!fs.exists("{dir}/2.txt"))
     finish(r)
 }
+
+test "_meta.outputSchema holds the answer to a schema: retry, then the value in the result's _meta" {
+    let script = Script { steps: [say("not json"), say(r#"{"n": 3}"#)] }
+    let r = rig(script, [])
+    let sid = open(r, here())
+    req(
+        r,
+        3,
+        "session/prompt",
+        "\{\"sessionId\":\"{sid}\",\"prompt\":[\{\"type\":\"text\",\"text\":\"count\"\}],\"_meta\":\{\"outputSchema\":\{\"type\":\"object\",\"required\":[\"n\"]\}\}\}",
+    )
+    let res = response(r, 3)
+    assert_eq(stop_reason(res), "end_turn")
+    let meta = (res.get("result") or jsonx.empty_obj()).get("_meta") or jsonx.empty_obj()
+    let so = meta.get("mora.structuredOutput") or jsonx.empty_obj()
+    assert_eq(so.get("valid").expect("valid").as_bool(), some(true))
+    assert_eq(jsonx.get_int(so.get("value") or jsonx.empty_obj(), "n"), some(3))
+    finish(r)
+}

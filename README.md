@@ -59,6 +59,8 @@ $ colibri build . -o mora && ./mora -p "..."                      # one executab
 | `--advisor P/M`, `--advisor-every turn\|tool_batch` | second model that reviews turns and injects guidance (also `advisor` in `config.json`) |
 | `--vision-model P/M` | model that describes images for models that cannot see them (also `vision.model` in `config.json`; see Images) |
 | `--orchestrator`, `--planner P/M[,..]`, `--executor P/M[,..]`, `--no-orchestrator` | planner/executor mode: a strong model plans and reviews, a cheap one edits (also `orchestrator` in `config.json`; `--planner`/`--executor` imply `--orchestrator`; a missing one is `--model`) |
+| `--output-schema FILE` | print mode: the final answer must be one JSON value matching this JSON Schema file (see [Structured results](#structured-results)) |
+| `--review-model P/M[,..]` | model of `mora review` and `/review` (see [Review](#review); also `review.model` in `config.json`) |
 | `--subagent-depth N` | levels of subagents the `task` tool allows (default 1; 0 removes the tool) |
 | `--base-url URL --wire openai\|anthropic --api-key-env VAR` | define the `--model` provider as any compatible endpoint (local servers, mocks) |
 
@@ -197,7 +199,7 @@ an unknown `/name` is sent unchanged. `mora config` lists everything that was di
 }
 ```
 
-Other sections: `web_search` (see [web_search tool](#web_search-tool)), `sandbox` (see [Sandbox](#sandbox)), `lsp`, `advisor`, `vision`,
+Other sections: `web_search` (see [web_search tool](#web_search-tool)), `sandbox` (see [Sandbox](#sandbox)), `lsp`, `advisor`, `review` (`{"model": "p/m"}`, see [Review](#review)), `vision`,
 `orchestrator`, `compaction`, `permissions` (see [Permissions](#permissions)).
 
 `/provider` in the interactive UI edits this file for you: pick a provider and a model (saved as
@@ -323,7 +325,7 @@ in `config.json`; "+ Add a custom provider…" runs a form, Esc cancels it; `/pr
 providers of `config.json`), `/settings` (interactive panel of the settings saved in `config.json`: Up/Down select,
 Left/Right change, Enter edits or picks, Space toggles, `r` resets, Esc closes), `/new`,
 `/resume` (sessions of this directory, newest first), `/undo`, `/retry`, `/rewind`, `/fork` (see
-Session tree, undo and checkpoints), `/compact [focus]`, `/permissions` (mode and rules with their source; Enter removes a session rule), `/todo`, `/copy` (last
+Session tree, undo and checkpoints), `/compact [focus]`, `/review [target] [-- instructions]` (see [Review](#review)), `/permissions` (mode and rules with their source; Enter removes a session rule), `/todo`, `/copy` (last
 answer to the clipboard through OSC 52), `/hotkeys`, `/quit` (`/exit`). Prompt templates appear as
 `/name` and skills as `/skill:name`. `@path` completes files of the project (`.gitignore`
 respected). `!cmd` runs a shell command with the bash tool, shows the output and adds it to the
@@ -1016,9 +1018,13 @@ name: reviewer
 description: Reviews a diff for bugs. Use after finishing a change.
 tools: read, grep, find, ls, mcp__files__*
 model: opencode-go/deepseek-v4.1-flash
+output_schema: {"type":"object","properties":{"bugs":{"type":"array"}},"required":["bugs"]}   # optional, one line
 ---
 You are a careful code reviewer. Report concrete bugs with file and line.
 ```
+
+`output_schema` (a one-line JSON object in the file, or the `task` call's `output_schema` parameter, which wins) holds the
+child to a JSON Schema: see [Structured results](#structured-results).
 
 ### Worktree isolation
 
@@ -1039,6 +1045,50 @@ says isolation needs git.
 `Bash` ... are mapped), `model` is `provider/model[,fallbacks]` or a bare id on the parent's provider
 (`inherit` = parent's), and the body replaces the default system prompt. A `model` argument of the
 `task` call overrides all of that.
+
+## Structured results
+
+`mora -p "..." --output-schema schema.json` makes the final answer a JSON value that matches the schema
+(Codex `--output-schema`). The schema file is read relative to `--cwd`. The instruction and the schema are
+appended to the **user turn** (the system prompt does not change, so the prompt cache stays warm). When
+the turn ends mora takes the JSON from the answer (bare, in a ```json fence, or the outermost `{...}`),
+validates it, and on a mismatch sends one follow-up listing the errors (`$.findings[0].priority: must be
+one of ...`) and retries once. stdout then holds only the JSON; with `--json` the event stream ends with
+`{"type":"structured_output","valid":true,"value":...}` (`"valid":false` plus `"errors"` on failure). If
+it still does not match, mora exits 1 with the errors on stderr. The model's raw text is not printed
+(`-v` shows it on stderr).
+
+The validator (`agent/structured.colibri`; Colibri's std `json` writes schemas but has no validator)
+supports `type` (also as an array), `properties`, `required`, `additionalProperties` (false or a
+schema), `items`, `enum`, `const`, `minItems`, `maxItems`, `minLength`, `maxLength`, `minimum`,
+`maximum`, `anyOf`, `oneOf`, `allOf` and local `$ref` into `$defs`; other keywords are ignored.
+
+The same holds for subagents: `task {prompt, output_schema: {...}}` (or `output_schema:` in an agent
+file's frontmatter) makes the child end with matching JSON (one retry); the tool result is exactly that
+JSON text, and on failure an error result that lists the validation errors and the last answer.
+
+ACP: `session/prompt` accepts `_meta.outputSchema` (a JSON Schema object); the response's
+`_meta["mora.structuredOutput"]` is `{"valid":true,"value":...}` or `{"valid":false,"errors":[...]}`.
+
+## Review
+
+`/review [target] [-- extra instructions]` in the interactive UI and `mora review [target] [--json]
+[-- extra instructions]` review code changes with a read-only reviewer subagent (the `task` machinery
+with an `output_schema`). Targets: none = uncommitted changes (staged, unstaged and untracked, against
+HEAD); `--base BRANCH` = the changes since the merge base with that branch; `--commit SHA` (or
+`mora review SHA`). The diff is computed with git and put in the reviewer's task; over about 200 KB it
+gets the file list and `git diff --stat` instead and reads the files itself. The reviewer has `read`,
+`grep`, `find`, `ls` and `bash` under the `plan` permission mode (reads and read-only commands only; no
+`write`/`edit`). It reports findings `{priority P0..P3, title, file, line, body}`, a verdict (`correct` /
+`needs changes`) and a summary. The `/review` transcript shows the findings by priority with
+`file:line`; `mora review` prints readable text, or the JSON (`{findings, verdict, summary}`, sorted)
+with `--json`. Tool activity is on stderr. The exit code is 0 whatever the findings (1 if the run itself
+failed, 130 if interrupted).
+
+Model: `--review-model`, else `review.model` in `config.json`, else the advisor model if one is
+configured, else the current model. The bundled prompt (focus on correctness, security and broken
+behaviour, evidence required, no style nits) can be replaced by `~/.mora/review.md` or, in a trusted
+project (see [Project trust](#project-trust)), `./.mora/review.md` (the project file wins).
 
 ## ACP server (`mora acp`)
 
@@ -1160,11 +1210,11 @@ ai/                     provider layer (imports only util): types, request, sse,
                         errors, stream (the entry point: prepare + stream)
 mcp/                    MCP client: jsonrpc (framing, SSE, result flattening), config, client (stdio + HTTP),
                         tools (McpTool, connect_all)
-subagent/               the task tool: agents (types, discovery), sessions (linked child sessions), worktree (git isolation), task_tool
+subagent/               the task tool: agents (types, discovery), sessions (linked child sessions), worktree (git isolation), task_tool, review (/review: diff targets, reviewer, report)
 acp/                    ACP server: proto (wire format and mapping), server (sessions, permissions, client fs); cli/acp_cmd wires it
 agent/                  the loop: tool (Tool interface), hooks, hookcfg/hookrun/cmdhooks (command hooks from hooks.json), permissions/permbash/permpath/permhooks (permission rules), store (SessionStore, MemoryStore),
                         events, provider (ModelBackend interface), loop (Agent), compaction, todo, ask (Asker interface),
-                        rules (stream rules), advisor, vision (images for text-only models), checkpoint (file checkpoints), rewind (undo / rewind types)
+                        rules (stream rules), structured (JSON Schema validator and the validate-and-retry driver), advisor, vision (images for text-only models), checkpoint (file checkpoints), rewind (undo / rewind types)
 memory/                 store.colibri: the memory JSONL files, search, prompt section
 tools/                  read write edit hashline bash (jobs, bash_jobs: background commands; sandbox: bwrap/Seatbelt) grep find ls todo ask_user web_fetch web_search look_at_image html, support (schemas, globs), all
 resources/              frontmatter, skills, context (AGENTS.md/CLAUDE.md), templates (slash commands), trust (project trust store and gate)

@@ -487,6 +487,51 @@ MORA_TRUST_ALL=1 mora -p "Read hello.txt and tell me what it says" --model mock/
 contains "$(last_tool_msg)" "hello from mora" && ok "--no-hooks" || bad "--no-hooks"
 rm -rf "$PROJ/.mora"
 
+echo "== structured output (--output-schema)"
+cat > "$WORK/schema.json" <<'JSON'
+{"type": "object", "properties": {"answer": {"type": "integer"}}, "required": ["answer"], "additionalProperties": false}
+JSON
+OUT="$(mora -p "what is the answer" --model mock/schema-retry --no-session --output-schema "$WORK/schema.json" 2>"$WORK/err_s1")"
+[ "$OUT" = '{"answer":42}' ] && ok "--output-schema prints only the validated JSON (after one retry)" || bad "output-schema stdout: $OUT / $(cat "$WORK/err_s1")"
+[ "$(req_query 'len(posts)')" = "2" ] && contains "$(req_query 'json.dumps(posts[-2]["body"]["messages"][-1]["content"])')" "Required output format" && ok "the schema went into the user turn" || bad "schema instruction"
+OUT="$(mora -p "what is the answer" --model mock/schema-retry --no-session --output-schema "$WORK/schema.json" --json 2>/dev/null | tail -1)"
+contains "$OUT" '"type":"structured_output"' && contains "$OUT" '"valid":true' && contains "$OUT" '"answer":42' && ok "--json ends with a structured_output event" || bad "structured_output event: $OUT"
+OUT="$(mora -p "x" --model mock/schema-bad --no-session --output-schema "$WORK/schema.json" 2>"$WORK/err_s2")"; RC=$?
+[ "$RC" = 1 ] && [ -z "$OUT" ] && contains "$(cat "$WORK/err_s2")" "does not match the output schema" && ok "a final mismatch exits 1 with the errors on stderr" || bad "schema failure: rc=$RC out=$OUT err=$(cat "$WORK/err_s2")"
+mora -p "x" --model mock/schema-retry --no-session --output-schema "$WORK/missing.json" >/dev/null 2>"$WORK/err_s3"; RC=$?
+[ "$RC" = 1 ] && contains "$(cat "$WORK/err_s3")" "--output-schema" && ok "an unreadable schema file is an error" || bad "missing schema file"
+
+echo "== review (mora review)"
+if command -v git >/dev/null 2>&1; then
+  REVPROJ="$WORK/revproj"
+  mkdir -p "$REVPROJ"
+  rgit() { git -C "$REVPROJ" -c user.email=t@example.com -c user.name=T -c commit.gpgsign=false "$@"; }
+  rgit init -q
+  printf 'def div(a, b):\n    return a / b\n' > "$REVPROJ/calc.py"
+  rgit add -A && rgit commit -q -m init
+  printf 'def div(a, b):\n    return a / b\n\ndef mul(a, b):\n    return a * b\n' > "$REVPROJ/calc.py"
+  rmora() { "$COLIBRI" run "$ROOT" -- --cwd "$REVPROJ" --base-url "$BASE" --api-key-env MOCK_KEY --no-lsp --no-memory --no-session "$@"; }
+  : > "$WORK/requests.jsonl"
+  OUT="$(rmora review --model mock/default --review-model mock/reviewmock 2>"$WORK/err_r1")"; RC=$?
+  [ "$RC" = 0 ] && contains "$OUT" "[P0] Division by zero" && contains "$OUT" "calc.py:2" && contains "$OUT" "Verdict: needs changes" && ok "mora review prints findings and a verdict" || bad "review: rc=$RC out=$OUT err=$(cat "$WORK/err_r1")"
+  FIRST="${OUT%%\[P2\]*}"
+  contains "$FIRST" "[P0]" && ok "findings are sorted by priority (P0 before P2)" || bad "review order: $OUT"
+  [ "$(req_query 'sorted(set(r["body"]["model"] for r in posts))')" = "['reviewmock']" ] && ok "--review-model picks the reviewer's model" || bad "review model: $(req_query 'sorted(set(r["body"]["model"] for r in posts))')"
+  contains "$(req_query 'json.dumps(posts[0]["body"]["messages"][-1]["content"])')" "+def mul" && ok "the reviewer was given the diff" || bad "review diff not in the prompt"
+  [ "$(req_query 'sorted(t["function"]["name"] for t in posts[0]["body"]["tools"])')" = "['bash', 'find', 'grep', 'ls', 'read']" ] && ok "the reviewer has read-only tools" || bad "reviewer tools: $(req_query 'sorted(t["function"]["name"] for t in posts[0]["body"]["tools"])')"
+  OUT="$(rmora review --json --model mock/default --review-model mock/reviewmock -- focus on crashes 2>/dev/null)"; RC=$?
+  [ "$RC" = 0 ] && contains "$OUT" '"verdict":"needs changes"' && contains "$(req_query 'json.dumps(posts[-2]["body"]["messages"][-1]["content"])')" "focus on crashes" && ok "mora review --json prints JSON; instructions after -- reach the reviewer" || bad "review --json: rc=$RC out=$OUT"
+  rgit add -A && rgit commit -q -m "add mul"
+  OUT="$(rmora review --model mock/default 2>/dev/null)"
+  contains "$OUT" "Nothing to review" && ok "a clean tree has nothing to review" || bad "clean review: $OUT"
+  OUT="$(rmora review --commit HEAD --model mock/default --review-model mock/reviewmock 2>/dev/null)"
+  contains "$OUT" "[P0] Division by zero" && ok "mora review --commit" || bad "review --commit: $OUT"
+  rmora review --commit nosuchcommit >/dev/null 2>"$WORK/err_r2"; RC=$?
+  [ "$RC" = 1 ] && contains "$(cat "$WORK/err_r2")" "not a commit" && ok "a bad review target is an error" || bad "review bad target: rc=$RC $(cat "$WORK/err_r2")"
+else
+  echo "  skip (git not found)"
+fi
+
 echo
 echo "e2e: $PASS passed, $FAIL failed"
 [ "$FAIL" = 0 ]

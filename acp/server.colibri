@@ -17,6 +17,7 @@ import agent.permissions
 import agent.loop
 import agent.provider
 import agent.store
+import agent.structured
 import agent.tool
 import acp.proto
 import ai.image
@@ -874,7 +875,48 @@ impl Server {
         s.cancelled = false
         s.turn += 1
         s.used = self.tick()
-        let outcome = s.agent.run_with_images(text, images)
+        // `_meta.outputSchema`: hold the answer to a JSON Schema (validated, one retry); the
+        // result comes back in the response's `_meta["mora.structuredOutput"]`.
+        let schema = (params.get("_meta") or jsonx.empty_obj()).get("outputSchema")
+        let mut structured_meta: json.Value? = none
+        let mut outcome = events.Outcome {
+            text: "",
+            stop: types.StopReason.Stop,
+            usage: types.Usage {},
+            steps: 0,
+        }
+        match schema {
+            some(sch) => {
+                if sch.kind() != "map" {
+                    s.running = false
+                    return self.reply_err(
+                        id,
+                        proto.INVALID_PARAMS,
+                        "_meta.outputSchema must be a JSON Schema object",
+                    )
+                }
+                let sent = [0]
+                let r = structured.drive(
+                    fn(m) {
+                        sent[0] += 1
+                        return s.agent.run_with_images(m, if sent[0] == 1 { images } else { [] })
+                    },
+                    text,
+                    sch,
+                )
+                outcome = r.outcome
+                let o = jsonx.obj()
+                if let some(v) = r.value {
+                    o.bool("valid", true)
+                    o.val("value", v)
+                } else if outcome.stop == types.StopReason.Stop {
+                    o.bool("valid", false)
+                    o.list("errors", r.errors.map(fn(e) => json.Value.str(e)))
+                }
+                structured_meta = some(o.build())
+            }
+            none => outcome = s.agent.run_with_images(text, images)
+        }
         s.running = false
         // After `session/cancel` the answer is always `cancelled` (what the client asked for),
         // whatever way the run ended.
@@ -887,6 +929,11 @@ impl Server {
             some(reason) => {
                 let r = jsonx.obj()
                 r.str("stopReason", reason)
+                if let some(m) = structured_meta {
+                    let meta = jsonx.obj()
+                    meta.val("mora.structuredOutput", m)
+                    r.val("_meta", meta.build())
+                }
                 self.reply_ok(id, r.build())
             }
             none => self.reply_err(

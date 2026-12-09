@@ -22,6 +22,11 @@ streaming SSE, plus GET /v1/models. The model name picks a behaviour:
   delegate (openai wire) calls the `task` tool; the subagent (a request whose system prompt says "You are a subagent")
            answers "child report"; the parent then quotes the task result
 
+  schema-retry  (openai wire) answers prose first; after a "did not match the required JSON Schema" follow-up
+           it answers a fenced {"answer": 42}
+  schema-bad    (openai wire) always answers prose
+  reviewmock    (openai wire) a reviewer: first answers an invalid review, after the follow-up a valid one
+
   rule     streams "FORBIDDEN" in the text, slowly; once a request carries a stream-rule reminder
            it answers "Followed the rule." (logs an ABORT line when the client closed the stream)
   advised  calls `read`; once a request carries an "Advisor:" reminder it answers "Heeded advice."
@@ -198,6 +203,20 @@ class Handler(BaseHTTPRequestHandler):
             except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                 log({"method": "ABORT"})
             return
+        if model in ("schema-retry", "schema-bad", "reviewmock") and wire == "openai":
+            self.sse_start()
+            retried = "did not match the required JSON Schema" in dump
+            if model == "schema-retry":
+                self.emit_text(wire, ['```json\n{"answer": 42}\n```' if retried else "Forty-two, I think."], usage=True)
+            elif model == "schema-bad":
+                self.emit_text(wire, ["Still prose."], usage=True)
+            else:
+                good = {"findings": [
+                    {"priority": "P2", "title": "Minor thing", "file": "calc.py", "line": 3, "body": "A smaller problem."},
+                    {"priority": "P0", "title": "Division by zero", "file": "calc.py", "line": 2, "body": "div() crashes\nwhen b is 0."}],
+                    "verdict": "needs changes", "summary": "One crash."}
+                self.emit_text(wire, [json.dumps(good) if retried else '{"verdict": "maybe"}'], usage=True)
+            return self.sse_end()
         if model.startswith("plain") and wire == "openai":
             users = sum(1 for m in body["messages"] if m.get("role") == "user")
             self.sse_start()

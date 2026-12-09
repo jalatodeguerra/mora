@@ -22,6 +22,7 @@ import cli.app as cli_app
 import cli.attach
 import cli.config
 import resources.templates
+import subagent.review
 import session.jsonl
 import tools.bash
 import tui.ansi
@@ -72,6 +73,8 @@ pub enum Msg {
     KeyChecked(id: str, seq: int, probe: providers.KeyProbe)
     /// A `/compact` finished (`error` set when it failed).
     CompactDone(error: str?)
+    /// A `/review` finished: the markdown report, or the error.
+    ReviewDone(report: str?, error: str?)
     /// A `!cmd` finished.
     ShellDone(cmd: str, send: bool, output: str, failed: bool)
     /// The `@` file list is ready.
@@ -281,6 +284,50 @@ fn compact_job(agent: loop.Agent, focus: str, ch: Channel[Msg]) {
     match agent.compact(focus) {
         ok(_)  => ch.send(Msg.CompactDone(error: none))
         err(e) => ch.send(Msg.CompactDone(error: some("{e}")))
+    }
+}
+
+/// The `/review` job: diff, reviewer subagent, report.
+fn review_job(b: cli_app.Built, words: List[str], ab: abort.Abort, ch: Channel[Msg]) {
+    let req = match review.parse_request(words) {
+        ok(r) => r
+        err(e) => {
+            ch.send(Msg.ReviewDone(report: none, error: some(e.message())))
+            return
+        }
+    }
+    let diff = match review.build_diff(b.cwd, req.target) {
+        ok(d) => d
+        err(e) => {
+            ch.send(Msg.ReviewDone(report: none, error: some(e.message())))
+            return
+        }
+    }
+    if diff.is_empty() {
+        ch.send(
+            Msg.ReviewDone(
+                report: some("Nothing to review: {req.target.label()} has no changes."),
+                error: none,
+            ),
+        )
+        return
+    }
+    let reviewer = match b.reviewer() {
+        ok(t) => t
+        err(e) => {
+            ch.send(Msg.ReviewDone(report: none, error: some(e.message())))
+            return
+        }
+    }
+    let ctx = tool.ToolContext {
+        cwd: b.cwd,
+        abort: ab,
+        session_id: b.session_id,
+        routing_id: b.session_id,
+    }
+    match review.run(reviewer, ctx, diff, req.extra, req.model or b.review_model()) {
+        ok(r)  => ch.send(Msg.ReviewDone(report: some(review.render_markdown(r)), error: none))
+        err(e) => ch.send(Msg.ReviewDone(report: none, error: some(e.message())))
     }
 }
 
@@ -650,6 +697,7 @@ impl Ui {
                 self.after_idle()
             }
             ShellDone(cmd, send, output, failed) => self.on_shell_done(cmd, send, output, failed)
+            ReviewDone(report, error)            => self.on_review_done(report, error)
         }
     }
 
@@ -1092,7 +1140,10 @@ impl Ui {
             match task.select([self.ch], timeout: 0.1) {
                 some((_, some(m))) => {
                     match m {
-                        Agent(_) | Done(_) | CompactDone(_) | ShellDone(_, _, _, _) => self.handle(
+                        Agent(_) | Done(_) | CompactDone(_) | ShellDone(_, _, _, _) | ReviewDone(
+                            _,
+                            _,
+                        ) => self.handle(
                             m,
                         )
                         Ask(_, reply) => reply.send(ask.Answer.Dismissed)
@@ -1635,6 +1686,11 @@ impl Ui {
             "fork" => {
                 if self.need_idle("/fork") {
                     self.fork_session()
+                }
+            }
+            "review" => {
+                if self.need_idle("/review") {
+                    self.start_review(args)
                 }
             }
             "compact" => {
@@ -3024,6 +3080,31 @@ impl Ui {
             viewkit.paint(self.st, viewkit.Tone.AccentBold, "$ {cmd}"),
         )
         let _ = go shell_job(self.b.cwd, cmd, send, ab, self.ch)
+    }
+
+    fn start_review(self, args: str) {
+        let words = args.split(" ").filter(fn(w) => !w.is_empty())
+        self.busy = "review"
+        self.busy_label = "reviewing"
+        self.busy_start = time.now()
+        let ab = abort.Abort.new()
+        self.shell_abort = some(ab)
+        let _ = go review_job(self.b, words, ab, self.ch)
+    }
+
+    fn on_review_done(self, report: str?, error: str?) {
+        self.busy = ""
+        self.shell_abort = none
+        if let some(e) = error {
+            if e.starts_with("[aborted]") {
+                self.notice(transcript.Level.Dim, "review aborted")
+            } else if !self.aborting {
+                self.notice(transcript.Level.Error, "review failed: {e}")
+            }
+        } else if let some(r) = report {
+            self.commit_items([transcript.Item.Assistant(text: r, skip: 0)])
+        }
+        self.after_idle()
     }
 
     fn on_shell_done(self, cmd: str, send: bool, output: str, failed: bool) {
