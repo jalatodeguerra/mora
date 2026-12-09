@@ -63,6 +63,13 @@ impl tool.Tool for GrepTool {
         let root = support.resolve(ctx.cwd, p)
         let files: List[(str, str)] = []
         if fs.is_file(root) {
+            if ctx.read_hidden(root) {
+                return ok(
+                    tool.ToolResult.error(
+                        "Cannot search `{p}`: reading it is denied by a permission rule",
+                    ),
+                )
+            }
             files.push((p, root))
         } else {
             let all = match fs.walk(root) {
@@ -71,6 +78,9 @@ impl tool.Tool for GrepTool {
             }
             for rel in all {
                 if support.is_ignored(rel) || !fs.is_file("{root}/{rel}") {
+                    continue
+                }
+                if ctx.read_hidden("{root}/{rel}") {
                     continue
                 }
                 if let some(g) = glob {

@@ -1232,9 +1232,14 @@ pub fn crude_parts(cmd: str) -> List[str] {
 /// (`git push *`, `npm run *`), or just the command with `*` when the second word is a flag or a
 /// path, or the exact command for a single word.
 pub fn suggest(part: Part) -> str {
-    let w = command_words(part)
-    if w.is_empty() {
-        return part.text
+    // only safe variables may precede the command of a rule (the same reduction allow rules get)
+    let k = strip_wrappers(part.words, false)
+    if k < 0 || k >= part.words.len() {
+        return ""
+    }
+    let w = part.words[k..part.words.len()]
+    if dynamic(part.raws[k]) || NEVER_SUGGEST.contains(base_name(w[0])) {
+        return ""
     }
     if w.len() == 1 {
         return w[0]
@@ -1250,6 +1255,23 @@ pub fn suggest(part: Part) -> str {
     }
     return "{w[0]} *"
 }
+
+/// Commands that run whatever they are given: a rule for them would allow everything.
+const NEVER_SUGGEST = [
+    "sh",
+    "bash",
+    "zsh",
+    "dash",
+    "ksh",
+    "fish",
+    "eval",
+    "exec",
+    "env",
+    "sudo",
+    "doas",
+    "su",
+    "xargs",
+]
 
 // ---- hard blocklist -------------------------------------------------------------------------------
 

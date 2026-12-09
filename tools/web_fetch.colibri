@@ -43,17 +43,44 @@ pub fn check_url(u: str) -> Result[str] {
     return ok(u.trim())
 }
 
-/// GETs `u` following redirects and reads at most `max_bytes` of the body, giving up after
-/// `timeout` seconds in total. Meant to run in a coroutine so it can be cancelled.
-pub fn fetch(u: str, timeout: float, max_bytes: int) -> Result[Fetched] {
+/// The most redirects `fetch` follows.
+const MAX_HOPS = 10
+
+/// GETs `u` following redirects (each hop is checked with `guard`, which gives the reason a
+/// request must not be made) and reads at most `max_bytes` of the body, giving up after `timeout`
+/// seconds in total. Meant to run in a coroutine so it can be cancelled.
+pub fn fetch(
+    u: str,
+    timeout: float,
+    max_bytes: int,
+    guard: fn(str) -> str? = fn(x) => none,
+) -> Result[Fetched] {
     let client = http.client()
     client.set_timeout(timeout)
-    client.set_max_redirects(10)
+    // redirects are followed here, one hop at a time, so every address is checked
+    client.set_max_redirects(0)
     let opts = http.options()
     opts.headers["User-Agent"] = "mora-web-fetch/0.1"
     opts.headers["Accept"] = "text/html,text/markdown,text/plain,application/json;q=0.9,*/*;q=0.5"
     let started = time.now()
-    let resp = client.request_stream("GET", u, opts)?
+    let mut target = u
+    let mut hops = 0
+    let mut resp = client.request_stream("GET", target, opts)?
+    while resp.status >= 300 && resp.status < 400 && hops < MAX_HOPS {
+        let loc = resp.headers.get("location") or ""
+        if loc.is_empty() {
+            break
+        }
+        resp.body.close()
+        let next = url.join(target, loc)?
+        check_url(next)?
+        if let some(why) = guard(next) {
+            return err("redirect to {next} was not followed: {why}")
+        }
+        target = next
+        hops += 1
+        resp = client.request_stream("GET", target, opts)?
+    }
     defer resp.body.close()
     let buf = BytesBuilder()
     let mut cut = false
@@ -255,7 +282,7 @@ impl tool.Tool for WebFetchTool {
         if ctx.abort.is_aborted() {
             return ok(tool.ToolResult.error("[aborted]"))
         }
-        let job = go fetch(u, float(timeout), MAX_BODY_BYTES)
+        let job = go fetch(u, float(timeout), MAX_BODY_BYTES, ctx.url_blocked)
         let token = ctx.abort.on_abort(fn() { job.cancel() })
         defer ctx.abort.remove(token)
         let joined = job.join_result()

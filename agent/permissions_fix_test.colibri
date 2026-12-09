@@ -375,3 +375,24 @@ test "the engine stays fast on hostile input" {
     let big = "ls a; ".repeat(70000)
     assert_eq(b(e, big), "ask")
 }
+
+test "P3: a redirect hop is judged by the domain rules" {
+    let e = eng(
+        permissions.Mode.Default,
+        ["WebFetch(domain:good.example)"],
+        ["WebFetch(domain:evil.example)"],
+    )
+    assert(e.url_blocked("https://good.example/x").is_none())
+    assert(e.url_blocked("https://evil.example/x").is_some())
+    assert(e.url_blocked("https://other.example/x").is_some())
+    assert(eng(permissions.Mode.Bypass, [], []).url_blocked("https://other.example/").is_none())
+}
+
+test "P2: read_denied tells the search tools what to leave out" {
+    let e = eng(permissions.Mode.Default, [], ["Read(.env)", "Read(/secrets/**)"])
+    assert(e.read_denied("/w/proj/.env"))
+    assert(e.read_denied("/w/proj/app/.ENV"))
+    assert(e.read_denied("/w/proj/secrets/key.pem"))
+    assert(!e.read_denied("/w/proj/src/a.rs"))
+    assert(!eng(permissions.Mode.Default, [], []).read_denied("/w/proj/.env"))
+}

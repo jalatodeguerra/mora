@@ -557,6 +557,21 @@ impl Engine {
         return self.first_rule(Kind.Deny, c, fn(r, s) => self.path_accept(p, r, s)).is_some()
     }
 
+    /// Why a redirect of `web_fetch` to `url` must not be followed: a deny rule covers it, or it
+    /// would need a question (the model can fetch the new address itself, which asks).
+    pub fn url_blocked(self, url: str) -> str? {
+        let call = types.ToolCall {
+            id: "redirect",
+            name: "web_fetch",
+            arguments: "{{\"url\": {json.Value.str(url).to_json() or "\"\""}}}",
+        }
+        return match self.decide(call) {
+            Allow        => none
+            Ask(why, _)  => some("{why}; fetch that address directly to be asked")
+            Deny(reason) => some(reason)
+        }
+    }
+
     fn decide_fetch(self, call: types.ToolCall, c: Call) -> Verdict {
         let host = domain_of(c.url or "")
         let accept = fn(r: Rule, s: str) => domain_rule_matches(s, host)
@@ -861,9 +876,10 @@ impl Engine {
             if mode == "accept_edits" && self.workspace_fs_command(part, was_moved) {
                 continue
             }
+            let rule_text = permbash.suggest(part)
             return Verdict.Ask(
                 why: "`{part.text}` needs your approval",
-                suggestion: "Bash({permbash.suggest(part)})",
+                suggestion: if rule_text.is_empty() { "" } else { "Bash({rule_text})" },
             )
         }
         return Verdict.Allow

@@ -98,6 +98,14 @@ pub interface Hooks {
 
     /// Called before compaction (`trigger`: `manual` or `auto`); `some(reason)` blocks it.
     fn on_pre_compact(self, trigger: str, instructions: str) -> str? => none
+
+    /// Whether the file `path` (absolute) must stay hidden from the file and directory search
+    /// tools (`grep`, `find`, `ls`): a `Read` deny rule covers it.
+    fn read_hidden(self, path: str) -> bool => false
+
+    /// Why a request to `url` (a redirect hop of `web_fetch`) must not be made without asking, or
+    /// none.
+    fn url_blocked(self, url: str) -> str? => none
 }
 
 /// The hooks that do nothing.
@@ -185,6 +193,24 @@ impl Hooks for Chain {
             return AfterTool.Replace(current)
         }
         return AfterTool.Keep
+    }
+
+    fn read_hidden(self, path: str) -> bool {
+        for h in self.items {
+            if h.read_hidden(path) {
+                return true
+            }
+        }
+        return false
+    }
+
+    fn url_blocked(self, url: str) -> str? {
+        for h in self.items {
+            if let some(r) = h.url_blocked(url) {
+                return some(r)
+            }
+        }
+        return none
     }
 
     fn transform_context(self, messages: List[types.Message]) -> List[types.Message] {

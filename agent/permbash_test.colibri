@@ -316,3 +316,13 @@ test "the parser is linear and capped" {
     let tick = "`ls ".repeat(501)
     assert(permbash.parse("echo {tick}").broken)
 }
+
+test "suggested rules strip only safe variables and never cover shells" {
+    assert_eq(permbash.suggest(permbash.parse("LANG=C npm run build").parts[0]), "npm run *")
+    assert_eq(permbash.suggest(permbash.parse("FOO=1 npm run build").parts[0]), "")
+    assert_eq(permbash.suggest(permbash.parse("PATH=. make").parts[0]), "")
+    assert_eq(permbash.suggest(permbash.parse("bash -c 'make'").parts[0]), "")
+    assert_eq(permbash.suggest(permbash.parse("sudo make install").parts[0]), "")
+    assert_eq(permbash.suggest(permbash.parse("$X run").parts[0]), "")
+    assert_eq(permbash.suggest(permbash.parse("timeout 5 npm test").parts[0]), "npm test *")
+}
