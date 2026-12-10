@@ -1545,6 +1545,13 @@ pub fn build(
         io.eprintln(perms.notice)
     }
     let agent_hooks = hooks.Chain { items: [cmd_hooks.hooks, perms.hooks, lsp_setup.hooks] }
+    // Before `task` takes its copy of the tool list: a child must carry the parent's exact tool
+    // definitions (a shared prompt-cache prefix), so it gets this tool too. On without a person at
+    // the terminal (print mode), off in the interactive UI unless the config says
+    // `tools.report_problem`.
+    if report_problem.enabled(cfg.tools_report_problem, asker.is_some()) {
+        tool_list.push(report_problem.ReportProblemTool.for_project(home, cwd))
+    }
     let (mcp_clients, mcp_blocked, task_found) = add_ecosystem_tools(
         tool_list,
         parsed,
@@ -1571,11 +1578,6 @@ pub fn build(
     // after the `task` tool took its copy of the tool list: subagents cannot ask the user
     if let some(a) = asker {
         tool_list.push(ask_user.AskUserTool { asker: a })
-    }
-    // on without a person at the terminal (print mode), off in the interactive UI unless the
-    // config says `tools.report_problem`
-    if report_problem.enabled(cfg.tools_report_problem, asker.is_some()) {
-        tool_list.push(report_problem.ReportProblemTool.for_project(home, cwd))
     }
     if let some(o) = orch {
         // after the `task` tool took its copy of the tools: subagents never orchestrate

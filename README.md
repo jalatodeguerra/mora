@@ -1671,7 +1671,7 @@ with an `output_schema`). Targets: none = uncommitted changes (staged, unstaged 
 HEAD); `--base BRANCH` = the changes since the merge base with that branch; `--commit SHA` (or
 `mora review SHA`). The diff is computed with git and put in the reviewer's task; over about 200 KB it
 gets the file list and `git diff --stat` instead and reads the files itself. The reviewer has `read`,
-`grep`, `find`, `ls` and `bash` under the `plan` permission mode (reads and read-only commands only; no
+`grep`, `find`, `ls` (full preset only; under `lean`, the default, `bash` does the searches) and `bash` under the `plan` permission mode (reads and read-only commands only; no
 `write`/`edit`). It reports findings `{priority P0..P3, title, file, line, body}`, a verdict (`correct` /
 `needs changes`) and a summary. The `/review` transcript shows the findings by priority with
 `file:line`; `mora review` prints readable text, or the JSON (`{findings, verdict, summary}`, sorted)
