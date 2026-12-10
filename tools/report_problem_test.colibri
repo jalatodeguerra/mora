@@ -14,11 +14,13 @@ fn run(
     body: str,
     got: List[events.ProblemReport],
     red: redact.Redactor = redact.Redactor.new(),
+    session_dir: str = "",
 ) -> tool.ToolResult {
     let ctx = tool.ToolContext {
         cwd: cwd,
         abort: abort.Abort.new(),
         session_id: "s1",
+        session_dir: session_dir,
         redact: fn(s) => red.apply(s),
         on_problem: fn(k, s, d) {
             got.push(events.ProblemReport { kind: k, summary: s, details: d })
@@ -64,14 +66,90 @@ test "an untrusted project gets the line in the session's folder under the mora 
     fs.create_dir(proj).expect("dir")
     let t = rp.ReportProblemTool { home: home, trusted: false }
     let got: List[events.ProblemReport] = []
-    let r = run(t, proj, r#"{"kind":"credential","summary":"API key rejected"}"#, got)
+    let sdir = "{home}/sessions/p/s1.d"
+    let r = run(
+        t,
+        proj,
+        r#"{"kind":"credential","summary":"API key rejected"}"#,
+        got,
+        session_dir: sdir,
+    )
     assert(!r.is_error)
     assert(!fs.exists("{proj}/.mora"))
-    let file = t.log_path(proj, "s1")
-    assert(file.starts_with(home))
-    assert(file.ends_with("/s1.d/problems.jsonl"))
-    assert(fs.read(file).expect("file").contains("API key rejected"))
+    assert(fs.read("{sdir}/problems.jsonl").expect("file").contains("API key rejected"))
     assert_eq(got.len(), 1)
+}
+
+test "without a session nothing is written but the event is kept" {
+    let root = fs.make_temp_dir("mora-prob-").expect("tmp")
+    let proj = "{root}/proj"
+    fs.create_dir(proj).expect("dir")
+    let t = rp.ReportProblemTool { home: "{root}/home", trusted: false }
+    let got: List[events.ProblemReport] = []
+    let r = run(t, proj, r#"{"kind":"other","summary":"no session"}"#, got)
+    assert(!r.is_error)
+    assert_eq(got.len(), 1)
+    assert(!fs.exists("{root}/home"))
+    assert(!fs.exists("{proj}/.mora"))
+}
+
+test "a new .mora gets a .gitignore of *, an existing one is left alone" {
+    let root = fs.make_temp_dir("mora-prob-").expect("tmp")
+    let fresh = "{root}/fresh"
+    fs.create_dir(fresh).expect("dir")
+    let t = rp.ReportProblemTool { home: "{root}/home", trusted: true }
+    let got: List[events.ProblemReport] = []
+    let _ = run(t, fresh, r#"{"kind":"other","summary":"x"}"#, got)
+    assert_eq(fs.read("{fresh}/.mora/.gitignore").expect("ignore"), "*\n")
+    let old = "{root}/old"
+    fs.create_dir("{old}/.mora").expect("dir")
+    fs.write("{old}/.mora/rules.md", "keep").expect("w")
+    let _ = run(t, old, r#"{"kind":"other","summary":"x"}"#, got)
+    assert(!fs.exists("{old}/.mora/.gitignore"))
+    assert(fs.exists("{old}/.mora/problems.jsonl"))
+}
+
+test "a symlinked .mora or problems file is not written through" {
+    let root = fs.make_temp_dir("mora-prob-").expect("tmp")
+    let outside = "{root}/outside"
+    fs.create_dir(outside).expect("dir")
+    let t = rp.ReportProblemTool { home: "{root}/home", trusted: true }
+    let got: List[events.ProblemReport] = []
+    // .mora is a link
+    let a = "{root}/a"
+    fs.create_dir(a).expect("dir")
+    fs.symlink(outside, "{a}/.mora").expect("link")
+    let sa = "{root}/sa"
+    let _ = run(t, a, r#"{"kind":"other","summary":"x"}"#, got, session_dir: sa)
+    assert(!fs.exists("{outside}/problems.jsonl"))
+    assert(fs.exists("{sa}/problems.jsonl"))
+    // the file is a link
+    let b = "{root}/b"
+    fs.create_dir("{b}/.mora").expect("dir")
+    fs.write("{outside}/target", "").expect("w")
+    fs.symlink("{outside}/target", "{b}/.mora/problems.jsonl").expect("link")
+    let sb = "{root}/sb"
+    let _ = run(t, b, r#"{"kind":"other","summary":"x"}"#, got, session_dir: sb)
+    assert_eq(fs.read("{outside}/target").expect("t"), "")
+    assert(fs.exists("{sb}/problems.jsonl"))
+}
+
+test "a secret that straddles the clip boundary is masked before the clip" {
+    let root = fs.make_temp_dir("mora-prob-").expect("tmp")
+    let proj = "{root}/proj"
+    fs.create_dir(proj).expect("dir")
+    let t = rp.ReportProblemTool { home: "{root}/home", trusted: true }
+    let got: List[events.ProblemReport] = []
+    let secret = "zq9-straddling-secret-value"
+    let red = redact.Redactor.with_values([secret])
+    // the secret starts 10 bytes before the summary limit
+    let pad = "a".repeat(rp.MAX_SUMMARY - 10)
+    let dpad = "b".repeat(rp.MAX_DETAILS - 10)
+    let body = "{{\"kind\":\"other\",\"summary\":\"{pad}{secret}\",\"details\":\"{dpad}{secret}\"}}"
+    let _ = run(t, proj, body, got, red)
+    assert(!got[0].summary.contains("zq9"))
+    assert(!got[0].details.contains("zq9"))
+    assert(!fs.read("{proj}/.mora/problems.jsonl").expect("file").contains("zq9"))
 }
 
 test "secrets are masked in the file and in the event" {

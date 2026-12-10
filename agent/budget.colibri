@@ -2,10 +2,12 @@
 ///
 /// A run can have a wall-clock limit and a turn limit (model calls). The model is told about a
 /// limit once at the start and again when 50%, 75% and 90% of it are used; it is also told when
-/// the context window first reaches 75% and 90%. A notice is a `<system-reminder>` user message
+/// the context window first reaches 75% and 90% (when compaction is on, only marks below the
+/// size at which it starts; once per session, again after the context shrank). A notice is a `<system-reminder>` user message
 /// appended right before a model call, so the cached prefix of the conversation never changes.
 /// Without limits and with a context that is not nearly full nothing is ever said. The hard
 /// limits themselves are enforced by the agent loop; the notices are the soft part.
+import json
 import str
 
 /// The limits of one run. `none`: no limit (and no notices for it).
@@ -71,6 +73,16 @@ pub fn parse_duration(s: str) -> float? {
     return some(total)
 }
 
+/// A limit from a JSON value: a number of seconds (whole or fractional) or a duration string.
+/// `none` for anything else, zero and negative numbers (the caller treats `null` as no limit).
+pub fn duration_from_json(v: json.Value) -> float? {
+    if let some(t) = v.as_str() {
+        return parse_duration(t)
+    }
+    let secs = v.as_float() or return none
+    return if secs > 0.0 { some(secs) } else { none }
+}
+
 /// A duration for the model and for messages: `45s`, `7m 30s`, `1h 30m`.
 pub fn format_duration(secs: float) -> str {
     let n = if secs < 0.0 { 0 } else { int(secs + 0.5) }
@@ -134,24 +146,56 @@ fn context_text(mark: int, tokens: int, window: int, compaction_on: bool) -> str
     return "Context: about {mark}% of the context window is used ({tokens} of {window} tokens). {how}"
 }
 
-/// Which notices of one run were already given. Create one per run.
+/// The line that restates the limits after the context was compacted (the summary may have lost
+/// the start notice): what is used and what remains.
+fn status_text(l: Limits, elapsed: float, steps: int) -> str {
+    let have: List[str] = []
+    if let some(total) = l.time_secs {
+        let left = if total > elapsed { total - elapsed } else { 0.0 }
+        have.push(
+            "time {format_duration(elapsed)} of {format_duration(total)} used ({format_duration(left)} remaining)",
+        )
+    }
+    if let some(n) = l.turns {
+        have.push("model calls {steps} of {n} used ({n - steps} remaining)")
+    }
+    return "Limits after compaction: {have.join("; ")}."
+}
+
+/// Which notices of one run were already given. Create one per run. The context mark outlives
+/// the run: the agent hands it to each new tracker and keeps the tracker's last value, so a
+/// session that sits at 80% of its window is told once, not at every prompt.
 pub class Tracker {
     /// When the run started (the agent's clock, seconds).
     pub started: float = 0.0
     announced: bool = false
     time_mark: int = 0
     turn_mark: int = 0
-    ctx_mark: int = 0
+    /// The highest context mark already said (0: none); it falls back when the context shrinks.
+    pub ctx_mark: int = 0
 }
 
 impl Tracker {
-    /// A tracker for a run that started at `now`.
-    pub fn new(now: float) -> Tracker => Tracker { started: now }
+    /// This tracker for the run that continues the one it was made for: the clock and the time
+    /// marks go on, the turn count starts again, `ctx_mark` is the session's.
+    pub fn continued(self, ctx_mark: int) -> Tracker {
+        self.turn_mark = 0
+        self.ctx_mark = ctx_mark
+        return self
+    }
+
+    /// A tracker for a run that started at `now`; `ctx_mark` is the context mark the session
+    /// has already said.
+    pub fn new(now: float, ctx_mark: int = 0) -> Tracker {
+        return Tracker { started: now, ctx_mark: ctx_mark }
+    }
 
     /// The reminder to append before the next model call, or none. `elapsed` is the seconds the
     /// run has taken, `steps` the model calls made so far, `tokens` the estimated context size and
-    /// `window` the context window. Each notice comes once; when several marks were crossed since
-    /// the last check only the highest is said.
+    /// `window` the context window. `compact_at` is the size at which the agent compacts by
+    /// itself (`none`: it never does): context marks at or above it are not said, compaction
+    /// handles that. `compacted`: the context was compacted since the last check. Each notice
+    /// comes once; when several marks were crossed since the last check only the highest is said.
     pub fn check(
         self,
         l: Limits,
@@ -159,9 +203,25 @@ impl Tracker {
         steps: int,
         tokens: int,
         window: int,
-        compaction_on: bool,
+        compact_at: int?,
+        compacted: bool = false,
     ) -> str? {
         let parts: List[str] = []
+        let compaction_on = compact_at.is_some()
+        // the context shrank (compaction, rewind, undo): the marks below it can be said again
+        if window > 0 {
+            let pct = tokens * 100 / window
+            let mut keep = 0
+            for m in CONTEXT_MARKS {
+                if pct >= m {
+                    keep = m
+                    break
+                }
+            }
+            if keep < self.ctx_mark {
+                self.ctx_mark = keep
+            }
+        }
         if !self.announced {
             self.announced = true
             if l.any() {
@@ -194,8 +254,10 @@ impl Tracker {
         }
         if window > 0 {
             let pct = tokens * 100 / window
+            let at = compact_at or window + 1
             for m in CONTEXT_MARKS {
-                if pct >= m {
+                // a mark at or above the size where compaction starts is left to compaction
+                if pct >= m && window * m / 100 < at {
                     if m > self.ctx_mark {
                         self.ctx_mark = m
                         parts.push(context_text(m, tokens, window, compaction_on))
@@ -203,6 +265,9 @@ impl Tracker {
                     break
                 }
             }
+        }
+        if compacted && l.any() {
+            parts.push(status_text(l, elapsed, steps))
         }
         if parts.is_empty() {
             return none
@@ -237,6 +302,15 @@ test "durations: seconds, units and combinations" {
     assert_eq(parse_duration("-5"), none)
 }
 
+test "limits from JSON: numbers (also fractional) and strings" {
+    assert_eq(duration_from_json(json.parse("90").expect("j")), some(90.0))
+    assert_eq(duration_from_json(json.parse("1.5").expect("j")), some(1.5))
+    assert_eq(duration_from_json(json.parse("\"15m\"").expect("j")), some(900.0))
+    assert_eq(duration_from_json(json.parse("0").expect("j")), none)
+    assert_eq(duration_from_json(json.parse("-2.5").expect("j")), none)
+    assert_eq(duration_from_json(json.parse("true").expect("j")), none)
+}
+
 test "durations are shown compactly" {
     assert_eq(format_duration(45.0), "45s")
     assert_eq(format_duration(450.0), "7m 30s")
@@ -249,44 +323,73 @@ test "durations are shown compactly" {
 test "no limits and a quiet context: no notices at all" {
     let t = Tracker.new(0.0)
     let l = Limits {}
-    assert_eq(t.check(l, 0.0, 0, 1000, 128000, true), none)
-    assert_eq(t.check(l, 99999.0, 400, 50000, 128000, true), none)
+    assert_eq(t.check(l, 0.0, 0, 1000, 128000, some(111616)), none)
+    assert_eq(t.check(l, 99999.0, 400, 50000, 128000, some(111616)), none)
 }
 
 test "each time mark is said once, the start once" {
     let t = Tracker.new(0.0)
     let l = Limits { time_secs: some(1000.0) }
-    let start = t.check(l, 0.0, 0, 0, 128000, true) or ""
+    let start = t.check(l, 0.0, 0, 0, 128000, some(111616)) or ""
     assert(start.starts_with("<system-reminder>"))
     assert(start.contains("16m 40s of time"))
-    assert_eq(t.check(l, 100.0, 1, 0, 128000, true), none)
-    let m50 = t.check(l, 500.0, 2, 0, 128000, true) or ""
+    assert_eq(t.check(l, 100.0, 1, 0, 128000, some(111616)), none)
+    let m50 = t.check(l, 500.0, 2, 0, 128000, some(111616)) or ""
     assert(m50.contains("50%"))
     assert(m50.contains("8m 20s remaining"))
-    assert_eq(t.check(l, 600.0, 3, 0, 128000, true), none)
-    assert(t.check(l, 760.0, 4, 0, 128000, true).expect("75").contains("75%"))
+    assert_eq(t.check(l, 600.0, 3, 0, 128000, some(111616)), none)
+    assert(t.check(l, 760.0, 4, 0, 128000, some(111616)).expect("75").contains("75%"))
     // a jump over a mark says only the highest
-    let m90 = t.check(l, 950.0, 5, 0, 128000, true).expect("90")
+    let m90 = t.check(l, 950.0, 5, 0, 128000, some(111616)).expect("90")
     assert(m90.contains("90%"))
     assert(m90.contains("Finish up"))
     assert(!m90.contains("75%"))
-    assert_eq(t.check(l, 990.0, 6, 0, 128000, true), none)
+    assert_eq(t.check(l, 990.0, 6, 0, 128000, some(111616)), none)
 }
 
 test "turn marks and context marks" {
     let t = Tracker.new(0.0)
     let l = Limits { turns: some(20) }
-    assert(t.check(l, 0.0, 0, 0, 1000, true).expect("start").contains("20 model calls"))
-    assert_eq(t.check(l, 1.0, 9, 0, 1000, true), none)
-    assert(t.check(l, 1.0, 10, 0, 1000, true).expect("50").contains("10 of 20"))
-    assert(t.check(l, 1.0, 18, 0, 1000, true).expect("90").contains("Finish up"))
-    // context alone, no limits
+    assert(t.check(l, 0.0, 0, 0, 1000, some(900)).expect("start").contains("20 model calls"))
+    assert_eq(t.check(l, 1.0, 9, 0, 1000, some(900)), none)
+    assert(t.check(l, 1.0, 10, 0, 1000, some(900)).expect("50").contains("10 of 20"))
+    assert(t.check(l, 1.0, 18, 0, 1000, some(900)).expect("90").contains("Finish up"))
+    // context alone, no limits: 90% is above the point where compaction starts (900)
     let c = Tracker.new(0.0)
-    assert_eq(c.check(Limits {}, 0.0, 1, 700, 1000, true), none)
-    assert(c.check(Limits {}, 0.0, 2, 760, 1000, true).expect("75").contains("75%"))
-    assert_eq(c.check(Limits {}, 0.0, 3, 800, 1000, true), none)
-    assert(c.check(Limits {}, 0.0, 4, 920, 1000, false).expect("90").contains("90%"))
-    assert_eq(c.check(Limits {}, 0.0, 5, 990, 1000, true), none)
+    assert_eq(c.check(Limits {}, 0.0, 1, 700, 1000, some(900)), none)
+    assert(c.check(Limits {}, 0.0, 2, 760, 1000, some(900)).expect("75").contains("75%"))
+    assert_eq(c.check(Limits {}, 0.0, 3, 800, 1000, some(900)), none)
+    assert_eq(c.check(Limits {}, 0.0, 4, 920, 1000, some(900)), none)
+    // without compaction both marks are said, once each
+    let d = Tracker.new(0.0)
+    assert(d.check(Limits {}, 0.0, 1, 760, 1000, none).expect("75").contains("75%"))
+    assert_eq(d.check(Limits {}, 0.0, 2, 800, 1000, none), none)
+    assert(d.check(Limits {}, 0.0, 3, 920, 1000, none).expect("90").contains("90%"))
+    assert_eq(d.check(Limits {}, 0.0, 4, 990, 1000, none), none)
+}
+
+test "the context mark is kept across trackers and re-armed when the context shrinks" {
+    let a = Tracker.new(0.0)
+    assert(a.check(Limits {}, 0.0, 1, 760, 1000, some(900)).is_some())
+    assert_eq(a.ctx_mark, 75)
+    // the next run of the session starts with the mark: no second notice
+    let b = Tracker.new(0.0, a.ctx_mark)
+    assert_eq(b.check(Limits {}, 0.0, 1, 780, 1000, some(900)), none)
+    // compaction dropped the context: the mark is cleared and can be said again
+    assert_eq(b.check(Limits {}, 0.0, 2, 200, 1000, some(900)), none)
+    assert_eq(b.ctx_mark, 0)
+    assert(b.check(Limits {}, 0.0, 3, 760, 1000, some(900)).is_some())
+}
+
+test "after a compaction the limits are restated" {
+    let t = Tracker.new(0.0)
+    let l = Limits { time_secs: some(600.0), turns: some(40) }
+    assert(t.check(l, 0.0, 0, 0, 1000, some(900)).is_some())
+    let s = t.check(l, 120.0, 12, 100, 1000, some(900), compacted: true).expect("status")
+    assert(s.contains("time 2m of 10m used (8m remaining)"))
+    assert(s.contains("model calls 12 of 40 used (28 remaining)"))
+    // no limits: nothing to restate
+    assert_eq(Tracker.new(0.0).check(Limits {}, 0.0, 1, 10, 1000, none, compacted: true), none)
 }
 
 test "the hard limit" {

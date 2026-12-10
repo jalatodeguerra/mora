@@ -544,14 +544,21 @@ instead of cutting them off unannounced. `--time-limit 15m` (or `"limits": {"tim
 both are optional and off by default. With a limit set the model gets a short `<system-reminder>` at the
 start of the run (the limit, and that there is no need to rush) and again when 50%, 75% and 90% of it is
 used, with the elapsed and remaining time; the 90% notice asks it to finish up and say what remains. The
-context window is announced the same way when it first reaches 75% and 90%, with or without limits (so
-the model can wrap up or rely on compaction). Each notice is given once per run, as a user message
+context window is announced the same way when it first reaches 75% and 90%, with or without limits, but
+once per session (not at every prompt) and only for marks below the point where compaction starts
+(`context_window - reserve_tokens`), since compaction handles the rest; the marks come back after the
+context shrank (compaction, rewind, undo). After a compaction in a run with limits the next notice also
+restates what is used and what remains. Time and turn notices are given once per run, as a user message
 appended right before the model call and never inserted earlier, so the cached prompt prefix stays
 valid. With no limit and a context that is not nearly full the model hears nothing.
 
-The limits are also hard backstops, checked before each model call: the run ends with stop `length` and
-reason `time_limit (15m) reached` (or `max_steps (N) reached`). A tool call or model call already in
-flight is not interrupted, so a run can overshoot a time limit by one call. Print mode exits 0 as for
+The limits are also hard backstops: the run ends with stop `length` and reason `time_limit (15m) reached`
+(or `max_steps (N) reached`). The time limit is checked before each model call and right after one
+returns (a turn that ends past the deadline does not run its tools), and at the deadline the run is
+aborted so that a model stream or a long command in flight is interrupted too. Time spent waiting for a
+person (permission questions) does not count. A structured-output retry shares the time limit of the
+first attempt. `limits.time` and `_meta.timeLimit` take whole or fractional seconds or a duration string;
+`null` means no limit. Print mode exits 0 as for
 `--max-steps` and prints `mora: stopped: <reason>` to stderr. A `task` subagent inherits what is left of
 the parent's time limit. In ACP, `session/prompt` takes `_meta.timeLimit` (seconds or `"15m"`) and
 `_meta.maxTurns` per prompt; a limit stop is reported as `max_turn_requests`. Events are unchanged; the
@@ -564,9 +571,10 @@ details?)` to say that something blocks or silently degrades its work (`missing_
 `tool_failure`, `environment`, `unclear_task`, `other`) instead of guessing or working around it
 quietly. The call returns "Reported. Continue if you can." and the run goes on. Each report becomes a
 `Problem` event, is appended as a JSON line `{time, session, kind, summary, details}` to
-`.mora/problems.jsonl` of the project (only when the project is [trusted](#project-trust); otherwise to
-`problems.jsonl` in the session's folder under `$MORA_HOME/sessions/`), and is listed in the outcome:
-secrets are masked before anything is written. `--json` adds the `problem` event and a `problems` array to
+`.mora/problems.jsonl` of the project (only when the project is [trusted](#project-trust) and neither `.mora` nor the file is a symlink; a
+`.mora` created by the tool gets a `.gitignore` of `*`; otherwise to `problems.jsonl` in the session's
+folder under `$MORA_HOME/sessions/`, and with `--no-session` only the event), and is listed in the
+outcome: secrets are masked before anything is clipped or written. `--json` adds the `problem` event and a `problems` array to
 `agent_end` (present when there were any), text mode lists them on stderr at the end, and ACP sends an
 `agent_thought_chunk` per report plus `_meta["mora.problems"]` in the `session/prompt` response. The tool
 is on in print mode and in ACP, off in the interactive UI; `"tools": {"report_problem": true|false}` in

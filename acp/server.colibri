@@ -1154,15 +1154,16 @@ impl Server {
     fn prompt_limits(self, meta: json.Value) -> Result[budget.Limits, str] {
         let mut l = self.env.limits
         if let some(t) = meta.get("timeLimit") {
-            let text = match t.as_str() {
-                some(x) => x
-                none    => "{jsonx.get_int(meta, "timeLimit") or 0}"
+            // null means no limit, also over the server's default
+            if t.is_null() {
+                l.time_secs = none
+            } else {
+                l.time_secs = some(
+                    budget.duration_from_json(t) or {
+                        return err("_meta.timeLimit must be seconds or a duration like 15m")
+                    },
+                )
             }
-            l.time_secs = some(
-                budget.parse_duration(text) or {
-                    return err("_meta.timeLimit must be seconds or a duration like 15m")
-                },
-            )
         }
         if let some(n) = jsonx.get_int(meta, "maxTurns") {
             if n < 1 {
@@ -1244,6 +1245,7 @@ impl Server {
                     },
                     text,
                     sch,
+                    again: fn() { s.agent.continue_run() },
                 )
                 outcome = r.outcome
                 let o = jsonx.obj()
@@ -1546,7 +1548,9 @@ impl Server {
         tc.str("toolCallId", tid)
         tc.str(
             "title",
-            "{if hooks.is_nested(call.id) { "python: " } else { "" }}{proto.tool_title(call)}",
+            self.env.redactor.apply(
+                "{if hooks.is_nested(call.id) { "python: " } else { "" }}{proto.tool_title(call)}",
+            ),
         )
         tc.str("kind", proto.tool_kind(call.name))
         tc.val("_meta", proto.tool_meta(call.name))
@@ -1786,7 +1790,7 @@ impl Server {
         if let some(d) = diff {
             s.diffs[tid] = d
         }
-        let title = "{label}{proto.tool_title(call)}"
+        let title = self.env.redactor.apply("{label}{proto.tool_title(call)}")
         self.notify(s.id, proto.tool_call_update(tid, title, call, s.cwd, diff))
     }
 }

@@ -4,15 +4,16 @@
 ///
 /// A report becomes an event (`Problem`), is returned in the run's outcome, and is appended as one
 /// JSON line `{time, session, kind, summary, details}` to `.mora/problems.jsonl` of the project
-/// when the project is trusted, otherwise to `problems.jsonl` in the session's folder under
-/// `$MORA_HOME`. Secrets are masked before anything is written.
+/// when the project is trusted (and neither `.mora` nor the file is a symlink; a new `.mora`
+/// gets a `.gitignore` of `*`), otherwise to `problems.jsonl` in the session's own folder next to
+/// its file. Without a session (`--no-session`) nothing is written. Secrets are masked before
+/// anything is clipped or written.
 import datetime
 import fs
 import json
 import path
 import agent.tool
 import resources.trust
-import session.jsonl
 import tools.support
 import util.jsonx
 import util.text as textutil
@@ -49,13 +50,25 @@ impl ReportProblemTool {
         return ReportProblemTool { home: home, trusted: trust.project_trusted(home, cwd) }
     }
 
-    /// Where reports of the session `session_id` working in `cwd` are written.
-    pub fn log_path(self, cwd: str, session_id: str) -> str {
+    /// The file in the project of `cwd` (`.mora/problems.jsonl` at its root).
+    pub fn project_path(self, cwd: str) -> str {
+        return "{trust.project_root(cwd)}/.mora/problems.jsonl"
+    }
+
+    /// Where a report is written, or none when it is only an event: the project file of a
+    /// trusted project unless `.mora` or the file is a symlink (it could point anywhere), else
+    /// `problems.jsonl` in the folder of the session (`ToolContext.session_dir`).
+    pub fn log_path(self, ctx: tool.ToolContext) -> str? {
         if self.trusted {
-            return "{trust.project_root(cwd)}/.mora/problems.jsonl"
+            let file = self.project_path(ctx.cwd)
+            if !is_link(path.parent(file) or "") && !is_link(file) {
+                return some(file)
+            }
         }
-        let sid = if session_id.is_empty() { "session" } else { session_id }
-        return "{self.home}/sessions/{jsonl.cwd_slug(cwd)}/{sid}.d/problems.jsonl"
+        if ctx.session_dir.is_empty() {
+            return none
+        }
+        return some("{ctx.session_dir}/problems.jsonl")
     }
 }
 
@@ -124,14 +137,18 @@ impl tool.Tool for ReportProblemTool {
         if raw_summary.trim().is_empty() {
             return ok(tool.ToolResult.error("`summary` must not be empty."))
         }
-        let summary = ctx.redact(text_clip(raw_summary.trim(), MAX_SUMMARY))
-        let details = ctx.redact(
-            text_clip((jsonx.get_str(args, "details") or "").trim(), MAX_DETAILS),
+        // masked first: clipping first could cut a secret in two so that no pattern matches
+        let summary = text_clip(ctx.redact(raw_summary.trim()), MAX_SUMMARY)
+        let details = text_clip(
+            ctx.redact((jsonx.get_str(args, "details") or "").trim()),
+            MAX_DETAILS,
         )
-        let file = self.log_path(ctx.cwd, ctx.session_id)
         let line = log_line(datetime.now().to_iso(), ctx.session_id, kind, summary, details)
         // the report is delivered through the event even when the file cannot be written
         ctx.on_problem(kind, summary, details)
+        let file = self.log_path(ctx) or {
+            return ok(tool.ToolResult.text("Reported. Continue if you can."))
+        }
         let written = write_line(file, line)
         if let err(e) = written {
             return ok(
@@ -151,9 +168,24 @@ fn text_clip(s: str, max: int) -> str {
     return "{textutil.truncate_bytes(s, max)}..."
 }
 
+fn is_link(p: str) -> bool {
+    return match fs.stat(p) {
+        ok(st) => st.kind == "symlink"
+        err(_) => false
+    }
+}
+
 fn write_line(file: str, line: str) -> Result[()] {
     if let some(dir) = path.parent(file) {
+        let fresh = !fs.exists(dir)
         fs.create_dir(dir)?
+        // a `.mora` made by this tool holds nothing the project wants committed
+        if fresh && path.file_name(dir) == some(".mora") {
+            let ignore = "{dir}/.gitignore"
+            if !fs.exists(ignore) {
+                fs.write(ignore, "*\n")?
+            }
+        }
     }
     fs.append(file, "{line}\n")?
     return ok(())

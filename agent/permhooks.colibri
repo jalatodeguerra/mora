@@ -220,6 +220,8 @@ pub class PermissionHooks {
     session: hooks.Session
     /// Seconds spent waiting for the prompter so far.
     waited_total: float = 0.0
+    /// When the question being asked now was put (a person is still answering), if any.
+    asking_since: float? = none
 }
 
 impl PermissionHooks {
@@ -319,7 +321,9 @@ impl PermissionHooks {
             return hooks.ToolDecision.Deny(reason: "the turn was cancelled")
         }
         let began = time.now()
+        self.asking_since = some(began)
         let choice = p.ask(req, cancel)
+        self.asking_since = none
         self.waited_total += time.now() - began
         return match choice {
             Once => hooks.ToolDecision.Allow
@@ -378,7 +382,13 @@ impl hooks.Hooks for PermissionHooks {
         self.session = session
     }
 
-    fn waited(self) -> float => self.waited_total
+    fn waited(self) -> float {
+        // a question still open counts too, so a clock that runs against a limit can stop it
+        if let some(t) = self.asking_since {
+            return self.waited_total + (time.now() - t)
+        }
+        return self.waited_total
+    }
 
     fn before_tool(self, call: types.ToolCall) -> hooks.ToolDecision {
         return match self.engine.decide(call) {

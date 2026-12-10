@@ -252,15 +252,14 @@ pub fn parse(text: str) -> Result[Config] {
     }
     let mut limits_time: float? = none
     if let some(t) = lim.get("time") {
-        let text = match t.as_str() {
-            some(s) => s
-            none    => "{jsonx.get_int(lim, "time") or 0}"
+        // null means no limit
+        if !t.is_null() {
+            limits_time = some(
+                budget.duration_from_json(t) or return err(
+                    "`limits.time` must be a duration such as 90, 1.5, 90s, 15m or 1h, not {t.to_json() or "?"}",
+                ),
+            )
         }
-        limits_time = some(
-            budget.parse_duration(text) or return err(
-                "`limits.time` must be a duration such as 90, 90s, 15m or 1h, not {t.to_json() or "?"}",
-            ),
-        )
     }
     let limits_turns = jsonx.get_int(lim, "turns")
     if let some(n) = limits_turns {

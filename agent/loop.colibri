@@ -1,5 +1,6 @@
 /// The agent loop: prompt -> model -> tools -> model ... until the model stops asking for tools.
 import json
+import path
 import time
 import ai.errors
 import ai.history
@@ -119,6 +120,8 @@ class RunState {
     tracker: budget.Tracker = budget.Tracker.new(0.0)
     /// The limits in force for this run.
     limits: budget.Limits = budget.Limits {}
+    /// `Agent.compact_count` when the limit status was last given (or the run began).
+    compacts_seen: int = 0
 }
 
 /// Most times Stop hooks can keep one run going after a final answer.
@@ -197,8 +200,22 @@ pub class Agent {
     vision_usage: types.Usage = types.Usage {}
     /// Calls tools made by running tools (`ToolContext.call_tool`) so far: their numbering.
     nested_count: int = 0
-    /// When the time limit of the current run ends (the agent's clock), if it has one.
+    /// When the time limit of the current run ends (the agent's clock), if it has one; the time
+    /// a person kept the run waiting (`wait_base`) is added to it (`time_remaining`).
     deadline: float? = none
+    /// What `hooks.waited()` read when the current run began.
+    wait_base: float = 0.0
+    /// The deadline passed and the watcher aborted the run: the stop reason is the time limit.
+    timed_out: bool = false
+    /// The highest context mark the model was told about, kept across the runs of a session
+    /// (`budget.Tracker.ctx_mark`).
+    ctx_mark: int = 0
+    /// Successful compactions so far.
+    compact_count: int = 0
+    /// The next run continues the last one (`continue_run`).
+    carry: bool = false
+    /// The notices and clock of the run that ended last.
+    last_tracker: budget.Tracker? = none
     /// Problems the model reported with `report_problem` in the current run.
     problems: List[events.ProblemReport] = []
 }
@@ -213,6 +230,16 @@ impl Agent {
             cp: checkpoint.Checkpoints.new(dir),
             describer: vision.Describer.new(cfg.backend, cfg.vision),
         }
+    }
+
+    /// The folder next to the session's file (where its checkpoints are too), or empty when the
+    /// agent has no stored session.
+    fn session_dir(self) -> str {
+        let cpd = self.cfg.store.checkpoint_dir()
+        if cpd.is_empty() || self.cfg.session_id.is_empty() {
+            return ""
+        }
+        return path.parent(cpd) or ""
     }
 
     /// The id of the session this agent records into.
@@ -417,6 +444,53 @@ impl Agent {
     /// The limits in force.
     pub fn limits(self) -> budget.Limits => self.cfg.limits
 
+    /// Makes the next `run` a continuation of the last one, as a structured-output retry is: it
+    /// has what is left of the time limit instead of a new one, no second start notice, and the
+    /// problems reported so far stay in the outcome. Has no effect after a `new` agent's first run.
+    pub fn continue_run(self) {
+        self.carry = true
+    }
+
+    /// Seconds a person kept the current run waiting (permission questions).
+    fn waited_in_run(self) -> float {
+        let w = self.cfg.hooks.waited() - self.wait_base
+        return if w > 0.0 { w } else { 0.0 }
+    }
+
+    /// Seconds of the current run that count against the time limit: the time it has taken
+    /// without the time spent waiting for a person.
+    fn run_elapsed(self, st: RunState) -> float {
+        return self.now() - st.tracker.started - self.waited_in_run()
+    }
+
+    /// Seconds left of the current run's time limit, or none without one.
+    fn time_remaining(self) -> float? {
+        let d = self.deadline or return none
+        return some(d + self.waited_in_run() - self.now())
+    }
+
+    /// Aborts the run when its time limit ends. It looks at the clock again whenever it wakes:
+    /// time spent waiting for a person pushes the end out.
+    fn watch_deadline(self, ab: abort.Abort) {
+        while !ab.is_aborted() {
+            let left = self.time_remaining() or return
+            if left <= 0.0 {
+                self.timed_out = true
+                ab.abort()
+                return
+            }
+            wait(if left < 0.25 { left } else { 0.25 })
+        }
+    }
+
+    /// The outcome of a run that was aborted: by the time limit's watcher or by the user.
+    fn aborted(self, st: RunState) -> events.Outcome {
+        if self.timed_out {
+            return self.finish(st, types.StopReason.Length, some(budget.time_reason(st.limits)))
+        }
+        return self.finish(st, types.StopReason.Aborted, none)
+    }
+
     fn now(self) -> float {
         if let some(c) = self.cfg.clock {
             return c()
@@ -468,14 +542,39 @@ impl Agent {
         self.vision_usage = types.Usage {}
         self.bind_hooks()
         let st = RunState { task: prompt, limits: self.cfg.limits }
-        st.tracker = budget.Tracker.new(self.now())
+        st.tracker = budget.Tracker.new(self.now(), self.ctx_mark)
+        st.compacts_seen = self.compact_count
+        let carry = self.carry
+        self.carry = false
+        self.timed_out = false
+        self.problems = if carry { self.problems } else { [] }
+        // a continued run (a structured-output retry) goes on with the time budget and the
+        // notices of the one before; the wait of a person before it is already out of the count
+        match self.last_tracker {
+            some(t) => {
+                if carry {
+                    st.tracker = t.continued(self.ctx_mark)
+                } else {
+                    self.wait_base = self.cfg.hooks.waited()
+                }
+            }
+            none => self.wait_base = self.cfg.hooks.waited()
+        }
         self.deadline = match self.cfg.limits.time_secs {
             some(t) => some(st.tracker.started + t)
             none    => none
         }
-        self.problems = []
         self.emit(events.Event.AgentStart)
+        // the time limit also stops a model stream or a tool that is still running at the deadline
+        let watcher = if self.deadline.is_some() {
+            some(go self.watch_deadline(self.current))
+        } else {
+            none
+        }
         let outcome = self.drive(prompt, st)
+        if let some(w) = watcher {
+            w.cancel()
+        }
         self.cp.finish()
         self.emit(events.Event.AgentEnd(outcome: outcome))
         return outcome
@@ -738,6 +837,7 @@ impl Agent {
         // The kept part can be large on its own (one huge tool result in the latest turn).
         let _ = self.shrink_context(self.trim_budget())
         let after = self.context_tokens()
+        self.compact_count += 1
         self.emit(
             events.Event.Compaction(
                 reason: reason,
@@ -760,6 +860,8 @@ impl Agent {
 
     fn finish(self, st: RunState, stop: types.StopReason, reason: str?) -> events.Outcome {
         self.steer_closed = true
+        self.deadline = none
+        self.last_tracker = some(st.tracker)
         return events.Outcome {
             text: st.text,
             stop: stop,
@@ -834,7 +936,7 @@ impl Agent {
         let mut redo = false
         while true {
             if self.current.is_aborted() {
-                return self.finish(st, types.StopReason.Aborted, none)
+                return self.aborted(st)
             }
             if !self.steering.is_empty() {
                 let injected: List[str] = []
@@ -902,12 +1004,12 @@ impl Agent {
                     )
                 }
             }
-            if budget.time_exceeded(st.limits, self.now() - st.tracker.started) {
+            if budget.time_exceeded(st.limits, self.run_elapsed(st)) {
                 return self.finish(st, types.StopReason.Length, some(budget.time_reason(st.limits)))
             }
             self.auto_compact(st)
             if self.current.is_aborted() {
-                return self.finish(st, types.StopReason.Aborted, none)
+                return self.aborted(st)
             }
             if !redo {
                 self.notify_budget(st) or |e| {
@@ -975,7 +1077,12 @@ impl Agent {
             st.text = msg.text
             // A partial message (aborted or failed stream) keeps its text but not its tool calls,
             // which never ran and may be cut off mid-JSON; one with nothing left is not recorded.
-            let partial = msg.stop == types.StopReason.Aborted || msg.stop == types.StopReason.Error
+            // A turn that ended after the deadline does not run its tools either.
+            let late = !msg.tool_calls.is_empty()
+                && budget.time_exceeded(st.limits, self.run_elapsed(st))
+            let partial = msg.stop == types.StopReason.Aborted
+                || msg.stop == types.StopReason.Error
+                || late
             let to_record = if partial { history.without_calls(msg) } else { msg }
             if !(partial && history.is_empty(to_record)) {
                 self.record(types.Message.Assistant(msg: to_record)) or |e| {
@@ -989,13 +1096,16 @@ impl Agent {
             self.record_usage(msg)
             self.emit(events.Event.TurnEnd(msg: msg, usage: msg.usage))
             match msg.stop {
-                Aborted => return self.finish(st, types.StopReason.Aborted, none)
+                Aborted => return self.aborted(st)
                 Error => return self.finish(
                     st,
                     types.StopReason.Error,
                     msg.error or some("model error"),
                 )
                 _ => {}
+            }
+            if late {
+                return self.finish(st, types.StopReason.Length, some(budget.time_reason(st.limits)))
             }
             if msg.tool_calls.is_empty() {
                 if !self.steering.is_empty() {
@@ -1045,15 +1155,20 @@ impl Agent {
     /// Appends the limit and context notices that are due as the last message, right before a
     /// model call (so nothing earlier changes and the prompt cache stays valid).
     fn notify_budget(self, st: RunState) -> Result[()] {
-        let w = self.cfg.compaction.context_window
-        let text = st.tracker.check(
+        let c = self.cfg.compaction
+        let compacted = self.compact_count > st.compacts_seen
+        st.compacts_seen = self.compact_count
+        let found = st.tracker.check(
             st.limits,
-            self.now() - st.tracker.started,
+            self.run_elapsed(st),
             st.steps,
             self.context_tokens(),
-            w,
-            self.cfg.compaction.enabled,
-        ) or return ok(())
+            c.context_window,
+            if c.enabled { some(c.context_window - c.reserve_tokens) } else { none },
+            compacted: compacted,
+        )
+        self.ctx_mark = st.tracker.ctx_mark
+        let text = found or return ok(())
         return self.record(types.Message.user(text))
     }
 
@@ -1792,6 +1907,7 @@ impl Agent {
             cwd: self.cfg.cwd,
             abort: self.current,
             session_id: self.cfg.session_id,
+            session_dir: self.session_dir(),
             call_id: call.id,
             routing_id: self.routing(),
             todos: self.todos,
@@ -1814,10 +1930,7 @@ impl Agent {
             redact: fn(s) => self.cfg.redactor.apply(s),
             waited: fn() => self.cfg.hooks.waited(),
             call_tool: fn(name, a) => self.nested(call, name, a),
-            time_left: fn() => match self.deadline {
-                some(d) => some(d - self.now())
-                none    => none
-            },
+            time_left: fn() => self.time_remaining(),
             on_problem: fn(kind, summary, details) {
                 let p = events.ProblemReport {
                     kind: self.cfg.redactor.apply(kind),
