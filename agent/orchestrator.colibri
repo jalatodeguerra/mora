@@ -199,8 +199,15 @@ pub fn is_plan_reminder(m: types.Message) -> bool {
 /// Focus given to the summarizer in orchestrator mode.
 pub const SUMMARY_FOCUS = "This is an orchestrated session: preserve the planner's plan and the progress made against it (what is done, what is left, what failed)."
 
+/// The planner tools that exist: the names in `present` (the agent's tools) that `planner_tools`
+/// allows, in the agent's order. A tool the configured list names but the agent does not have
+/// (`grep` under the `lean` preset) is not listed to the planner.
+pub fn available_planner_tools(planner_tools: List[str], present: List[str]) -> List[str] {
+    return present.filter(fn(n) => allows(planner_tools, n))
+}
+
 /// Told to the planner when a run starts. `tools` is the configured `planner_tools`: the only
-/// ones it may call while planning.
+/// ones it may call while planning (use `available_planner_tools` to drop those that do not exist).
 pub fn start_text(tools: List[str]) -> str {
     let listed = tools.filter(fn(t) => t != "handoff" && t != "ask_planner").join(", ")
     return reminder(
@@ -358,6 +365,16 @@ test "plan reminders are recognized" {
     )
     assert(is_plan_reminder(types.Message.user(r)))
     assert(!is_plan_reminder(types.Message.user(start_text(DEFAULT_PLANNER_TOOLS))))
+    // only tools that exist are listed to the planner
+    let have = ["read", "write", "bash", "web_fetch", "handoff", "ask_planner", "mcp__x__y"]
+    assert_eq(
+        available_planner_tools(DEFAULT_PLANNER_TOOLS, have),
+        ["read", "web_fetch", "handoff", "ask_planner"],
+    )
+    assert_eq(available_planner_tools(["read", "mcp__*"], have), ["read", "mcp__x__y"])
+    let text = start_text(available_planner_tools(DEFAULT_PLANNER_TOOLS, have))
+    assert(!text.contains("grep"))
+    assert(text.contains("read, web_fetch."))
 }
 
 test "phase lines name the role, the model and the reason" {

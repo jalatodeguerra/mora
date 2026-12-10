@@ -1,4 +1,9 @@
+import os
+import sys
 import unittest
+
+# the agent's slugify.py is in the workspace (the current folder), not next to this file
+sys.path.insert(0, os.getcwd())
 
 from slugify import slugify
 

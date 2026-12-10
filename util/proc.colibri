@@ -22,10 +22,17 @@ pub fn taskkill_args(pid: int) -> List[str] => ["/T", "/F", "/PID", "{pid}"]
 /// with its whole process group by `Child.kill`; Windows has no such groups (the option does
 /// nothing there), so the tree is ended with `taskkill /T /F /PID`, then the child itself.
 pub fn kill_tree(child: process.Child) {
+    kill_descendants(child)
+    let _ = child.kill()
+}
+
+/// On Windows, ends `child` and everything it started with `taskkill /T /F` (nothing on Unix,
+/// where `Child.kill` takes the process group of a child started with `Options.group`). The
+/// caller still calls `child.kill()`, e.g. to collect the output.
+pub fn kill_descendants(child: process.Child) {
     if platform.is_windows() {
         let _ = process.run("taskkill", taskkill_args(child.id()))
     }
-    let _ = child.kill()
 }
 
 fn report_exit(child: process.Child, done: Channel[bool]) {

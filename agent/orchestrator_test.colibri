@@ -119,11 +119,13 @@ test "plan with the planner, hand off, the executor works and its final answer i
             "plan:review:p/plan",
         ],
     )
-    // the planner is told its role right after the prompt, the review right after the executor
-    assert_eq(
-        a.messages()[1],
-        types.Message.user(orchestrator.start_text(orchestrator.DEFAULT_PLANNER_TOOLS)),
-    )
+    // the planner is told its role right after the prompt, the review right after the executor;
+    // it is told about the tools that exist (this agent has no grep, find or ls: lean preset)
+    let start = a.messages()[1]
+    assert_eq(start, types.Message.user(orchestrator.start_text(["read"])))
+    if let User(t, _) = start {
+        assert(!t.contains("grep"))
+    }
     let last_user = a.messages().filter(fn(m) => orchestrator.is_reminder(m))
     assert_eq(last_user.len(), 2)
     assert_eq(last_user[1], types.Message.user(orchestrator.review_text()))

@@ -15,8 +15,16 @@
 /// and an optional `repo/` folder that is copied as the starting workspace (it becomes a git
 /// repository with one commit). `setup` and `check` run in the workspace with the shell of the
 /// bash tool; `$TASK_DIR` is the task folder (hidden tests can live there, out of the agent's
-/// sight) and `$WORKSPACE` the workspace.
+/// sight) and `$WORKSPACE` the workspace. The agent does not get `$TASK_DIR`: `check` runs after
+/// the agent has exited, with `$TASK_DIR` pointing at a fresh copy of the task folder, so that
+/// nothing the agent did to the real one can matter (a changed folder is flagged in the row).
+/// `repo/` is part of the copy: a check can restore a pristine file from `$TASK_DIR/repo`.
+///
+/// Every run gets its own `MORA_HOME` holding only what is needed to call the models (the
+/// provider, model and pricing parts of config.json, and auth.json), so the user's MCP servers,
+/// hooks, memory, AGENTS.md and tool preset do not change a run.
 import fs
+import hash
 import io
 import json
 import os
@@ -27,7 +35,9 @@ import agent.budget
 import ai.types
 import ai.usage
 import util.jsonx
+import tools.sandbox
 import util.platform
+import util.proc
 
 /// Seconds a run may overrun its own time limit before the child is killed.
 const KILL_GRACE = 45.0
@@ -38,11 +48,37 @@ const DEFAULT_LIMIT = 600.0
 /// Seconds `setup` and `check` may take.
 const SHELL_LIMIT = 120.0
 
+/// Bytes of the output of a failed check kept in its row.
+const TAIL_BYTES = 2048
+
+/// Top-level keys of config.json a run keeps: how to reach the models, what they cost, and the
+/// shell. Everything else (MCP servers, hooks, permissions, sandbox and tool settings, memory,
+/// advisor, orchestrator, notify, ...) stays out.
+pub const HOME_CONFIG_KEYS = [
+    "default_model",
+    "models",
+    "providers",
+    "pricing",
+    "context_window",
+    "context_windows",
+    "routing",
+    "shell",
+    "compaction",
+]
+
 /// Flags every bench run gets first (a variant may override them, the last one wins): no session
-/// files, no long-term memory (so runs do not influence each other through `$MORA_HOME`) and the
-/// permission mode `bypass`: the workspace is a throwaway copy, and there is nobody to answer
-/// questions (in print mode an ask is a denial, so the default mode could not edit a file).
-pub const BASE_ARGS = ["--no-session", "--no-memory", "--permission-mode", "bypass"]
+/// files, no long-term memory, the full tool set (a user's `tools.preset` must not decide what is
+/// measured) and the permission mode `bypass`: the workspace is a throwaway copy, and there is
+/// nobody to answer questions (in print mode an ask is a denial, so the default mode could not
+/// edit a file). With a sandbox available `--sandbox` is added too (see `Setup.sandbox`).
+pub const BASE_ARGS = [
+    "--no-session",
+    "--no-memory",
+    "--tools",
+    "full",
+    "--permission-mode",
+    "bypass",
+]
 
 /// One task of a suite.
 pub struct BenchTask {
@@ -91,6 +127,10 @@ pub struct Row {
     pub check_status: int = -1
     /// What went wrong around the run itself (workspace, setup, spawn), not in the model's work.
     pub error: str? = none
+    /// The end of the output of a failing check (about 2 KB), to see why it failed.
+    pub check_tail: str? = none
+    /// The task folder changed while the agent ran: the run cannot be trusted.
+    pub tampered: bool = false
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -229,9 +269,18 @@ pub fn parse_task(name: str, dir: str, text: str) -> Result[BenchTask] {
     )
 }
 
+/// `p` as an absolute path with `/` separators (relative to the current folder when it is not).
+fn absolute(p: str) -> str {
+    let q = p.replace("\\", "/")
+    let full = if path.is_absolute(q) { q } else { path.join(os.cwd() or ".", q) }
+    return path.normalize(full).replace("\\", "/")
+}
+
 /// The tasks of a suite folder (every sub-folder with a `task.json`), sorted by name, keeping
 /// those whose name contains `filter`.
-pub fn load_tasks(suite: str, filter: str?) -> Result[List[BenchTask]] {
+pub fn load_tasks(suite_arg: str, filter: str?) -> Result[List[BenchTask]] {
+    // absolute: `check` and `setup` run in the workspace, where a relative `$TASK_DIR` is wrong
+    let suite = absolute(suite_arg)
     let names = fs.list(suite).map_err(fn(e) => error("cannot read {suite}: {e.message()}"))?
     let out: List[BenchTask] = []
     for n in names {
@@ -328,6 +377,8 @@ pub fn run_limited(
             }
         }
         if time.now() - t0 > limit {
+            // Windows has no process groups: end what the child started first
+            proc.kill_descendants(child)
             let o = child.kill()
             return match o {
                 ok(x)  => Ran { status: -1, stdout: x.stdout, stderr: x.stderr, timed_out: true }
@@ -348,13 +399,133 @@ fn run_shell(command: str, cwd: str, env: Map[str, str], limit: float) -> Ran {
 
 fn slashes(p: str) -> str => p.replace("\\", "/")
 
-/// The environment of `setup`, `check` and the agent.
-fn run_env(task: BenchTask, ws: str) -> Map[str, str] {
+/// The environment of the agent: the workspace, and no `TASK_DIR` (hidden tests and check files
+/// live there), and its own mora home when `home` is not empty.
+fn agent_env(ws: str, home: str) -> Map[str, str] {
     let env = Map[str, str]()
-    env["TASK_DIR"] = slashes(task.dir)
     env["WORKSPACE"] = slashes(ws)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
+    if !home.is_empty() {
+        env["MORA_HOME"] = slashes(home)
+    }
     return env
+}
+
+/// The environment of `setup` and `check`: the agent's plus `TASK_DIR`.
+fn shell_env(task_dir: str, ws: str) -> Map[str, str] {
+    let env = agent_env(ws, "")
+    env["TASK_DIR"] = slashes(task_dir)
+    return env
+}
+
+/// Removes `dir`; a failure is said on stderr (a leftover temp folder is not silent).
+fn cleanup(dir: str) {
+    if let err(e) = fs.remove_tree(dir) {
+        io.eprintln("mora: bench: warning: cannot remove {dir}: {e.message()}")
+    }
+}
+
+/// The part of config.json a run keeps (`HOME_CONFIG_KEYS`), as JSON text.
+pub fn filter_config(text: str) -> Result[str] {
+    let v = json.parse(text).map_err(fn(e) => error("config.json: {e.message()}"))?
+    if v.kind() != "map" {
+        return err("config.json: must be an object")
+    }
+    let o = jsonx.obj()
+    for k in HOME_CONFIG_KEYS {
+        if let some(x) = v.get(k) {
+            o.val(k, x)
+        }
+    }
+    return ok(jsonx.stable_encode(o.build()))
+}
+
+/// A mora home for one run: a temp folder with `auth.json` and the filtered `config.json` of
+/// `src`, nothing else (no hooks, MCP servers, memory, AGENTS.md, skills, trust decisions).
+pub fn make_home(src: str) -> Result[str] {
+    let home = fs.make_temp_dir("mora-bench-home-")
+        .map_err(fn(e) => error("temp home: {e.message()}"))?
+    let cfg = path.join(src, "config.json")
+    if fs.is_file(cfg) {
+        let text = fs.read(cfg).map_err(fn(e) => error("cannot read {cfg}: {e.message()}"))?
+        let kept = filter_config(text)?
+        fs.write(path.join(home, "config.json"), "{kept}\n")
+            .map_err(fn(e) => error("temp home: {e.message()}"))?
+    }
+    let auth = path.join(src, "auth.json")
+    if fs.is_file(auth) {
+        fs.copy(auth, path.join(home, "auth.json"))
+            .map_err(fn(e) => error("temp home: {e.message()}"))?
+    }
+    return ok(home)
+}
+
+/// What the files of a folder add up to, as one hash (`-` for a folder that cannot be read).
+pub fn fingerprint(dir: str) -> str {
+    let names = match fs.walk(dir) {
+        ok(n)  => n
+        err(_) => return "-"
+    }
+    let sb = StrBuilder()
+    for n in names {
+        let f = path.join(dir, n)
+        if fs.is_file(f) {
+            let h = match fs.read_bytes(f) {
+                ok(b)  => hash.sha256_hex(b)
+                err(_) => "?"
+            }
+            sb.push("{n}={h}\n")
+        } else {
+            sb.push("{n}/\n")
+        }
+    }
+    return hash.sha256_hex(sb.to_str().to_bytes())
+}
+
+/// A fresh copy of the task folder (with `repo/`) for `check` to use as `$TASK_DIR`.
+pub fn copy_task_dir(task: BenchTask) -> Result[str] {
+    let dst = fs.make_temp_dir("mora-bench-task-")
+        .map_err(fn(e) => error("temp dir: {e.message()}"))?
+    if let err(e) = fs.copy_tree(task.dir, dst) {
+        cleanup(dst)
+        return err("copying {task.dir}: {e.message()}")
+    }
+    return ok(dst)
+}
+
+/// The end of `text`: whole last lines, at most `TAIL_BYTES` bytes of them (and at most one line
+/// longer than that, cut from the front on a character boundary).
+pub fn tail_bytes(text: str) -> str {
+    let ls = text.trim().lines()
+    let kept: List[str] = []
+    let mut size = 0
+    let mut i = ls.len()
+    while i > 0 {
+        i -= 1
+        let l = ls[i]
+        if size + l.len() + 1 > TAIL_BYTES {
+            if kept.is_empty() {
+                let cs = l.chars().to_list()
+                let mut part = ""
+                let mut n = cs.len()
+                while n > 0 && part.len() + 4 < TAIL_BYTES {
+                    n -= 1
+                    part = "{cs[n]}{part}"
+                }
+                kept.push(part)
+            }
+            break
+        }
+        kept.push(l)
+        size += l.len() + 1
+    }
+    let out: List[str] = []
+    let mut j = kept.len()
+    while j > 0 {
+        j -= 1
+        out.push(kept[j])
+    }
+    return out.join("\n")
 }
 
 /// A fresh workspace: a copy of the task's `repo/` (or an empty folder) made a git repository
@@ -375,6 +546,11 @@ pub fn make_workspace(task: BenchTask) -> Result[str] {
             "user.email=bench@example.invalid",
             "-c",
             "commit.gpgsign=false",
+            "-c",
+            "core.autocrlf=false",
+            // no hook of the user's git templates or config runs in a bench workspace
+            "-c",
+            "core.hooksPath=/dev/null",
         ]
         for x in a {
             argv.push(x)
@@ -387,9 +563,9 @@ pub fn make_workspace(task: BenchTask) -> Result[str] {
         }
         return ok(())
     }
-    git(["init", "-q"])?
+    git(["init", "-q", "--template="])?
     git(["add", "-A"])?
-    git(["commit", "-q", "--allow-empty", "-m", "bench start"])?
+    git(["commit", "-q", "--no-verify", "--allow-empty", "-m", "bench start"])?
     return ok(ws)
 }
 
@@ -400,6 +576,7 @@ pub fn agent_args(
     variant: Variant,
     model: str?,
     ws: str,
+    sandbox: bool = false,
 ) -> List[str] {
     let a = agent.prefix.clone()
     a.push("-p")
@@ -409,6 +586,9 @@ pub fn agent_args(
     a.push(ws)
     for x in BASE_ARGS {
         a.push(x)
+    }
+    if sandbox {
+        a.push("--sandbox")
     }
     if let some(m) = model {
         a.push("--model")
@@ -487,25 +667,40 @@ pub fn observe(out: str, pricing: Map[str, usage.Price]) -> Observed {
         }
         collect_turns(v, by_model)
     }
-    // price what the turns say; a model without a price makes the cost unknown
-    let mut cost: float? = some(0.0)
+    // The cost the child reported (`cost` of `agent_end`: every model call that is in its
+    // `usage`, priced as its usage ledger prices them). Without it (an older mora, a run that
+    // never ended) it is priced from the turns: a model with tokens but no price makes it
+    // unknown, whatever the order of the models.
+    let mut total = 0.0
+    let mut unknown = false
     let mut summed = types.Usage {}
     for (m, u) in by_model {
         summed = summed + u
         match pricing.get(m) {
-            some(p) => cost = some((cost or 0.0) + usage.cost_of(p, u))
-            none    => if u.total() > 0 { cost = none }
+            some(p) => total += usage.cost_of(p, u)
+            none    => if u.total() > 0 { unknown = true }
         }
     }
-    if by_model.is_empty() {
-        cost = none
+    let mut cost: float? = if unknown || by_model.is_empty() { none } else { some(total) }
+    let e = end or return Observed {
+        ended: false,
+        turns: top_turns,
+        usage: summed,
+        cost: if top_turns == 0 { some(0.0) } else { cost },
     }
-    let e = end or return Observed { ended: false, turns: top_turns, usage: summed, cost: cost }
+    let turns = jsonx.get_int(e, "steps") or top_turns
+    if let some(c) = jsonx.get_float(e, "cost") {
+        let complete = jsonx.get_bool(e, "cost_complete") or true
+        cost = if complete { some(c) } else { none }
+    }
+    if turns == 0 {
+        cost = some(0.0)
+    }
     return Observed {
         ended: true,
         stop: jsonx.get_str(e, "stop") or "",
         reason: jsonx.get_str(e, "reason"),
-        turns: jsonx.get_int(e, "steps") or top_turns,
+        turns: turns,
         usage: usage_of(e.get("usage")),
         cost: cost,
         problems: (jsonx.get_list(e, "problems") or []).len(),
@@ -524,6 +719,11 @@ pub struct Setup {
     pub agent: Agent
     pub model: str?
     pub pricing: Map[str, usage.Price]
+    /// The mora home to copy the model settings and keys from; none: runs use the process's own
+    /// (tests with a fake agent).
+    pub home: str? = none
+    /// Give the agent `--sandbox`.
+    pub sandbox: bool = false
     pub keep: bool = false
     /// Seconds a run may overrun its time limit before the child is killed.
     pub grace: float = KILL_GRACE
@@ -544,12 +744,27 @@ pub fn run_one(s: Setup, task: BenchTask, variant: Variant, run: int) -> Row {
         if s.keep {
             io.eprintln("mora: bench: kept {ws}")
         } else {
-            let _ = fs.remove_tree(ws)
+            cleanup(ws)
         }
     }
-    let env = run_env(task, ws)
+    let mut home = ""
+    if let some(src) = s.home {
+        match make_home(src) {
+            ok(h) => home = h
+            err(e) => return Row {
+                error: some("home: {e.message()}"),
+                wall: time.now() - t0,
+                ..row,
+            }
+        }
+    }
+    defer {
+        if !home.is_empty() {
+            cleanup(home)
+        }
+    }
     if let some(cmd) = task.setup {
-        let r = run_shell(cmd, ws, env, SHELL_LIMIT)
+        let r = run_shell(cmd, ws, shell_env(task.dir, ws), SHELL_LIMIT)
         if r.status != 0 || r.start_error.is_some() {
             let why = r.start_error
                 or "setup exited {r.status}: {tail(r.stdout, 3)} {tail(r.stderr, 3)}"
@@ -557,13 +772,14 @@ pub fn run_one(s: Setup, task: BenchTask, variant: Variant, run: int) -> Row {
         }
     }
     let limit = (task.time_secs or DEFAULT_LIMIT) + s.grace
+    let before = fingerprint(task.dir)
     // the clock of a run is the agent's: setup and check are not counted
     let started = time.now()
     let ran = run_limited(
         s.agent.program,
-        agent_args(s.agent, task, variant, s.model, ws),
+        agent_args(s.agent, task, variant, s.model, ws, s.sandbox),
         ws,
-        env,
+        agent_env(ws, home),
         limit,
     )
     let wall = time.now() - started
@@ -580,9 +796,17 @@ pub fn run_one(s: Setup, task: BenchTask, variant: Variant, run: int) -> Row {
         stop = "crashed"
         reason = some("exit {ran.status}: {tail(ran.stderr, 3)}")
     }
-    let chk = run_shell(task.check, ws, env, SHELL_LIMIT)
+    let tampered = fingerprint(task.dir) != before
+    // the check gets its own copy of the task folder, made after the agent is gone
+    let checkdir = match copy_task_dir(task) {
+        ok(d)  => d
+        err(e) => return Row { error: some("check: {e.message()}"), wall: wall, ..row }
+    }
+    defer cleanup(checkdir)
+    let chk = run_shell(task.check, ws, shell_env(checkdir, ws), SHELL_LIMIT)
+    let passed = chk.status == 0 && chk.start_error.is_none()
     return Row {
-        pass: chk.status == 0 && chk.start_error.is_none(),
+        pass: passed,
         wall: wall,
         turns: obs.turns,
         input: obs.usage.input,
@@ -595,6 +819,8 @@ pub fn run_one(s: Setup, task: BenchTask, variant: Variant, run: int) -> Row {
         problems: obs.problems,
         check_status: chk.status,
         error: chk.start_error,
+        check_tail: if passed { none } else { some(tail_bytes("{chk.stdout}\n{chk.stderr}")) },
+        tampered: tampered,
         ..row,
     }
 }
@@ -713,6 +939,10 @@ pub fn row_to_json(r: Row) -> json.Value {
     o.int("problems", r.problems)
     o.int("check_status", r.check_status)
     o.str_opt("error", r.error)
+    o.str_opt("check_tail", r.check_tail)
+    if r.tampered {
+        o.bool("tampered", true)
+    }
     return o.build()
 }
 
@@ -735,6 +965,8 @@ pub fn row_from_json(v: json.Value) -> Result[Row] {
             problems: jsonx.get_int(v, "problems") or 0,
             check_status: jsonx.get_int(v, "check_status") or -1,
             error: jsonx.get_str(v, "error"),
+            check_tail: jsonx.get_str(v, "check_tail"),
+            tampered: jsonx.get_bool(v, "tampered") or false,
         },
     )
 }
@@ -780,7 +1012,8 @@ pub fn parse_results(text: str) -> Result[List[Row]] {
     return ok(out)
 }
 
-/// Sums over a group of rows.
+/// Sums over a group of rows. Rows with an `error` (the harness failed, not the model) are
+/// counted in `errors` only: they are not runs of the agent, so they are in no rate or mean.
 pub struct Agg {
     pub n: int = 0
     pub passed: int = 0
@@ -792,11 +1025,20 @@ pub struct Agg {
     pub tokens_out: int = 0
     pub cache_read: int = 0
     pub errors: int = 0
+    /// Rows whose task folder changed during the run.
+    pub tampered: int = 0
 }
 
 pub fn aggregate(rows: List[Row]) -> Agg {
     let mut a = Agg {}
     for r in rows {
+        if r.tampered {
+            a.tampered += 1
+        }
+        if r.error.is_some() {
+            a.errors += 1
+            continue
+        }
         a.n += 1
         if r.pass {
             a.passed += 1
@@ -810,9 +1052,6 @@ pub fn aggregate(rows: List[Row]) -> Agg {
         a.tokens_in += r.input
         a.tokens_out += r.output
         a.cache_read += r.cache_read
-        if r.error.is_some() {
-            a.errors += 1
-        }
     }
     return a
 }
@@ -862,8 +1101,8 @@ fn cells_of(label: str, name: str, a: Agg) -> List[str] {
     return [
         label,
         name,
-        "{a.passed}/{a.n}",
-        percent(a.pass_rate()),
+        "{a.passed}/{a.n}{if a.errors > 0 { " +{a.errors} err" } else { "" }}",
+        if a.n == 0 { "-" } else { percent(a.pass_rate()) },
         money(a.mean_cost()),
         fixed(a.mean_turns(), 1),
         "{fixed(a.mean_time(), 1)}s",
@@ -913,12 +1152,21 @@ pub fn render(rows: List[Row]) -> str {
     }
     let bad = rows.filter(fn(r) => r.error.is_some())
     if !bad.is_empty() {
-        sb.push("\n{bad.len()} run(s) hit an error around the run:\n")
+        sb.push(
+            "\n{bad.len()} run(s) hit an error around the run (left out of the rates and means):\n",
+        )
         for r in bad {
             sb.push("  {r.task} {r.variant} #{r.run}: {r.error or ""}\n")
         }
     }
-    let unpriced = rows.filter(fn(r) => r.cost.is_none()).len()
+    let flagged = rows.filter(fn(r) => r.tampered)
+    if !flagged.is_empty() {
+        sb.push("\n{flagged.len()} run(s) changed the task folder (not to be trusted):\n")
+        for r in flagged {
+            sb.push("  {r.task} {r.variant} #{r.run}\n")
+        }
+    }
+    let unpriced = rows.filter(fn(r) => r.cost.is_none() && r.error.is_none()).len()
     if unpriced > 0 {
         sb.push("\ncost is n/a for {unpriced} run(s): add the model to `pricing` in config.json\n")
     }
@@ -929,13 +1177,14 @@ fn progress_line(r: Row) -> str {
     let verdict = if r.pass { "pass" } else { "FAIL" }
     let extra = match r.error {
         some(e) => " ({e})"
-        none    => if r.pass {
+        none => if r.pass {
             ""
         } else {
             " ({r.stop}{if let some(x) = r.reason { ": {x}" } else { "" }})"
         }
     }
-    return "{r.task} {r.variant} #{r.run}: {verdict} {fixed(r.wall, 1)}s {r.turns} turns {money(r.cost)}{extra}"
+    let flag = if r.tampered { " [changed the task folder]" } else { "" }
+    return "{r.task} {r.variant} #{r.run}: {verdict} {fixed(r.wall, 1)}s {r.turns} turns {money(r.cost)}{extra}{flag}"
 }
 
 /// A signed difference with a unit: `+1.5`, `-0.2`, `0.0`.
@@ -982,6 +1231,9 @@ pub fn compare(a: List[Row], b: List[Row]) -> Result[str] {
         sb.push("variant {title}\n")
         let lines: List[(str, str, str, str)] = []
         lines.push(("runs", "{x.n}", "{y.n}", ""))
+        if x.errors > 0 || y.errors > 0 {
+            lines.push(("harness err", "{x.errors}", "{y.errors}", "(not in the runs)"))
+        }
         lines.push(
             (
                 "pass rate",
@@ -1019,12 +1271,30 @@ pub fn compare(a: List[Row], b: List[Row]) -> Result[str] {
         for (k, p, q, d) in lines {
             sb.push("  {k.pad_right(w0)}  {p.pad_left(9)}  {q.pad_left(9)}  {d}\n")
         }
-        let tasks = distinct(ra.map(fn(r) => r.task))
+        let tasks_a = distinct(ra.map(fn(r) => r.task))
+        let tasks_b = distinct(rb.map(fn(r) => r.task))
+        let only_a = tasks_a.filter(fn(t) => !tasks_b.contains(t))
+        let only_b = tasks_b.filter(fn(t) => !tasks_a.contains(t))
+        if !only_a.is_empty() || !only_b.is_empty() {
+            sb.push(
+                "  warning: the task sets differ, so the totals do not compare like with like\n",
+            )
+            if !only_a.is_empty() {
+                sb.push("    only in A: {only_a.join(", ")}\n")
+            }
+            if !only_b.is_empty() {
+                sb.push("    only in B: {only_b.join(", ")}\n")
+            }
+        }
         let moved: List[str] = []
-        for t in tasks {
+        let both = tasks_a.clone()
+        for t in tasks_b {
+            both.push(t)
+        }
+        for t in distinct(both) {
             let ta = aggregate(ra.filter(fn(r) => r.task == t))
             let tb = aggregate(rb.filter(fn(r) => r.task == t))
-            if tb.n > 0 && ta.passed * tb.n != tb.passed * ta.n {
+            if ta.n > 0 && tb.n > 0 && ta.passed * tb.n != tb.passed * ta.n {
                 moved.push("  {t}: {percent(ta.pass_rate())} -> {percent(tb.pass_rate())}\n")
             }
         }
@@ -1056,6 +1326,53 @@ pub struct Options {
     pub quiet: bool = false
     /// The agent to spawn (default: `default_agent`).
     pub agent: Agent? = none
+    /// The command line after the program name, to find flags `mora bench` does not take.
+    pub argv: List[str] = []
+    /// The mora home whose model settings and keys the runs use (see `make_home`).
+    pub home: str? = none
+}
+
+/// Options `mora bench` itself takes (the rest of mora's flags go into a `--variant`), and which
+/// of them take a value.
+const OWN_FLAGS = ["runs", "jobs", "variant", "filter", "out", "model", "keep", "help", "verbose"]
+const OWN_VALUE_FLAGS = ["runs", "jobs", "variant", "filter", "out", "model"]
+
+/// The flags in `argv` that `mora bench` does not take: mora's own flags (`--tools lean`) would
+/// be ignored there, which looks like a variant that does nothing.
+pub fn unknown_flags(argv: List[str]) -> List[str] {
+    let out: List[str] = []
+    let mut i = 0
+    while i < argv.len() {
+        let a = argv[i]
+        if a == "--" {
+            break
+        }
+        if a.starts_with("-") && a.len() > 1 {
+            let body = if a.starts_with("--") { a[2..a.len()] } else { a[1..a.len()] }
+            let (name, has_value) = match body.split_once("=") {
+                some(p) => (p.0, true)
+                none    => (body, false)
+            }
+            if a.starts_with("--") && OWN_FLAGS.contains(name) {
+                if !has_value && OWN_VALUE_FLAGS.contains(name) {
+                    i += 1
+                }
+            } else if !(a == "-v" || a == "-h") {
+                out.push(a)
+            }
+        }
+        i += 1
+    }
+    return out
+}
+
+/// Whether a sandbox is available for the agent's commands here (`--sandbox` would work).
+fn sandbox_available() -> bool {
+    let settings = sandbox.parse_settings(none, true, false) or return false
+    let sb = sandbox.start(settings)
+    let active = sb.active()
+    sb.close()
+    return active
 }
 
 /// `mora bench [SUITE]`: runs the suite, prints the table, writes `--out`. Exit code 0 when the
@@ -1063,6 +1380,20 @@ pub struct Options {
 pub fn run_command(o: Options, pricing: Map[str, usage.Price]) -> int {
     if o.runs < 1 || o.jobs < 1 {
         io.eprintln("mora: bench: --runs and --jobs must be at least 1")
+        return 1
+    }
+    let bad = unknown_flags(o.argv)
+    if !bad.is_empty() {
+        io.eprintln(
+            "mora: bench: unknown option {bad.join(", ")}: `mora bench` takes --runs, --jobs, --variant, --filter, --out, --model and --keep; give mora's own flags inside a variant: --variant NAME=\"{bad[0]} ...\"",
+        )
+        return 1
+    }
+    let sh = platform.resolve_shell()
+    if !sh.posix {
+        io.eprintln(
+            "mora: bench: the shell is {sh.label}: the task commands need a POSIX shell (bash, sh, Git Bash); set `shell` in config.json or $MORA_SHELL",
+        )
         return 1
     }
     let variants = match parse_variants(o.variants) {
@@ -1092,7 +1423,26 @@ pub fn run_command(o: Options, pricing: Map[str, usage.Price]) -> int {
     io.eprintln(
         "mora: bench: {tasks.len()} task(s) x {variants.len()} variant(s) x {o.runs} run(s), {o.jobs} at a time",
     )
-    let s = Setup { agent: agent, model: o.model, pricing: pricing, keep: o.keep }
+    let boxed = !platform.is_windows() && sandbox_available()
+    if boxed {
+        io.eprintln("mora: bench: the agent's commands run in the OS sandbox (--sandbox)")
+    } else if platform.is_windows() {
+        io.eprintln(
+            "mora: bench: warning: Windows has no sandbox: the agent runs UNSANDBOXED with permission mode bypass; its commands can touch anything your user can. Use a throwaway machine or VM for untrusted models.",
+        )
+    } else {
+        io.eprintln(
+            "mora: bench: warning: no OS sandbox is available here (bubblewrap / sandbox-exec): the agent runs UNSANDBOXED with permission mode bypass",
+        )
+    }
+    let s = Setup {
+        agent: agent,
+        model: o.model,
+        pricing: pricing,
+        home: o.home,
+        sandbox: boxed,
+        keep: o.keep,
+    }
     let rows = run_all(s, tasks, variants, o.runs, o.jobs, o.quiet)
     io.write("\n{render(rows)}")
     if let some(f) = o.out {

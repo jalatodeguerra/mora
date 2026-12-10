@@ -71,8 +71,14 @@ pub fn parse_preset(name: str) -> Result[str, str] {
 
 /// `tools` shaped by a preset. `full` returns them unchanged. `lean` removes `grep`, `find` and
 /// `ls`, but only when the list has `bash`: without a shell they are the only way to search.
-pub fn apply_preset(tools: List[tool.Tool], preset: str) -> List[tool.Tool] {
-    if preset != PRESET_LEAN || !tools.any(fn(t) => t.name() == "bash") {
+/// `keep_search` (orchestrator mode) keeps them: the planner has no `bash`, so they are its only
+/// way to look at the project.
+pub fn apply_preset(
+    tools: List[tool.Tool],
+    preset: str,
+    keep_search: bool = false,
+) -> List[tool.Tool] {
+    if preset != PRESET_LEAN || keep_search || !tools.any(fn(t) => t.name() == "bash") {
         return tools
     }
     return tools.filter(fn(t) => !LEAN_DROPPED.contains(t.name()))
@@ -94,10 +100,11 @@ pub fn tools_with_preset(
     edit_mode: str,
     sb: sandbox.Sandbox,
     preset: str,
+    keep_search: bool = false,
 ) -> Result[List[tool.Tool], str] {
     let p = parse_preset(preset)?
     let base = tools_for_mode(edit_mode, sb)?
-    return ok(apply_preset(base, p))
+    return ok(apply_preset(base, p, keep_search))
 }
 
 fn tools_for_mode(edit_mode: str, sb: sandbox.Sandbox) -> Result[List[tool.Tool], str] {
@@ -156,6 +163,12 @@ test "lean drops grep, find and ls and keeps the boundary tools" {
 test "lean keeps the searches when there is no bash" {
     let no_bash = default_tools().filter(fn(t) => t.name() != "bash")
     assert_eq(names(apply_preset(no_bash, "lean")), names(no_bash))
+}
+
+test "lean keeps the searches in orchestrator mode: the planner has no bash" {
+    let lean = names(tools_with_preset("hashline", sandbox.disabled(), "lean", true).expect("lean"))
+    let full = names(tools_with("hashline", sandbox.disabled()).expect("full"))
+    assert_eq(lean, full)
 }
 
 test "preset names are checked" {

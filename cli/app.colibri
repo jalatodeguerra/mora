@@ -498,6 +498,8 @@ pub fn run(front: fn(Wiring) -> int) -> int {
                 out: parsed.option("out"),
                 jobs: parsed.int_option("jobs") or 1,
                 keep: parsed.flag("keep"),
+                home: some(home),
+                argv: args.list(),
             },
             cfg.pricing,
         )
@@ -531,7 +533,9 @@ pub fn run(front: fn(Wiring) -> int) -> int {
         io.eprintln("mora: warning: {sb.notice}")
     }
     let tools_preset = parsed.option("tools") or (cfg.tools_preset or all.PRESET_FULL)
-    let tool_list = match all.tools_with_preset(edit_mode, sb, tools_preset) {
+    // the orchestrator's planner has no bash: it keeps grep, find and ls under `lean`
+    let keep_search = orchestrator_requested(parsed, cfg)
+    let tool_list = match all.tools_with_preset(edit_mode, sb, tools_preset, keep_search) {
         ok(t) => web_fetch.configure(
             web_search.configure(t, cfg.web_search),
             cfg.web_fetch_allow_private,
@@ -1037,7 +1041,13 @@ impl Built {
             "",
             fn(m) { io.eprintln(m) },
         )
-        return ok(tt.with_agents([review.reviewer_agent(prompt, source)], fn() => some(ph.child())))
+        let present = self.agent_cfg.tools.map(fn(t) => t.name())
+        return ok(
+            tt.with_agents(
+                [review.reviewer_agent(review.for_tools(prompt, present), source)],
+                fn() => some(ph.child()),
+            ),
+        )
     }
 
     /// The reviewer's model: `--review-model`, `review.model`, the advisor model, else the
@@ -1419,6 +1429,17 @@ pub fn vision_settings(
     )
 }
 
+/// Whether the flags and the config turn the orchestrator on.
+fn orchestrator_requested(parsed: args.Parsed, cfg: config.Config) -> bool {
+    if parsed.flag("no-orchestrator") {
+        return false
+    }
+    return parsed.flag("orchestrator")
+        || parsed.option("planner").is_some()
+        || parsed.option("executor").is_some()
+        || cfg.orchestrator_enabled
+}
+
 /// The orchestrator from `--orchestrator`, `--planner`, `--executor` and `--no-orchestrator`, then
 /// the `orchestrator` section of `config.json`; none when it is off. A missing planner or executor
 /// is the main model chain (`models`).
@@ -1427,16 +1448,9 @@ pub fn orchestrator_settings(
     cfg: config.Config,
     models: List[types.ModelRef],
 ) -> Result[orchestrator.Settings?] {
-    if parsed.flag("no-orchestrator") {
-        return ok(none)
-    }
     let planner_spec = parsed.option("planner")
     let executor_spec = parsed.option("executor")
-    let on = parsed.flag("orchestrator")
-        || planner_spec.is_some()
-        || executor_spec.is_some()
-        || cfg.orchestrator_enabled
-    if !on {
+    if !orchestrator_requested(parsed, cfg) {
         return ok(none)
     }
     // planner: `--planner`, `orchestrator.planner`, the `slow` role, then the main chain

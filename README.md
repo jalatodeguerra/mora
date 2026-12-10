@@ -1092,9 +1092,9 @@ tools that enforce a boundary stay: `read`, `write`, `edit` / `hashline_edit` (p
 hashline anchors, diagnostics), `bash` with its job tools (permissions, sandbox), `todo`, `ask_user`,
 `web_fetch`, `web_search`. Permission rules that mention `Grep`, `Glob` or `LS` still parse and apply (a `deny`
 for them is simply never hit; a `Bash(grep *)` rule is what governs the search now). `task` subagents and the
-ACP server follow the same preset, and so does the interactive UI. Only the planner of
-[orchestrator mode](#orchestrator-mode) keeps its own fixed read-only list (`read`, `grep`, `find`, `ls`, ...),
-so combine `lean` with the orchestrator only after checking that list.
+ACP server follow the same preset, and so does the interactive UI. With the [orchestrator](#orchestrator-mode)
+on, `lean` keeps `grep`, `find` and `ls`: the planner has no `bash`, so they are its only way to look at the
+project (the planner is only told about tools that exist, and the reviewer prompt likewise).
 
 `lean` is **opt-in until the [bench](#eval-bench) shows it is no worse** for the models you use: run the A/B
 below, and make it the default only if pass rate does not drop and cost or turns improve.
@@ -1133,15 +1133,22 @@ A task folder holds `task.json`:
 ```
 
 and optionally `repo/`, the starting workspace. `setup` and `check` run in the workspace with the shell of the
-`bash` tool; `$TASK_DIR` is the task folder (keep hidden tests there, out of the agent's reach) and `$WORKSPACE`
-the workspace. `time_limit` and `max_turns` are given to the agent like `--time-limit` and `--max-turns` (the
+`bash` tool (which must be a POSIX shell: bash, sh or Git Bash); `$WORKSPACE` is the workspace and `$TASK_DIR`
+the task folder (keep hidden tests there). The agent does not get `$TASK_DIR`: `check` runs after the agent
+has exited, with `$TASK_DIR` set to a fresh copy of the task folder (`repo/` included, so a check can restore
+a pristine test from `$TASK_DIR/repo`), and a row is flagged when the real folder changed meanwhile. `time_limit` and `max_turns` are given to the agent like `--time-limit` and `--max-turns` (the
 model hears them; see [Limits](#limits-and-budget-signals)); the process is killed 45 seconds after the time
 limit (10 minutes plus that when a task has none) and the run is recorded as `timeout`.
 
 Bench runs are unattended and in a throwaway copy, so they use `--permission-mode bypass` (print mode itself
 would deny every edit and command that needs approval, and nothing could pass); the hard blocklist still
 applies. A variant can override it (`--variant strict="--permission-mode accept_edits"`) or turn on
-`--sandbox`. The workspace is a new temp folder, so it is never a trusted project (project MCP servers and
+`--sandbox`. Where an OS sandbox is available (Linux, macOS) bench adds `--sandbox` to every run (so `git`
+writes inside the workspace fail, see [Sandbox](#sandbox)); on Windows there is none and bench warns that runs are
+unsandboxed with bypass permissions. The base flags also pass `--tools full`, and every run gets its own temp
+`MORA_HOME` with only the model access parts of `config.json` (`default_model`, `models`, `providers`, `pricing`,
+`context_window(s)`, `routing`, `shell`, `compaction`) and `auth.json`, so your MCP servers, hooks, AGENTS.md,
+skills, memory and `tools.preset` do not change a run (`~/.claude` files still load). The workspace is a new temp folder, so it is never a trusted project (project MCP servers and
 trust-gated files do not load), the same on every run, and nothing prompts. Spawning a process rather than
 calling the agent in-process isolates runs from each other and from the bench, makes `--jobs` and the kill on
 timeout simple, and measures exactly what `mora -p ... --json` does; the cost is a process start per run. Under
@@ -1150,9 +1157,11 @@ real measurements); `MORA_BENCH_AGENT` overrides the command.
 
 Every run records: pass, wall time of the agent, model calls (`turns`), input / output / cache tokens, cost,
 stop reason, problems the model reported, and errors around the run (workspace, setup). Cost is computed from
-the per-call usage of the run (subagents included) and the `pricing` table of `config.json`
-(see [Notify and usage](#notify-and-usage)); a model without a price makes the cost `n/a`. Advisor, vision and
-planner calls are not in it. The table has a line per task and variant and totals per variant; `--out` writes
+the child itself (`cost` and `cost_complete` in `agent_end`): every model call counted in the tokens, subagents,
+advisor, vision, planner, compaction summaries and rule retries included, priced with the `pricing` table of
+`config.json` as the usage ledger prices them (see [Notify and usage](#notify-and-usage)); a model without a
+price makes the cost `n/a`. Runs that hit an error around the run are shown as a separate count and left out of
+rates and means. `mora bench` rejects flags it does not take: put mora's own flags in a `--variant`. The table has a line per task and variant and totals per variant; `--out` writes
 every row as JSON, and `mora bench compare A.json B.json` prints per-variant deltas of pass rate, mean cost,
 turns and time and the tasks whose pass rate moved (a file with one variant is compared with the one variant
 of the other whatever the names); `mora bench compare A.json` compares the first variant of a file with each

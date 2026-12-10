@@ -2,10 +2,13 @@
 /// agent (a shell script that prints the `--json` events a real run would), and the arithmetic
 /// of the table and of `compare`. No model, no network.
 import fs
+import json
 import path
 import process
+import time
 import ai.usage
 import cli.bench
+import util.jsonx
 import util.platform
 
 fn temp() -> str => fs.make_temp_dir("mora-bench-test-").expect("tmp")
@@ -41,7 +44,9 @@ fn fake_agent(root: str, sleep: int, events: List[str]) -> bench.Agent {
         "ws=\"\"\nall=\"$*\"\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"--cwd\" ]; then ws=\"$2\"; fi\n  shift\ndone\n",
     )
     body.push("[ {sleep} -gt 0 ] && sleep {sleep}\n")
-    body.push("echo \"$all\" > \"$ws/args.txt\"\necho yes > \"$ws/done.txt\"\n")
+    body.push(
+        "echo \"$all\" > \"$ws/args.txt\"\nenv >> \"$ws/args.txt\"\necho yes > \"$ws/done.txt\"\n",
+    )
     for e in events {
         body.push("printf '%s\\n' '{e}'\n")
     }
@@ -537,3 +542,271 @@ test "compare within one file sets each variant against the first" {
     assert(text.contains("-50%"))
     assert(bench.compare_within([row("t1", "base", true, none, 1, 1.0)]).is_err())
 }
+
+/// A row for the tests of errors and details.
+fn error_row(task: str, variant: str, why: str) -> bench.Row {
+    return bench.Row { task: task, variant: variant, run: 1, pass: false, error: some(why) }
+}
+
+test "a relative suite path gives absolute task folders, and a check finds its files from the workspace" {
+    if !unix() {
+        return
+    }
+    // a folder inside the current directory, named relative to it
+    let rel = "bench-rel-test-{int(time.now() * 1000.0)}"
+    fs.create_dir(rel).expect("rel suite")
+    defer fs.remove_tree(rel)
+    let dir = make_task(rel, "t", r#"{"prompt":"p","check":"sh \"$TASK_DIR/hidden.sh\""}"#, [])
+    fs.write(path.join(dir, "hidden.sh"), "test -f done.txt\n").expect("hidden")
+    let tasks = bench.load_tasks(rel, none).expect("tasks")
+    assert(path.is_absolute(tasks[0].dir), tasks[0].dir)
+    let root = temp()
+    defer fs.remove_tree(root)
+    let r = bench.run_one(
+        setup_of(fake_agent(root, 0, [TURN, END])),
+        tasks[0],
+        bench.Variant { name: "v", args: [] },
+        1,
+    )
+    assert_eq(r.error, none)
+    assert(r.pass, "check did not pass: {r.check_status}")
+    // the shipped suite, by its default relative name
+    for t in bench.load_tasks("bench/tasks", none).expect("starter suite") {
+        assert(path.is_absolute(t.dir), t.dir)
+        assert(fs.is_file(path.join(t.dir, "task.json")), t.dir)
+    }
+}
+
+test "the agent gets no TASK_DIR; the check gets a fresh copy of the task folder, repo/ included" {
+    if !unix() {
+        return
+    }
+    let root = temp()
+    defer fs.remove_tree(root)
+    let dir = make_task(
+        root,
+        "t",
+        r#"{"prompt":"p","check":"test \"$TASK_DIR\" != \"$REAL\" && test -f \"$TASK_DIR/hidden.txt\" && test -f \"$TASK_DIR/repo/seed.txt\" && ! grep -q '^TASK_DIR=' args.txt && grep -q '^WORKSPACE=' args.txt"}"#,
+        [("seed.txt", "seed\n")],
+    )
+    fs.write(path.join(dir, "hidden.txt"), "secret\n").expect("hidden")
+    let task = bench.load_tasks(root, none).expect("tasks")[0]
+    let r = bench.run_one(
+        setup_of(fake_agent(root, 0, [TURN, END])),
+        bench.BenchTask { check: task.check.replace("$REAL", task.dir), ..task },
+        bench.Variant { name: "v", args: [] },
+        1,
+    )
+    assert_eq(r.error, none)
+    assert(r.pass, "check did not pass: {r.check_status} {r.check_tail or ""}")
+    assert(!r.tampered)
+    // a folder that changes is noticed
+    let before = bench.fingerprint(task.dir)
+    assert_eq(before, bench.fingerprint(task.dir))
+    fs.write(path.join(task.dir, "hidden.txt"), "changed\n").expect("write")
+    assert(before != bench.fingerprint(task.dir))
+}
+
+test "the agent runs in its own mora home with only the model settings and the keys" {
+    if !unix() {
+        return
+    }
+    let root = temp()
+    defer fs.remove_tree(root)
+    let src = path.join(root, "home")
+    fs.create_dir(src).expect("home")
+    fs.write(
+        path.join(src, "config.json"),
+        r#"{"default_model":"p/m","pricing":{"p/m":{"input":1}},"mcp":{"x":1},"hooks":{"a":1},"tools":{"preset":"lean"},"permissions":{"allow":["*"]}}"#,
+    )
+        .expect("config")
+    fs.write(path.join(src, "auth.json"), "{{}}").expect("auth")
+    fs.write(path.join(src, "AGENTS.md"), "global rules").expect("agents")
+    fs.write(path.join(src, "hooks.json"), "{{}}").expect("hooks")
+    make_task(
+        root,
+        "t",
+        r#"{"prompt":"p","check":"grep -q '^MORA_HOME=' args.txt && ! grep -q \"^MORA_HOME=$SRC\" args.txt"}"#,
+        [],
+    )
+    let task = bench.load_tasks(root, none).expect("tasks")[0]
+    let h = bench.make_home(src).expect("home")
+    defer fs.remove_tree(h)
+    assert(fs.is_file(path.join(h, "auth.json")))
+    assert(!fs.exists(path.join(h, "AGENTS.md")))
+    assert(!fs.exists(path.join(h, "hooks.json")))
+    let cfg = fs.read(path.join(h, "config.json")).expect("config")
+    assert(cfg.contains("default_model"))
+    assert(cfg.contains("pricing"))
+    for gone in ["mcp", "hooks", "preset", "permissions"] {
+        assert(!cfg.contains(gone), gone)
+    }
+    let s = bench.Setup { home: some(src), ..setup_of(fake_agent(root, 0, [TURN, END])) }
+    let r = bench.run_one(
+        s,
+        bench.BenchTask { check: task.check.replace("$SRC", src), ..task },
+        bench.Variant { name: "v", args: [] },
+        1,
+    )
+    assert_eq(r.error, none)
+    assert(r.pass, "check did not pass: {r.check_status}")
+}
+
+test "the base flags ask for the full tool set, and --sandbox only when it is on" {
+    let t = task_of("/x/t", r#"{"prompt":"do it","check":"true"}"#)
+    let v = bench.Variant { name: "base", args: [] }
+    let a = bench.agent_args(bench.Agent { program: "mora", prefix: [] }, t, v, none, "/w")
+    let at = a.index_of("--tools") or 0
+    assert_eq(a[at..at + 2], ["--tools", "full"])
+    assert(!a.contains("--sandbox"))
+    let b = bench.agent_args(bench.Agent { program: "mora", prefix: [] }, t, v, none, "/w", true)
+    assert(b.contains("--sandbox"))
+}
+
+test "a model without a price makes the cost unknown whatever the order of the models" {
+    let line = fn(
+        m: str,
+    ) -> str => "{{\"type\":\"turn_end\",\"model\":\"{m}\",\"stop\":\"stop\",\"usage\":{{\"input\":1000000,\"output\":0,\"cache_read\":0,\"cache_write\":0}}}}"
+    let orders = [
+        ["p/m", "q/none", "r/none"],
+        ["q/none", "p/m", "r/none"],
+        ["r/none", "q/none", "p/m"],
+    ]
+    for models in orders {
+        let out = models.map(fn(m) => line(m)).join("\n")
+        assert_eq(bench.observe(out, pricing()).cost, none)
+    }
+    // all priced: the sum; an unknown model with no tokens does not matter
+    assert_eq(bench.fixed(bench.observe(line("p/m"), pricing()).cost or -1.0, 2), "1.00")
+}
+
+test "the cost the child reports in agent_end is the run's cost; incomplete means n/a" {
+    let end = fn(
+        extra: str,
+    ) -> str => "{{\"type\":\"agent_end\",\"text\":\"\",\"stop\":\"stop\",\"steps\":2,\"usage\":{{\"input\":5,\"output\":6,\"cache_read\":0,\"cache_write\":0}},{extra}}}"
+    let o = bench.observe("{TURN}\n{end("\"cost\":0.25,\"cost_complete\":true")}", pricing())
+    assert_eq(o.cost, some(0.25))
+    assert_eq(o.usage.input, 5)
+    let partial = bench.observe(end("\"cost\":0.25,\"cost_complete\":false"), pricing())
+    assert_eq(partial.cost, none)
+    // a run with no model call costs nothing
+    let none_end = r#"{"type":"agent_end","text":"","stop":"stop","steps":0,"usage":{"input":0,"output":0,"cache_read":0,"cache_write":0}}"#
+    assert_eq(bench.observe(none_end, pricing()).cost, some(0.0))
+}
+
+test "runs that hit a harness error are counted apart: not in rates, means or the cost note" {
+    let rows = [
+        row("t", "v", true, some(0.10), 4, 10.0),
+        row("t", "v", false, some(0.30), 8, 30.0),
+        error_row("t", "v", "workspace: boom"),
+    ]
+    let a = bench.aggregate(rows)
+    assert_eq(a.n, 2)
+    assert_eq(a.errors, 1)
+    assert_eq(a.passed, 1)
+    assert_eq(bench.fixed(a.pass_rate(), 2), "0.50")
+    assert_eq(bench.fixed(a.mean_time(), 1), "20.0")
+    assert_eq(bench.fixed(a.mean_turns(), 1), "6.0")
+    let text = bench.render(rows)
+    assert(text.contains("1/2 +1 err"), text)
+    assert(text.contains("left out of the rates and means"))
+    assert(!text.contains("cost is n/a"))
+    // only errors: no rate
+    let all_bad = bench.aggregate([error_row("t", "v", "x")])
+    assert_eq(all_bad.n, 0)
+    assert_eq(all_bad.errors, 1)
+    assert_eq(all_bad.pass_rate(), 0.0)
+    assert(bench.render([error_row("t", "v", "x")]).contains("0/0 +1 err"))
+    // compare shows them
+    let cmp = bench.compare(rows, [row("t", "v", true, some(0.1), 1, 1.0)]).expect("compare")
+    assert(cmp.contains("harness err"))
+}
+
+test "compare warns when the task sets differ and lists the moved tasks of both" {
+    let a = [row("t1", "v", true, none, 1, 1.0), row("only-a", "v", true, none, 1, 1.0)]
+    let b = [row("t1", "v", false, none, 1, 1.0), row("only-b", "v", true, none, 1, 1.0)]
+    let text = bench.compare(a, b).expect("compare")
+    assert(text.contains("task sets differ"))
+    assert(text.contains("only in A: only-a"))
+    assert(text.contains("only in B: only-b"))
+    assert(text.contains("t1: 100% -> 0%"))
+    let same = bench.compare(a, a).expect("compare")
+    assert(!same.contains("task sets differ"))
+}
+
+test "flags mora bench does not take are found" {
+    assert_eq(
+        bench.unknown_flags(
+            ["bench", "--runs", "2", "--variant", "a=--tools lean", "--out=x.json"],
+        ),
+        [],
+    )
+    assert_eq(bench.unknown_flags(["bench", "--tools", "lean", "--runs", "2"]), ["--tools"])
+    assert_eq(
+        bench.unknown_flags(["bench", "--sandbox", "--no-memory", "--model", "p/m"]),
+        ["--sandbox", "--no-memory"],
+    )
+    assert_eq(bench.unknown_flags(["bench", "-x"]), ["-x"])
+    assert_eq(bench.unknown_flags(["bench", "--keep", "--", "--tools"]), [])
+}
+
+test "the tail of a check output keeps the last lines within about 2 KB" {
+    let long = fs_lines(300)
+    let t = bench.tail_bytes(long)
+    assert(t.len() <= 2048)
+    assert(t.ends_with("line 299"))
+    assert_eq(bench.tail_bytes("a\nb\n"), "a\nb")
+    // one huge line is cut from the front
+    let big = bench.tail_bytes("x".repeat(5000))
+    assert(big.len() <= 2048 && big.len() > 1000)
+}
+
+fn fs_lines(n: int) -> str {
+    let sb = StrBuilder()
+    for i in 0..n {
+        sb.push("line {i}\n")
+    }
+    return sb.to_str()
+}
+
+test "a failing check keeps the end of its output in the row" {
+    if !unix() {
+        return
+    }
+    let root = temp()
+    defer fs.remove_tree(root)
+    make_task(
+        root,
+        "t",
+        r#"{"prompt":"p","check":"echo expected 4 got 5; echo oops >&2; exit 1"}"#,
+        [],
+    )
+    let task = bench.load_tasks(root, none).expect("tasks")[0]
+    let r = bench.run_one(
+        setup_of(fake_agent(root, 0, [TURN, END])),
+        task,
+        bench.Variant { name: "v", args: [] },
+        1,
+    )
+    assert(!r.pass)
+    let tail = r.check_tail or ""
+    assert(tail.contains("expected 4 got 5"))
+    assert(tail.contains("oops"))
+    let back = bench.row_from_json(bench.row_to_json(r)).expect("row")
+    assert_eq(back.check_tail, r.check_tail)
+}
+
+test "config filtering keeps model access settings and drops the rest" {
+    let kept = bench.filter_config(
+        r#"{"providers":[{"id":"x"}],"models":{"a":"p/m"},"mcp_servers":{},"memory":{},"notify":["x"]}"#,
+    )
+        .expect("filter")
+    assert(kept.contains("providers"))
+    assert(kept.contains("models"))
+    assert(!kept.contains("notify"))
+    assert(!kept.contains("memory"))
+    assert(bench.filter_config("[1]").is_err())
+    assert(jsonx.get_str(json_of(kept), "x").is_none())
+}
+
+fn json_of(text: str) -> json.Value => json.parse(text).expect("json")
