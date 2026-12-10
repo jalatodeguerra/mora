@@ -385,3 +385,39 @@ test "bash: allow list and scrub=false, also for background jobs" {
     assert(!started.content.contains("secret-value-123"))
     assert(!started.content.contains("other-value-123"))
 }
+
+test "bash: opt-in allowlist keeps only the named variables, also for background jobs" {
+    let dir = scratch()
+    defer fs.remove_tree(dir)
+    os.set_env("SCRUBTEST_KEEP_ME", "kept")
+    os.set_env("SCRUBTEST_PLAIN", "plain-value-123")
+    os.set_env("SSH_AUTH_SOCK", "/tmp/ssh-agent-sock-test")
+    os.set_env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/tmp/dbus-test")
+    os.set_env("GPG_AGENT_INFO", "/tmp/gpg-test")
+    defer {
+        os.unset_env("SCRUBTEST_KEEP_ME")
+        os.unset_env("SCRUBTEST_PLAIN")
+        os.unset_env("SSH_AUTH_SOCK")
+        os.unset_env("DBUS_SESSION_BUS_ADDRESS")
+        os.unset_env("GPG_AGENT_INFO")
+    }
+    let b = shell_with(envscrub.Policy { only: some(["PATH", "SCRUBTEST_KEEP_*"]) })
+    defer b.close()
+    let r = run_fg(b, dir, "env")
+    assert(!r.is_error)
+    assert(r.content.contains("SCRUBTEST_KEEP_ME=kept"))
+    assert(r.content.contains("PATH="))
+    for gone in ["plain-value-123", "ssh-agent-sock-test", "dbus-test", "gpg-test"] {
+        assert(!r.content.contains(gone), gone)
+    }
+    // the settings the tool makes for git are the caller's own and survive
+    assert(r.content.contains("GIT_CONFIG_COUNT="))
+    // off by default: the deny-list keeps non-secret names
+    let d = shell_with(envscrub.Policy {})
+    defer d.close()
+    assert(run_fg(d, dir, "env").content.contains("SCRUBTEST_PLAIN=plain-value-123"))
+    let bg = shell_with(envscrub.Policy { only: some(["PATH"]) })
+    defer bg.close()
+    let started = run_bg(bg, dir, "env; sleep 0.2")
+    assert(!started.content.contains("plain-value-123"))
+}

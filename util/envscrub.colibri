@@ -23,6 +23,11 @@ import util.platform
 pub struct Policy {
     pub enabled: bool = true
     pub allow: List[str] = []
+    /// Opt-in allowlist mode (library use, never set by the CLI or config.json): when set, the
+    /// child keeps only the variables named here (exact names or a prefix ending in `*`, case
+    /// insensitive) and everything else is removed, whatever its name looks like. `none` (the
+    /// default) is the deny-list behaviour above.
+    pub only: List[str]? = none
 }
 
 /// Names that match a secret pattern but are not secrets.
@@ -134,6 +139,14 @@ pub fn is_allowed(name: str, allow: List[str]) -> bool {
 /// The names among `names` that are removed from a child's environment, sorted.
 pub fn scrubbed(names: List[str], p: Policy) -> List[str] {
     let out: List[str] = []
+    if let some(only) = p.only {
+        for n in names {
+            if !is_allowed(n, only) {
+                out.push(n)
+            }
+        }
+        return out.sorted()
+    }
     if !p.enabled {
         return out
     }
@@ -395,4 +408,37 @@ test "apply_names wraps with env -u on Unix and blanks on Windows" {
         a4,
         ["-u", "K_TOKEN", "--", "GIT_CONFIG_COUNT=1", "GIT_CONFIG_KEY_0=a.b", "sh", "-c", "x y"],
     )
+}
+
+test "only mode: every variable outside the list is removed, even harmless-looking ones" {
+    let p = Policy { only: some(["PATH", "HOME", "LC_*"]) }
+    let got = scrubbed(
+        [
+            "PATH",
+            "HOME",
+            "LC_ALL",
+            "SSH_AUTH_SOCK",
+            "DBUS_SESSION_BUS_ADDRESS",
+            "MYAPP_X",
+            "GPG_AGENT_INFO",
+        ],
+        p,
+    )
+    assert_eq(got, ["DBUS_SESSION_BUS_ADDRESS", "GPG_AGENT_INFO", "MYAPP_X", "SSH_AUTH_SOCK"])
+    // the default stays the deny-list
+    assert_eq(
+        scrubbed(["SSH_AUTH_SOCK", "MYAPP_X", "MY_TOKEN"], Policy {}),
+        ["MY_TOKEN"],
+    )
+    // an empty list keeps nothing; `enabled: false` does not switch the allowlist off
+    assert_eq(scrubbed(["A", "B"], Policy { only: some([]) }), ["A", "B"])
+    assert_eq(scrubbed(["A"], Policy { enabled: false, only: some(["B"]) }), ["A"])
+}
+
+test "only mode: current() spares the names the caller sets itself" {
+    let p = Policy { only: some(["PATH"]) }
+    let got = current(p, ["GIT_CONFIG_COUNT"])
+    assert(!got.contains("PATH"))
+    assert(!got.contains("GIT_CONFIG_COUNT"))
+    assert(!got.contains("MORA_NOT_SET_ANYWHERE"))
 }
