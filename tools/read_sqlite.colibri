@@ -1,9 +1,11 @@
 /// SQLite databases for the `read` tool: tables with their schemas and row counts, or the rows of
-/// one read-only `SELECT`. Uses the `sqlite3` command line when installed, else Python's `sqlite3`
-/// module, always read-only (`-readonly`, or a `mode=ro` URI plus an authorizer that allows
-/// nothing but reads).
+/// one read-only `SELECT`. Uses the `sqlite3` command line when it is 3.37 or newer (`-safe`
+/// -readonly, the query on standard input: no dot-commands, no `readfile`/`writefile`/
+/// `load_extension`), else Python's `sqlite3` module (a `mode=ro` URI plus an authorizer that
+/// allows nothing but reads and denies the file and extension functions).
 import csv
 import json
+import str
 import tools.readhelp
 import tools.support
 import util.abort
@@ -29,8 +31,11 @@ pub const NO_SQLITE = "Cannot read the database: neither the `sqlite3` command n
 const SCRIPT = r#"import sys, json, sqlite3, pathlib
 p, q, n = sys.argv[1], sys.argv[2], int(sys.argv[3])
 SAFE = {"table_info", "table_xinfo", "index_list", "index_info", "index_xinfo", "foreign_key_list", "table_list", "schema_version", "user_version", "page_count", "page_size", "encoding", "database_list", "collation_list"}
+BAD_FN = {"load_extension", "readfile", "writefile", "edit", "fts3_tokenizer", "zipfile", "sqlar_compress"}
 def auth(a, x, y, z, w):
-    if a in (sqlite3.SQLITE_SELECT, sqlite3.SQLITE_READ, sqlite3.SQLITE_FUNCTION, sqlite3.SQLITE_RECURSIVE):
+    if a == sqlite3.SQLITE_FUNCTION:
+        return sqlite3.SQLITE_DENY if (y or "").lower() in BAD_FN else sqlite3.SQLITE_OK
+    if a in (sqlite3.SQLITE_SELECT, sqlite3.SQLITE_READ, sqlite3.SQLITE_RECURSIVE):
         return sqlite3.SQLITE_OK
     if a == sqlite3.SQLITE_PRAGMA and (x or "").lower() in SAFE:
         return sqlite3.SQLITE_OK
@@ -43,6 +48,10 @@ def cv(v):
     return str(v)
 try:
     c = sqlite3.connect(pathlib.Path(p).resolve().as_uri() + "?mode=ro", uri=True)
+    try:
+        c.enable_load_extension(False)
+    except Exception:
+        pass
     c.set_authorizer(auth)
     cur = c.execute(q)
     cols = [d[0] for d in (cur.description or [])]
@@ -66,6 +75,16 @@ pub fn check_query(q: str) -> Result[str, str] {
     if t.is_empty() {
         return err("the query is empty")
     }
+    if t.starts_with(".") {
+        return err(
+            "dot-commands are not allowed: only read-only queries (SELECT, WITH, VALUES, EXPLAIN, PRAGMA)",
+        )
+    }
+    for line in t.split("\n") {
+        if line.trim().starts_with(".") {
+            return err("a line that starts with `.` is not allowed in a query")
+        }
+    }
     let first = t.split(" ")[0].split("\n")[0].split("\t")[0].split("(")[0].to_lower()
     if !["select", "with", "values", "explain", "pragma"].contains(first) {
         return err("only read-only queries are allowed (SELECT, WITH, VALUES, EXPLAIN, PRAGMA)")
@@ -79,7 +98,7 @@ pub fn check_query(q: str) -> Result[str, str] {
     return ok(t)
 }
 
-fn via_python(
+pub fn via_python(
     py: str,
     db: str,
     sql: str,
@@ -98,6 +117,9 @@ fn via_python(
     )?
     if ran.timed_out {
         return err("the query took longer than {TIMEOUT.to_str()}s")
+    }
+    if ran.truncated {
+        return err("the result is too large")
     }
     let v = json.parse(ran.stdout.to_str_lossy().trim()) or |e| {
         return err("python gave no result: {ran.stderr.trim()}")
@@ -119,6 +141,37 @@ fn via_python(
     return ok(Table { columns: cols, rows: rows, more: more })
 }
 
+/// Whether the output of `sqlite3 -version` names a version with `-safe` (3.37.0 or newer).
+pub fn safe_supported(version_text: str) -> bool {
+    let word = version_text.trim().split(" ")[0]
+    let parts = word.split(".")
+    if parts.len() < 2 {
+        return false
+    }
+    let major = str.parse_int(parts[0]) or return false
+    let minor = str.parse_int(parts[1]) or return false
+    return major > 3 || (major == 3 && minor >= 37)
+}
+
+/// `sqlite3` programs already asked about `-safe`, by path.
+let SAFE_CACHE = Map[str, bool]()
+
+/// Whether the `sqlite3` at `exe` takes `-safe`: asked once, then remembered.
+fn has_safe(exe: str, cwd: str, policy: envscrub.Policy, ab: abort.Abort) -> bool {
+    if let some(v) = SAFE_CACHE.get(exe) {
+        return v
+    }
+    let ok_ = match readhelp.run(exe, ["-version"], cwd, policy, 10.0, none, ab) {
+        ok(r)  => r.status == 0 && safe_supported(r.stdout.to_str_lossy())
+        err(_) => false
+    }
+    SAFE_CACHE[exe] = ok_
+    return ok_
+}
+
+/// The arguments of the command line (the query goes on standard input).
+pub fn cli_args(db: str) -> List[str] => ["-safe", "-readonly", "-bail", "-csv", "-header", db]
+
 fn via_cli(
     exe: str,
     db: str,
@@ -132,14 +185,18 @@ fn via_cli(
     let wrapped = if low.starts_with("select")
         || low.starts_with("with")
         || low.starts_with("values") {
-        "SELECT * FROM ({sql}) LIMIT {MAX_ROWS + 1}"
+        "SELECT * FROM ({sql}\n) LIMIT {MAX_ROWS + 1}"
     } else {
         sql
     }
-    let args = ["-readonly", "-csv", "-header", db, wrapped]
-    let ran = readhelp.run(exe, args, cwd, policy, TIMEOUT, none, ab)?
+    let ran = readhelp.run(exe, cli_args(db), cwd, policy, TIMEOUT, some("{wrapped};\n"), ab)?
     if ran.timed_out {
         return err("the query took longer than {TIMEOUT.to_str()}s")
+    }
+    if ran.truncated {
+        return err(
+            "the result is larger than {readhelp.MAX_OUT / 1048576} MB: add a LIMIT or select fewer columns",
+        )
     }
     if ran.status != 0 {
         return err(ran.stderr.trim())
@@ -167,9 +224,11 @@ pub fn query(
 ) -> Result[Table, str] {
     let sql1 = check_query(sql)?
     if let some(exe) = readhelp.find("sqlite3") {
-        return via_cli(exe, db, sql1, cwd, policy, ab)
+        if has_safe(exe, cwd, policy, ab) {
+            return via_cli(exe, db, sql1, cwd, policy, ab)
+        }
     }
-    let py = readhelp.find("python3") or (readhelp.find("python") or return err(NO_SQLITE))
+    let py = readhelp.find_python() or return err(NO_SQLITE)
     return via_python(py, db, sql1, cwd, policy, ab)
 }
 

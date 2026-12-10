@@ -51,6 +51,19 @@ fn pdf_with(content: Bytes, filter: str) -> Bytes {
     return b.to_bytes()
 }
 
+/// `text` with its (binary) stream `z` put back where it was lost to a lossy conversion.
+fn raw_bytes(text: str, z: Bytes) -> Bytes {
+    let marker = "stream\n"
+    let at = text.find(marker) or return text.to_bytes()
+    let from = at + marker.len()
+    let end = text.find("\nendstream") or return text.to_bytes()
+    let b = BytesBuilder()
+    b.push_str(text[0..from])
+    b.push_bytes(z)
+    b.push_str(text[end..text.len()])
+    return b.to_bytes()
+}
+
 const PLAIN = "BT /F1 12 Tf 72 700 Td (Hello \\(PDF\\) world) Tj 0 -14 Td [(Line) -300 (two)] TJ ET"
 
 test "pages arguments are parsed" {
@@ -122,6 +135,65 @@ test "the built-in extractor inflates Flate streams through python when it is th
     )
         .expect("text")
     assert(out.contains("Compressed hello"))
+}
+
+test "a stream shared by pages is decoded and shown for each of them" {
+    if !python_here() {
+        return
+    }
+    let z = hex.decode(
+        "789c730a51d077335430345208495330375230373050084951d070cecf2d284a2d2e4e4d51c848cdc9c9d75408c952700d01001d950d23",
+    )
+        .expect("hex")
+    let raw = pdf_with(z, "/Filter /FlateDecode ").to_str_lossy()
+    let shared = raw.replace("/Contents 6 0 R", "/Contents 4 0 R")
+    let dir = scratch()
+    defer fs.remove_tree(dir)
+    let out = read_pdf.with_builtin(
+        raw_bytes(shared, z),
+        read_pdf.Span { first: 1, last: 2 },
+        dir,
+        envscrub.Policy {},
+        abort.Abort.new(),
+    )
+        .expect("text")
+    assert(out.contains("--- page 1 ---\nCompressed hello"))
+    assert(out.contains("--- page 2 ---\nCompressed hello"))
+}
+
+test "a helper that writes too much is killed and reported" {
+    let py = readhelp.find_python() or return
+    let dir = scratch()
+    defer fs.remove_tree(dir)
+    let r = readhelp.run_limit(
+        py,
+        [
+            "-I",
+            "-c",
+            "import sys\nfor _ in range(100):\n    sys.stdout.write('x' * 100000)\n    sys.stdout.flush()",
+        ],
+        dir,
+        envscrub.Policy {},
+        30.0,
+        none,
+        1000000,
+        abort.Abort.new(),
+    )
+        .expect("runs")
+    assert(r.truncated)
+    assert(r.stdout.len() <= 1000000)
+    let small = readhelp.run(
+        py,
+        ["-I", "-c", "print('hi')"],
+        dir,
+        envscrub.Policy {},
+        30.0,
+        none,
+        abort.Abort.new(),
+    )
+        .expect("runs")
+    assert(!small.truncated)
+    assert_eq(small.stdout.to_str_lossy().trim(), "hi")
 }
 
 test "read opens a pdf (poppler when installed, else the built-in extractor)" {
@@ -324,7 +396,7 @@ test "archive paths split at the bang only after an archive name" {
 // ---------------------------------------------------------------- sqlite
 
 fn make_db(dir: str) -> bool {
-    let py = readhelp.find("python3") or (readhelp.find("python") or return false)
+    let py = readhelp.find_python() or return false
     let code = "import sqlite3,sys\nc=sqlite3.connect(sys.argv[1])\nc.execute('create table users(id integer primary key, name text)')\nc.executemany('insert into users(name) values (?)',[('ann',),('bob',),('cy',)])\nc.execute('create table empty(x)')\nc.commit()\nc.close()"
     let r = process.run(py, ["-I", "-c", code, "{dir}/t.db"])
     return match r {
@@ -374,6 +446,73 @@ test "a database lists its tables and runs read-only queries" {
         r#"{"path":"t.db","query":"WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x < 500) SELECT x FROM c"}"#,
     )
     assert(many.content.contains("[200 row(s); more rows exist"))
+}
+
+test "dot-commands and multi-line dot lines are refused" {
+    assert(read_sqlite.check_query(".shell id").is_err())
+    assert(read_sqlite.check_query(".output /tmp/x").is_err())
+    assert(read_sqlite.check_query("SELECT 1\n.system id").is_err())
+}
+
+test "sqlite3 -safe needs 3.37" {
+    assert(read_sqlite.safe_supported("3.45.1 2024-01-30 16:01:20 abc (64-bit)"))
+    assert(read_sqlite.safe_supported("3.37.0 2021-11-27"))
+    assert(read_sqlite.safe_supported("4.0.0"))
+    assert(!read_sqlite.safe_supported("3.36.0 2021-06-18"))
+    assert(!read_sqlite.safe_supported("3.8.2"))
+    assert(!read_sqlite.safe_supported(""))
+    assert(!read_sqlite.safe_supported("garbage"))
+    let args = read_sqlite.cli_args("t.db")
+    assert(args.contains("-safe") && args.contains("-readonly"))
+    assert_eq(args[args.len() - 1], "t.db")
+}
+
+fn file_functions_refused(dir: str) {
+    let secret = "{dir}/secret.txt"
+    assert(fs.write(secret, "TOPSECRET").is_ok())
+    let qs = [
+        "SELECT writefile('{dir}/out.txt', 'x')",
+        "SELECT readfile('{secret}')",
+        "SELECT load_extension('/nonexistent/x')",
+        "SELECT edit('abc')",
+    ]
+    for q in qs {
+        let r = run_read(dir, "\{\"path\":\"t.db\",\"query\":\"{q}\"\}")
+        assert(r.is_error, q)
+        assert(!r.content.contains("TOPSECRET"), q)
+    }
+    assert(!fs.exists("{dir}/out.txt"))
+}
+
+test "sqlite file and extension functions are refused (command line and python)" {
+    let dir = scratch()
+    defer fs.remove_tree(dir)
+    if !make_db(dir) {
+        return
+    }
+    file_functions_refused(dir)
+    // the python path directly
+    if let some(py) = readhelp.find_python() {
+        let r = read_sqlite.via_python(
+            py,
+            "{dir}/t.db",
+            "SELECT writefile('{dir}/out2.txt', 'x')",
+            dir,
+            envscrub.Policy {},
+            abort.Abort.new(),
+        )
+        assert(r.is_err())
+        assert(!fs.exists("{dir}/out2.txt"))
+        let ok1 = read_sqlite.via_python(
+            py,
+            "{dir}/t.db",
+            "SELECT count(*) FROM users",
+            dir,
+            envscrub.Policy {},
+            abort.Abort.new(),
+        )
+        assert(ok1.is_ok())
+    }
 }
 
 // ---------------------------------------------------------------- URLs and permissions

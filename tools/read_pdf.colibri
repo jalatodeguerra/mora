@@ -282,6 +282,9 @@ fn content_refs(page: Obj) -> List[int] {
     return [rs[0]]
 }
 
+/// Most bytes of decoded content streams taken from one file.
+const MAX_DECODED = 52428800
+
 /// Decodes the Flate streams in `blobs` with Python's zlib; an empty list when there is none.
 fn inflate_all(
     blobs: List[Bytes],
@@ -292,10 +295,22 @@ fn inflate_all(
     if blobs.is_empty() {
         return ok([])
     }
-    let py = readhelp.find("python3") or (readhelp.find("python") or return err("no Python"))
-    let script = "import sys,json,zlib,base64\nout=[]\nfor s in json.load(sys.stdin):\n    try:\n        d=zlib.decompressobj().decompress(base64.b64decode(s),20000000)\n    except Exception:\n        d=b''\n    out.append(base64.b64encode(d).decode())\nprint(json.dumps(out))"
+    let py = readhelp.find_python() or return err("no Python")
+    let script = "import sys,json,zlib,base64\nout=[]\nleft={MAX_DECODED}\nfor s in json.load(sys.stdin):\n    d=b''\n    if left>0:\n        try:\n            d=zlib.decompressobj().decompress(base64.b64decode(s),min(20000000,left))\n        except Exception:\n            d=b''\n    left-=len(d)\n    out.append(base64.b64encode(d).decode())\nprint(json.dumps(out))"
     let input = "[{blobs.map(fn(b) => "\"{base64.encode(b)}\"").join(",")}]"
-    let ran = readhelp.run(py, ["-I", "-c", script], cwd, policy, TIMEOUT, some(input), ab)?
+    let ran = readhelp.run_limit(
+        py,
+        ["-I", "-c", script],
+        cwd,
+        policy,
+        TIMEOUT,
+        some(input),
+        MAX_DECODED * 4 / 3 + 1048576,
+        ab,
+    )?
+    if ran.truncated {
+        return err("the decoded streams are too large")
+    }
     if ran.status != 0 {
         return err("python failed: {ran.stderr.trim()}")
     }
@@ -527,6 +542,8 @@ pub fn with_builtin(
     // (`flate_at` is the index into the batch, -1 for a raw stream)
     let per_page: List[List[(Bytes, int)]] = []
     let flate: List[Bytes] = []
+    // a stream used by several pages (or listed twice) is decoded once
+    let flate_idx = Map[int, int]()
     let mut unsupported = 0
     for pi in (sp.first - 1)..last {
         let items: List[(Bytes, int)] = []
@@ -534,8 +551,14 @@ pub fn with_builtin(
             let o = by_num.get(n) or continue
             let st = o.stream or continue
             if o.dict.contains("/FlateDecode") {
-                items.push((st, flate.len()))
-                flate.push(st)
+                let at = if let some(i) = flate_idx.get(n) {
+                    i
+                } else {
+                    flate.push(st)
+                    flate_idx[n] = flate.len() - 1
+                    flate.len() - 1
+                }
+                items.push((st, at))
             } else if o.dict.contains("/Filter") {
                 unsupported += 1
             } else {
