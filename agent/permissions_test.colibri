@@ -531,3 +531,19 @@ test "summaries for the prompt" {
     )
     assert_eq(e.summary(call("web_fetch", r#"{"url": "https://a.b/c"}"#)), "https://a.b/c")
 }
+
+test "read of a URL is a web fetch and read of archive!entry is a read of the archive" {
+    let e = engine(
+        permissions.Mode.Default,
+        [],
+        [],
+        ["WebFetch(domain:evil.com)", "Read(**/secret.zip)"],
+    )
+    assert_eq(decide(e, call("read", r#"{"path": "https://evil.com/a"}"#)), "deny")
+    assert_eq(decide(e, call("read", r#"{"path": "https://good.org/a"}"#)), "ask")
+    assert_eq(decide(e, call("read", r#"{"path": "/w/proj/secret.zip!inner.txt"}"#)), "deny")
+    assert_eq(decide(e, call("read", r#"{"path": "/w/proj/other.zip!inner.txt"}"#)), "allow")
+    assert_eq(decide(e, call("read", r#"{"path": "notes!.txt"}"#)), "allow")
+    let allowed = engine(permissions.Mode.Default, ["WebFetch(domain:good.org)"], [], [])
+    assert_eq(decide(allowed, call("read", r#"{"path": "https://good.org/a"}"#)), "allow")
+}

@@ -1,11 +1,19 @@
-/// `read`: show a text file with line numbers, or an image file as an image.
+/// `read`: show a text file with line numbers, an image as an image, and PDFs, notebooks,
+/// archives, SQLite databases and http(s) URLs as text.
 import fs
 import json
 import agent.tool
 import ai.image
 import ai.types
 import tools.hashline
+import tools.read_archive
+import tools.read_notebook
+import tools.read_pdf
+import tools.read_sqlite
 import tools.support
+import tools.web_fetch
+import util.envscrub
+import util.jsonx
 
 /// Default number of lines `read` returns.
 pub const DEFAULT_LIMIT = 2000
@@ -17,6 +25,29 @@ pub const MAX_LINE = 2000
 pub class ReadTool {
     /// Show `LINE:HASH|text` anchors (for `hashline_edit`) instead of plain line numbers.
     pub hashline: bool = false
+    /// URLs may name private addresses (`web_fetch.allow_private`).
+    pub allow_private: bool = false
+    /// Environment policy for the helper programs (`pdftotext`, `sqlite3`, `python`).
+    pub env: envscrub.Policy = envscrub.Policy {}
+}
+
+/// `tools` with `read` given the `web_fetch.allow_private` setting and the environment policy
+/// for its helper programs.
+pub fn configure(
+    tools: List[tool.Tool],
+    allow_private: bool,
+    env: envscrub.Policy,
+) -> List[tool.Tool] {
+    let hashline = tools.any(fn(t) => t.name() == "hashline_edit")
+    let out: List[tool.Tool] = []
+    for t in tools {
+        if t.name() == "read" {
+            out.push(ReadTool { hashline: hashline, allow_private: allow_private, env: env })
+        } else {
+            out.push(t)
+        }
+    }
+    return out
 }
 
 /// Formats lines `offset..offset+limit` (1-based offset) of `text` with line numbers and a
@@ -56,7 +87,7 @@ impl tool.Tool for ReadTool {
     fn name(self) -> str => "read"
 
     fn description(self) -> str {
-        return "Read a text file, or an image (PNG, JPEG, GIF, WebP; shown to you as an image). Output has line numbers{if self.hashline { " (as LINE:HASH| anchors for hashline_edit)" } else { "" }}. Use offset (1-based line) and limit to page through large files."
+        return "Read a text file, or an image (PNG, JPEG, GIF, WebP; shown to you as an image). Output has line numbers{if self.hashline { " (as LINE:HASH| anchors for hashline_edit)" } else { "" }}. Use offset (1-based line) and limit to page through large files. Also opens PDFs (pages=\"1-5\"), Jupyter notebooks (offset/limit count cells), archives (zip, tar, tgz: lists entries; path=\"a.zip!inner.txt\" reads one), SQLite databases (lists tables; query=\"SELECT ...\" runs read-only) and http(s) URLs."
     }
 
     fn schema(self) -> json.Value {
@@ -65,10 +96,29 @@ impl tool.Tool for ReadTool {
                 support.req(
                     "path",
                     "string",
-                    "File to read (relative to the working directory or absolute)",
+                    "File to read (relative to the working directory or absolute), or an http(s) URL",
                 ),
-                support.opt("offset", "integer", "First line to show, 1-based (default 1)"),
-                support.opt("limit", "integer", "Maximum number of lines (default 2000)"),
+                support.opt(
+                    "offset",
+                    "integer",
+                    "First line (notebook: cell) to show, 1-based (default 1)",
+                ),
+                support.opt(
+                    "limit",
+                    "integer",
+                    "Maximum number of lines (notebook: cells) (default 2000)",
+                ),
+                support.opt("pages", "string", "PDF pages, like 1-5 (default the first 20)"),
+                support.opt(
+                    "entry",
+                    "string",
+                    "Archive entry to read (same as path=archive!entry)",
+                ),
+                support.opt(
+                    "query",
+                    "string",
+                    "SQLite database: a read-only SELECT (at most 200 rows)",
+                ),
             ],
         )
     }
@@ -77,7 +127,11 @@ impl tool.Tool for ReadTool {
         let p = support.arg_str(args, "path") or |r| {
             return ok(r)
         }
-        let full = support.resolve(ctx.cwd, p)
+        if is_url(p) {
+            return ok(web_fetch.fetch_result(p, none, none, self.allow_private, ctx))
+        }
+        let (file, inner) = read_archive.split_path(p)
+        let full = support.resolve(ctx.cwd, file)
         if fs.is_dir(full) {
             return ok(tool.ToolResult.error("`{p}` is a directory; use the ls tool."))
         }
@@ -86,12 +140,26 @@ impl tool.Tool for ReadTool {
                 return ok(r)
             }
         }
+        let offset = support.arg_int(args, "offset") or 1
+        let limit = support.arg_int(args, "limit") or DEFAULT_LIMIT
+        let lower = full.to_lower()
+        if lower.ends_with(".pdf") {
+            return ok(self.read_pdf(full, file, jsonx.get_str(args, "pages"), ctx))
+        }
+        if lower.ends_with(".ipynb") {
+            return ok(read_notebook_file(full, file, offset, args))
+        }
+        if let some(kind) = read_archive.kind_of(lower) {
+            let entry = inner or jsonx.get_str(args, "entry")
+            return ok(read_archive_file(full, file, kind, entry, offset, limit))
+        }
+        if is_sqlite(lower) {
+            return ok(self.read_sqlite(full, file, jsonx.get_str(args, "query"), ctx))
+        }
         let text = match fs.read(full) {
             ok(t)  => t
             err(e) => return ok(tool.ToolResult.error("Cannot read `{p}`: {e.message()}"))
         }
-        let offset = support.arg_int(args, "offset") or 1
-        let limit = support.arg_int(args, "limit") or DEFAULT_LIMIT
         if text.is_empty() {
             return ok(tool.ToolResult.text("(empty file)"))
         }
@@ -100,4 +168,109 @@ impl tool.Tool for ReadTool {
         }
         return ok(tool.ToolResult.text(format_lines(text, offset, limit)))
     }
+}
+
+impl ReadTool {
+    fn read_pdf(
+        self,
+        full: str,
+        shown: str,
+        pages: str?,
+        ctx: tool.ToolContext,
+    ) -> tool.ToolResult {
+        let r = read_pdf.read(full, pages, ctx.cwd, self.env, ctx.abort)
+        return match r {
+            ok(t)  => tool.ToolResult.text(support.keep_head(t, MAX_DOCUMENT))
+            err(e) => tool.ToolResult.error("Cannot read `{shown}`: {e}")
+        }
+    }
+
+    fn read_sqlite(self, full: str, shown: str, q: str?, ctx: tool.ToolContext) -> tool.ToolResult {
+        if !fs.is_file(full) {
+            return tool.ToolResult.error("Cannot read `{shown}`: no such file")
+        }
+        let r = match q {
+            some(sql) => read_sqlite.query(full, sql, ctx.cwd, self.env, ctx.abort)
+                .map(read_sqlite.render_table)
+            none      => read_sqlite.overview(full, shown, ctx.cwd, self.env, ctx.abort)
+        }
+        return match r {
+            ok(t)  => tool.ToolResult.text(support.keep_head(t, MAX_DOCUMENT))
+            err(e) => tool.ToolResult.error("Cannot read `{shown}`: {e}")
+        }
+    }
+}
+
+/// Longest text one document read returns, in bytes.
+const MAX_DOCUMENT = 100000
+
+/// Whether `p` names a web page rather than a file.
+pub fn is_url(p: str) -> bool {
+    let t = p.trim().to_lower()
+    return t.starts_with("http://") || t.starts_with("https://")
+}
+
+/// Whether `read` handles `p` itself (a URL, PDF, notebook, archive or SQLite file) rather than
+/// as plain text, so a front end must not read it from a text buffer.
+pub fn is_special(p: str) -> bool {
+    if is_url(p) {
+        return true
+    }
+    let (file, _) = read_archive.split_path(p)
+    let lower = file.to_lower()
+    return lower.ends_with(".pdf")
+        || lower.ends_with(".ipynb")
+        || read_archive.kind_of(lower).is_some()
+        || is_sqlite(lower)
+}
+
+/// Whether a lower-case file name is a SQLite database by its extension.
+pub fn is_sqlite(lower: str) -> bool {
+    return lower.ends_with(".db") || lower.ends_with(".sqlite") || lower.ends_with(".sqlite3")
+}
+
+fn read_notebook_file(full: str, shown: str, offset: int, args: json.Value) -> tool.ToolResult {
+    let text = match fs.read(full) {
+        ok(t)  => t
+        err(e) => return tool.ToolResult.error("Cannot read `{shown}`: {e.message()}")
+    }
+    let cells = support.arg_int(args, "limit") or read_notebook.DEFAULT_CELLS
+    return match read_notebook.render(text, offset, cells, shown) {
+        ok(s)  => tool.ToolResult.with_images(support.keep_head(s.text, MAX_DOCUMENT), s.images)
+        err(e) => tool.ToolResult.error("Cannot read `{shown}`: {e}")
+    }
+}
+
+fn read_archive_file(
+    full: str,
+    shown: str,
+    kind: read_archive.Kind,
+    entry: str?,
+    offset: int,
+    limit: int,
+) -> tool.ToolResult {
+    if !fs.is_file(full) {
+        return tool.ToolResult.error("Cannot read `{shown}`: no such file")
+    }
+    let name = match entry {
+        some(n) => n
+        none => {
+            return match read_archive.list(full, kind) {
+                ok(es) => tool.ToolResult.text(read_archive.render_list(shown, es))
+                err(e) => tool.ToolResult.error("Cannot read `{shown}`: {e}")
+            }
+        }
+    }
+    let data = match read_archive.read_entry(full, kind, name) {
+        ok(d)  => d
+        err(e) => return tool.ToolResult.error("Cannot read `{shown}!{name}`: {e}")
+    }
+    if read_archive.is_binary(data) {
+        return tool.ToolResult.text("[binary entry `{name}`, {data.len()} bytes]")
+    }
+    let text = data.to_str_lossy()
+    if text.is_empty() {
+        return tool.ToolResult.text("(empty entry)")
+    }
+    return tool.ToolResult.text(format_lines(text, offset, limit))
 }

@@ -1039,6 +1039,35 @@ question *without* aborting the run (a second Esc aborts as usual); Ctrl+C skips
 the draft comes back afterwards). The question and the answer are committed to the scrollback as `? question` /
 `› answer`.
 
+### read: more than text files
+
+`read {path, offset?, limit?, pages?, entry?, query?}` also opens, by file name:
+
+- **PDF** (`pages: "1-5"`, default the first 20, at most 100 per call; the output ends with the total page count). Text comes from
+  `pdftotext -layout` (poppler) when it is on `PATH` (and `pdfinfo` for the page count). Without poppler a built-in reader
+  extracts plain text from uncompressed content streams and, when Python is installed, from Flate-compressed ones (Colibri has
+  no zlib, so Python's `zlib` inflates them). It does not handle fonts with custom encodings, object streams, scans or
+  encryption: it then says so and suggests installing poppler (`apt install poppler-utils`, `brew install poppler`,
+  `choco/scoop install poppler`) or using the `python` tool.
+- **Jupyter notebooks** (`.ipynb`): cells in order under `# [cell N] code|markdown|raw`, then their outputs (stream text,
+  `text/plain`, error tracebacks without ANSI colors). `offset`/`limit` count cells (default 100). Small PNG/JPEG outputs
+  (up to 300 KB, three per read) are attached as images, others are noted as `[image output]`.
+- **Archives** (`.zip`, `.jar`, `.whl`, `.war`, `.tar`, `.tar.gz`, `.tgz`): lists entries with sizes (first 500). Read one text entry
+  with `path: "a.zip!inner/file.txt"` or the `entry` argument (`offset`/`limit` as for files). Done in-process (zip and gzip from the
+  Colibri std, a small tar reader); nothing is extracted to disk. Entry names that are absolute, contain `..`, a backslash or a drive
+  letter are refused; an entry over 10 MB or an archive over 200 MB is refused.
+- **SQLite** (`.db`, `.sqlite`, `.sqlite3`): lists tables and views with their schema and row counts; `query: "SELECT ..."` runs one
+  read-only statement (SELECT, WITH, VALUES, EXPLAIN, or a PRAGMA that sets nothing), at most 200 rows. It uses `sqlite3 -readonly` when installed,
+  otherwise Python's `sqlite3` module opened with a `mode=ro` URI and an authorizer that allows only reads. Without either, it says so.
+- **http(s) URLs**: `path` may be a URL; it is exactly `web_fetch` (same code, `web_fetch.allow_private`, redirect checks and
+  private-address guard). Permission rules treat it as `WebFetch(domain:...)`, not `Read`.
+- Not supported: `ssh://` and remote paths (they would need credentials and a host-key policy; use `bash` with `ssh`).
+
+Over ACP these are always read by mora, not from the client's text buffers. All of these are reads: the `Read` rules and protected paths apply (for `archive.zip!entry` the rule sees `archive.zip`), `read_hidden` and
+secret redaction apply to the output. Helper programs (`pdftotext`, `pdfinfo`, `sqlite3`, `python`) are found on `PATH` (absolute entries
+only), started with an argument list and never a shell, in their own process group with a 30 s timeout, and with the secrets of mora's
+environment removed (`env` config, like `bash`).
+
 ### web_fetch tool
 
 `web_fetch {url, max_chars?, timeout?}` GETs an http(s) URL (other schemes are refused), follows up

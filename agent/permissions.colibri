@@ -1280,7 +1280,8 @@ struct Call {
 
 impl Call {
     fn of(name: str, args: json.Value) -> Call {
-        let path = jsonx.get_str(args, "path") or jsonx.get_str(args, "file_path")
+        let mut path = jsonx.get_str(args, "path") or jsonx.get_str(args, "file_path")
+        let mut url = jsonx.get_str(args, "url")
         let mut cat = Cat.Other
         let mut names: List[str] = [name, hookcfg.cc_name(name)]
         match name {
@@ -1309,6 +1310,23 @@ impl Call {
             "read" | "look_at_image" => {
                 cat = Cat.Read
                 names = [name, "Read"]
+                if name == "read" {
+                    let raw = (path or "").trim()
+                    let low = raw.to_lower()
+                    if low.starts_with("http://") || low.starts_with("https://") {
+                        // `read` of a URL is a web fetch: the WebFetch rules decide
+                        cat = Cat.Fetch
+                        names = ["web_fetch", "WebFetch"]
+                        url = some(raw)
+                    } else if let some(at) = raw.rfind("!") {
+                        // `archive.zip!inner` reads the archive file: the Read rules see its path
+                        let head = raw[0..at].to_lower()
+                        let exts = [".zip", ".jar", ".whl", ".war", ".tar", ".tgz", ".tar.gz"]
+                        if exts.any(fn(e) => head.ends_with(e)) {
+                            path = some(raw[0..at])
+                        }
+                    }
+                }
             }
             "grep" | "find" | "ls" => {
                 cat = Cat.Read
@@ -1335,7 +1353,7 @@ impl Call {
             names: names,
             path: path,
             command: jsonx.get_str(args, "command"),
-            url: jsonx.get_str(args, "url"),
+            url: url,
         }
     }
 

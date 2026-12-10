@@ -298,47 +298,65 @@ impl tool.Tool for WebFetchTool {
         let raw = support.arg_str(args, "url") or |r| {
             return ok(r)
         }
-        let u = check_url(raw) or |e| {
-            return ok(tool.ToolResult.error("Cannot fetch `{raw}`: {e.message()}"))
-        }
-        let mut max_chars = support.arg_int(args, "max_chars") or DEFAULT_MAX_CHARS
-        if max_chars < 100 {
-            max_chars = 100
-        }
-        if max_chars > MAX_MAX_CHARS {
-            max_chars = MAX_MAX_CHARS
-        }
-        let mut timeout = support.arg_int(args, "timeout") or DEFAULT_TIMEOUT
-        if timeout < 1 {
-            timeout = 1
-        }
-        if timeout > MAX_TIMEOUT {
-            timeout = MAX_TIMEOUT
-        }
-        if ctx.abort.is_aborted() {
-            return ok(tool.ToolResult.error("[aborted]"))
-        }
-        let guard = guard_with(self.allow_private, ctx.url_blocked)
-        if let some(why) = guard_private(self.allow_private, u) {
-            return ok(tool.ToolResult.error("Cannot fetch {u}: {why}"))
-        }
-        let job = go fetch(u, float(timeout), MAX_BODY_BYTES, guard)
-        let token = ctx.abort.on_abort(fn() { job.cancel() })
-        defer ctx.abort.remove(token)
-        let joined = job.join_result()
-        if ctx.abort.is_aborted() {
-            return ok(tool.ToolResult.error("[aborted]"))
-        }
-        let res = match joined {
-            ok(r)  => r
-            err(e) => return ok(tool.ToolResult.error("Fetch of {u} failed: {e.message()}"))
-        }
-        let fetched = match res {
-            ok(f) => f
-            err(e) => {
-                return ok(tool.ToolResult.error("Fetch of {u} failed: {e.message()}"))
-            }
-        }
-        return ok(render(u, fetched, max_chars))
+        return ok(
+            fetch_result(
+                raw,
+                support.arg_int(args, "max_chars"),
+                support.arg_int(args, "timeout"),
+                self.allow_private,
+                ctx,
+            ),
+        )
     }
+}
+
+/// The whole of `web_fetch` for one URL: checks, private-address guard, fetch in a coroutine
+/// (cancelled on abort) and rendering. `read` calls this for URLs.
+pub fn fetch_result(
+    raw: str,
+    max_chars_arg: int?,
+    timeout_arg: int?,
+    allow_private: bool,
+    ctx: tool.ToolContext,
+) -> tool.ToolResult {
+    let u = check_url(raw) or |e| {
+        return tool.ToolResult.error("Cannot fetch `{raw}`: {e.message()}")
+    }
+    let mut max_chars = max_chars_arg or DEFAULT_MAX_CHARS
+    if max_chars < 100 {
+        max_chars = 100
+    }
+    if max_chars > MAX_MAX_CHARS {
+        max_chars = MAX_MAX_CHARS
+    }
+    let mut timeout = timeout_arg or DEFAULT_TIMEOUT
+    if timeout < 1 {
+        timeout = 1
+    }
+    if timeout > MAX_TIMEOUT {
+        timeout = MAX_TIMEOUT
+    }
+    if ctx.abort.is_aborted() {
+        return tool.ToolResult.error("[aborted]")
+    }
+    let guard = guard_with(allow_private, ctx.url_blocked)
+    if let some(why) = guard_private(allow_private, u) {
+        return tool.ToolResult.error("Cannot fetch {u}: {why}")
+    }
+    let job = go fetch(u, float(timeout), MAX_BODY_BYTES, guard)
+    let token = ctx.abort.on_abort(fn() { job.cancel() })
+    defer ctx.abort.remove(token)
+    let joined = job.join_result()
+    if ctx.abort.is_aborted() {
+        return tool.ToolResult.error("[aborted]")
+    }
+    let res = match joined {
+        ok(r)  => r
+        err(e) => return tool.ToolResult.error("Fetch of {u} failed: {e.message()}")
+    }
+    let fetched = match res {
+        ok(f)  => f
+        err(e) => return tool.ToolResult.error("Fetch of {u} failed: {e.message()}")
+    }
+    return render(u, fetched, max_chars)
 }

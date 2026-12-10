@@ -1,0 +1,118 @@
+/// Jupyter notebooks (`.ipynb`) for the `read` tool: cells in order with their source and outputs.
+import base64
+import json
+import ai.image
+import ai.types
+import tools.support
+import util.jsonx
+
+/// Cells shown when `limit` is not given.
+pub const DEFAULT_CELLS = 100
+
+/// Longest text of one output, in bytes.
+const MAX_OUTPUT = 4000
+
+/// Most images attached to one result, and the largest one attached (decoded bytes).
+const MAX_IMAGES = 3
+const MAX_IMAGE_BYTES = 300000
+
+/// What `render` gives: the text, and the small images of the outputs shown.
+pub struct Shown {
+    pub text: str
+    pub images: List[types.Image] = []
+}
+
+/// A notebook text field: a string, or a list of lines.
+fn joined(v: json.Value?) -> str {
+    let x = v or return ""
+    if let some(s) = x.as_str() {
+        return s
+    }
+    if let some(items) = x.as_list() {
+        return items.map(fn(i) => i.as_str() or "").join("")
+    }
+    return ""
+}
+
+fn output_text(o: json.Value, images: List[types.Image], name: str) -> str {
+    let kind = jsonx.get_str(o, "output_type") or ""
+    if kind == "stream" {
+        return joined(o.get("text"))
+    }
+    if kind == "error" {
+        let tb = (jsonx.get_list(o, "traceback") or []).map(fn(t) => t.as_str() or "").join("\n")
+        let head = "{jsonx.get_str(o, "ename") or "Error"}: {jsonx.get_str(o, "evalue") or ""}"
+        return if tb.trim().is_empty() { head } else { tb }
+    }
+    let data = o.get("data") or return ""
+    let sb = StrBuilder()
+    let plain = joined(data.get("text/plain"))
+    if !plain.is_empty() {
+        sb.push(plain)
+    }
+    for mime in ["image/png", "image/jpeg", "image/gif", "image/webp"] {
+        if data.get(mime).is_none() {
+            continue
+        }
+        let raw = joined(data.get(mime)).replace("\n", "")
+        let bytes = base64.decode(raw).ok() or Bytes([])
+        if bytes.len() > 0 && bytes.len() <= MAX_IMAGE_BYTES && images.len() < MAX_IMAGES {
+            if let ok(im) = image.from_bytes(bytes, name) {
+                images.push(im)
+                sb.push("\n[image output attached]")
+                continue
+            }
+        }
+        sb.push("\n[image output]")
+    }
+    if plain.is_empty() && sb.len() == 0 {
+        let other = joined(data.get("text/html"))
+        if !other.is_empty() {
+            sb.push("[html output omitted]")
+        }
+    }
+    return sb.to_str()
+}
+
+/// Cells `offset..offset+limit` (1-based) of the notebook in `text`, each under a
+/// `# [cell N] code|markdown|raw` header, followed by its outputs.
+pub fn render(text: str, offset: int, limit: int, name: str) -> Result[Shown, str] {
+    let nb = json.parse(text) or |e| {
+        return err("not a valid notebook (invalid JSON): {e.message()}")
+    }
+    let cells = nb.get("cells").map(fn(c) => c.as_list() or []) or []
+    let total = cells.len()
+    if total == 0 {
+        return ok(Shown { text: "(notebook with no cells)" })
+    }
+    let start = (offset - 1).max(0)
+    if start >= total {
+        return ok(Shown { text: "[offset {offset} is past the last cell ({total} cells)]" })
+    }
+    let end = (start + limit).min(total)
+    let sb = StrBuilder()
+    let images: List[types.Image] = []
+    for i in start..end {
+        let c = cells[i]
+        let kind = jsonx.get_str(c, "cell_type") or "code"
+        sb.push("# [cell {i + 1}] {kind}\n")
+        let src = joined(c.get("source"))
+        sb.push(src)
+        if !src.ends_with("\n") {
+            sb.push("\n")
+        }
+        let outs = jsonx.get_list(c, "outputs") or []
+        for o in outs {
+            let t = output_text(o, images, "{name} cell {i + 1}").strip_ansi()
+            if t.trim().is_empty() {
+                continue
+            }
+            sb.push("## output\n{support.keep_head(t.trim_end(), MAX_OUTPUT)}\n")
+        }
+        sb.push("\n")
+    }
+    if end < total {
+        sb.push("[showing cells {start + 1}-{end} of {total}; use offset={end + 1} to continue]\n")
+    }
+    return ok(Shown { text: sb.to_str(), images: images })
+}
