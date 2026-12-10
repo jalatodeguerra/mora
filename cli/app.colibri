@@ -140,7 +140,7 @@ pub fn make_parser() -> args.Parser {
     )
     p.option(
         "tools",
-        help: "Tool preset: full (default) or lean (no grep, find, ls: bash does them; config.json: tools.preset)",
+        help: "Tool preset: lean (default; no grep, find, ls: bash does them) or full (every built-in tool); config.json: tools.preset",
     )
     p.option(
         "image",
@@ -532,7 +532,7 @@ pub fn run(front: fn(Wiring) -> int) -> int {
     if !sb.notice.is_empty() {
         io.eprintln("mora: warning: {sb.notice}")
     }
-    let tools_preset = parsed.option("tools") or (cfg.tools_preset or all.PRESET_FULL)
+    let tools_preset = tools_preset_of(parsed, cfg)
     // the orchestrator's planner has no bash: it keeps grep, find and ls under `lean`
     let keep_search = orchestrator_requested(parsed, cfg)
     let tool_list = match all.tools_with_preset(edit_mode, sb, tools_preset, keep_search) {
@@ -1429,6 +1429,12 @@ pub fn vision_settings(
     )
 }
 
+/// The tool preset of the CLI, TUI and ACP: `--tools`, then `tools.preset` in config.json, then
+/// `lean` (the default since the 2026-12-10 bench, where it matched `full` on pass rate).
+pub fn tools_preset_of(parsed: args.Parsed, cfg: config.Config) -> str {
+    return parsed.option("tools") or (cfg.tools_preset or all.PRESET_LEAN)
+}
+
 /// Whether the flags and the config turn the orchestrator on.
 fn orchestrator_requested(parsed: args.Parsed, cfg: config.Config) -> bool {
     if parsed.flag("no-orchestrator") {
@@ -1761,6 +1767,18 @@ test "advisor settings: flag beats config, schedule is checked" {
         ).is_err(),
     )
     assert(advisor_settings(none_given, config.Config {}).expect("ok").is_none())
+}
+
+test "the tool preset defaults to lean; --tools and tools.preset override it" {
+    let p = make_parser()
+    let none_given = p.parse(["mora"]).expect("parses")
+    assert_eq(tools_preset_of(none_given, config.Config {}), "lean")
+    let cfg_full = config.parse(r#"{"tools":{"preset":"full"}}"#).expect("parses")
+    assert_eq(tools_preset_of(none_given, cfg_full), "full")
+    let flag_full = p.parse(["mora", "--tools", "full"]).expect("parses")
+    assert_eq(tools_preset_of(flag_full, config.Config {}), "full")
+    let flag_lean = p.parse(["mora", "--tools", "lean"]).expect("parses")
+    assert_eq(tools_preset_of(flag_lean, cfg_full), "lean")
 }
 
 test "orchestrator settings: flags and config, defaults to the main models" {

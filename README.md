@@ -42,7 +42,7 @@ $ colibri build . -o mora && ./mora -p "..."                      # one executab
 | `--cwd DIR` | working directory for tools (default: current) |
 | `--image FILE` | attach an image (PNG, JPEG, GIF, WebP; max 3.75 MB) to the prompt; repeatable (see Images) |
 | `--edit-mode hashline\|replace` | file editing style (default `hashline`, see below; also `$MORA_EDIT_MODE`, `edit_mode` in `config.json`) |
-| `--tools full\|lean` | tool preset (default `full`; `tools.preset` in `config.json`): `lean` drops `grep`, `find` and `ls` (see [Lean tool preset](#lean-tool-preset)) |
+| `--tools lean\|full` | tool preset (default `lean`; `tools.preset` in `config.json`): `lean` drops `grep`, `find` and `ls`, `full` keeps every built-in tool (see [Lean tool preset](#lean-tool-preset)) |
 | `--no-skills` | do not discover or list skills |
 | `--list-resources` | list discovered context files, skills and prompt templates, then exit (same as `mora config`) |
 | `--max-steps N` | model calls per run (default 50); a hard stop the model is not told about |
@@ -1082,8 +1082,10 @@ request, it runs in parallel with other tools. The planner of orchestrator mode 
 
 ### Lean tool preset
 
-`--tools lean` (or `"tools": {"preset": "lean"}` in `config.json`; `--tools full` is the default and changes
-nothing) is an opt-in experiment in giving the model fewer, more general tools. `grep`, `find` and `ls` do
+`lean` is the default for the CLI, the TUI and ACP since the 2026-12-10 bench (24/24 vs 24/24 on
+opencode-go/iceman-contributor-free; lean used 1% fewer turns and ran 6% faster). `--tools full`, or
+`"tools": {"preset": "full"}` in `config.json`, gives every built-in tool. The preset is a way of giving the
+model fewer, more general tools. `grep`, `find` and `ls` do
 what `bash` already does with an interface the model knows well (`grep -rn`, `find . -name`, `ls -la`), so
 `lean` removes them and also drops the system prompt line "Prefer grep, find and ls over bash for exploring
 the project" (a fixed process rule that points at tools that are no longer there). They are only removed
@@ -1096,8 +1098,8 @@ ACP server follow the same preset, and so does the interactive UI. With the [orc
 on, `lean` keeps `grep`, `find` and `ls`: the planner has no `bash`, so they are its only way to look at the
 project (the planner is only told about tools that exist, and the reviewer prompt likewise).
 
-`lean` is **opt-in until the [bench](#eval-bench) shows it is no worse** for the models you use: run the A/B
-below, and make it the default only if pass rate does not drop and cost or turns improve.
+The library functions `tools_for` and `tools_with` still default to `full`: programs that embed mora pick
+their tools explicitly. To check lean against full on your own models, run the A/B below.
 
 ### Eval bench
 
@@ -1110,8 +1112,8 @@ a function against a hidden test, follow a convention from a CONTRIBUTING file).
 tool).
 
 ```console
-$ mora bench bench/tasks --variant base="" --variant lean="--tools lean" --runs 3 --out ab.json
-$ mora bench compare ab.json            # lean against base, from the one file
+$ mora bench bench/tasks --variant lean="" --variant full="--tools full" --runs 3 --out ab.json
+$ mora bench compare ab.json            # lean against full, from the one file
 $ mora bench compare before.json after.json    # or the same variant across two runs of the suite
 $ mora bench --filter rename --model opencode-go/deepseek-v4.1-flash --jobs 4    # SUITE defaults to bench/tasks
 ```
@@ -1120,7 +1122,7 @@ $ mora bench --filter rename --model opencode-go/deepseek-v4.1-flash --jobs 4   
 [--out FILE] [--jobs J] [--keep]`. For every task x variant x run mora copies the task's `repo/` into a fresh
 temp folder (a git repository with one commit, so diffs and undo work), runs `setup`, runs the agent there
 as a separate process (`mora -p <prompt> --json --cwd <workspace> ...`), then runs `check`; exit code 0 is a
-pass. A variant is a name and extra mora flags (`--variant lean="--tools lean"`, `--variant big="--model
+pass. A variant is a name and extra mora flags (`--variant full="--tools full"`, `--variant big="--model
 a/b"`); without `--variant` there is one empty variant `base`. Flags are split like a command line
 (quotes group), come after the bench defaults and after the task's limits, so they override them. Runs never
 share anything: each has its own workspace, no session file and no memory (`--no-session --no-memory`).
@@ -1145,7 +1147,7 @@ would deny every edit and command that needs approval, and nothing could pass); 
 applies. A variant can override it (`--variant strict="--permission-mode accept_edits"`) or turn on
 `--sandbox`. Where an OS sandbox is available (Linux, macOS) bench adds `--sandbox` to every run (so `git`
 writes inside the workspace fail, see [Sandbox](#sandbox)); on Windows there is none and bench warns that runs are
-unsandboxed with bypass permissions. The base flags also pass `--tools full`, and every run gets its own temp
+unsandboxed with bypass permissions. The base flags leave `--tools` out, so a run gets the default `lean` preset unless a variant names one, and every run gets its own temp
 `MORA_HOME` with only the model access parts of `config.json` (`default_model`, `models`, `providers`, `pricing`,
 `context_window(s)`, `routing`, `shell`, `compaction`) and `auth.json`, so your MCP servers, hooks, AGENTS.md,
 skills, memory and `tools.preset` do not change a run (`~/.claude` files still load). The workspace is a new temp folder, so it is never a trusted project (project MCP servers and
@@ -1179,7 +1181,7 @@ On Windows, from a Git Bash or PowerShell prompt in the checkout (needs `git`, `
 
 ```console
 > colibri build . -o mora.exe
-> .\mora.exe bench bench/tasks --variant base="" --variant lean="--tools lean" --runs 3 --jobs 2 --out ab.json
+> .\mora.exe bench bench/tasks --variant lean="" --variant full="--tools full" --runs 3 --jobs 2 --out ab.json
 > .\mora.exe bench compare ab.json
 ```
 
