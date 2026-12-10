@@ -30,6 +30,7 @@ import memory.store as memstore
 import resources.skills as skilldirs
 import resources.templates
 import resources.trust
+import subagent.commit
 import subagent.review
 import session.jsonl
 import tools.bash
@@ -85,6 +86,10 @@ pub enum Msg {
     CompactDone(error: str?)
     /// A `/review` finished: the markdown report, or the error.
     ReviewDone(report: str?, error: str?)
+    /// `/commit` has a plan to show (the user is asked next).
+    CommitShow(text: str)
+    /// A `/commit` finished: the markdown result, or the error.
+    CommitDone(report: str?, error: str?)
     /// A `!cmd` finished.
     ShellDone(cmd: str, send: bool, output: str, failed: bool)
     /// The `@` file list is ready.
@@ -375,6 +380,98 @@ fn compact_job(agent: loop.Agent, focus: str, ch: Channel[Msg]) {
         ok(_)  => ch.send(Msg.CompactDone(error: none))
         err(e) => ch.send(Msg.CompactDone(error: some("{e}")))
     }
+}
+
+/// The `/commit` job: snapshot, plan by the model, the user confirms, the commits are made.
+fn commit_job(b: cli_app.Built, words: List[str], ab: abort.Abort, ch: Channel[Msg]) {
+    let req = match commit.parse_request(words) {
+        ok(r) => r
+        err(e) => {
+            ch.send(Msg.CommitDone(report: none, error: some(e.message())))
+            return
+        }
+    }
+    let snap = match commit.gather(b.cwd, req.all, fn(p) => b.engine.read_denied(p)) {
+        ok(s) => s
+        err(e) => {
+            ch.send(Msg.CommitDone(report: none, error: some(e.message())))
+            return
+        }
+    }
+    if snap.files.is_empty() {
+        let skipped = if snap.skipped.is_empty() {
+            ""
+        } else {
+            " (skipped, they look like secrets: {snap.skipped.join(", ")})"
+        }
+        ch.send(
+            Msg.CommitDone(report: some("Nothing to commit: no changes{skipped}."), error: none),
+        )
+        return
+    }
+    let committer = match b.committer(req.single) {
+        ok(t) => t
+        err(e) => {
+            ch.send(Msg.CommitDone(report: none, error: some(e.message())))
+            return
+        }
+    }
+    let ctx = tool.ToolContext {
+        cwd: b.cwd,
+        abort: ab,
+        session_id: b.session_id,
+        routing_id: b.session_id,
+    }
+    let plan = match commit.make_plan(
+        committer,
+        ctx,
+        snap,
+        req.extra,
+        req.single,
+        b.commit_model(req.model),
+        fn(t) => b.agent_cfg.redactor.apply(t),
+    ) {
+        ok(p) => p
+        err(e) => {
+            ch.send(Msg.CommitDone(report: none, error: some(e.message())))
+            return
+        }
+    }
+    ch.send(Msg.CommitShow(text: "```\n{commit.render_plan(snap, plan)}```"))
+    if req.dry_run {
+        ch.send(Msg.CommitDone(report: some("Dry run: nothing was committed."), error: none))
+        return
+    }
+    let n = plan.len()
+    let q = ask.Question {
+        header: "commit",
+        text: "Make {if n == 1 { "this commit" } else { "these {n} commits" }}?",
+        kind: ask.Kind.Single,
+        options: [
+            ask.Choice {
+                label: "Commit",
+                description: "stage and commit as planned (git hooks run)",
+            },
+            ask.Choice { label: "Cancel", description: "change nothing" },
+        ],
+    }
+    let answer = ChannelAsker { ch: ch.clone() }.ask(q, ab)
+    let go_on = match answer {
+        Picked(labels, other) => labels.contains("Commit")
+        _                     => false
+    }
+    if !go_on || ab.is_aborted() {
+        ch.send(Msg.CommitDone(report: some("Cancelled: nothing was committed."), error: none))
+        return
+    }
+    let outcome = commit.execute(b.cwd, snap, plan)
+    let made = outcome.made.map(fn(m) => "- `{m.hash}` {m.subject}").join("\n")
+    if let some(e) = outcome.error {
+        let done = if made.is_empty() { "" } else { "Made:\n{made}\n\n" }
+        ch.send(Msg.CommitDone(report: some("{done}```\n{e}\n```"), error: some("commit failed")))
+        return
+    }
+    ch.send(Msg.CommitDone(report: some("Committed:\n{made}"), error: none))
 }
 
 /// The `/review` job: diff, reviewer subagent, report.
@@ -822,6 +919,10 @@ impl Ui {
             }
             ShellDone(cmd, send, output, failed) => self.on_shell_done(cmd, send, output, failed)
             ReviewDone(report, error)            => self.on_review_done(report, error)
+            CommitShow(text) => self.commit_items(
+                [transcript.Item.Assistant(text: text, skip: 0)],
+            )
+            CommitDone(report, error) => self.on_commit_done(report, error)
         }
     }
 
@@ -1357,7 +1458,7 @@ impl Ui {
     /// The model asks: the question takes the keys (and, for a text answer, the editor) until
     /// it is answered or skipped.
     fn open_question(self, q: ask.Question, reply: Channel[ask.Answer]) {
-        if !self.running || self.aborting {
+        if (!self.running && self.busy != "commit") || self.aborting {
             reply.send(ask.Answer.Dismissed)
             return
         }
@@ -1903,6 +2004,11 @@ impl Ui {
             "review" => {
                 if self.need_idle("/review") {
                     self.start_review(args)
+                }
+            }
+            "commit" => {
+                if self.need_idle("/commit") {
+                    self.start_commit(args)
                 }
             }
             "compact" => {
@@ -3753,6 +3859,33 @@ impl Ui {
         let ab = abort.Abort.new()
         self.shell_abort = some(ab)
         let _ = go review_job(self.b, words, ab, self.ch)
+    }
+
+    fn start_commit(self, args: str) {
+        let words = args.split(" ").filter(fn(w) => !w.is_empty())
+        self.busy = "commit"
+        self.busy_label = "planning commits"
+        self.busy_start = time.now()
+        let ab = abort.Abort.new()
+        self.shell_abort = some(ab)
+        let _ = go commit_job(self.b, words, ab, self.ch)
+    }
+
+    fn on_commit_done(self, report: str?, error: str?) {
+        self.busy = ""
+        self.shell_abort = none
+        self.branch = sources.git_branch(self.b.cwd)
+        if let some(r) = report {
+            self.commit_items([transcript.Item.Assistant(text: r, skip: 0)])
+        }
+        if let some(e) = error {
+            if e.starts_with("[aborted]") {
+                self.notice(transcript.Level.Dim, "commit aborted")
+            } else if !self.aborting {
+                self.notice(transcript.Level.Error, e)
+            }
+        }
+        self.after_idle()
     }
 
     fn on_review_done(self, report: str?, error: str?) {

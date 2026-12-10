@@ -270,7 +270,7 @@ Instead of naming a model for every feature, name a few roles once. The `models`
 | `smol` | the cheap model: `task` subagents that name no model, compaction summaries, and the ACP permission judge when no advisor is set |
 | `slow` | the strong model: the orchestrator's planner |
 | `vision` | the image describer (see [vision model](#models-that-cannot-see-images-vision-model)) |
-| `commit` | reserved for commit messages (mora writes none yet; the role is only stored) |
+| `commit` | the model of `mora commit` and `/commit` (see [Commit](#commit)); falls back to `smol`, then the session's model |
 
 An explicit feature setting wins over the role (`--advisor`/`advisor.model`, `--vision-model`/`vision.model`,
 `--planner`/`orchestrator.planner`, `--model`, an agent file's `model:`, the `model` argument of `task`);
@@ -366,7 +366,7 @@ in `config.json`; "+ Add a custom provider…" runs a form, Esc cancels it; `/pr
 providers of `config.json`), `/settings` (interactive panel of the settings saved in `config.json`: Up/Down select,
 Left/Right change, Enter edits or picks, Space toggles, `r` resets, Esc closes), `/new`,
 `/resume [words]` (sessions of this directory, newest first; with words, those that mention them), `/reflect` (review what mora could remember; see [Learning loop](#learning-loop)), `/undo`, `/retry`, `/rewind`, `/fork` (see
-Session tree, undo and checkpoints), `/compact [focus]`, `/review [target] [-- instructions]` (see [Review](#review)), `/permissions` (mode and rules with their source; Enter removes a session rule), `/agents` (the subagents of this session, see below), `/todo`, `/usage` (tokens and estimated cost of this session), `/copy` (last
+Session tree, undo and checkpoints), `/compact [focus]`, `/review [target] [-- instructions]` (see [Review](#review)), `/commit [--all] [--single] [--dry-run] [instructions]` (see [Commit](#commit)), `/permissions` (mode and rules with their source; Enter removes a session rule), `/agents` (the subagents of this session, see below), `/todo`, `/usage` (tokens and estimated cost of this session), `/copy` (last
 answer to the clipboard through OSC 52), `/hotkeys`, `/quit` (`/exit`). Prompt templates appear as
 `/name` and skills as `/skill:name`. `@path` completes files of the project (`.gitignore`
 respected). `!cmd` runs a shell command with the bash tool, shows the output and adds it to the
@@ -1554,6 +1554,48 @@ configured, else the model chain the session is using now (not the `smol` role).
 behaviour, evidence required, no style nits) can be replaced by `~/.mora/review.md` or, in a trusted
 project (see [Project trust](#project-trust)), `./.mora/review.md` (the project file wins).
 
+## Commit
+
+`mora commit [--dry-run] [--all] [--single] [--model P/M] [-- extra instructions]` and `/commit [flags]
+[instructions]` in the interactive UI split the working tree's changes into small, atomic,
+dependency-ordered commits with good messages. A model with **no tools** (one structured call) reads
+the diff and answers with a plan: commits with a message, the files each takes, and, for a file whose
+changes belong to different commits, which of its hunks each takes (hunks are numbered `[hunk N]` in
+the prompt). The plan is validated (every changed path in exactly one commit, or its hunks partitioned
+over several; no unknown paths or hunks; one retry that lists the problems) and then carried out: the
+index is reset to HEAD, and each commit stages its pieces (`git restore --source=<snapshot> --staged`
+for whole files, `git apply --cached` with a generated patch for hunks) and runs
+`git commit -F <tempfile>` (no shell quoting; your hooks and git config apply). The working tree is
+never touched.
+
+| Flag | Effect |
+| --- | --- |
+| (none) | if something is staged, only the staged changes are planned and committed; otherwise every change, including untracked files |
+| `--all` | plan every change (staged, unstaged, untracked) even when something is staged |
+| `--single` | one commit with a generated message |
+| `--dry-run` | print the plan, commit nothing |
+| `--model P/M[,..]` | the model for this run (`mora commit --model p/m`; a role name works too) |
+| `-- text` | extra instructions for the model (`/commit text` in the UI) |
+
+Model: `--model`, else the `commit` role (`models.commit` in `config.json`, or `--role commit=p/m`), else
+the `smol` role, else the session's model chain. When the last 20 `git log` subjects mostly follow
+Conventional Commits, the model is told to use that style; the subjects are always given as examples.
+
+`mora commit` prints the plan and then the resulting `hash subject` lines, and exits 1 if anything failed
+(a hook refusing a commit, a plan that does not match the changes) and 130 if interrupted; a clean tree
+prints `Nothing to commit` and exits 0. If a commit fails (for example a pre-commit hook), the run stops:
+the commits before it stay, the index is reset (nothing stays staged), the working tree keeps every change
+and the error names the failing commit and shows the hook's output. In the UI, `/commit` shows the plan in
+the transcript and asks `Commit` / `Cancel` first (with `--dry-run` it only shows the plan). There is no
+`--push`.
+
+Safety: the model has no tools and cannot run anything; `mora commit` is an explicit command, so its
+git writes do not go through the tool permission engine. Untracked files that look like secrets (`.env*`,
+`*.pem`, `*.key`, `credentials*`, ssh keys, `auth.json`, `.netrc`, `.npmrc`) or that a `Read` deny rule
+covers are left out of the plan and listed as skipped; a tracked file like that stays in the plan but its
+diff is not shown to the model. Diffs over about 200 KB (30 KB for one file) are left out of the prompt (the
+file is then listed by name and must be committed whole), and the prompt goes through the secret redactor.
+
 ## ACP server (`mora acp`)
 
 `mora acp` speaks the [Agent Client Protocol](https://agentclientprotocol.com) as the *agent* over
@@ -1698,7 +1740,7 @@ ai/                     provider layer (imports only util): types, request, sse,
                         errors, usage (pricing, per-turn usage entries, `mora usage` totals), stream (the entry point: prepare + stream)
 mcp/                    MCP client: jsonrpc (framing, SSE, result flattening), config, client (stdio + HTTP),
                         tools (McpTool, connect_all)
-subagent/               the task tool: agents (types, discovery), registry (kill/steer handles of running children), sessions (linked child sessions), worktree (git isolation), task_tool, review (/review: diff targets, reviewer, report)
+subagent/               the task tool: agents (types, discovery), registry (kill/steer handles of running children), sessions (linked child sessions), worktree (git isolation), task_tool, review (/review: diff targets, reviewer, report), commit (`mora commit`: snapshot, plan validation, hunk patches, commits)
 acp/                    ACP server: proto (wire format and mapping), server (sessions, permissions, client fs); cli/acp_cmd wires it
 agent/                  the loop: tool (Tool interface), hooks, hookcfg/hookrun/cmdhooks (command hooks from hooks.json), permissions/permbash/permpath/permhooks (permission rules), store (SessionStore, MemoryStore),
                         events, provider (ModelBackend interface), loop (Agent), compaction, todo, ask (Asker interface),

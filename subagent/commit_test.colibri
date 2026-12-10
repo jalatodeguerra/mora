@@ -1,0 +1,533 @@
+import fs
+import json
+import process
+import agent.provider
+import agent.tool
+import ai.request
+import ai.types
+import subagent.commit
+import subagent.task_tool
+import subagent.worktree
+import util.abort
+import util.jsonx
+
+class Brain {
+    answer: fn(request.Request) -> types.AssistantMessage
+    requests: List[request.Request] = []
+}
+
+impl provider.ModelBackend for Brain {
+    fn stream(
+        self,
+        req: request.Request,
+        ab: abort.Abort,
+        on_event: fn(types.StreamEvent),
+    ) -> Result[types.AssistantMessage] {
+        self.requests.push(req)
+        let f = self.answer
+        return ok(f(req))
+    }
+}
+
+fn say(text: str) -> types.AssistantMessage {
+    return types.AssistantMessage {
+        text: text,
+        stop: types.StopReason.Stop,
+        usage: types.Usage { input: 1, output: 1 },
+    }
+}
+
+fn have_git() -> bool {
+    if process.run("git", ["--version"]).is_err() {
+        print("SKIPPED: git is not on PATH")
+        return false
+    }
+    return true
+}
+
+fn git(dir: str, a: List[str]) -> str {
+    let g = worktree.git(dir, a).expect("git")
+    assert(g.success(), "git {a.join(" ")}: {g.err}")
+    return g.out
+}
+
+fn make_repo() -> str {
+    let dir = fs.make_temp_dir("mora-commit-").expect("tmp")
+    for a in [
+        ["init", "-q", "-b", "main"],
+        ["config", "user.email", "t@example.com"],
+        ["config", "user.name", "T"],
+        ["config", "commit.gpgsign", "false"],
+    ] {
+        git(dir, a)
+    }
+    fs.write("{dir}/a.txt", "one\n").expect("write")
+    git(dir, ["add", "-A"])
+    git(dir, ["commit", "-q", "-m", "init"])
+    return dir
+}
+
+fn tool_for(b: Brain) -> task_tool.TaskTool {
+    return task_tool.TaskTool.new(
+        task_tool.TaskConfig {
+            backend: b,
+            models: [types.ModelRef.parse("p/m").expect("model")],
+            tools: [],
+            base_system: fn(ts) => "BASE",
+            agents: [commit.committer_agent(false), commit.committer_agent(true)],
+            retry_base_delay: 0.0,
+        },
+    )
+}
+
+fn ctx(dir: str) -> tool.ToolContext {
+    return tool.ToolContext { cwd: dir, abort: abort.Abort.new(), session_id: "s" }
+}
+
+/// A file of 40 numbered lines, so changes at lines 2, 20 and 38 are three hunks.
+fn numbered(changed: List[int]) -> str {
+    let sb = StrBuilder()
+    for i in 1..41 {
+        sb.push(if changed.contains(i) { "changed {i}\n" } else { "line {i}\n" })
+    }
+    return sb.to_str()
+}
+
+fn user_text(m: types.Message) -> str {
+    return match m {
+        User(text, images) => text
+        _                  => ""
+    }
+}
+
+fn commit_json(msgs: List[str], files: List[List[str]]) -> str {
+    let items: List[json.Value] = []
+    for i in 0..msgs.len() {
+        let o = jsonx.obj()
+        o.str("message", msgs[i])
+        o.list("files", files[i].map(fn(f) => json.Value.str(f)))
+        items.push(o.build())
+    }
+    let top = jsonx.obj()
+    top.list("commits", items)
+    return jsonx.stable_encode(top.build())
+}
+
+fn plan_of(text: str) -> List[commit.PlannedCommit] {
+    return commit.parse_plan(json.parse(text).expect("json"))
+}
+
+fn subjects(dir: str) -> List[str] => git(dir, ["log", "--format=%s"]).lines()
+
+test "parse_request: flags, model and instructions" {
+    let r = commit.parse_request(
+        ["--dry-run", "--all", "--single", "--model=p/m", "--", "keep", "it", "short"],
+    )
+        .expect("flags")
+    assert(r.dry_run && r.all && r.single)
+    assert_eq(r.model, some("p/m"))
+    assert_eq(r.extra, "keep it short")
+    assert_eq(commit.parse_request(["fix", "the", "scope"]).expect("words").extra, "fix the scope")
+    assert(commit.parse_request(["--wat"]).is_err())
+    assert(commit.parse_request(["--model"]).is_err())
+}
+
+test "conventional commit detection" {
+    assert(commit.is_conventional("feat(ui): add a panel"))
+    assert(commit.is_conventional("fix!: drop the old api"))
+    assert(!commit.is_conventional("Add a panel"))
+    assert(!commit.is_conventional("wat: x"))
+    assert(commit.uses_conventional(["feat: a", "fix(x): b", "Merge branch x"]))
+    assert(!commit.uses_conventional(["a", "b", "feat: c"]))
+    assert(!commit.uses_conventional([]))
+}
+
+fn fake_files() -> List[commit.FileDiff] {
+    let split = commit.FileDiff { path: "s.txt", status: "M", splittable: true }
+    for i in 0..3 {
+        split.hunks.push(commit.Hunk { old_start: 1, old_len: 1, new_start: 1, new_len: 1 })
+    }
+    return [
+        commit.FileDiff { path: "a.txt", status: "M" },
+        commit.FileDiff { path: "b.txt", status: "A" },
+        split,
+    ]
+}
+
+test "validate_plan: missing, duplicate and unknown paths and hunks" {
+    let files = fake_files()
+    let ok_plan = plan_of(
+        r#"{"commits":[{"message":"a","files":["a.txt"],"hunks":{"s.txt":[1,3]}},{"message":"b","files":["b.txt"],"hunks":{"s.txt":[2]}}]}"#,
+    )
+    assert_eq(commit.validate_plan(files, ok_plan), [])
+    let missing = plan_of(r#"{"commits":[{"message":"a","files":["a.txt"]}]}"#)
+    let e1 = commit.validate_plan(files, missing).join("|")
+    assert(e1.contains("`b.txt` is not in any commit"))
+    assert(e1.contains("`s.txt` is not in any commit"))
+    let dup = plan_of(
+        r#"{"commits":[{"message":"a","files":["a.txt","b.txt","s.txt"]},{"message":"b","files":["a.txt"]}]}"#,
+    )
+    assert(
+        commit.validate_plan(files, dup).join("|").contains("`a.txt` is in more than one commit"),
+    )
+    let unknown = plan_of(
+        r#"{"commits":[{"message":"a","files":["a.txt","b.txt","s.txt","nope.txt"]}]}"#,
+    )
+    assert(
+        commit
+            .validate_plan(files, unknown)
+            .join("|")
+            .contains("`nope.txt` is not one of the changed files"),
+    )
+    let partial = plan_of(
+        r#"{"commits":[{"message":"a","files":["a.txt","b.txt"],"hunks":{"s.txt":[1,2]}}]}"#,
+    )
+    assert(commit.validate_plan(files, partial).join("|").contains("hunks 3 are in no commit"))
+    let overlap = plan_of(
+        r#"{"commits":[{"message":"a","files":["a.txt","b.txt"],"hunks":{"s.txt":[1,2]}},{"message":"b","files":[],"hunks":{"s.txt":[2,3]}}]}"#,
+    )
+    assert(
+        commit
+            .validate_plan(files, overlap)
+            .join("|")
+            .contains("hunk 2 is in more than one commit"),
+    )
+    let range = plan_of(
+        r#"{"commits":[{"message":"a","files":["a.txt","b.txt"],"hunks":{"s.txt":[1,2,3,9]}}]}"#,
+    )
+    assert(commit.validate_plan(files, range).join("|").contains("has no hunk 9"))
+    let unsplit = plan_of(
+        r#"{"commits":[{"message":"a","files":["a.txt"],"hunks":{"b.txt":[1]}},{"message":"b","files":["s.txt"]}]}"#,
+    )
+    assert(commit.validate_plan(files, unsplit).join("|").contains("cannot be split by hunk"))
+    let empty = plan_of(r#"{"commits":[{"message":" ","files":[]}]}"#)
+    let e2 = commit.validate_plan(files, empty).join("|")
+    assert(e2.contains("empty message") && e2.contains("takes no files"))
+    // a path taken by every hunk in one commit is a whole file
+    let all_hunks = plan_of(
+        r#"{"commits":[{"message":"a","files":["a.txt","b.txt"],"hunks":{"s.txt":[1,2,3]}}]}"#,
+    )
+    assert_eq(commit.validate_plan(files, all_hunks), [])
+    assert(commit.normalize(files, all_hunks)[0].pieces[2].hunks.is_empty())
+}
+
+test "hunk splits: patches apply to a temp repo and the commits add up to the working tree" {
+    if !have_git() {
+        return
+    }
+    let dir = make_repo()
+    defer fs.remove_tree(dir)
+    fs.write("{dir}/f.txt", numbered([])).expect("write")
+    git(dir, ["add", "-A"])
+    git(dir, ["commit", "-q", "-m", "add f"])
+    // three hunks; a second file changes too
+    let target = numbered([2, 20, 38])
+    fs.write("{dir}/f.txt", target).expect("write")
+    fs.write("{dir}/a.txt", "one\ntwo\n").expect("write")
+    let snap = commit.gather(dir, false).expect("gather")
+    assert(!snap.staged_only)
+    assert_eq(snap.files.map(fn(f) => f.path), ["a.txt", "f.txt"])
+    let f = snap.find("f.txt").expect("f")
+    assert_eq(f.hunks.len(), 3)
+    assert(f.splittable)
+    let plan = plan_of(
+        r#"{"commits":[{"message":"edit ends","files":[],"hunks":{"f.txt":[1,3]}},{"message":"edit middle","files":["a.txt"],"hunks":{"f.txt":[2]}}]}"#,
+    )
+    assert_eq(commit.validate_plan(snap.files, plan), [])
+    let o = commit.execute(dir, snap, plan)
+    assert_eq(o.error, none)
+    assert_eq(o.made.len(), 2)
+    assert_eq(subjects(dir)[0..2], ["edit middle", "edit ends"])
+    // the first commit has hunks 1 and 3 only
+    let first = git(dir, ["show", "HEAD~1:f.txt"])
+    assert_eq(first.trim_end(), numbered([2, 38]).trim_end())
+    // the last one reaches the working tree, which was never touched
+    assert_eq(git(dir, ["show", "HEAD:f.txt"]).trim_end(), target.trim_end())
+    assert_eq(git(dir, ["status", "--porcelain"]), "")
+    assert_eq(git(dir, ["show", "--format=", "--name-only", "HEAD~1"]), "f.txt")
+}
+
+test "hunk splits: any partition of the hunks over commits, in any order" {
+    if !have_git() {
+        return
+    }
+    let dir = make_repo()
+    defer fs.remove_tree(dir)
+    fs.write("{dir}/f.txt", numbered([])).expect("write")
+    git(dir, ["add", "-A"])
+    git(dir, ["commit", "-q", "-m", "add f"])
+    // deleting and adding lines changes the positions of later hunks
+    let sb = StrBuilder()
+    for i in 1..41 {
+        if i == 2 {
+            sb.push("extra a\nextra b\nextra c\n")
+        } else if i == 20 {
+            continue
+        } else if i == 38 {
+            sb.push("changed 38\nextra d\n")
+        } else {
+            sb.push("line {i}\n")
+        }
+    }
+    fs.write("{dir}/f.txt", sb.to_str()).expect("write")
+    let snap = commit.gather(dir, false).expect("gather")
+    let f = snap.find("f.txt").expect("f")
+    assert_eq(f.hunks.len(), 3)
+    for order in [[[3], [1], [2]], [[2], [3], [1]], [[1, 3], [2], []], [[2], [1, 3], []]] {
+        let plan: List[commit.PlannedCommit] = []
+        for k in 0..order.len() {
+            if order[k].is_empty() {
+                continue
+            }
+            let c = commit.PlannedCommit { message: "part {k}" }
+            c.pieces.push(commit.Piece { path: "f.txt", hunks: order[k] })
+            plan.push(c)
+        }
+        assert_eq(commit.validate_plan(snap.files, plan), [])
+        let before = git(dir, ["rev-parse", "HEAD"])
+        let o = commit.execute(dir, snap, plan)
+        assert_eq(o.error, none)
+        assert_eq(git(dir, ["show", "HEAD:f.txt"]), sb.to_str().trim_end())
+        // put the repository back for the next order
+        git(dir, ["reset", "-q", "--soft", before])
+        git(dir, ["reset", "-q"])
+        fs.write("{dir}/f.txt", sb.to_str()).expect("write")
+    }
+}
+
+test "whole flow: several commits in order, new, deleted and untracked files, secrets skipped" {
+    if !have_git() {
+        return
+    }
+    let dir = make_repo()
+    defer fs.remove_tree(dir)
+    fs.write("{dir}/del.txt", "bye\n").expect("write")
+    git(dir, ["add", "-A"])
+    git(dir, ["commit", "-q", "-m", "feat: add del"])
+    fs.write("{dir}/a.txt", "one\ntwo\n").expect("write")
+    fs.remove("{dir}/del.txt").expect("rm")
+    fs.write("{dir}/new file.txt", "hello\n").expect("write")
+    fs.write("{dir}/.env", "TOKEN=topsecretvalue\n").expect("write")
+    let b = Brain {
+        answer: fn(req) => say(
+            commit_json(
+                [
+                    "feat: add new file",
+                    "refactor: drop del and edit a \"quoted\"\n\n# not a comment\nBody line",
+                ],
+                [["new file.txt"], ["a.txt", "del.txt"]],
+            ),
+        ),
+    }
+    let snap = commit.gather(dir, false).expect("gather")
+    assert_eq(snap.skipped, [".env"])
+    assert_eq(snap.files.map(fn(f) => f.path), ["a.txt", "del.txt", "new file.txt"])
+    let plan = commit.make_plan(tool_for(b), ctx(dir), snap, "be brief", false, none).expect("plan")
+    assert_eq(plan.len(), 2)
+    let sent = user_text(b.requests[0].messages[b.requests[0].messages.len() - 1])
+    assert(sent.contains("be brief"))
+    assert(sent.contains("- feat: add del"))
+    assert(sent.contains("Conventional Commits") == false || sent.contains("type(scope)"))
+    assert(!sent.contains("topsecretvalue"))
+    assert(!sent.contains(".env"))
+    assert(sent.contains("+hello"))
+    assert_eq(b.requests[0].tools.len(), 0)
+    assert(b.requests[0].system.starts_with("You split"))
+    let text = commit.render_plan(snap, plan)
+    assert(text.contains("2 commits for the changes"))
+    assert(text.contains("Skipped"))
+    // dry run: nothing changed so far
+    assert_eq(git(dir, ["rev-list", "--count", "HEAD"]), "2")
+    let o = commit.execute(dir, snap, plan)
+    assert_eq(o.error, none)
+    assert_eq(o.made.len(), 2)
+    assert_eq(git(dir, ["rev-list", "--count", "HEAD"]), "4")
+    assert_eq(
+        git(dir, ["log", "-1", "--format=%B"]).trim_end(),
+        "refactor: drop del and edit a \"quoted\"\n\n# not a comment\nBody line",
+    )
+    assert_eq(git(dir, ["show", "--format=", "--name-status", "HEAD~1"]), "A\tnew file.txt")
+    assert_eq(git(dir, ["status", "--porcelain"]), "?? .env")
+}
+
+test "staged-only mode commits only what is staged; --all takes the rest too" {
+    if !have_git() {
+        return
+    }
+    let dir = make_repo()
+    defer fs.remove_tree(dir)
+    fs.write("{dir}/a.txt", "one\ntwo\n").expect("write")
+    fs.write("{dir}/b.txt", "bee\n").expect("write")
+    git(dir, ["add", "a.txt"])
+    // a.txt also has an unstaged edit on top of the staged one
+    fs.write("{dir}/a.txt", "one\ntwo\nthree\n").expect("write")
+    let snap = commit.gather(dir, false).expect("gather")
+    assert(snap.staged_only)
+    assert_eq(snap.files.map(fn(f) => f.path), ["a.txt"])
+    let plan = plan_of(commit_json(["edit a"], [["a.txt"]]))
+    let o = commit.execute(dir, snap, plan)
+    assert_eq(o.error, none)
+    // the commit has the staged content, the working tree keeps the rest
+    assert_eq(git(dir, ["show", "HEAD:a.txt"]), "one\ntwo")
+    assert_eq(git(dir, ["status", "--porcelain"]), "M a.txt\n?? b.txt")
+    let all = commit.gather(dir, true).expect("gather all")
+    assert(!all.staged_only)
+    assert_eq(all.files.map(fn(f) => f.path), ["a.txt", "b.txt"])
+    // nothing staged: also everything
+    let again = commit.gather(dir, false).expect("gather")
+    assert(!again.staged_only)
+    assert_eq(again.files.len(), 2)
+}
+
+test "a pre-commit hook that refuses stops the run and leaves the index clean" {
+    if !have_git() {
+        return
+    }
+    let dir = make_repo()
+    defer fs.remove_tree(dir)
+    fs.write("{dir}/one.txt", "1\n").expect("write")
+    fs.write("{dir}/two.txt", "2\n").expect("write")
+    fs.create_dir("{dir}/.git/hooks").expect("hooks dir")
+    let hook = "{dir}/.git/hooks/pre-commit"
+    fs.write(
+        hook,
+        "#!/bin/sh\nif git diff --cached --name-only | grep -q two.txt; then echo 'two is not allowed' >&2; exit 1; fi\nexit 0\n",
+    )
+        .expect("hook")
+    let _ = process.run("chmod", ["+x", hook])
+    let snap = commit.gather(dir, false).expect("gather")
+    let plan = plan_of(commit_json(["add one", "add two"], [["one.txt"], ["two.txt"]]))
+    let o = commit.execute(dir, snap, plan)
+    assert_eq(o.made.len(), 1)
+    let e = o.error or ""
+    assert(e.contains("commit 2/2 (add two) failed"))
+    assert(e.contains("two is not allowed"))
+    assert_eq(subjects(dir)[0], "add one")
+    // nothing stays staged; the file is still in the working tree
+    assert_eq(git(dir, ["diff", "--cached", "--name-only"]), "")
+    assert_eq(git(dir, ["status", "--porcelain"]), "?? two.txt")
+}
+
+test "single mode makes one commit with every file" {
+    if !have_git() {
+        return
+    }
+    let dir = make_repo()
+    defer fs.remove_tree(dir)
+    fs.write("{dir}/a.txt", "one\ntwo\n").expect("write")
+    fs.write("{dir}/b.txt", "bee\n").expect("write")
+    let b = Brain { answer: fn(req) => say(r#"{"message":"chore: tweak things"}"#) }
+    let snap = commit.gather(dir, false).expect("gather")
+    let plan = commit.make_plan(tool_for(b), ctx(dir), snap, "", true, none).expect("plan")
+    assert_eq(plan.len(), 1)
+    assert_eq(plan[0].pieces.len(), 2)
+    assert(b.requests[0].system.starts_with("You write the commit message"))
+    let o = commit.execute(dir, snap, plan)
+    assert_eq(o.error, none)
+    assert_eq(subjects(dir)[0], "chore: tweak things")
+    assert_eq(git(dir, ["status", "--porcelain"]), "")
+}
+
+test "the plan is retried once when it misses a file, then refused" {
+    if !have_git() {
+        return
+    }
+    let dir = make_repo()
+    defer fs.remove_tree(dir)
+    fs.write("{dir}/a.txt", "one\ntwo\n").expect("write")
+    fs.write("{dir}/b.txt", "bee\n").expect("write")
+    let b = Brain {
+        answer: fn(req) {
+            if req.messages.len() == 1 && !user_text(req.messages[0]).contains("rejected") {
+                return say(commit_json(["only a"], [["a.txt"]]))
+            }
+            return say(commit_json(["a", "b"], [["a.txt"], ["b.txt"]]))
+        },
+    }
+    let snap = commit.gather(dir, false).expect("gather")
+    let plan = commit.make_plan(tool_for(b), ctx(dir), snap, "", false, none).expect("plan")
+    assert_eq(plan.len(), 2)
+    let second = user_text(b.requests[b.requests.len() - 1].messages[0])
+    assert(second.contains("`b.txt` is not in any commit"))
+    let bad = Brain { answer: fn(req) => say(commit_json(["only a"], [["a.txt"]])) }
+    let r = commit.make_plan(tool_for(bad), ctx(dir), snap, "", false, none)
+    assert(r.is_err())
+}
+
+test "a clean repository, a new repository and a conflict" {
+    if !have_git() {
+        return
+    }
+    let dir = make_repo()
+    defer fs.remove_tree(dir)
+    let clean = commit.gather(dir, false).expect("gather")
+    assert(clean.files.is_empty())
+    let fresh = fs.make_temp_dir("mora-commit-").expect("tmp")
+    defer fs.remove_tree(fresh)
+    for a in [
+        ["init", "-q", "-b", "main"],
+        ["config", "user.email", "t@example.com"],
+        ["config", "user.name", "T"],
+        ["config", "commit.gpgsign", "false"],
+    ] {
+        git(fresh, a)
+    }
+    fs.write("{fresh}/x.txt", "x\n").expect("write")
+    fs.write("{fresh}/y.txt", "y\n").expect("write")
+    let snap = commit.gather(fresh, false).expect("gather")
+    assert(!snap.has_head)
+    assert_eq(snap.files.len(), 2)
+    let plan = plan_of(commit_json(["add x", "add y"], [["x.txt"], ["y.txt"]]))
+    let o = commit.execute(fresh, snap, plan)
+    assert_eq(o.error, none)
+    assert_eq(subjects(fresh), ["add y", "add x"])
+    let outside = fs.make_temp_dir("mora-nogit-").expect("tmp")
+    defer fs.remove_tree(outside)
+    assert(commit.gather(outside, false).is_err())
+}
+
+test "secret-looking and hidden untracked files are skipped; tracked ones are not shown" {
+    if !have_git() {
+        return
+    }
+    let dir = make_repo()
+    defer fs.remove_tree(dir)
+    fs.write("{dir}/.env", "TOKEN=topsecretvalue\n").expect("write")
+    fs.write("{dir}/server.pem", "pemsecretvalue\n").expect("write")
+    fs.write("{dir}/hidden.txt", "hiddenvalue\n").expect("write")
+    fs.write("{dir}/ok.txt", "fine\n").expect("write")
+    let snap = commit.gather(dir, false, fn(p) => p.ends_with("hidden.txt")).expect("gather")
+    assert_eq(snap.skipped, [".env", "hidden.txt", "server.pem"])
+    assert_eq(snap.files.map(fn(f) => f.path), ["ok.txt"])
+    let prompt = commit.task_prompt(snap, "", false)
+    for leaked in ["topsecretvalue", "pemsecretvalue", "hiddenvalue", "server.pem", "hidden.txt"] {
+        assert(!prompt.contains(leaked), "leaked {leaked}")
+    }
+    // a tracked file that a rule hides keeps its place in the plan, but its diff stays out
+    fs.write("{dir}/a.txt", "one\nclassified\n").expect("write")
+    let snap2 = commit.gather(dir, false, fn(p) => p.ends_with("a.txt")).expect("gather")
+    let p2 = commit.task_prompt(snap2, "", false)
+    assert(p2.contains("M a.txt"))
+    assert(!p2.contains("classified"))
+}
+
+test "a huge diff is left out of the prompt but the file stays in the plan as a whole file" {
+    if !have_git() {
+        return
+    }
+    let dir = make_repo()
+    defer fs.remove_tree(dir)
+    let sb = StrBuilder()
+    for i in 0..4000 {
+        sb.push("a line of the big file number {i}\n")
+    }
+    fs.write("{dir}/big.txt", sb.to_str()).expect("write")
+    fs.write("{dir}/small.txt", "tiny\n").expect("write")
+    let snap = commit.gather(dir, false).expect("gather")
+    commit.apply_budget(snap)
+    let p = commit.task_prompt(snap, "", false)
+    assert(p.contains("A big.txt"))
+    assert(p.contains("diff too large"))
+    assert(!p.contains("number 3999"))
+    assert(p.contains("+tiny"))
+}
