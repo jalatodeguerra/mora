@@ -1358,5 +1358,44 @@ t.send("\x03")
 t.send("\x04")
 t.finish()
 
+# --- scenario: Ctrl+P cycles the model ring, Alt+P goes back -------------------------------
+pid, fd = start(["--model", "mock/plain,mock/plain2", "--no-session"], {"MORA_HOME": shome})
+t = Term(pid, fd)
+t.wait_for("coding agent")
+t.pump(0.5)
+t.send("\x10")  # Ctrl+P
+check("Ctrl+P switches to the next model of the chain and says so", wait_plain(t, "model: mock/plain2", 10), tail(t))
+t.send("\x10")
+check("Ctrl+P wraps around to the first model", wait_plain(t, "model: mock/plain", 10) and "mock/plain2" in tail(t), tail(t))
+t.pump(0.3)
+t.send("\x1bp")  # Alt+P
+t.pump(0.6)
+check("Alt+P goes back", tail(t, 600).count("model: mock/plain2") >= 1, tail(t, 600))
+t.send("hello")
+time.sleep(0.2)
+t.send("\r")
+check("the model picked with Ctrl+P answers", wait_plain(t, "mock/plain2 answers", 15) or wait_plain(t, "plain2 answers", 15), tail(t))
+mru = os.path.join(shome, "state", "model_mru.json")
+check("the models used are remembered per project in the state directory", os.path.exists(mru) and "mock/plain2" in open(mru).read())
+t.send("\x04")
+t.finish()
+
+# --- scenario: a write's permission prompt shows the diff, the committed line a preview ----
+out_file = os.path.join(proj, "acp_out.txt")
+with open(out_file, "w") as f:
+    f.write("old line\nkept\n")
+pid, fd = start(["--model", "mock/acpwrite", "--no-session"])
+t = Term(pid, fd)
+t.wait_for("coding agent")
+t.send("write the file")
+time.sleep(0.2)
+t.send("\r")
+check("the permission prompt of a write shows the diff", t.wait_for("Yes, once") and wait_plain(t, "+from acp", 10) and wait_plain(t, "-old line", 5), tail(t, 1500))
+t.send("1")
+check("the finished write commits a diff preview", wait_plain(t, "write finished", 10) and wait_plain(t, "╭─ acp_out.txt  +1 −2", 10), tail(t, 1800))
+t.send("\x04")
+t.finish()
+os.remove(out_file)
+
 
 sys.exit(0 if all(RESULTS) else 1)
