@@ -1,0 +1,158 @@
+import fs
+import json
+import agent.events
+import agent.store
+import agent.testkit
+import agent.tool
+import tools.report_problem as rp
+import util.abort
+import util.redact
+
+fn run(
+    t: rp.ReportProblemTool,
+    cwd: str,
+    body: str,
+    got: List[events.ProblemReport],
+    red: redact.Redactor = redact.Redactor.new(),
+) -> tool.ToolResult {
+    let ctx = tool.ToolContext {
+        cwd: cwd,
+        abort: abort.Abort.new(),
+        session_id: "s1",
+        redact: fn(s) => red.apply(s),
+        on_problem: fn(k, s, d) {
+            got.push(events.ProblemReport { kind: k, summary: s, details: d })
+        },
+    }
+    return t.run(json.parse(body).expect("json"), ctx).expect("runs")
+}
+
+test "a trusted project gets the line in .mora/problems.jsonl" {
+    let root = fs.make_temp_dir("mora-prob-").expect("tmp")
+    let home = "{root}/home"
+    let proj = "{root}/proj"
+    fs.create_dir(proj).expect("dir")
+    let t = rp.ReportProblemTool { home: home, trusted: true }
+    let got: List[events.ProblemReport] = []
+    let r = run(
+        t,
+        proj,
+        r#"{"kind":"missing_file","summary":"config.yml is missing","details":"looked in ./conf"}"#,
+        got,
+    )
+    assert(!r.is_error)
+    assert_eq(r.content, "Reported. Continue if you can.")
+    let text = fs.read("{proj}/.mora/problems.jsonl").expect("file")
+    let line = json.parse(text.trim()).expect("one json line")
+    assert_eq(line.get("kind").expect("k").as_str(), some("missing_file"))
+    assert_eq(line.get("summary").expect("s").as_str(), some("config.yml is missing"))
+    assert_eq(line.get("details").expect("d").as_str(), some("looked in ./conf"))
+    assert_eq(line.get("session").expect("s").as_str(), some("s1"))
+    assert(line.get("time").is_some())
+    // a second report is appended
+    let _ = run(t, proj, r#"{"kind":"other","summary":"again"}"#, got)
+    assert_eq(fs.read("{proj}/.mora/problems.jsonl").expect("file").lines().len(), 2)
+    assert_eq(got.len(), 2)
+    assert_eq(got[0].kind, "missing_file")
+    assert(!fs.exists("{home}"))
+}
+
+test "an untrusted project gets the line in the session's folder under the mora home" {
+    let root = fs.make_temp_dir("mora-prob-").expect("tmp")
+    let home = "{root}/home"
+    let proj = "{root}/proj"
+    fs.create_dir(proj).expect("dir")
+    let t = rp.ReportProblemTool { home: home, trusted: false }
+    let got: List[events.ProblemReport] = []
+    let r = run(t, proj, r#"{"kind":"credential","summary":"API key rejected"}"#, got)
+    assert(!r.is_error)
+    assert(!fs.exists("{proj}/.mora"))
+    let file = t.log_path(proj, "s1")
+    assert(file.starts_with(home))
+    assert(file.ends_with("/s1.d/problems.jsonl"))
+    assert(fs.read(file).expect("file").contains("API key rejected"))
+    assert_eq(got.len(), 1)
+}
+
+test "secrets are masked in the file and in the event" {
+    let root = fs.make_temp_dir("mora-prob-").expect("tmp")
+    let proj = "{root}/proj"
+    fs.create_dir(proj).expect("dir")
+    let t = rp.ReportProblemTool { home: "{root}/home", trusted: true }
+    let got: List[events.ProblemReport] = []
+    let red = redact.Redactor.with_values(["hunter2-very-secret"])
+    let _ = run(
+        t,
+        proj,
+        r#"{"kind":"credential","summary":"token hunter2-very-secret fails","details":"Authorization: Bearer sk-abcdefghijklmnopqrstuvwxyz123456 and hunter2-very-secret"}"#,
+        got,
+        red,
+    )
+    let text = fs.read("{proj}/.mora/problems.jsonl").expect("file")
+    assert(!text.contains("hunter2-very-secret"))
+    assert(text.contains(redact.MASK))
+    assert(!got[0].summary.contains("hunter2-very-secret"))
+    assert(!got[0].details.contains("hunter2-very-secret"))
+}
+
+test "bad arguments are errors the model can fix and write nothing" {
+    let root = fs.make_temp_dir("mora-prob-").expect("tmp")
+    let proj = "{root}/proj"
+    fs.create_dir(proj).expect("dir")
+    let t = rp.ReportProblemTool { home: "{root}/home", trusted: true }
+    let got: List[events.ProblemReport] = []
+    for bad in [
+        r#"{"summary":"x"}"#,
+        r#"{"kind":"made_up","summary":"x"}"#,
+        r#"{"kind":"other"}"#,
+        r#"{"kind":"other","summary":"  "}"#,
+    ] {
+        assert(run(t, proj, bad, got).is_error)
+    }
+    assert_eq(got.len(), 0)
+    assert(!fs.exists("{proj}/.mora"))
+}
+
+test "the tool is on in unattended modes and off in the interactive UI unless configured" {
+    assert(rp.enabled(none, false))
+    assert(!rp.enabled(none, true))
+    assert(rp.enabled(some(true), true))
+    assert(!rp.enabled(some(false), false))
+    assert_eq(rp.ReportProblemTool { home: "h", trusted: true }.name(), "report_problem")
+    assert(
+        rp.ReportProblemTool { home: "h", trusted: true }
+            .description()
+            .contains("instead of guessing"),
+    )
+}
+
+test "a call in a run emits the event, returns the problem in the outcome" {
+    let root = fs.make_temp_dir("mora-prob-").expect("tmp")
+    let proj = "{root}/proj"
+    fs.create_dir(proj).expect("dir")
+    let call = testkit.call(
+        "c1",
+        "report_problem",
+        r#"{"kind":"tool_failure","summary":"grep prints nothing"}"#,
+    )
+    let b = testkit.Scripted {
+        steps: [
+            testkit.Step.Reply(msg: testkit.call_msg([call])),
+            testkit.Step.Reply(msg: testkit.reply("done")),
+        ],
+    }
+    let evs: List[events.Event] = []
+    let a = testkit.make_agent(
+        b,
+        store.MemoryStore.new(),
+        [rp.ReportProblemTool { home: "{root}/home", trusted: false }],
+        evs: evs,
+    )
+    let out = a.run("task")
+    assert_eq(out.problems.len(), 1)
+    assert_eq(out.problems[0].kind, "tool_failure")
+    assert(testkit.event_names(evs).contains("problem:tool_failure"))
+    assert_eq(testkit.tool_results(a), ["Reported. Continue if you can."])
+    // the next run starts with none
+    assert_eq(a.run("again").problems.len(), 0)
+}

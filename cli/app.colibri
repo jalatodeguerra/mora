@@ -64,6 +64,7 @@ import cli.learn
 import session.search as session_search
 import tools.session_search as session_tool
 import tools.pytool
+import tools.report_problem
 import tools.sandbox
 import tools.web_fetch
 import tools.web_search
@@ -538,7 +539,7 @@ pub fn run(front: fn(Wiring) -> int) -> int {
                     ok(l)  => l
                     err(e) => return fail("{e}")
                 },
-                report_problem: cfg.tools_report_problem or true,
+                report_problem: report_problem.enabled(cfg.tools_report_problem, false),
                 no_session: parsed.flag("no-session"),
                 no_mcp: parsed.flag("no-mcp"),
                 no_skills: parsed.flag("no-skills"),
@@ -707,6 +708,10 @@ pub fn run(front: fn(Wiring) -> int) -> int {
     // the process ends next: give the program a moment to finish
     notifier.drain(5.0)
     notifier.close()
+    // the problems the model reported (`report_problem`); `--json` has them in `agent_end`
+    if !parsed.flag("json") && !outcome.problems.is_empty() {
+        io.eprint(render.problems_text(outcome.problems))
+    }
     if structured_failed {
         return 1
     }
@@ -1234,6 +1239,11 @@ pub fn build(
     if let some(a) = asker {
         tool_list.push(ask_user.AskUserTool { asker: a })
     }
+    // on without a person at the terminal (print mode), off in the interactive UI unless the
+    // config says `tools.report_problem`
+    if report_problem.enabled(cfg.tools_report_problem, asker.is_some()) {
+        tool_list.push(report_problem.ReportProblemTool.for_project(home, cwd))
+    }
     if let some(o) = orch {
         // after the `task` tool took its copy of the tools: subagents never orchestrate
         for t in o.tools() {
@@ -1668,7 +1678,9 @@ test "advisor settings: flag beats config, schedule is checked" {
     let dflt = advisor_settings(
         p.parse(["mora", "--advisor", "a/b"]).expect("parses"),
         config.Config {},
-    ).expect("ok").expect("some")
+    )
+        .expect("ok")
+        .expect("some")
     assert_eq(dflt.every, advisor.Every.Final)
     let from_cfg = advisor_settings(none_given, cfg).expect("ok").expect("some")
     assert_eq(from_cfg.model.model, "b")

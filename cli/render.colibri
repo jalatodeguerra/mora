@@ -474,8 +474,8 @@ impl Renderer {
             Advice(text) => self.eline(
                 "[advisor] {shorten(text.replace("\n", " "), 300)}",
             )
-            AdvisorError(e)     => self.eline("[advisor] failed: {shorten(e, 200)}")
-            Warning(text)       => self.eline("[warning] {shorten(text, 300)}")
+            AdvisorError(e) => self.eline("[advisor] failed: {shorten(e, 200)}")
+            Warning(text)   => self.eline("[warning] {shorten(text, 300)}")
             // listed once at the end of the run by the print mode (`problems_text`)
             Problem(_)          => {}
             SteeringInjected(_) => {}
@@ -693,4 +693,38 @@ test "render: final_only keeps turn text off stdout and writes the outcome text 
     // json output is untouched by the mode
     let j = Renderer.new(Style { final_only: true, json: true })
     j.show(events.Event.TextDelta(text: "x"))
+}
+
+test "render: problems are in agent_end JSON and listed as text" {
+    let ps = [
+        events.ProblemReport {
+            kind: "tool_failure",
+            summary: "grep prints nothing",
+            details: "tried twice",
+        },
+    ]
+    let out = events.Outcome {
+        text: "x",
+        stop: types.StopReason.Stop,
+        usage: types.Usage {},
+        steps: 1,
+        problems: ps,
+    }
+    let end = event_to_json(events.Event.AgentEnd(outcome: out.clone()))
+    let arr = end.get("problems").expect("problems").as_list().expect("list")
+    assert_eq(arr.len(), 1)
+    assert_eq(jsonx.get_str(arr[0], "kind"), some("tool_failure"))
+    let none_end = event_to_json(
+        events.Event.AgentEnd(outcome: events.Outcome { problems: [], ..out.clone() }),
+    )
+    assert(none_end.get("problems").is_none())
+    assert_eq(problems_text([]), "")
+    let text = problems_text(ps)
+    assert(text.contains("1 problem(s)"))
+    assert(text.contains("[tool_failure] grep prints nothing"))
+    assert(text.contains("tried twice"))
+    assert_eq(
+        jsonx.get_str(event_to_json(events.Event.Problem(report: ps[0])), "type"),
+        some("problem"),
+    )
 }

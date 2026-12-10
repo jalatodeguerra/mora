@@ -1,0 +1,160 @@
+/// `report_problem`: the model tells whoever runs it that something blocks or silently degrades
+/// the work (a missing file, a broken credential, a tool that fails without saying so), instead
+/// of guessing or working around it quietly. Meant for unattended runs (print mode, ACP).
+///
+/// A report becomes an event (`Problem`), is returned in the run's outcome, and is appended as one
+/// JSON line `{time, session, kind, summary, details}` to `.mora/problems.jsonl` of the project
+/// when the project is trusted, otherwise to `problems.jsonl` in the session's folder under
+/// `$MORA_HOME`. Secrets are masked before anything is written.
+import datetime
+import fs
+import json
+import path
+import agent.tool
+import resources.trust
+import session.jsonl
+import tools.support
+import util.jsonx
+import util.text as textutil
+
+/// The kinds of problem, as the tool's `kind` enum lists them.
+pub const KINDS = [
+    "missing_file",
+    "credential",
+    "tool_failure",
+    "environment",
+    "unclear_task",
+    "other",
+]
+
+/// Longest summary and details kept (bytes).
+pub const MAX_SUMMARY = 300
+pub const MAX_DETAILS = 4000
+
+/// Whether the tool is offered: `tools.report_problem` of the config decides when set; otherwise
+/// it is on for unattended runs (print mode, ACP) and off in the interactive UI.
+pub fn enabled(configured: bool?, interactive: bool) -> bool {
+    return configured or !interactive
+}
+
+/// The tool. `home` is `$MORA_HOME`; `trusted` says whether the project may hold the file.
+pub class ReportProblemTool {
+    pub home: str
+    pub trusted: bool
+}
+
+impl ReportProblemTool {
+    /// The tool for the project of `cwd`: trusted per the trust store (and `MORA_TRUST_ALL`).
+    pub fn for_project(home: str, cwd: str) -> ReportProblemTool {
+        return ReportProblemTool { home: home, trusted: trust.project_trusted(home, cwd) }
+    }
+
+    /// Where reports of the session `session_id` working in `cwd` are written.
+    pub fn log_path(self, cwd: str, session_id: str) -> str {
+        if self.trusted {
+            return "{trust.project_root(cwd)}/.mora/problems.jsonl"
+        }
+        let sid = if session_id.is_empty() { "session" } else { session_id }
+        return "{self.home}/sessions/{jsonl.cwd_slug(cwd)}/{sid}.d/problems.jsonl"
+    }
+}
+
+fn prop(kind: str, description: str) -> json.Value {
+    let o = jsonx.obj()
+    o.str("type", kind)
+    o.str("description", description)
+    return o.build()
+}
+
+/// The JSON schema of the tool's arguments.
+pub fn schema() -> json.Value {
+    let props = jsonx.obj()
+    let kind = jsonx.obj()
+    kind.str("type", "string")
+    kind.str("description", "What kind of problem it is")
+    kind.list("enum", KINDS.map(fn(k) => json.Value.str(k)))
+    props.val("kind", kind.build())
+    props.val("summary", prop("string", "One short sentence: what is wrong"))
+    props.val(
+        "details",
+        prop("string", "Optional: what you tried, the error text, what you did instead"),
+    )
+    let o = jsonx.obj()
+    o.str("type", "object")
+    o.val("properties", props.build())
+    o.list("required", [json.Value.str("kind"), json.Value.str("summary")])
+    return o.build()
+}
+
+/// One log line (without the newline) for a report. `time` is an ISO timestamp.
+pub fn log_line(time: str, session: str, kind: str, summary: str, details: str) -> str {
+    let o = jsonx.obj()
+    o.str("time", time)
+    o.str("session", session)
+    o.str("kind", kind)
+    o.str("summary", summary)
+    o.str("details", details)
+    return jsonx.stable_encode(o.build())
+}
+
+impl tool.Tool for ReportProblemTool {
+    fn name(self) -> str => "report_problem"
+
+    fn description(self) -> str {
+        return "Report something that blocks or silently degrades your work when nobody is watching: a file or input that is missing, a credential that does not work, a tool that fails or returns nothing useful, a broken environment, a task that is too unclear to do. Report it instead of guessing or working around it quietly, then carry on if you still can. It does not ask anyone anything and no answer comes back."
+    }
+
+    fn schema(self) -> json.Value => schema()
+
+    // reports are written in call order
+    fn sequential(self) -> bool => true
+
+    fn run(self, args: json.Value, ctx: tool.ToolContext) -> Result[tool.ToolResult] {
+        let kind = support.arg_str(args, "kind") or |r| {
+            return ok(r)
+        }
+        if !KINDS.contains(kind) {
+            return ok(
+                tool.ToolResult.error("Unknown kind `{kind}`: use {KINDS.join(", ")}."),
+            )
+        }
+        let raw_summary = support.arg_str(args, "summary") or |r| {
+            return ok(r)
+        }
+        if raw_summary.trim().is_empty() {
+            return ok(tool.ToolResult.error("`summary` must not be empty."))
+        }
+        let summary = ctx.redact(text_clip(raw_summary.trim(), MAX_SUMMARY))
+        let details = ctx.redact(
+            text_clip((jsonx.get_str(args, "details") or "").trim(), MAX_DETAILS),
+        )
+        let file = self.log_path(ctx.cwd, ctx.session_id)
+        let line = log_line(datetime.now().to_iso(), ctx.session_id, kind, summary, details)
+        // the report is delivered through the event even when the file cannot be written
+        ctx.on_problem(kind, summary, details)
+        let written = write_line(file, line)
+        if let err(e) = written {
+            return ok(
+                tool.ToolResult.text(
+                    "Reported (it could not be saved to {file}: {e.message()}). Continue if you can.",
+                ),
+            )
+        }
+        return ok(tool.ToolResult.text("Reported. Continue if you can."))
+    }
+}
+
+fn text_clip(s: str, max: int) -> str {
+    if s.len() <= max {
+        return s
+    }
+    return "{textutil.truncate_bytes(s, max)}..."
+}
+
+fn write_line(file: str, line: str) -> Result[()] {
+    if let some(dir) = path.parent(file) {
+        fs.create_dir(dir)?
+    }
+    fs.append(file, "{line}\n")?
+    return ok(())
+}

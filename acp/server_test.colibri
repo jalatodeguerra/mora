@@ -22,6 +22,7 @@ import resources.skills
 import resources.templates
 import tools.ask_user
 import tools.read
+import tools.report_problem
 import tools.todo
 import tools.write
 import util.platform
@@ -1957,5 +1958,61 @@ test "terminals: session/cancel kills the terminal and the turn ends as cancelle
     answer(r, agent_request(r, "terminal/output"), "\{\"output\":\"\",\"truncated\":false\}")
     answer(r, agent_request(r, "terminal/release"), "\{\}")
     assert_eq(stop_reason(response(r, 4)), "cancelled")
+    finish(r)
+}
+
+test "_meta.timeLimit tells the model about the limit; a bad value is refused" {
+    let dir = fs.make_temp_dir("mora-acp-l-").expect("tmp")
+    defer fs.remove_tree(dir)
+    let script = Script { steps: [say("ok")] }
+    let r = rig(script, [])
+    let sid = open(r, dir)
+    req(
+        r,
+        3,
+        "session/prompt",
+        "\{\"sessionId\":\"{sid}\",\"prompt\":[\{\"type\":\"text\",\"text\":\"go\"\}],\"_meta\":\{\"timeLimit\":\"30s\",\"maxTurns\":5\}\}",
+    )
+    assert_eq(stop_reason(response(r, 3)), "end_turn")
+    assert(script.user_seen.contains("30s of time"))
+    assert(script.user_seen.contains("5 model calls"))
+    req(
+        r,
+        4,
+        "session/prompt",
+        "\{\"sessionId\":\"{sid}\",\"prompt\":[\{\"type\":\"text\",\"text\":\"go\"\}],\"_meta\":\{\"timeLimit\":\"soon\"\}\}",
+    )
+    assert(response(r, 4).get("error").is_some())
+    // a prompt without limits hears nothing
+    prompt(r, 5, sid, "plain")
+    assert_eq(stop_reason(response(r, 5)), "end_turn")
+    assert_eq(script.user_seen, "plain")
+    finish(r)
+}
+
+test "reported problems come back in the _meta of the prompt response" {
+    let dir = fs.make_temp_dir("mora-acp-p-").expect("tmp")
+    defer fs.remove_tree(dir)
+    let script = Script {
+        steps: [
+            calls(
+                "",
+                [call("c1", "report_problem", r#"{"kind":"credential","summary":"key rejected"}"#)],
+            ),
+            say("done"),
+        ],
+    }
+    let r = rig(
+        script,
+        [report_problem.ReportProblemTool { home: "{dir}/home", trusted: false }],
+    )
+    let sid = open(r, dir)
+    prompt(r, 3, sid, "go")
+    let res = response(r, 3)
+    assert_eq(stop_reason(res), "end_turn")
+    let meta = (res.get("result") or jsonx.empty_obj()).get("_meta").expect("meta")
+    let ps = meta.get("mora.problems").expect("problems").as_list().expect("list")
+    assert_eq(ps.len(), 1)
+    assert_eq(jsonx.get_str(ps[0], "kind"), some("credential"))
     finish(r)
 }
