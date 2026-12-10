@@ -44,7 +44,9 @@ $ colibri build . -o mora && ./mora -p "..."                      # one executab
 | `--edit-mode hashline\|replace` | file editing style (default `hashline`, see below; also `$MORA_EDIT_MODE`, `edit_mode` in `config.json`) |
 | `--no-skills` | do not discover or list skills |
 | `--list-resources` | list discovered context files, skills and prompt templates, then exit (same as `mora config`) |
-| `--max-steps N` | model calls per run (default 50) |
+| `--max-steps N` | model calls per run (default 50); a hard stop the model is not told about |
+| `--max-turns N` | like `--max-steps`, and the model is told the limit and how much is used (`limits.turns`) |
+| `--time-limit DUR` | wall-clock limit of a run: seconds or `90s`, `15m`, `1h`, `1h30m`; the model is told, the run stops at it (`limits.time`) |
 | `--context-window N` | the model's context window in tokens (default: `config.json`, then 128000) |
 | `--reserve-tokens N` | compact when the context exceeds window minus N (default 16384) |
 | `--keep-recent-tokens N` | recent tokens kept verbatim when compacting (default 20000) |
@@ -59,7 +61,7 @@ $ colibri build . -o mora && ./mora -p "..."                      # one executab
 | `--permission-mode MODE` | `default`, `accept_edits`, `plan`, `bypass` or `smart` (see [Permissions](#permissions); also `permissions.mode` in `config.json`) |
 | `--allow RULE`, `--deny RULE` | add a permission rule, e.g. `--allow 'Bash(npm test *)'`; repeatable |
 | `--no-memory` | no memory tools, no Memories hint, no saved notes, no reflection (see [Learning loop](#learning-loop)) |
-| `--advisor P/M`, `--advisor-every turn\|tool_batch` | second model that reviews turns and injects guidance (also `advisor` in `config.json`) |
+| `--advisor P/M`, `--advisor-every final\|turn\|tool_batch` | second model that reviews turns and injects guidance (also `advisor` in `config.json`) |
 | `--vision-model P/M` | model that describes images for models that cannot see them (also `vision.model` in `config.json`; see Images) |
 | `--orchestrator`, `--planner P/M[,..]`, `--executor P/M[,..]`, `--no-orchestrator` | planner/executor mode: a strong model plans and reviews, a cheap one edits (also `orchestrator` in `config.json`; `--planner`/`--executor` imply `--orchestrator`; a missing one is `--model`) |
 | `--output-schema FILE` | print mode: the final answer must be one JSON value matching this JSON Schema file (see [Structured results](#structured-results)) |
@@ -523,15 +525,60 @@ holds always-on instructions, not triggers.
 ### Advisor
 
 `--advisor provider/model` (or `"advisor": {"model", "every", "prompt"}` in `config.json`) adds a second
-model that reviews the agent's work. After a turn (`every: "turn"`, default) or after each batch of tool
-calls (`"tool_batch"`) it is shown the task, the assistant's last message and its tool calls with clipped
+model that reviews the agent's work. By default (`every: "final"`) it checks only the final answer
+against the task; `"turn"` reviews after every model turn and `"tool_batch"` after each batch of tool
+calls. A single final check is much cheaper than reviewing every turn, which rarely adds accuracy. It is shown the task, the assistant's last message and its tool calls with clipped
 results, and answers `OK` or brief guidance. Guidance becomes a user message
 `<system-reminder>Advisor: ...</system-reminder>` before the next model call (event `Advice(text)`); with
-`turn`, guidance on a *final* answer makes the agent take another turn (at most 2 per run). The advisor
+`final` and `turn`, guidance on a *final* answer makes the agent take another turn (at most 2 per run). The advisor
 uses its own system prompt (replaceable with `prompt`), no tools and at most 400 output tokens, runs on the
 same backend (so its provider must be known to mora), and never blocks the run: a failure becomes an
 `AdvisorError(error)` event and the run goes on. Its tokens are part of `Outcome.usage` and also reported
 as `Outcome.advisor` (`--json` `agent_end.advisor_usage`, `-v` done line).
+
+### Limits and budget signals
+
+Models pace their work better when they can see the limits they work under, so mora tells them
+instead of cutting them off unannounced. `--time-limit 15m` (or `"limits": {"time": "15m"}` in
+`config.json`) sets a wall-clock limit per run and `--max-turns N` (`limits.turns`) a limit on model calls;
+both are optional and off by default. With a limit set the model gets a short `<system-reminder>` at the
+start of the run (the limit, and that there is no need to rush) and again when 50%, 75% and 90% of it is
+used, with the elapsed and remaining time; the 90% notice asks it to finish up and say what remains. The
+context window is announced the same way when it first reaches 75% and 90%, with or without limits, but
+once per session (not at every prompt) and only for marks below the point where compaction starts
+(`context_window - reserve_tokens`), since compaction handles the rest; the marks come back after the
+context shrank (compaction, rewind, undo). After a compaction in a run with limits the next notice also
+restates what is used and what remains. Time and turn notices are given once per run, as a user message
+appended right before the model call and never inserted earlier, so the cached prompt prefix stays
+valid. With no limit and a context that is not nearly full the model hears nothing.
+
+The limits are also hard backstops: the run ends with stop `length` and reason `time_limit (15m) reached`
+(or `max_steps (N) reached`). The time limit is checked before each model call and right after one
+returns (a turn that ends past the deadline does not run its tools), and at the deadline the run is
+aborted so that a model stream or a long command in flight is interrupted too. Time spent waiting for a
+person (permission questions) does not count. A structured-output retry shares the time limit of the
+first attempt. `limits.time` and `_meta.timeLimit` take whole or fractional seconds or a duration string;
+`null` means no limit. Print mode exits 0 as for
+`--max-steps` and prints `mora: stopped: <reason>` to stderr. A `task` subagent inherits what is left of
+the parent's time limit. In ACP, `session/prompt` takes `_meta.timeLimit` (seconds or `"15m"`) and
+`_meta.maxTurns` per prompt; a limit stop is reported as `max_turn_requests`. Events are unchanged; the
+reminders are ordinary messages of the session.
+
+### Reporting problems (`report_problem`)
+
+In an unattended run nobody can answer a question, so the model gets `report_problem(kind, summary,
+details?)` to say that something blocks or silently degrades its work (`missing_file`, `credential`,
+`tool_failure`, `environment`, `unclear_task`, `other`) instead of guessing or working around it
+quietly. The call returns "Reported. Continue if you can." and the run goes on. Each report becomes a
+`Problem` event, is appended as a JSON line `{time, session, kind, summary, details}` to
+`.mora/problems.jsonl` of the project (only when the project is [trusted](#project-trust) and neither `.mora` nor the file is a symlink; a
+`.mora` created by the tool gets a `.gitignore` that ignores `problems.jsonl`; otherwise to `problems.jsonl` in the session's
+folder under `$MORA_HOME/sessions/`, and with `--no-session` only the event), and is listed in the
+outcome: secrets are masked before anything is clipped or written. `--json` adds the `problem` event and a `problems` array to
+`agent_end` (present when there were any), text mode lists them on stderr at the end, and ACP sends an
+`agent_thought_chunk` per report plus `_meta["mora.problems"]` in the `session/prompt` response. The tool
+is on in print mode and in ACP, off in the interactive UI; `"tools": {"report_problem": true|false}` in
+`config.json` overrides either. Subagents do not get it.
 
 ### Orchestrator mode
 
@@ -1386,7 +1433,7 @@ other flags go before `acp` (`mora --model p/m --no-session acp`); logs go to st
 | `session/list {cwd?, cursor?}` | the stored sessions, newest first: `sessionId`, `cwd`, `title` (the first user message, 100 bytes at most), `updatedAt` (ISO 8601, time of the last entry). `cwd` filters (absolute path; without it only sessions of the directory `mora acp` started in and of the `cwd`s of sessions opened on this connection are listed); 20 per page, `nextCursor` is opaque and goes back as `cursor`. Sessions without a user message yet are left out; with `--no-session` the list is empty |
 | `session/set_config_option` | `configId: "model"`, `value: "provider/model"` (any model of a known provider; `-32602` otherwise): the session's following model calls use it, without fallbacks. `configId: "mode"` takes a [permission mode](#permissions) id (same as `session/set_mode`, and sends `current_mode_update`); `configId: "advisor"` (`on` / `off`) exists only when an advisor is configured and switches it for the session. mora has no thinking/effort level and no model roles yet, so there are no options for them. `session/new`, `session/load` and `session/resume` list the options in `configOptions` (selects; categories `model` and `mode`; the current model is always among the model values) |
 | `session/load` | reopens the stored session, replays it as `session/update`s (user, thought and message chunks, tool calls with their results), then continues with its context |
-| `session/prompt` | runs the agent; text, `image` (base64 `data` + `mimeType`; PNG, JPEG, GIF or WebP, same size limit as `read`, at most 20 per prompt, wired to the model like TUI attachments including the vision fallback), embedded text `resource` blocks (context in the user message) and `resource_link` blocks (a `file://` link to a text file inside the session's `cwd` is read when it is at most 200 KB, no path component below `cwd` is a symlink and the permission rules allow reading it without asking (`.env`, `.mora/auth` and other protected files never); the text is redacted; any other link stays a reference) become the prompt; `audio` blocks are noted as omitted; a prompt whose first block is text starting with `/name args` expands the [prompt template](#context-files-and-prompt-templates) (or `/skill:name`) as the TUI does; streams `agent_message_chunk`, `agent_thought_chunk`, `tool_call` (kind `read`/`edit`/`execute`/`search`/`fetch`/`think`/`other`, title, `pending`), `tool_call_update` (`in_progress`, `completed`/`failed` with content; `write` and `edit` carry a `diff`) and `plan` (from the `todo` tool); `usage_update` after every turn (`used` = tokens in the context, `size` = the context window; no `cost`, mora does not price tokens); stop reasons `end_turn`, `max_turn_requests` (`--max-steps`), `max_tokens`, `cancelled`; a failing model call is a JSON-RPC error |
+| `session/prompt` | runs the agent; text, `image` (base64 `data` + `mimeType`; PNG, JPEG, GIF or WebP, same size limit as `read`, at most 20 per prompt, wired to the model like TUI attachments including the vision fallback), embedded text `resource` blocks (context in the user message) and `resource_link` blocks (a `file://` link to a text file inside the session's `cwd` is read when it is at most 200 KB, no path component below `cwd` is a symlink and the permission rules allow reading it without asking (`.env`, `.mora/auth` and other protected files never); the text is redacted; any other link stays a reference) become the prompt; `audio` blocks are noted as omitted; a prompt whose first block is text starting with `/name args` expands the [prompt template](#context-files-and-prompt-templates) (or `/skill:name`) as the TUI does; streams `agent_message_chunk`, `agent_thought_chunk`, `tool_call` (kind `read`/`edit`/`execute`/`search`/`fetch`/`think`/`other`, title, `pending`), `tool_call_update` (`in_progress`, `completed`/`failed` with content; `write` and `edit` carry a `diff`) and `plan` (from the `todo` tool); `usage_update` after every turn (`used` = tokens in the context, `size` = the context window; no `cost`, mora does not price tokens); stop reasons `end_turn`, `max_turn_requests` (`--max-steps`, or a time limit, see [limits](#limits-and-budget-signals)), `max_tokens`, `cancelled`; a failing model call is a JSON-RPC error |
 | `session/cancel` | aborts the stream and running tools, releases pending permission requests, the turn ends `cancelled` |
 | `session/set_mode` | the [permission modes](#permissions): `default`, `accept_edits`, `plan`, `bypass` (`smart` with an advisor); `ask` = `default` and `auto` = `bypass` |
 | `session/request_permission` | sent for every call the permission rules send to "ask" (edits, commands, new domains, MCP tools; allow once / always, reject once / always; *always* adds a session rule for the suggested rule); a reject or a cancelled outcome denies the call and the model is told. Also applies to subagents' calls |
@@ -1523,7 +1570,7 @@ agent/                  the loop: tool (Tool interface), hooks, hookcfg/hookrun/
                         rules (stream rules), structured (JSON Schema validator and the validate-and-retry driver), reflect (the learning loop: post-run memory and skill proposals), advisor, vision (images for text-only models), checkpoint (file checkpoints), rewind (undo / rewind types)
 memory/                 store.colibri: the memory JSONL files, dedupe, search, injected notes block
 session/                jsonl (session files), search (past-session search)
-tools/                  read write edit hashline bash (jobs, bash_jobs: background commands; sandbox: bwrap/Seatbelt) python (pytool, pykernel, pydriver: the Python session) grep find ls todo ask_user web_fetch web_search look_at_image session_search memory html, support (schemas, globs), all
+tools/                  read write edit hashline bash (jobs, bash_jobs: background commands; sandbox: bwrap/Seatbelt) python (pytool, pykernel, pydriver: the Python session) grep find ls todo ask_user report_problem web_fetch web_search look_at_image session_search memory html, support (schemas, globs), all
 resources/              frontmatter, skills, context (AGENTS.md/CLAUDE.md), templates (slash commands), trust (project trust store and gate)
 session/                jsonl.colibri: SessionStore on JSONL files (branches, fork); rewind_test.colibri: undo/fork tests
 util/                   abort (cancellation), jsonx (deterministic JSON), envscrub (child environment), redact (secret masking), netguard (private-address check)

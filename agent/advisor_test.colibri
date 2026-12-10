@@ -176,3 +176,36 @@ test "the advisor of a final answer sees the earlier tool calls and their result
         assert(false)
     }
 }
+
+test "every=final skips tool batches and reviews only the final answer" {
+    let call = testkit.call("c1", "echo", "{{}}")
+    let (backend, m, adv) = main_and_advisor(
+        [
+            testkit.Step.Reply(msg: testkit.call_msg([call])),
+            testkit.Step.Reply(msg: testkit.reply("first answer")),
+            testkit.Step.Reply(msg: testkit.reply("better answer")),
+        ],
+        [
+            testkit.Step.Reply(msg: testkit.reply("You did not run the tests.")),
+            testkit.Step.Reply(msg: testkit.reply("OK")),
+        ],
+    )
+    let a = testkit.make_agent(
+        backend,
+        store.MemoryStore.new(),
+        [testkit.EchoTool {}],
+        adv: some(settings(advisor.Every.Final)),
+    )
+    let out = a.run("task")
+    assert_eq(out.text, "better answer")
+    // no review after the tool batch; one per final answer
+    assert_eq(adv.requests.len(), 2)
+    assert_eq(m.requests.len(), 3)
+}
+
+test "final is the default schedule and parses" {
+    assert_eq(advisor.Every.parse("final"), some(advisor.Every.Final))
+    assert_eq(advisor.Every.Final.to_str(), "final")
+    let s = advisor.Settings { model: testkit.model("p/adv") }
+    assert_eq(s.every, advisor.Every.Final)
+}

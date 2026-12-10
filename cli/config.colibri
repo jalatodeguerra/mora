@@ -13,6 +13,8 @@
 ///   "review": {"model": "opencode-go/glm-5.4"},
 ///   "vision": {"model": "openrouter/google/gemini-2.5-flash", "models": {"opencode-go/glm-5.1": false}},
 ///   "tui": {"show_thinking": false},
+///   "limits": {"time": "15m", "turns": 40},
+///   "tools": {"report_problem": true},
 ///   "memory": {"reflect": "suggest", "reflect_print": "off", "max_chars": 2000},
 ///   "sandbox": {"enabled": false, "network": false, "allow_write": [], "deny_read": []},
 ///   "env": {"scrub": true, "allow": ["AWS_REGION", "MY_PREFIX_*"]},
@@ -37,6 +39,7 @@ import time
 import agent.compaction
 import agent.roles
 import ai.providers
+import agent.budget
 import tools.pytool
 import tools.sandbox
 import ai.usage
@@ -68,7 +71,7 @@ pub struct Config {
     /// The `lsp` section, read by `lsp.wire.install`:
     /// `{"enabled": true, "servers": {name: {command, args, extensions}}}`.
     pub lsp: json.Value? = none
-    /// `advisor.model` (`provider/model`), `advisor.every` (`turn` or `tool_batch`) and
+    /// `advisor.model` (`provider/model`), `advisor.every` (`final` (default), `turn` or `tool_batch`) and
     /// `advisor.prompt` (replaces the default system prompt of the advisor).
     pub advisor_model: str? = none
     pub advisor_every: str? = none
@@ -117,6 +120,13 @@ pub struct Config {
     /// `memory.reflect_print`: the mode in print mode (`auto` only works here).
     pub memory_reflect_print: str? = none
     pub memory_max_chars: int? = none
+    /// `limits.time` (seconds, or `90s` / `15m` / `1h`): the wall-clock limit of a run.
+    pub limits_time: float? = none
+    /// `limits.turns`: model calls per run (also the hard stop).
+    pub limits_turns: int? = none
+    /// `tools.report_problem`: force the `report_problem` tool on or off (default: on in print
+    /// and ACP mode, off in the interactive UI).
+    pub tools_report_problem: bool? = none
 }
 
 /// The environment scrubbing policy of the config.
@@ -236,8 +246,33 @@ pub fn parse(text: str) -> Result[Config] {
             }
         }
     }
+    let lim = v.get("limits") or jsonx.empty_obj()
+    if lim.kind() != "map" {
+        return err("`limits` must be an object")
+    }
+    let mut limits_time: float? = none
+    if let some(t) = lim.get("time") {
+        // null means no limit
+        if !t.is_null() {
+            limits_time = some(
+                budget.duration_from_json(t) or return err(
+                    "`limits.time` must be a duration such as 90, 1.5, 90s, 15m or 1h, not {t.to_json() or "?"}",
+                ),
+            )
+        }
+    }
+    let limits_turns = jsonx.get_int(lim, "turns")
+    if let some(n) = limits_turns {
+        if n < 1 {
+            return err("`limits.turns` must be at least 1")
+        }
+    }
+    let tools_sec = v.get("tools") or jsonx.empty_obj()
     return ok(
         Config {
+            limits_time: limits_time,
+            limits_turns: limits_turns,
+            tools_report_problem: jsonx.get_bool(tools_sec, "report_problem"),
             default_model: jsonx.get_str(v, "default_model"),
             edit_mode: jsonx.get_str(v, "edit_mode"),
             shell: jsonx.get_str(v, "shell"),
@@ -738,4 +773,20 @@ test "config reads the orchestrator section" {
     assert_eq(d.orchestrator_planner_tools, none)
     assert(parse(r#"{"orchestrator":{"check_every":-1}}"#).is_err())
     assert(parse(r#"{"orchestrator":{"planner_tools":[1]}}"#).is_err())
+}
+
+test "config reads limits and the report_problem switch" {
+    let c = parse(
+        r#"{"limits":{"time":"15m","turns":40},"tools":{"report_problem":false}}"#,
+    ).expect("parses")
+    assert_eq(c.limits_time, some(900.0))
+    assert_eq(c.limits_turns, some(40))
+    assert_eq(c.tools_report_problem, some(false))
+    assert_eq(parse(r#"{"limits":{"time":90}}"#).expect("parses").limits_time, some(90.0))
+    let d = parse("{{}}").expect("parses")
+    assert_eq(d.limits_time, none)
+    assert_eq(d.limits_turns, none)
+    assert_eq(d.tools_report_problem, none)
+    assert(parse(r#"{"limits":{"time":"soon"}}"#).is_err())
+    assert(parse(r#"{"limits":{"turns":0}}"#).is_err())
 }

@@ -6,6 +6,7 @@
 /// `on_event` wrapped in `Event.Subagent`. Several `task` calls can run at the same time: the
 /// tool keeps no per-run state other than a counter used for ids.
 import json
+import agent.budget
 import agent.events
 import agent.compaction
 import agent.hooks
@@ -296,6 +297,13 @@ impl tool.Tool for TaskTool {
         if ctx.abort.is_aborted() {
             return fail("[aborted]")
         }
+        // a child works within what is left of the parent's time limit
+        let time_left = (ctx.time_left)()
+        if let some(left) = time_left {
+            if left <= 0.0 {
+                return fail("The time limit of this run is used up; no subagent was started.")
+            }
+        }
         self.counter[0] += 1
         let n = self.counter[0]
         let task_id = "t{n}"
@@ -340,6 +348,7 @@ impl tool.Tool for TaskTool {
                 tools: tools,
                 hooks: (self.cfg.make_hooks)() or self.cfg.hooks,
                 max_steps: some(self.cfg.max_steps),
+                limits: budget.Limits { time_secs: time_left },
                 on_event: forward,
                 cwd: child_cwd,
                 session_id: if ctx.session_id.is_empty() {
@@ -404,7 +413,12 @@ impl tool.Tool for TaskTool {
         let mut structured_errors: List[str] = []
         if let some(sch) = schema {
             // the instruction goes into the user turn: the system prompt stays as the parent's
-            let r = structured.drive(fn(m) => child.run(m), first, sch)
+            let r = structured.drive(
+                fn(m) => child.run(m),
+                first,
+                sch,
+                again: fn() { child.continue_run() },
+            )
             outcome = r.outcome
             outcome.usage = r.usage
             structured_value = r.value

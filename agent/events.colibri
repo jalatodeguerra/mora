@@ -1,5 +1,7 @@
 /// Events the agent loop reports, and the final outcome.
+import json
 import ai.types
+import util.jsonx
 import agent.todo
 import agent.tool
 
@@ -21,8 +23,29 @@ pub struct Outcome {
     pub vision: types.Usage = types.Usage {}
     /// Model calls made.
     pub steps: int
-    /// Why the run ended abnormally (error text, `max_steps`, a hook's stop reason).
+    /// Why the run ended abnormally (error text, `max_steps`, `time_limit`, a hook's stop reason).
     pub reason: str? = none
+    /// Problems the model reported with `report_problem` during the run.
+    pub problems: List[ProblemReport] = []
+}
+
+/// A problem the model reported (`report_problem`): something that blocks or silently degrades
+/// the work. Secrets are already masked.
+pub struct ProblemReport {
+    pub kind: str
+    pub summary: str
+    pub details: str = ""
+}
+
+impl ProblemReport {
+    /// `{kind, summary, details}`.
+    pub fn to_value(self) -> json.Value {
+        let o = jsonx.obj()
+        o.str("kind", self.kind)
+        o.str("summary", self.summary)
+        o.str("details", self.details)
+        return o.build()
+    }
 }
 
 /// A notification from the loop.
@@ -59,6 +82,8 @@ pub enum Event {
     /// Queued steering messages were injected into the conversation (before the next model call;
     /// not for every turn, and also on a retry of the same turn). Only emitted when there were any.
     SteeringInjected(texts: List[str])
+    /// The model reported a problem with the `report_problem` tool.
+    Problem(report: ProblemReport)
     /// Orchestrator mode: control moved to `phase` (`plan` or `execute`), answered by `model`.
     /// `reason`: `start`, `handoff`, `ask_planner`, `errors`, `check`, `review` or `steering`.
     Phase(phase: str, reason: str, model: str)

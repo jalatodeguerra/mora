@@ -750,3 +750,42 @@ test "steering a running child reaches its next model call" {
     assert(!r.is_error)
     assert(seen.any(fn(t) => t.contains("look at foo instead")), seen.join("|"))
 }
+
+fn ctx_with_time(left: float) -> tool.ToolContext {
+    return tool.ToolContext {
+        cwd: "/w",
+        abort: abort.Abort.new(),
+        session_id: "ps",
+        time_left: fn() => some(left),
+    }
+}
+
+test "a subagent works within the time the parent has left" {
+    let b = simple_brain()
+    let tt = task_tool.TaskTool.new(config(b, []))
+    let r = tt.run(args("go"), ctx_with_time(90.0)).expect("run")
+    assert(!r.is_error)
+    // the child's request ends with the start notice naming the time that was left
+    let msgs = b.requests[0].messages
+    let mut seen = false
+    for m in msgs {
+        if let User(t, _) = m {
+            if t.contains("1m 30s of time") {
+                seen = true
+            }
+        }
+    }
+    assert(seen)
+}
+
+test "no subagent is started once the time limit is used up" {
+    let b = simple_brain()
+    let tt = task_tool.TaskTool.new(config(b, []))
+    let r = tt.run(args("go"), ctx_with_time(0.0)).expect("run")
+    assert(r.is_error)
+    assert(r.content.contains("time limit"))
+    assert_eq(b.requests.len(), 0)
+    let r2 = tt.run(args("go"), ctx_with_time(-3.0)).expect("run")
+    assert(r2.is_error)
+    assert_eq(b.requests.len(), 0)
+}

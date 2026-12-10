@@ -1,0 +1,466 @@
+import json
+import time
+import agent.loop
+import agent.tool
+import agent.budget
+import agent.compaction
+import agent.events
+import agent.hooks
+import agent.provider
+import agent.rewind
+import agent.store
+import agent.structured
+import agent.testkit
+import ai.request
+import ai.types
+import util.abort
+import util.jsonx
+
+/// A clock the test moves by hand.
+fn clock_at(t: List[float]) -> fn() -> float => fn() => t[0]
+
+fn reminders(a: loop.Agent) -> List[str] {
+    let out: List[str] = []
+    for m in a.messages() {
+        if let User(t, _) = m {
+            if t.starts_with("<system-reminder>") {
+                out.push(t)
+            }
+        }
+    }
+    return out
+}
+
+/// A tool that moves the clock when it runs.
+class SlowTool {
+    now: List[float]
+    step: float
+}
+
+impl tool.Tool for SlowTool {
+    fn name(self) -> str => "slow"
+
+    fn description(self) -> str => "Takes time"
+
+    fn schema(self) -> json.Value => testkit.empty_schema()
+
+    fn run(self, args: json.Value, ctx: tool.ToolContext) -> Result[tool.ToolResult] {
+        self.now[0] += self.step
+        return ok(tool.ToolResult.text("done"))
+    }
+}
+
+fn calls(n: int) -> List[testkit.Step] {
+    let out: List[testkit.Step] = []
+    for i in 0..n {
+        out.push(testkit.Step.Reply(msg: testkit.call_msg([testkit.call("c{i}", "slow", "{{}}")])))
+    }
+    return out
+}
+
+test "without limits and with a quiet context the model hears nothing" {
+    let now = [0.0]
+    let steps = calls(3)
+    steps.push(testkit.Step.Reply(msg: testkit.reply("done")))
+    let b = testkit.Scripted { steps: steps }
+    let a = testkit.make_agent(
+        b,
+        store.MemoryStore.new(),
+        [SlowTool { now: now, step: 10000.0 }],
+        clock: some(clock_at(now)),
+    )
+    let out = a.run("task")
+    assert_eq(out.text, "done")
+    assert_eq(reminders(a).len(), 0)
+    assert_eq(a.messages().len(), 8)
+}
+
+test "a time limit: start notice, each mark once as the last message, hard stop" {
+    let now = [0.0]
+    let steps = calls(20)
+    let b = testkit.Scripted { steps: steps }
+    let evs: List[events.Event] = []
+    let a = testkit.make_agent(
+        b,
+        store.MemoryStore.new(),
+        [SlowTool { now: now, step: 10.0 }],
+        limits: budget.Limits { time_secs: some(100.0) },
+        clock: some(clock_at(now)),
+        evs: evs,
+    )
+    let out = a.run("task")
+    // 10 calls of 10s each: the 11th turn starts at 100s
+    assert_eq(out.stop, types.StopReason.Length)
+    assert_eq(out.reason, some("time_limit (1m 40s) reached"))
+    assert_eq(out.steps, 10)
+    let r = reminders(a)
+    // start, 50%, 75%, 90%
+    assert_eq(r.len(), 4)
+    assert(r[0].contains("1m 40s of time"))
+    assert(r[1].contains("50%"))
+    assert(r[2].contains("75%"))
+    assert(r[3].contains("90%") && r[3].contains("Finish up"))
+    // the notice is the last message of the request that follows it, earlier ones are unchanged
+    let n = b.requests.len()
+    assert_eq(n, 10)
+    let first = b.requests[0].messages
+    assert_eq(first[first.len() - 1], types.Message.user(r[0]))
+    let later = b.requests[n - 1].messages
+    for i in 0..first.len() {
+        assert_eq(later[i], first[i])
+    }
+}
+
+test "a turn limit is announced and enforced by max_steps" {
+    let now = [0.0]
+    let b = testkit.Scripted { steps: calls(30) }
+    let a = testkit.make_agent(
+        b,
+        store.MemoryStore.new(),
+        [SlowTool { now: now, step: 0.0 }],
+        limits: budget.Limits { turns: some(10) },
+        max_steps: some(10),
+        clock: some(clock_at(now)),
+    )
+    let out = a.run("task")
+    assert_eq(out.stop, types.StopReason.Length)
+    assert_eq(out.reason, some("max_steps (10) reached"))
+    let r = reminders(a)
+    assert_eq(r.len(), 4)
+    assert(r[0].contains("10 model calls"))
+    assert(r[1].contains("5 of 10"))
+    assert(r[3].contains("9 of 10"))
+}
+
+test "the context window is announced at 75% and 90% without any limit" {
+    let steps: List[testkit.Step] = []
+    steps.push(testkit.Step.Reply(msg: testkit.call_msg([testkit.call("c1", "echo", "{{}}")])))
+    steps.push(Step_reply_with_input(800))
+    steps.push(Step_reply_with_input(950))
+    steps.push(Step_reply_with_input(990))
+    steps.push(testkit.Step.Reply(msg: testkit.reply("fin")))
+    let b = testkit.Scripted { steps: steps }
+    let a = testkit.make_agent(
+        b,
+        store.MemoryStore.new(),
+        [testkit.EchoTool {}],
+        settings: compaction.Settings { enabled: false, context_window: 1000 },
+    )
+    let _ = a.run("task")
+    let r = reminders(a)
+    // 75% and 90% once each; 99% says nothing more
+    assert_eq(r.len(), 2)
+    assert(r[0].contains("75%"))
+    assert(r[1].contains("90%"))
+}
+
+fn tool_step(id: str, input: int) -> testkit.Step {
+    return testkit.Step.Reply(
+        msg: types.AssistantMessage {
+            stop: types.StopReason.ToolUse,
+            tool_calls: [testkit.call(id, "echo", "{{}}")],
+            usage: types.Usage { input: input, output: 5 },
+        },
+    )
+}
+
+test "the context notice is said once per session, not once per run, and again after the context shrank" {
+    let steps = [
+        tool_step("a1", 800),
+        testkit.Step.Reply(msg: testkit.reply_with_input("one", 800)),
+        // second run: the context stays at 80% for two calls, drops (a compaction would do
+        // this), and then fills again
+        tool_step("b1", 800),
+        tool_step("b2", 100),
+        tool_step("b3", 800),
+        testkit.Step.Reply(msg: testkit.reply_with_input("two", 800)),
+    ]
+    let b = testkit.Scripted { steps: steps }
+    let a = testkit.make_agent(
+        b,
+        store.MemoryStore.new(),
+        [testkit.EchoTool {}],
+        settings: compaction.Settings {
+            enabled: true,
+            context_window: 1000,
+            reserve_tokens: 100,
+        },
+    )
+    let _ = a.run("first")
+    assert_eq(reminders(a).len(), 1)
+    assert(reminders(a)[0].contains("75%"))
+    let _ = a.run("second")
+    // the second run did not repeat it while the context stayed high; it came back after the drop
+    assert_eq(reminders(a).len(), 2)
+    // and 90% is above where compaction starts (900): never said
+    assert(!reminders(a)[1].contains("90%"))
+}
+
+/// Backend that moves the clock when it answers.
+class ClockBackend {
+    inner: testkit.Scripted
+    now: List[float]
+    step: float
+}
+
+impl provider.ModelBackend for ClockBackend {
+    fn stream(
+        self,
+        req: request.Request,
+        ab: abort.Abort,
+        on_event: fn(types.StreamEvent),
+    ) -> Result[types.AssistantMessage] {
+        let r = self.inner.stream(req, ab, on_event)
+        self.now[0] += self.step
+        return r
+    }
+}
+
+test "a turn that ends past the deadline does not run its tools" {
+    let now = [0.0]
+    let t = SlowTool { now: now, step: 1.0 }
+    let b = ClockBackend {
+        inner: testkit.Scripted {
+            steps: [
+                testkit.Step.Reply(msg: testkit.call_msg([testkit.call("c0", "slow", "{{}}")])),
+            ],
+        },
+        now: now,
+        step: 120.0,
+    }
+    let a = testkit.make_agent(
+        b,
+        store.MemoryStore.new(),
+        [t],
+        limits: budget.Limits { time_secs: some(100.0) },
+        clock: some(clock_at(now)),
+    )
+    let out = a.run("task")
+    assert_eq(out.stop, types.StopReason.Length)
+    assert_eq(out.reason, some("time_limit (1m 40s) reached"))
+    // the tool never ran, and the history holds no tool call without a result
+    assert_eq(now[0], 120.0)
+    for m in a.messages() {
+        if let Assistant(x) = m {
+            assert(x.tool_calls.is_empty())
+        }
+    }
+}
+
+test "notices are not prompts of the user: rewind skips them" {
+    let now = [0.0]
+    let b = testkit.Scripted { steps: calls(3) }
+    let a = testkit.make_agent(
+        b,
+        store.MemoryStore.new(),
+        [SlowTool { now: now, step: 60.0 }],
+        limits: budget.Limits { time_secs: some(100.0) },
+        clock: some(clock_at(now)),
+    )
+    let _ = a.run("task")
+    assert(reminders(a).len() >= 2)
+    for r in reminders(a) {
+        assert(!rewind.is_prompt(types.Message.user(r)))
+    }
+    let ts = a.turns().expect("turns")
+    assert_eq(ts.len(), 1)
+    assert_eq(ts[0].text, "task")
+}
+
+test "after a compaction the limits are restated in the next notice" {
+    let now = [0.0]
+    let st = store.MemoryStore.new()
+    let b = testkit.Scripted {
+        steps: [
+            testkit.Step.Reply(
+                msg: types.AssistantMessage {
+                    stop: types.StopReason.ToolUse,
+                    tool_calls: [testkit.call("c1", "slow", "{{}}")],
+                    usage: types.Usage { input: 950, output: 5 },
+                },
+            ),
+            testkit.Step.Reply(msg: testkit.reply("## Goal\nx")),
+            testkit.Step.Reply(msg: testkit.reply("fin")),
+        ],
+    }
+    let a = testkit.make_agent(
+        b,
+        st,
+        [SlowTool { now: now, step: 30.0 }],
+        limits: budget.Limits { time_secs: some(600.0) },
+        clock: some(clock_at(now)),
+        settings: compaction.Settings {
+            context_window: 1000,
+            reserve_tokens: 100,
+            keep_recent_tokens: 1,
+        },
+    )
+    let out = a.run("task")
+    assert_eq(out.text, "fin")
+    let last = b.requests[b.requests.len() - 1].messages
+    let tail = last[last.len() - 1]
+    if let User(t, _) = tail {
+        assert(t.contains("Limits after compaction"))
+        assert(t.contains("time 30s of 10m used (9m 30s remaining)"))
+    } else {
+        assert(false)
+    }
+}
+
+test "a structured-output retry shares the time limit and says the start once" {
+    let now = [0.0]
+    let b = testkit.Scripted {
+        steps: [
+            testkit.Step.Reply(msg: testkit.call_msg([testkit.call("c0", "slow", "{{}}")])),
+            testkit.Step.Reply(msg: testkit.reply("not json")),
+            // the retry: 70s of the 100s are gone, this call takes 70s more
+            testkit.Step.Reply(msg: testkit.call_msg([testkit.call("c1", "slow", "{{}}")])),
+            testkit.Step.Reply(msg: testkit.reply("{{}}")),
+        ],
+    }
+    let a = testkit.make_agent(
+        b,
+        store.MemoryStore.new(),
+        [SlowTool { now: now, step: 70.0 }],
+        limits: budget.Limits { time_secs: some(100.0) },
+        clock: some(clock_at(now)),
+    )
+    let schema = json.parse(r#"{"type":"object"}"#).expect("schema")
+    let r = structured.drive(
+        fn(m) => a.run(m),
+        "task",
+        schema,
+        again: fn() { a.continue_run() },
+    )
+    assert_eq(r.outcome.stop, types.StopReason.Length)
+    assert_eq(r.outcome.reason, some("time_limit (1m 40s) reached"))
+    assert(r.value.is_none())
+    let starts = reminders(a).filter(fn(t) => t.contains("of time"))
+    assert_eq(starts.len(), 1)
+}
+
+class Reporter {
+    n: List[int]
+}
+
+impl tool.Tool for Reporter {
+    fn name(self) -> str => "report"
+
+    fn description(self) -> str => "Reports"
+
+    fn schema(self) -> json.Value => testkit.empty_schema()
+
+    fn run(self, args: json.Value, ctx: tool.ToolContext) -> Result[tool.ToolResult] {
+        self.n[0] += 1
+        ctx.on_problem("other", "problem {self.n[0]}", "")
+        return ok(tool.ToolResult.text("ok"))
+    }
+}
+
+test "a structured-output retry keeps the problems of the first attempt" {
+    let b = testkit.Scripted {
+        steps: [
+            testkit.Step.Reply(msg: testkit.call_msg([testkit.call("c0", "report", "{{}}")])),
+            testkit.Step.Reply(msg: testkit.reply("not json")),
+            testkit.Step.Reply(msg: testkit.call_msg([testkit.call("c1", "report", "{{}}")])),
+            testkit.Step.Reply(msg: testkit.reply("{{}}")),
+        ],
+    }
+    let a = testkit.make_agent(b, store.MemoryStore.new(), [Reporter { n: [0] }])
+    let schema = json.parse(r#"{"type":"object"}"#).expect("schema")
+    let r = structured.drive(
+        fn(m) => a.run(m),
+        "task",
+        schema,
+        again: fn() { a.continue_run() },
+    )
+    assert(r.value.is_some())
+    assert_eq(r.outcome.problems.map(fn(p) => p.summary), ["problem 1", "problem 2"])
+}
+
+/// A tool that waits (as a long command would) until the run is aborted or `secs` pass; a
+/// reading of `waited` is moved first when `waited_by` is set (a person answered a question).
+class Waiter {
+    secs: float
+    waited: List[float]
+    waited_by: float
+}
+
+impl tool.Tool for Waiter {
+    fn name(self) -> str => "wait"
+
+    fn description(self) -> str => "Waits"
+
+    fn schema(self) -> json.Value => testkit.empty_schema()
+
+    fn run(self, args: json.Value, ctx: tool.ToolContext) -> Result[tool.ToolResult] {
+        self.waited[0] += self.waited_by
+        let mut t = 0.0
+        while !ctx.abort.is_aborted() && t < self.secs {
+            wait(0.02)
+            t += 0.02
+        }
+        return ok(tool.ToolResult.text(if ctx.abort.is_aborted() { "interrupted" } else { "done" }))
+    }
+}
+
+class WaitedHooks {
+    waited: List[float]
+}
+
+impl hooks.Hooks for WaitedHooks {
+    fn waited(self) -> float => self.waited[0]
+}
+
+test "the watcher aborts a long tool at the deadline and the run says time limit" {
+    let b = testkit.Scripted {
+        steps: [
+            testkit.Step.Reply(msg: testkit.call_msg([testkit.call("c0", "wait", "{{}}")])),
+            testkit.Step.Reply(msg: testkit.reply("never")),
+        ],
+    }
+    let a = testkit.make_agent(
+        b,
+        store.MemoryStore.new(),
+        [Waiter { secs: 5.0, waited: [0.0], waited_by: 0.0 }],
+        limits: budget.Limits { time_secs: some(0.4) },
+    )
+    let started = time.now()
+    let out = a.run("task")
+    assert(time.now() - started < 3.0)
+    assert_eq(out.stop, types.StopReason.Length)
+    assert(out.reason.expect("reason").starts_with("time_limit"))
+    assert_eq(b.requests.len(), 1)
+}
+
+test "time spent waiting for a person does not count against the limit" {
+    let w = [0.0]
+    let b = testkit.Scripted {
+        steps: [
+            testkit.Step.Reply(msg: testkit.call_msg([testkit.call("c0", "wait", "{{}}")])),
+            testkit.Step.Reply(msg: testkit.reply("fin")),
+        ],
+    }
+    // the tool takes 1s of a 0.4s limit, but reports that 10s of it were a person answering
+    let a = testkit.make_agent(
+        b,
+        store.MemoryStore.new(),
+        [Waiter { secs: 1.0, waited: w, waited_by: 10.0 }],
+        h: WaitedHooks { waited: w },
+        limits: budget.Limits { time_secs: some(0.4) },
+    )
+    let out = a.run("task")
+    assert_eq(out.stop, types.StopReason.Stop)
+    assert_eq(out.text, "fin")
+}
+
+fn Step_reply_with_input(n: int) -> testkit.Step {
+    return testkit.Step.Reply(
+        msg: types.AssistantMessage {
+            text: "",
+            stop: types.StopReason.ToolUse,
+            tool_calls: [testkit.call("x{n}", "echo", "{{}}")],
+            usage: types.Usage { input: n, output: 5 },
+        },
+    )
+}

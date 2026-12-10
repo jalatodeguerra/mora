@@ -113,6 +113,24 @@ pub fn usage_line(call: int, u: types.Usage) -> str {
     return "[usage] call {call}: in={u.input} cache_read={u.cache_read} cache_write={u.cache_write} out={u.output} hit={u.hit_percent()}%"
 }
 
+/// The problems of a run for stderr (print mode, text output): one line each, empty without any.
+pub fn problems_text(ps: List[events.ProblemReport]) -> str {
+    if ps.is_empty() {
+        return ""
+    }
+    let sb = StrBuilder()
+    sb.push("mora: {ps.len()} problem(s) reported by the agent:\n")
+    for p in ps {
+        sb.push("  [{p.kind}] {p.summary}\n")
+        if !p.details.trim().is_empty() {
+            for l in p.details.trim().lines() {
+                sb.push("      {l}\n")
+            }
+        }
+    }
+    return sb.to_str()
+}
+
 /// Event as a JSON object (the `--json` line format).
 pub fn event_to_json(ev: events.Event) -> json.Value {
     let o = jsonx.obj()
@@ -196,6 +214,10 @@ pub fn event_to_json(ev: events.Event) -> json.Value {
             o.str("type", "warning")
             o.str("text", text)
         }
+        Problem(p) => {
+            o.str("type", "problem")
+            o.val("problem", p.to_value())
+        }
         Phase(phase, reason, model) => {
             o.str("type", "phase")
             o.str("phase", phase)
@@ -228,6 +250,9 @@ pub fn event_to_json(ev: events.Event) -> json.Value {
             }
             o.int("steps", out.steps)
             o.str_opt("reason", out.reason)
+            if !out.problems.is_empty() {
+                o.list("problems", out.problems.map(fn(p) => p.to_value()))
+            }
         }
     }
     return o.build()
@@ -449,8 +474,10 @@ impl Renderer {
             Advice(text) => self.eline(
                 "[advisor] {shorten(text.replace("\n", " "), 300)}",
             )
-            AdvisorError(e)     => self.eline("[advisor] failed: {shorten(e, 200)}")
-            Warning(text)       => self.eline("[warning] {shorten(text, 300)}")
+            AdvisorError(e) => self.eline("[advisor] failed: {shorten(e, 200)}")
+            Warning(text)   => self.eline("[warning] {shorten(text, 300)}")
+            // listed once at the end of the run by the print mode (`problems_text`)
+            Problem(_)          => {}
             SteeringInjected(_) => {}
             Phase(phase, reason, model) => self.eline(
                 orchestrator.phase_line(phase, reason, model),
@@ -666,4 +693,38 @@ test "render: final_only keeps turn text off stdout and writes the outcome text 
     // json output is untouched by the mode
     let j = Renderer.new(Style { final_only: true, json: true })
     j.show(events.Event.TextDelta(text: "x"))
+}
+
+test "render: problems are in agent_end JSON and listed as text" {
+    let ps = [
+        events.ProblemReport {
+            kind: "tool_failure",
+            summary: "grep prints nothing",
+            details: "tried twice",
+        },
+    ]
+    let out = events.Outcome {
+        text: "x",
+        stop: types.StopReason.Stop,
+        usage: types.Usage {},
+        steps: 1,
+        problems: ps,
+    }
+    let end = event_to_json(events.Event.AgentEnd(outcome: out.clone()))
+    let arr = end.get("problems").expect("problems").as_list().expect("list")
+    assert_eq(arr.len(), 1)
+    assert_eq(jsonx.get_str(arr[0], "kind"), some("tool_failure"))
+    let none_end = event_to_json(
+        events.Event.AgentEnd(outcome: events.Outcome { problems: [], ..out.clone() }),
+    )
+    assert(none_end.get("problems").is_none())
+    assert_eq(problems_text([]), "")
+    let text = problems_text(ps)
+    assert(text.contains("1 problem(s)"))
+    assert(text.contains("[tool_failure] grep prints nothing"))
+    assert(text.contains("tried twice"))
+    assert_eq(
+        jsonx.get_str(event_to_json(events.Event.Problem(report: ps[0])), "type"),
+        some("problem"),
+    )
 }

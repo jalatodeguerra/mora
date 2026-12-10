@@ -409,12 +409,15 @@ pub fn check_answer(schema: json.Value, text: str) -> (json.Value?, List[str]) {
 
 /// Runs `send` with `prompt` plus the instruction, validates the answer and, when it does not
 /// match, sends one follow-up listing the problems. `send` delivers a user message to an agent
-/// and returns the run's outcome; the second call continues the same conversation.
+/// and returns the run's outcome; the second call continues the same conversation. `again` is
+/// called before each follow-up (the agent's `continue_run`: the retry shares the first run's
+/// time limit).
 pub fn drive(
     send: fn(str) -> events.Outcome,
     prompt: str,
     schema: json.Value,
     retries: int = 1,
+    again: fn() = fn() {},
 ) -> Result2 {
     let mut out = send("{prompt}\n\n{instruction(schema)}")
     let mut usage = out.usage
@@ -440,6 +443,7 @@ pub fn drive(
             return Result2 { errors: errs, text: out.text, outcome: out, usage: usage }
         }
         tries += 1
+        again()
         out = send(followup(errs))
         usage = usage + out.usage
     }
