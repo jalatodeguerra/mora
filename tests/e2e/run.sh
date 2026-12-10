@@ -507,6 +507,47 @@ OUT="$(mora -p "x" --model mock/schema-bad --no-session --output-schema "$WORK/s
 mora -p "x" --model mock/schema-retry --no-session --output-schema "$WORK/missing.json" >/dev/null 2>"$WORK/err_s3"; RC=$?
 [ "$RC" = 1 ] && contains "$(cat "$WORK/err_s3")" "--output-schema" && ok "an unreadable schema file is an error" || bad "missing schema file"
 
+echo "== commit (mora commit)"
+if command -v git >/dev/null 2>&1; then
+  CPROJ="$WORK/commitproj"
+  mkdir -p "$CPROJ"
+  cgit() { git -C "$CPROJ" -c user.email=t@example.com -c user.name=T -c commit.gpgsign=false "$@"; }
+  cgit init -q -b main
+  cgit config user.email t@example.com; cgit config user.name T; cgit config commit.gpgsign false
+  printf 'one\n' > "$CPROJ/a.py"
+  cgit add -A && cgit commit -q -m "feat: init"
+  printf 'one\ntwo\n' > "$CPROJ/a.py"
+  printf 'new\n' > "$CPROJ/b.py"
+  printf 'TOKEN=topsecretvalue\n' > "$CPROJ/.env"
+  cmora() { "$COLIBRI" run "$ROOT" -- --cwd "$CPROJ" --base-url "$BASE" --api-key-env MOCK_KEY --no-lsp --no-memory --no-session "$@"; }
+  : > "$WORK/requests.jsonl"
+  OUT="$(cmora commit --dry-run --model mock/commitmock 2>"$WORK/err_c1")"; RC=$?
+  [ "$RC" = 0 ] && contains "$OUT" "2 commits for the changes" && contains "$OUT" "feat: change a.py" && contains "$OUT" "feat: change b.py" && contains "$OUT" "Dry run" && ok "mora commit --dry-run prints the plan" || bad "commit dry-run: rc=$RC out=$OUT err=$(cat "$WORK/err_c1")"
+  [ "$(cgit rev-list --count HEAD)" = 1 ] && ok "a dry run commits nothing" || bad "dry run committed"
+  [ "$(req_query 'len(posts[0]["body"].get("tools") or [])')" = 0 ] && ok "the commit model has no tools" || bad "commit tools: $(req_query 'posts[0]["body"].get("tools")')"
+  contains "$(req_query 'json.dumps(posts[0]["body"]["messages"][-1]["content"])')" "Conventional Commits" && ! contains "$(req_query 'json.dumps(posts[0]["body"]["messages"][-1]["content"])')" "topsecretvalue" && ok "the prompt has the style examples and not the secret file" || bad "commit prompt"
+  OUT="$(cmora commit --model mock/commitmock -- FAIL FIRST 2>"$WORK/err_c2")"; RC=$?
+  [ "$RC" = 0 ] && contains "$OUT" "feat: change a.py" && [ "$(cgit rev-list --count HEAD)" = 3 ] && [ "$(cgit log -1 --format=%s)" = "feat: change b.py" ] && ok "mora commit makes the commits (after the plan was corrected)" || bad "commit run: rc=$RC out=$OUT err=$(cat "$WORK/err_c2")"
+  [ "$(cgit status --porcelain)" = "?? .env" ] && ok "the secret-looking file stayed out" || bad "commit left: $(cgit status --porcelain)"
+  printf 'one\ntwo\nthree\n' > "$CPROJ/a.py"
+  printf 'x\n' > "$CPROJ/c.py"
+  cgit add c.py
+  OUT="$(cmora commit --model mock/commitmock 2>/dev/null)"; RC=$?
+  [ "$RC" = 0 ] && [ "$(cgit log -1 --format=%s)" = "feat: change c.py" ] && [ "$(cgit status --porcelain | head -1)" = " M a.py" ] && ok "with something staged only the staged changes are committed" || bad "commit staged: rc=$RC $OUT $(cgit status --porcelain)"
+  OUT="$(cmora commit --all --single --model mock/commitmock 2>/dev/null)"; RC=$?
+  [ "$RC" = 0 ] && [ "$(cgit log -1 --format=%s)" = "chore: update things" ] && ok "--single makes one commit with a generated message" || bad "commit single: rc=$RC $OUT"
+  OUT="$(cmora commit --model mock/commitmock 2>/dev/null)"
+  contains "$OUT" "Nothing to commit" && ok "nothing to commit is not an error" || bad "commit clean: $OUT"
+  printf 'hook\n' > "$CPROJ/d.py"
+  printf '#!/bin/sh\necho nope >&2\nexit 1\n' > "$CPROJ/.git/hooks/pre-commit"; chmod +x "$CPROJ/.git/hooks/pre-commit"
+  BEFORE="$(cgit rev-parse HEAD)"
+  cmora commit --model mock/commitmock >/dev/null 2>"$WORK/err_c3"; RC=$?
+  [ "$RC" = 1 ] && contains "$(cat "$WORK/err_c3")" "nope" && [ "$(cgit rev-parse HEAD)" = "$BEFORE" ] && [ -z "$(cgit diff --cached --name-only)" ] && ok "a failing hook is reported, exits 1 and leaves the index clean" || bad "commit hook: rc=$RC $(cat "$WORK/err_c3")"
+  rm -f "$CPROJ/.git/hooks/pre-commit"
+else
+  echo "  skip (git not found)"
+fi
+
 echo "== review (mora review)"
 if command -v git >/dev/null 2>&1; then
   REVPROJ="$WORK/revproj"

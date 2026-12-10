@@ -56,6 +56,7 @@ import mcp.tools as mcp_tools
 import session.jsonl
 import subagent.agents
 import subagent.registry
+import subagent.commit
 import subagent.review
 import subagent.task_tool
 import tools.all
@@ -82,7 +83,7 @@ pub const MAX_STEPS_DEFAULT = 50
 pub fn make_parser() -> args.Parser {
     let p = args.parser(
         "mora",
-        about: "A minimal coding agent. Usage: mora [-p PROMPT | PROMPT...] | mora models [PROVIDER] | mora review [TARGET] [-- INSTRUCTIONS] | mora bench [SUITE] | mora acp",
+        about: "A minimal coding agent. Usage: mora [-p PROMPT | PROMPT...] | mora models [PROVIDER] | mora review [TARGET] [-- INSTRUCTIONS] | mora commit [--dry-run] [--all] [--single] [-- INSTRUCTIONS] | mora bench [SUITE] | mora acp",
     )
     p.option("prompt", short: "p", help: "Prompt to run in print mode")
     p.option(
@@ -233,8 +234,10 @@ pub fn make_parser() -> args.Parser {
     p.option("commit", help: "With `review`: review this commit")
     p.flag(
         "all",
-        help: "With `models`: also list embedding models; with `sessions search`: every project",
+        help: "With `models`: also list embedding models; with `sessions search`: every project; with `commit`: commit the unstaged and untracked changes too, not only what is staged",
     )
+    p.flag("dry-run", help: "With `commit`: print the plan, commit nothing")
+    p.flag("single", help: "With `commit`: one commit with a generated message")
     p.int_option(
         "runs",
         default: 1,
@@ -629,6 +632,14 @@ pub fn run(front: fn(Wiring) -> int) -> int {
     ) {
         return run_review(parsed, home, cfg, reg, models, tool_list)
     }
+    if is_subcommand(
+        words_before_dashes(positional, args.list()),
+        parsed.option("prompt"),
+        "commit",
+        1,
+    ) {
+        return run_commit(parsed, home, cfg, reg, models, tool_list)
+    }
     let schema: json.Value? = match parsed.option("output-schema") {
         some(f) => match load_schema(f, parsed.option("cwd") or (os.cwd() or ".")) {
             ok(v)  => some(v)
@@ -927,6 +938,121 @@ fn run_review(
     }
 }
 
+/// `mora commit [--dry-run] [--all] [--single] [--model M] [-- INSTRUCTIONS]`: a model with no tools
+/// plans small atomic commits for the changes (the staged ones, or all of them with `--all`), then
+/// the plan is carried out with `git`.
+fn run_commit(
+    parsed: args.Parsed,
+    home: str,
+    cfg: config.Config,
+    reg: providers.Registry,
+    models: List[types.ModelRef],
+    tool_list: List[tool.Tool],
+) -> int {
+    let cwd = parsed.option("cwd") or (os.cwd() or ".")
+    let words: List[str] = []
+    for f in ["dry-run", "all", "single"] {
+        if parsed.flag(f) {
+            words.push("--{f}")
+        }
+    }
+    let argv = args.list()
+    let mut extra = ""
+    for i in 0..argv.len() {
+        if argv[i] == "--" {
+            extra = argv[i + 1..argv.len()].join(" ")
+            break
+        }
+    }
+    let req = match commit.parse_request(words) {
+        ok(r)  => r
+        err(e) => return fail("commit: {e.message()}")
+    }
+    let denied = match permcfg.build_engine(home, cwd, args.list(), none) {
+        ok(b)  => some(b.engine)
+        err(_) => none
+    }
+    let snap = match commit.gather(
+        cwd,
+        req.all,
+        fn(p) => match denied {
+            some(e) => e.read_denied(p)
+            none    => false
+        },
+    ) {
+        ok(s)  => s
+        err(e) => return fail("commit: {e.message()}")
+    }
+    if snap.files.is_empty() {
+        io.write("Nothing to commit: no changes.\n")
+        if !snap.skipped.is_empty() {
+            io.write(
+                "Skipped (look like secrets or are hidden by a Read rule): {snap.skipped.join(", ")}\n",
+            )
+        }
+        return 0
+    }
+    let renderer = render.Renderer.new(
+        render.Style { json: false, verbose: parsed.flag("verbose"), no_text: true },
+    )
+    let built = match build(
+        parsed,
+        home,
+        cfg,
+        reg,
+        models,
+        tool_list,
+        fn(e) { renderer.show(e) },
+        false,
+        none,
+    ) {
+        ok(b)  => b
+        err(e) => return fail("{e}")
+    }
+    defer built.close()
+    let committer = match built.committer(req.single) {
+        ok(t)  => t
+        err(e) => return fail("commit: {e.message()}")
+    }
+    let ab = abort.Abort.new()
+    let interrupts = os.interrupted()
+    let watcher = go watch_abort(interrupts, ab)
+    let ctx = tool.ToolContext {
+        cwd: cwd,
+        abort: ab,
+        session_id: built.session_id,
+        routing_id: built.session_id,
+    }
+    let result = commit.make_plan(
+        committer,
+        ctx,
+        snap,
+        extra,
+        req.single,
+        built.commit_model(parsed.option("model")),
+        fn(t) => built.agent_cfg.redactor.apply(t),
+    )
+    watcher.cancel()
+    if ab.is_aborted() {
+        return 130
+    }
+    let plan = match result {
+        ok(p)  => p
+        err(e) => return fail("commit failed: {e.message()}")
+    }
+    io.write(commit.render_plan(snap, plan))
+    if req.dry_run {
+        io.write("\nDry run: nothing was committed.\n")
+        return 0
+    }
+    let outcome = commit.execute(cwd, snap, plan)
+    io.write("\n{commit.render_made(outcome)}")
+    if let some(e) = outcome.error {
+        return fail("commit: {e}")
+    }
+    return 0
+}
+
 /// The positional words that come before a `--` on the command line (the ones after it are
 /// instructions, as in `mora review -- check the auth code`).
 pub fn words_before_dashes(positional: List[str], argv: List[str]) -> List[str] {
@@ -1048,6 +1174,39 @@ impl Built {
                 fn() => some(ph.child()),
             ),
         )
+    }
+
+    /// The `task` tool as the commit planner sees it: only the `committer` agent types, which
+    /// have no tools at all.
+    pub fn committer(self, single: bool) -> Result[task_tool.TaskTool] {
+        let tt = self.task or return err(
+            "subagents are off (--subagent-depth 0): commit needs them",
+        )
+        let b = permcfg.build_engine(self.home, self.cwd, args.list(), some("plan"))?
+        let ph = permhooks.PermissionHooks.new(
+            b.engine,
+            none,
+            none,
+            fn(r) => ok("(session)"),
+            "",
+            fn(m) { io.eprintln(m) },
+        )
+        return ok(tt.with_agents([commit.committer_agent(single)], fn() => some(ph.child())))
+    }
+
+    /// The model for commit messages: `explicit` (`--model`, `/commit --model`), else the
+    /// `commit` role, else the `smol` role, else the parent's current model chain.
+    pub fn commit_model(self, explicit: str?) -> str? {
+        if explicit.is_some() {
+            return explicit
+        }
+        let chain = roles.chain(self.cfg.roles, roles.COMMIT)
+            or roles.chain(self.cfg.roles, roles.SMOL)
+        if let some(c) = chain {
+            return some(c.map(fn(m) => m.to_str()).join(","))
+        }
+        let cur = self.agent.models().map(fn(m) => m.to_str())
+        return if cur.is_empty() { none } else { some(cur.join(",")) }
     }
 
     /// The reviewer's model: `--review-model`, `review.model`, the advisor model, else the
