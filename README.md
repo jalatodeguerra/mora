@@ -572,7 +572,7 @@ details?)` to say that something blocks or silently degrades its work (`missing_
 quietly. The call returns "Reported. Continue if you can." and the run goes on. Each report becomes a
 `Problem` event, is appended as a JSON line `{time, session, kind, summary, details}` to
 `.mora/problems.jsonl` of the project (only when the project is [trusted](#project-trust) and neither `.mora` nor the file is a symlink; a
-`.mora` created by the tool gets a `.gitignore` of `*`; otherwise to `problems.jsonl` in the session's
+`.mora` created by the tool gets a `.gitignore` that ignores `problems.jsonl`; otherwise to `problems.jsonl` in the session's
 folder under `$MORA_HOME/sessions/`, and with `--no-session` only the event), and is listed in the
 outcome: secrets are masked before anything is clipped or written. `--json` adds the `problem` event and a `problems` array to
 `agent_end` (present when there were any), text mode lists them on stderr at the end, and ACP sends an
