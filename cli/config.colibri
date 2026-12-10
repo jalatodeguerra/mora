@@ -127,6 +127,8 @@ pub struct Config {
     /// `tools.report_problem`: force the `report_problem` tool on or off (default: on in print
     /// and ACP mode, off in the interactive UI).
     pub tools_report_problem: bool? = none
+    /// `tools.preset`: `full` (default, every built-in tool) or `lean` (no grep, find, ls).
+    pub tools_preset: str? = none
 }
 
 /// The environment scrubbing policy of the config.
@@ -268,11 +270,18 @@ pub fn parse(text: str) -> Result[Config] {
         }
     }
     let tools_sec = v.get("tools") or jsonx.empty_obj()
+    let tools_preset = jsonx.get_str(tools_sec, "preset")
+    if let some(pr) = tools_preset {
+        if pr != "full" && pr != "lean" {
+            return err("`tools.preset` must be full or lean, not `{pr}`")
+        }
+    }
     return ok(
         Config {
             limits_time: limits_time,
             limits_turns: limits_turns,
             tools_report_problem: jsonx.get_bool(tools_sec, "report_problem"),
+            tools_preset: tools_preset,
             default_model: jsonx.get_str(v, "default_model"),
             edit_mode: jsonx.get_str(v, "edit_mode"),
             shell: jsonx.get_str(v, "shell"),
@@ -787,6 +796,9 @@ test "config reads limits and the report_problem switch" {
     assert_eq(d.limits_time, none)
     assert_eq(d.limits_turns, none)
     assert_eq(d.tools_report_problem, none)
+    assert_eq(d.tools_preset, none)
+    assert_eq(parse(r#"{"tools":{"preset":"lean"}}"#).expect("parses").tools_preset, some("lean"))
+    assert(parse(r#"{"tools":{"preset":"tiny"}}"#).is_err())
     assert(parse(r#"{"limits":{"time":"soon"}}"#).is_err())
     assert(parse(r#"{"limits":{"turns":0}}"#).is_err())
 }

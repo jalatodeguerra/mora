@@ -1,4 +1,5 @@
 /// The built-in tool set.
+import agent.permissions
 import agent.tool
 import tools.bash
 import tools.bash_jobs
@@ -50,6 +51,39 @@ pub fn default_tools() -> List[tool.Tool] {
     return with_files([read.ReadTool {}, write.WriteTool {}, edit.EditTool {}], sandbox.disabled())
 }
 
+/// The default tool preset: every built-in tool.
+pub const PRESET_FULL = "full"
+
+/// The `lean` preset: the searches `grep`, `find` and `ls` are left out because `bash` does the
+/// same with a simpler, more general interface. Everything that enforces a boundary stays.
+pub const PRESET_LEAN = "lean"
+
+/// The built-in tools `lean` drops (when `bash` is there to replace them).
+pub const LEAN_DROPPED = ["grep", "find", "ls"]
+
+/// Checks a preset name (`--tools`, `tools.preset`): `full` or `lean`.
+pub fn parse_preset(name: str) -> Result[str, str] {
+    if name == PRESET_FULL || name == PRESET_LEAN {
+        return ok(name)
+    }
+    return err("unknown tool preset `{name}` (use full or lean)")
+}
+
+/// `tools` shaped by a preset. `full` returns them unchanged. `lean` removes `grep`, `find` and
+/// `ls`, but only when the list has `bash`: without a shell they are the only way to search.
+/// `keep_search` (orchestrator mode) keeps them: the planner has no `bash`, so they are its only
+/// way to look at the project.
+pub fn apply_preset(
+    tools: List[tool.Tool],
+    preset: str,
+    keep_search: bool = false,
+) -> List[tool.Tool] {
+    if preset != PRESET_LEAN || keep_search || !tools.any(fn(t) => t.name() == "bash") {
+        return tools
+    }
+    return tools.filter(fn(t) => !LEAN_DROPPED.contains(t.name()))
+}
+
 /// The tool set for an edit mode: `hashline` (read shows anchors, `hashline_edit` edits by them)
 /// or `replace` (the string-replace `edit`). Anything else is an error.
 pub fn tools_for(edit_mode: str) -> Result[List[tool.Tool], str] {
@@ -58,6 +92,22 @@ pub fn tools_for(edit_mode: str) -> Result[List[tool.Tool], str] {
 
 /// `tools_for` with `bash` (and its background jobs) confined by `sb`.
 pub fn tools_with(edit_mode: str, sb: sandbox.Sandbox) -> Result[List[tool.Tool], str] {
+    return tools_with_preset(edit_mode, sb, PRESET_FULL)
+}
+
+/// `tools_with`, shaped by a preset (see `apply_preset`). An unknown preset is an error.
+pub fn tools_with_preset(
+    edit_mode: str,
+    sb: sandbox.Sandbox,
+    preset: str,
+    keep_search: bool = false,
+) -> Result[List[tool.Tool], str] {
+    let p = parse_preset(preset)?
+    let base = tools_for_mode(edit_mode, sb)?
+    return ok(apply_preset(base, p, keep_search))
+}
+
+fn tools_for_mode(edit_mode: str, sb: sandbox.Sandbox) -> Result[List[tool.Tool], str] {
     if edit_mode == "replace" {
         return ok(with_files([read.ReadTool {}, write.WriteTool {}, edit.EditTool {}], sb))
     }
@@ -70,4 +120,66 @@ pub fn tools_with(edit_mode: str, sb: sandbox.Sandbox) -> Result[List[tool.Tool]
             sb,
         ),
     )
+}
+
+fn names(ts: List[tool.Tool]) -> List[str] => ts.map(fn(t) => t.name())
+
+test "full is the default and keeps every search tool" {
+    let full = tools_with("hashline", sandbox.disabled()).expect("tools")
+    assert_eq(
+        names(full),
+        names(tools_with_preset("hashline", sandbox.disabled(), "full").expect("full")),
+    )
+    for n in ["bash", "grep", "find", "ls", "read", "todo"] {
+        assert(names(full).contains(n), n)
+    }
+}
+
+test "lean drops grep, find and ls and keeps the boundary tools" {
+    for mode in ["hashline", "replace"] {
+        let lean = names(tools_with_preset(mode, sandbox.disabled(), "lean").expect("lean"))
+        for n in LEAN_DROPPED {
+            assert(!lean.contains(n), n)
+        }
+        let kept = [
+            "read",
+            "write",
+            "bash",
+            "bash_output",
+            "bash_kill",
+            "todo",
+            "web_fetch",
+            "web_search",
+        ]
+        for n in kept {
+            assert(lean.contains(n), n)
+        }
+        assert(lean.contains(if mode == "hashline" { "hashline_edit" } else { "edit" }))
+        let full = names(tools_with(mode, sandbox.disabled()).expect("full"))
+        assert_eq(lean, full.filter(fn(n) => !LEAN_DROPPED.contains(n)))
+    }
+}
+
+test "lean keeps the searches when there is no bash" {
+    let no_bash = default_tools().filter(fn(t) => t.name() != "bash")
+    assert_eq(names(apply_preset(no_bash, "lean")), names(no_bash))
+}
+
+test "lean keeps the searches in orchestrator mode: the planner has no bash" {
+    let lean = names(tools_with_preset("hashline", sandbox.disabled(), "lean", true).expect("lean"))
+    let full = names(tools_with("hashline", sandbox.disabled()).expect("full"))
+    assert_eq(lean, full)
+}
+
+test "preset names are checked" {
+    assert_eq(parse_preset("lean"), ok("lean"))
+    assert_eq(parse_preset("full"), ok("full"))
+    assert(parse_preset("slim").is_err())
+    assert(tools_with_preset("hashline", sandbox.disabled(), "slim").is_err())
+}
+
+test "permission rules for Grep, Glob and LS still parse when the preset leaves those tools out" {
+    for r in ["Grep(src/**)", "Glob(*.env)", "LS(/etc)", "Grep"] {
+        assert(permissions.parse_rule(r, permissions.Kind.Deny, "test").is_ok(), r)
+    }
 }

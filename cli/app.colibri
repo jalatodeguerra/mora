@@ -37,6 +37,7 @@ import ai.types
 import lsp.setup
 import cli.acp_cmd
 import cli.attach
+import cli.bench
 import cli.config
 import cli.listing
 import cli.notify
@@ -81,7 +82,7 @@ pub const MAX_STEPS_DEFAULT = 50
 pub fn make_parser() -> args.Parser {
     let p = args.parser(
         "mora",
-        about: "A minimal coding agent. Usage: mora [-p PROMPT | PROMPT...] | mora models [PROVIDER] | mora review [TARGET] [-- INSTRUCTIONS] | mora acp",
+        about: "A minimal coding agent. Usage: mora [-p PROMPT | PROMPT...] | mora models [PROVIDER] | mora review [TARGET] [-- INSTRUCTIONS] | mora bench [SUITE] | mora acp",
     )
     p.option("prompt", short: "p", help: "Prompt to run in print mode")
     p.option(
@@ -136,6 +137,10 @@ pub fn make_parser() -> args.Parser {
     p.option(
         "edit-mode",
         help: "hashline (read shows LINE:HASH anchors, hashline_edit edits by them; default) or replace (string-replace edit)",
+    )
+    p.option(
+        "tools",
+        help: "Tool preset: full (default) or lean (no grep, find, ls: bash does them; config.json: tools.preset)",
     )
     p.option(
         "image",
@@ -229,6 +234,25 @@ pub fn make_parser() -> args.Parser {
     p.flag(
         "all",
         help: "With `models`: also list embedding models; with `sessions search`: every project",
+    )
+    p.int_option(
+        "runs",
+        default: 1,
+        help: "With `bench`: runs of every task and variant (default 1)",
+    )
+    p.int_option("jobs", default: 1, help: "With `bench`: runs at the same time (default 1)")
+    p.option(
+        "variant",
+        help: "With `bench`: NAME=\"--flag value ...\", extra mora flags of one variant; repeat for several",
+    )
+    p.option("filter", help: "With `bench`: only tasks whose name contains this")
+    p.option(
+        "out",
+        help: "With `bench`: write every run as JSON to this file (see `bench compare`)",
+    )
+    p.flag(
+        "keep",
+        help: "With `bench`: keep the workspaces of the runs (they are in the temp folder)",
     )
     p.flag("version", help: "Print the version")
     return p
@@ -457,6 +481,29 @@ pub fn run(front: fn(Wiring) -> int) -> int {
     if is_subcommand(positional, parsed.option("prompt"), "usage", 1) {
         return usage_command(home, cfg, parsed.option("since"), parsed.flag("json"))
     }
+    if is_subcommand(positional, parsed.option("prompt"), "bench", 4) {
+        if positional.get(1) == some("compare") {
+            if positional.len() < 3 {
+                return fail("usage: mora bench compare A.json [B.json]")
+            }
+            return bench.compare_command(positional[2..positional.len()])
+        }
+        return bench.run_command(
+            bench.Options {
+                suite: positional.get(1) or "bench/tasks",
+                runs: parsed.int_option("runs") or 1,
+                model: parsed.option("model"),
+                variants: bench.variant_values(args.list()),
+                filter: parsed.option("filter"),
+                out: parsed.option("out"),
+                jobs: parsed.int_option("jobs") or 1,
+                keep: parsed.flag("keep"),
+                home: some(home),
+                argv: args.list(),
+            },
+            cfg.pricing,
+        )
+    }
     if is_subcommand(positional, parsed.option("prompt"), "sessions", 99) {
         let dir = parsed.option("cwd") or (os.cwd() or ".")
         return sessions_command(
@@ -485,7 +532,10 @@ pub fn run(front: fn(Wiring) -> int) -> int {
     if !sb.notice.is_empty() {
         io.eprintln("mora: warning: {sb.notice}")
     }
-    let tool_list = match all.tools_with(edit_mode, sb) {
+    let tools_preset = parsed.option("tools") or (cfg.tools_preset or all.PRESET_FULL)
+    // the orchestrator's planner has no bash: it keeps grep, find and ls under `lean`
+    let keep_search = orchestrator_requested(parsed, cfg)
+    let tool_list = match all.tools_with_preset(edit_mode, sb, tools_preset, keep_search) {
         ok(t) => web_fetch.configure(
             web_search.configure(t, cfg.web_search),
             cfg.web_fetch_allow_private,
@@ -533,6 +583,7 @@ pub fn run(front: fn(Wiring) -> int) -> int {
                 models: models,
                 registry: reg,
                 edit_mode: edit_mode,
+                tools_preset: tools_preset,
                 settings: settings,
                 max_steps: parsed.int_option("max-steps") or MAX_STEPS_DEFAULT,
                 limits: match limit_settings(parsed, cfg) {
@@ -990,7 +1041,13 @@ impl Built {
             "",
             fn(m) { io.eprintln(m) },
         )
-        return ok(tt.with_agents([review.reviewer_agent(prompt, source)], fn() => some(ph.child())))
+        let present = self.agent_cfg.tools.map(fn(t) => t.name())
+        return ok(
+            tt.with_agents(
+                [review.reviewer_agent(review.for_tools(prompt, present), source)],
+                fn() => some(ph.child()),
+            ),
+        )
     }
 
     /// The reviewer's model: `--review-model`, `review.model`, the advisor model, else the
@@ -1372,6 +1429,17 @@ pub fn vision_settings(
     )
 }
 
+/// Whether the flags and the config turn the orchestrator on.
+fn orchestrator_requested(parsed: args.Parsed, cfg: config.Config) -> bool {
+    if parsed.flag("no-orchestrator") {
+        return false
+    }
+    return parsed.flag("orchestrator")
+        || parsed.option("planner").is_some()
+        || parsed.option("executor").is_some()
+        || cfg.orchestrator_enabled
+}
+
 /// The orchestrator from `--orchestrator`, `--planner`, `--executor` and `--no-orchestrator`, then
 /// the `orchestrator` section of `config.json`; none when it is off. A missing planner or executor
 /// is the main model chain (`models`).
@@ -1380,16 +1448,9 @@ pub fn orchestrator_settings(
     cfg: config.Config,
     models: List[types.ModelRef],
 ) -> Result[orchestrator.Settings?] {
-    if parsed.flag("no-orchestrator") {
-        return ok(none)
-    }
     let planner_spec = parsed.option("planner")
     let executor_spec = parsed.option("executor")
-    let on = parsed.flag("orchestrator")
-        || planner_spec.is_some()
-        || executor_spec.is_some()
-        || cfg.orchestrator_enabled
-    if !on {
+    if !orchestrator_requested(parsed, cfg) {
         return ok(none)
     }
     // planner: `--planner`, `orchestrator.planner`, the `slow` role, then the main chain

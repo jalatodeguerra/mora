@@ -38,6 +38,17 @@ Every finding needs evidence: the file and line in the new code where the proble
 
 Verdict: "correct" when the change has no P0 or P1 findings and would work as intended; otherwise "needs changes". Put a one or two sentence summary of the change and your judgment in `summary`."#
 
+/// The tools the bundled prompt's method names; `for_tools` keeps those the session has.
+const METHOD_TOOLS = "read, grep, find, ls"
+
+/// `prompt` with the tool list of its method sentence cut to the tools in `present` (the `lean`
+/// preset has no grep, find or ls). A prompt without that sentence (a user's `review.md`) is
+/// returned as it is.
+pub fn for_tools(prompt: str, present: List[str]) -> str {
+    let kept = METHOD_TOOLS.split(", ").filter(fn(n) => present.contains(n))
+    return prompt.replace("({METHOD_TOOLS}; ", "({kept.join(", ")}; ")
+}
+
 /// What to review.
 pub enum Target {
     /// Staged, unstaged and untracked changes against HEAD.
@@ -476,4 +487,12 @@ pub fn run(
     let v = json.parse(r.content)
         .map_err(fn(e) => error("the reviewer's answer is not JSON: {e.message()}"))?
     return ok(parse_report(v))
+}
+
+test "the bundled prompt names only the tools the session has" {
+    let lean = for_tools(REVIEW_PROMPT, ["read", "bash"])
+    assert(lean.contains("(read; read-only commands in bash"))
+    assert(!lean.contains("grep"))
+    assert_eq(for_tools(REVIEW_PROMPT, ["read", "grep", "find", "ls", "bash"]), REVIEW_PROMPT)
+    assert_eq(for_tools("USER PROMPT", ["read"]), "USER PROMPT")
 }

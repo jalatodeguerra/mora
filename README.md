@@ -42,6 +42,7 @@ $ colibri build . -o mora && ./mora -p "..."                      # one executab
 | `--cwd DIR` | working directory for tools (default: current) |
 | `--image FILE` | attach an image (PNG, JPEG, GIF, WebP; max 3.75 MB) to the prompt; repeatable (see Images) |
 | `--edit-mode hashline\|replace` | file editing style (default `hashline`, see below; also `$MORA_EDIT_MODE`, `edit_mode` in `config.json`) |
+| `--tools full\|lean` | tool preset (default `full`; `tools.preset` in `config.json`): `lean` drops `grep`, `find` and `ls` (see [Lean tool preset](#lean-tool-preset)) |
 | `--no-skills` | do not discover or list skills |
 | `--list-resources` | list discovered context files, skills and prompt templates, then exit (same as `mora config`) |
 | `--max-steps N` | model calls per run (default 50); a hard stop the model is not told about |
@@ -1079,6 +1080,101 @@ Read a promising result with `web_fetch`. Backends (`tools/web_search.colibri`):
 removes the tool, an unknown provider is a config error. 20 s timeout, the abort handle cancels the
 request, it runs in parallel with other tools. The planner of orchestrator mode may use it by default.
 
+### Lean tool preset
+
+`--tools lean` (or `"tools": {"preset": "lean"}` in `config.json`; `--tools full` is the default and changes
+nothing) is an opt-in experiment in giving the model fewer, more general tools. `grep`, `find` and `ls` do
+what `bash` already does with an interface the model knows well (`grep -rn`, `find . -name`, `ls -la`), so
+`lean` removes them and also drops the system prompt line "Prefer grep, find and ls over bash for exploring
+the project" (a fixed process rule that points at tools that are no longer there). They are only removed
+when `bash` is in the tool list; without a shell they stay, since they are then the only way to search. The
+tools that enforce a boundary stay: `read`, `write`, `edit` / `hashline_edit` (permissions, protected paths,
+hashline anchors, diagnostics), `bash` with its job tools (permissions, sandbox), `todo`, `ask_user`,
+`web_fetch`, `web_search`. Permission rules that mention `Grep`, `Glob` or `LS` still parse and apply (a `deny`
+for them is simply never hit; a `Bash(grep *)` rule is what governs the search now). `task` subagents and the
+ACP server follow the same preset, and so does the interactive UI. With the [orchestrator](#orchestrator-mode)
+on, `lean` keeps `grep`, `find` and `ls`: the planner has no `bash`, so they are its only way to look at the
+project (the planner is only told about tools that exist, and the reviewer prompt likewise).
+
+`lean` is **opt-in until the [bench](#eval-bench) shows it is no worse** for the models you use: run the A/B
+below, and make it the default only if pass rate does not drop and cost or turns improve.
+
+### Eval bench
+
+Change the harness, then measure: `mora bench` runs a fixed suite of small tasks and reports pass rate, cost,
+turns and time, so a change (a tool preset, a prompt, a model, a limit) is judged on numbers. A suite is a
+folder with one folder per task; `bench/tasks/` ships eight small Python tasks (fix a failing unittest, rename
+a function across files, add a CLI flag, find a buried config value, edit a JSON file, fix an off-by-one, write
+a function against a hidden test, follow a convention from a CONTRIBUTING file). They need `python3` or
+`python` and `git` on the PATH, and a POSIX shell for `setup` and `check` (Git Bash on Windows, like the `bash`
+tool).
+
+```console
+$ mora bench bench/tasks --variant base="" --variant lean="--tools lean" --runs 3 --out ab.json
+$ mora bench compare ab.json            # lean against base, from the one file
+$ mora bench compare before.json after.json    # or the same variant across two runs of the suite
+$ mora bench --filter rename --model opencode-go/deepseek-v4.1-flash --jobs 4    # SUITE defaults to bench/tasks
+```
+
+`mora bench [SUITE_DIR] [--runs N] [--model M] [--variant NAME="--flag value ..."]... [--filter SUBSTR]
+[--out FILE] [--jobs J] [--keep]`. For every task x variant x run mora copies the task's `repo/` into a fresh
+temp folder (a git repository with one commit, so diffs and undo work), runs `setup`, runs the agent there
+as a separate process (`mora -p <prompt> --json --cwd <workspace> ...`), then runs `check`; exit code 0 is a
+pass. A variant is a name and extra mora flags (`--variant lean="--tools lean"`, `--variant big="--model
+a/b"`); without `--variant` there is one empty variant `base`. Flags are split like a command line
+(quotes group), come after the bench defaults and after the task's limits, so they override them. Runs never
+share anything: each has its own workspace, no session file and no memory (`--no-session --no-memory`).
+
+A task folder holds `task.json`:
+
+```json
+{"prompt": "...", "setup": "optional shell command", "check": "shell command, exit 0 = pass",
+ "time_limit": "5m", "max_turns": 15}
+```
+
+and optionally `repo/`, the starting workspace. `setup` and `check` run in the workspace with the shell of the
+`bash` tool (which must be a POSIX shell: bash, sh or Git Bash); `$WORKSPACE` is the workspace and `$TASK_DIR`
+the task folder (keep hidden tests there). The agent does not get `$TASK_DIR`: `check` runs after the agent
+has exited, with `$TASK_DIR` set to a fresh copy of the task folder (`repo/` included, so a check can restore
+a pristine test from `$TASK_DIR/repo`), and a row is flagged when the real folder changed meanwhile. `time_limit` and `max_turns` are given to the agent like `--time-limit` and `--max-turns` (the
+model hears them; see [Limits](#limits-and-budget-signals)); the process is killed 45 seconds after the time
+limit (10 minutes plus that when a task has none) and the run is recorded as `timeout`.
+
+Bench runs are unattended and in a throwaway copy, so they use `--permission-mode bypass` (print mode itself
+would deny every edit and command that needs approval, and nothing could pass); the hard blocklist still
+applies. A variant can override it (`--variant strict="--permission-mode accept_edits"`) or turn on
+`--sandbox`. Where an OS sandbox is available (Linux, macOS) bench adds `--sandbox` to every run (so `git`
+writes inside the workspace fail, see [Sandbox](#sandbox)); on Windows there is none and bench warns that runs are
+unsandboxed with bypass permissions. The base flags also pass `--tools full`, and every run gets its own temp
+`MORA_HOME` with only the model access parts of `config.json` (`default_model`, `models`, `providers`, `pricing`,
+`context_window(s)`, `routing`, `shell`, `compaction`) and `auth.json`, so your MCP servers, hooks, AGENTS.md,
+skills, memory and `tools.preset` do not change a run (`~/.claude` files still load). The workspace is a new temp folder, so it is never a trusted project (project MCP servers and
+trust-gated files do not load), the same on every run, and nothing prompts. Spawning a process rather than
+calling the agent in-process isolates runs from each other and from the bench, makes `--jobs` and the kill on
+timeout simple, and measures exactly what `mora -p ... --json` does; the cost is a process start per run. Under
+`colibri run` the child is `colibri run <project> --` (slow to start: build with `colibri build . -o mora` for
+real measurements); `MORA_BENCH_AGENT` overrides the command.
+
+Every run records: pass, wall time of the agent, model calls (`turns`), input / output / cache tokens, cost,
+stop reason, problems the model reported, and errors around the run (workspace, setup). Cost is computed from
+the child itself (`cost` and `cost_complete` in `agent_end`): every model call counted in the tokens, subagents,
+advisor, vision, planner, compaction summaries and rule retries included, priced with the `pricing` table of
+`config.json` as the usage ledger prices them (see [Notify and usage](#notify-and-usage)); a model without a
+price makes the cost `n/a`. Runs that hit an error around the run are shown as a separate count and left out of
+rates and means. `mora bench` rejects flags it does not take: put mora's own flags in a `--variant`. The table has a line per task and variant and totals per variant; `--out` writes
+every row as JSON, and `mora bench compare A.json B.json` prints per-variant deltas of pass rate, mean cost,
+turns and time and the tasks whose pass rate moved (a file with one variant is compared with the one variant
+of the other whatever the names); `mora bench compare A.json` compares the first variant of a file with each
+of the others. Models are not deterministic: use `--runs 3` or more before trusting a difference.
+
+On Windows, from a Git Bash or PowerShell prompt in the checkout (needs `git`, `python`, Git for Windows):
+
+```console
+> colibri build . -o mora.exe
+> .\mora.exe bench bench/tasks --variant base="" --variant lean="--tools lean" --runs 3 --jobs 2 --out ab.json
+> .\mora.exe bench compare ab.json
+```
+
 ## MCP servers
 
 mora is an MCP client (`mcp/`): stdio servers (spawned in their own process group, newline-delimited
@@ -1556,7 +1652,7 @@ context overflow is detected, everything else is final.
 
 ```
 main.colibri            entry point
-cli/                    app.colibri (flags, wiring), notify.colibri (`notify` program), secrets.colibri (known secrets for redaction), attach.colibri (image attachments), config.colibri, permcfg.colibri (permission settings), prompt.colibri, render.colibri
+cli/                    app.colibri (flags, wiring), notify.colibri (`notify` program), secrets.colibri (known secrets for redaction), attach.colibri (image attachments), bench.colibri (`mora bench`; starter suite in bench/tasks), config.colibri, permcfg.colibri (permission settings), prompt.colibri, render.colibri
 tui/                    interactive UI: app (event loop), question (the ask_user panel), route (which panel owns keys and screen), agents (the /agents panel), commands (slash/menus/queue/footer), sources, transcript (events to items), markdown, editor, screen (inline renderer), ansi, text, history
 ai/                     provider layer (imports only util): types, request, sse, wire_openai,
                         wire_anthropic, image (image files), parser (interface), providers (specs/registry/keys/wire choice),

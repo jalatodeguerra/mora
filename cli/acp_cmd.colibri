@@ -57,6 +57,8 @@ pub struct Options {
     pub models: List[types.ModelRef]
     pub registry: providers.Registry
     pub edit_mode: str
+    /// `full` or `lean` (see `all.apply_preset`).
+    pub tools_preset: str = "full"
     pub settings: compaction.Settings
     pub max_steps: int
     /// Time and turn limits applied to every prompt unless its `_meta` sets its own.
@@ -111,7 +113,12 @@ fn stdin_source() -> fn() -> str? {
 /// wrapped for the client), MCP servers from mora's config plus the client's, the `task` tool.
 fn build_session(o: Options, a: server.BuildArgs) -> server.Built {
     let warnings: List[str] = []
-    let base = match all.tools_with(o.edit_mode, o.sandbox) {
+    let base = match all.tools_with_preset(
+        o.edit_mode,
+        o.sandbox,
+        o.tools_preset,
+        o.orchestrator.is_some(),
+    ) {
         ok(t)  => web_search.configure(t, o.web_search)
         err(_) => []
     }

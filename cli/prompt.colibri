@@ -6,6 +6,7 @@ import agent.tool
 import resources.context
 import resources.skills
 import tools.all
+import tools.sandbox
 
 /// Loads the project context files (AGENTS.md with CLAUDE.md fallbacks, see `resources.context`).
 pub fn load_context_files(home: str, cwd: str) -> List[context.ContextFile] {
@@ -40,7 +41,11 @@ pub fn build_with(
     sb.push(
         "- Read a file before you edit it. Use {editor} for precise changes and write for new files.\n",
     )
-    sb.push("- Prefer grep, find and ls over bash for exploring the project.\n")
+    // the `lean` tool preset has no grep, find and ls: telling the model to prefer them would
+    // point at tools it does not have
+    if tools.any(fn(t) => t.name() == "grep" || t.name() == "find" || t.name() == "ls") {
+        sb.push("- Prefer grep, find and ls over bash for exploring the project.\n")
+    }
     sb.push(
         "- Use bash to run builds, tests and other commands; check their output before claiming success.\n",
     )
@@ -73,4 +78,34 @@ test "prompt lists skills and names the edit tool of the mode" {
     let plain = build(all.tools_for("replace").expect("tools"), "/w", [])
     assert(plain.contains("Use edit for precise changes"))
     assert(!plain.contains("available_skills"))
+}
+
+test "the lean preset differs from full only by the line that prefers grep, find and ls" {
+    let full = build(
+        all.tools_with_preset("hashline", sandbox.disabled(), "full").expect("full"),
+        "/w",
+        [],
+    )
+    let lean = build(
+        all.tools_with_preset("hashline", sandbox.disabled(), "lean").expect("lean"),
+        "/w",
+        [],
+    )
+    let line = "- Prefer grep, find and ls over bash for exploring the project.\n"
+    assert(full.contains(line))
+    assert(!lean.contains(line))
+    // the tool list sentence differs too; the rest is identical
+    let lean_names = all
+        .tools_with_preset("hashline", sandbox.disabled(), "lean")
+        .expect("lean")
+        .map(fn(t) => t.name())
+        .join(", ")
+    let full_names = all
+        .tools_with_preset("hashline", sandbox.disabled(), "full")
+        .expect("full")
+        .map(fn(t) => t.name())
+        .join(", ")
+    assert_eq(full.replace(line, "").replace(full_names, "X"), lean.replace(lean_names, "X"))
+    // the default is the full text
+    assert_eq(full, build(all.tools_with("hashline", sandbox.disabled()).expect("tools"), "/w", []))
 }

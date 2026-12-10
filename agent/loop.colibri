@@ -198,6 +198,13 @@ pub class Agent {
     describer: vision.Describer
     /// Tokens of the vision model in the current run (also part of the run's usage).
     vision_usage: types.Usage = types.Usage {}
+    /// Dollars of every priced model call of this agent so far (`cost_unknown`: some call had no
+    /// price). Fed by the same lookup as the usage ledger, and by subagents and vision tools.
+    cost_sum: float = 0.0
+    /// What `cost_sum` read when the current run began.
+    run_cost0: float = 0.0
+    /// A call of the current run used a model without a price.
+    run_unknown: bool = false
     /// Calls tools made by running tools (`ToolContext.call_tool`) so far: their numbering.
     nested_count: int = 0
     /// When the time limit of the current run ends (the agent's clock), if it has one; the time
@@ -540,6 +547,8 @@ impl Agent {
         self.steer_closed = false
         self.child_usage = types.Usage {}
         self.vision_usage = types.Usage {}
+        self.run_cost0 = self.cost_sum
+        self.run_unknown = false
         self.bind_hooks()
         let st = RunState { task: prompt, limits: self.cfg.limits }
         st.tracker = budget.Tracker.new(self.now(), self.ctx_mark)
@@ -637,17 +646,36 @@ impl Agent {
         )
     }
 
+    /// Prices `u` of `model` into the agent's running cost. `none`: the model has no price, which
+    /// makes the cost of the run incomplete.
+    fn charge(self, model: str, u: types.Usage) -> float? {
+        let price = self.cfg.pricing.get(model)
+        return match price {
+            some(p) => {
+                let c = usage.cost_of(p, u)
+                self.cost_sum += c
+                some(c)
+            }
+            none => {
+                self.run_unknown = true
+                none
+            }
+        }
+    }
+
+    /// Dollars this agent has spent so far on the calls it priced (a subagent's, for its parent).
+    pub fn cost_total(self) -> float => self.cost_sum
+
+    /// Whether a call of the current (or last) run had no price.
+    pub fn cost_incomplete(self) -> bool => self.run_unknown
+
     /// Appends the tokens of a model call (and their price, when known) to the session as a
     /// `usage` entry. A store failure is ignored: the conversation matters more than the ledger.
     fn record_usage(self, msg: types.AssistantMessage) {
         if msg.usage.total() == 0 {
             return
         }
-        let price = self.cfg.pricing.get(msg.model)
-        let cost: float? = match price {
-            some(p) => some(usage.cost_of(p, msg.usage))
-            none    => none
-        }
+        let cost = self.charge(msg.model, msg.usage)
         // hangs off the message it belongs to without becoming the parent of the next one, so
         // the chain of messages (rewind, forks) is the same as without the ledger
         let _ = self.cfg.store.append(
@@ -866,6 +894,8 @@ impl Agent {
             text: st.text,
             stop: stop,
             usage: st.usage + self.child_usage + self.vision_usage,
+            cost: self.cost_sum - self.run_cost0,
+            cost_complete: !self.run_unknown,
             children: self.child_usage,
             advisor: st.advisor_usage,
             vision: self.vision_usage,
@@ -926,7 +956,11 @@ impl Agent {
         }
         if let some(o) = self.cfg.orchestrator {
             o.state.pending = none
-            self.record(types.Message.user(orchestrator.start_text(o.planner_tools))) or |e| {
+            let listed = orchestrator.available_planner_tools(
+                o.planner_tools,
+                self.cfg.tools.map(fn(t) => t.name()),
+            )
+            self.record(types.Message.user(orchestrator.start_text(listed))) or |e| {
                 return self.finish(st, types.StopReason.Error, some("cannot save message: {e}"))
             }
             self.enter(o, orchestrator.Phase.Plan, "start")
@@ -1382,6 +1416,9 @@ impl Agent {
         }
         st.usage = st.usage + r.usage
         st.advisor_usage = st.advisor_usage + r.usage
+        if r.usage.total() > 0 {
+            let _ = self.charge(s.model.to_str(), r.usage)
+        }
         let text = r.guidance or return false
         self.emit(events.Event.Advice(text: text))
         match self.record(types.Message.user(advisor.reminder(text))) {
@@ -1405,7 +1442,14 @@ impl Agent {
         messages: List[types.Message],
     ) -> List[types.Message] {
         let out = self.describer.prepare(model, messages, self.current, self.routing())
-        self.vision_usage = self.vision_usage + self.describer.take_usage()
+        let vu = self.describer.take_usage()
+        self.vision_usage = self.vision_usage + vu
+        if vu.total() > 0 {
+            let _ = self.charge(
+                if let some(vm) = self.cfg.vision.model { vm.to_str() } else { "" },
+                vu,
+            )
+        }
         for (key, text) in self.describer.take_fresh() {
             let v = jsonx.obj()
             v.str("hash", key)
@@ -1913,6 +1957,17 @@ impl Agent {
             todos: self.todos,
             on_todos: fn() { self.todos_changed() },
             add_usage: fn(u) { self.child_usage = self.child_usage + u },
+            add_cost: fn(c, complete) {
+                self.cost_sum += c
+                if !complete {
+                    self.run_unknown = true
+                }
+            },
+            add_model_cost: fn(model, u) {
+                if u.total() > 0 {
+                    let _ = self.charge(model, u)
+                }
+            },
             on_progress: fn(text) {
                 self.emit(
                     events.Event.ToolProgress(
