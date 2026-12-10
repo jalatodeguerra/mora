@@ -219,6 +219,7 @@ test "default tool set has the built-in tools with object schemas" {
             "read",
             "write",
             "edit",
+            "resolve_conflict",
             "bash",
             "bash_output",
             "bash_kill",
@@ -356,4 +357,16 @@ test "write and edit report the diff of their change for the UI, not for the mod
     )
         .expect("run")
     assert_eq(failed.diff, "")
+}
+
+test "read lists the conflict hunks of a file with merge markers, and only then" {
+    let dir = sandbox()
+    defer fs.remove_tree(dir)
+    fs.write("{dir}/m.txt", "a\n<<<<<<< HEAD\nx\n=======\ny\n>>>>>>> topic\nb\n").expect("w")
+    fs.write("{dir}/c.txt", "clean\n").expect("w")
+    let r = read.ReadTool {}.run(args([("path", s("m.txt"))]), ctx(dir)).expect("run")
+    assert(r.content.contains("hunk 1: lines 2-6, ours (HEAD) 1 lines, theirs (topic) 1 lines"))
+    assert(r.content.contains("resolve_conflict"))
+    let c = read.ReadTool {}.run(args([("path", s("c.txt"))]), ctx(dir)).expect("run")
+    assert(!c.content.contains("conflict"))
 }

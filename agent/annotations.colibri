@@ -1,0 +1,103 @@
+/// `/annotate`: notes the user pins to a conversation. A note is a `custom` entry of the session
+/// (`custom_type` `annotation`, `value` the text); deleting one writes an `annotation_delete`
+/// entry with its id, and delivering it to the model an `annotation_sent` entry, so a resumed
+/// session knows which notes the model has already seen. The next model turn after a note was
+/// added starts with a `<system-reminder>` that lists the notes not delivered yet.
+import json
+import agent.store
+import util.jsonx
+
+pub const TYPE = "annotation"
+pub const DELETE_TYPE = "annotation_delete"
+pub const SENT_TYPE = "annotation_sent"
+
+/// A pinned note.
+pub class Note {
+    /// The id of the session entry that holds it.
+    pub id: str
+    pub text: str
+    /// The model has been shown it.
+    pub sent: bool = false
+}
+
+/// The `data` of an entry of `custom_type` with `value`.
+pub fn data(custom_type: str, value: str) -> json.Value {
+    let o = jsonx.obj()
+    o.str("custom_type", custom_type)
+    o.str("value", value)
+    return o.build()
+}
+
+/// The notes of a branch: added, not deleted, with what was delivered.
+pub fn from_entries(entries: List[store.Entry]) -> List[Note] {
+    let notes: List[Note] = []
+    for e in entries {
+        if e.kind != store.KIND_CUSTOM {
+            continue
+        }
+        let t = jsonx.get_str(e.data, "custom_type") or ""
+        let v = jsonx.get_str(e.data, "value") or ""
+        if t == TYPE {
+            notes.push(Note { id: e.id, text: v })
+        } else if t == DELETE_TYPE {
+            let kept = notes.filter(fn(n) => n.id != v)
+            notes.clear()
+            for n in kept {
+                notes.push(n)
+            }
+        } else if t == SENT_TYPE {
+            for n in notes {
+                if v.split(",").contains(n.id) {
+                    n.sent = true
+                }
+            }
+        }
+    }
+    return notes
+}
+
+/// The reminder that shows `notes` to the model.
+pub fn reminder(notes: List[Note]) -> str {
+    let lines = notes.map(fn(n) => "- {n.text}")
+    return "<system-reminder>\nThe user pinned these notes to the conversation (annotations). Keep them in mind from now on; they are not requests to act on by themselves:\n{lines.join("\n")}\n</system-reminder>"
+}
+
+/// The notes still to be delivered.
+pub fn pending(notes: List[Note]) -> List[Note] => notes.filter(fn(n) => !n.sent)
+
+/// `1. text` per note, numbered for `/annotate -d N`; `delivered` ones are marked.
+pub fn listing(notes: List[Note]) -> List[str] {
+    let out: List[str] = []
+    for (i, n) in notes.iter().enumerate() {
+        out.push("{i + 1}. {n.text}{if n.sent { "  (sent to the model)" } else { "" }}")
+    }
+    return out
+}
+
+fn custom(id: str, t: str, v: str) -> store.Entry {
+    return store.Entry { id: id, kind: store.KIND_CUSTOM, data: data(t, v) }
+}
+
+test "notes are collected, deleted and marked sent along the entries" {
+    let ns = from_entries(
+        [
+            custom("a", TYPE, "use tabs"),
+            custom("b", TYPE, "no mocks"),
+            custom("c", TYPE, "temp"),
+            custom("d", DELETE_TYPE, "c"),
+            custom("e", SENT_TYPE, "a"),
+        ],
+    )
+    assert_eq(ns.len(), 2)
+    assert_eq(ns[0].text, "use tabs")
+    assert(ns[0].sent)
+    assert(!ns[1].sent)
+    assert_eq(pending(ns).len(), 1)
+    assert_eq(listing(ns), ["1. use tabs  (sent to the model)", "2. no mocks"])
+}
+
+test "the reminder lists the notes and counts as a system reminder, not a prompt" {
+    let r = reminder([Note { id: "a", text: "use tabs" }, Note { id: "b", text: "no mocks" }])
+    assert(r.starts_with("<system-reminder>"))
+    assert(r.contains("- use tabs\n- no mocks"))
+}

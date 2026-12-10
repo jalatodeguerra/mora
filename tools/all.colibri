@@ -3,6 +3,7 @@ import agent.permissions
 import agent.tool
 import tools.bash
 import tools.bash_jobs
+import tools.conflicts
 import tools.edit
 import tools.find
 import tools.grep
@@ -48,7 +49,10 @@ fn with_files(files: List[tool.Tool], sb: sandbox.Sandbox) -> List[tool.Tool] {
 
 /// read, write, edit, bash (with bash_output and bash_kill), grep, find, ls, todo, web_fetch and web_search.
 pub fn default_tools() -> List[tool.Tool] {
-    return with_files([read.ReadTool {}, write.WriteTool {}, edit.EditTool {}], sandbox.disabled())
+    return with_files(
+        [read.ReadTool {}, write.WriteTool {}, edit.EditTool {}, conflicts.ResolveConflictTool {}],
+        sandbox.disabled(),
+    )
 }
 
 /// The default tool preset: every built-in tool.
@@ -109,14 +113,29 @@ pub fn tools_with_preset(
 
 fn tools_for_mode(edit_mode: str, sb: sandbox.Sandbox) -> Result[List[tool.Tool], str] {
     if edit_mode == "replace" {
-        return ok(with_files([read.ReadTool {}, write.WriteTool {}, edit.EditTool {}], sb))
+        return ok(
+            with_files(
+                [
+                    read.ReadTool {},
+                    write.WriteTool {},
+                    edit.EditTool {},
+                    conflicts.ResolveConflictTool {},
+                ],
+                sb,
+            ),
+        )
     }
     if edit_mode != "hashline" {
         return err("unknown edit mode `{edit_mode}` (use hashline or replace)")
     }
     return ok(
         with_files(
-            [read.ReadTool { hashline: true }, write.WriteTool {}, hashline.HashlineEditTool {}],
+            [
+                read.ReadTool { hashline: true },
+                write.WriteTool {},
+                hashline.HashlineEditTool {},
+                conflicts.ResolveConflictTool {},
+            ],
             sb,
         ),
     )

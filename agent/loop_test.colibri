@@ -850,3 +850,55 @@ test "steering messages go through the UserPromptSubmit hooks" {
     )
     assert(p.seen_prompts.contains("also this"))
 }
+
+fn user_texts(req: request.Request) -> List[str] {
+    let out: List[str] = []
+    for m in req.messages {
+        if let User(t, _) = m {
+            out.push(t)
+        }
+    }
+    return out
+}
+
+test "annotations reach the next request once, survive a resume, and can be deleted" {
+    let b = Scripted { steps: [Step.Reply(msg: reply("one")), Step.Reply(msg: reply("two"))] }
+    let st = store.MemoryStore.new()
+    let a = make_agent(b, st, [])
+    assert_eq(a.annotate("use tabs").expect("note"), 1)
+    assert_eq(a.annotate("temporary").expect("note"), 2)
+    assert_eq(a.delete_note(2).expect("deleted").text, "temporary")
+    assert(a.delete_note(5).is_err())
+    let _ = a.run("first")
+    let first = user_texts(b.requests[0])
+    assert_eq(first.len(), 2)
+    assert(first[0].starts_with("<system-reminder>"))
+    assert(first[0].contains("- use tabs"))
+    assert(!first[0].contains("temporary"))
+    assert_eq(first[1], "first")
+    // delivered once: the second request has the reminder from the history, but no second one
+    let _ = a.run("second")
+    let second = user_texts(b.requests[1])
+    assert_eq(second.filter(fn(t) => t.contains("use tabs")).len(), 1)
+    // a resumed agent knows the note and that the model has seen it
+    let b2 = Scripted { steps: [Step.Reply(msg: reply("three"))] }
+    let a2 = make_agent(b2, st, [])
+    let _ = a2.resume()
+    assert_eq(a2.notes().len(), 1)
+    assert(a2.notes()[0].sent)
+    let _ = a2.run("third")
+    assert_eq(user_texts(b2.requests[0]).filter(fn(t) => t.contains("use tabs")).len(), 1)
+}
+
+test "a note added between turns is shown before the next prompt only" {
+    let b = Scripted { steps: [Step.Reply(msg: reply("one")), Step.Reply(msg: reply("two"))] }
+    let a = make_agent(b, store.MemoryStore.new(), [])
+    let _ = a.run("first")
+    assert_eq(user_texts(b.requests[0]), ["first"])
+    let _ = a.annotate("late note")
+    let _ = a.run("second")
+    let t = user_texts(b.requests[1])
+    assert_eq(t.len(), 3)
+    assert(t[1].contains("late note"))
+    assert_eq(t[2], "second")
+}

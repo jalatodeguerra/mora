@@ -7,8 +7,10 @@ import fs
 import io
 import os
 import process
+import rand
 import term
 import time
+import agent.annotations
 import agent.ask
 import agent.events
 import agent.loop
@@ -34,6 +36,7 @@ import subagent.review
 import session.export
 import session.jsonl
 import tools.bash
+import tools.conflicts
 import tui.agents
 import tui.ansi
 import tui.banner
@@ -1177,8 +1180,8 @@ impl Ui {
     /// Ctrl+P / Alt+P: the next / previous model of the ring (the default role's chain, then the
     /// models used recently in this project).
     fn cycle_model(self, dir: int) {
-        if self.running || !self.busy.is_empty() {
-            self.set_hint("finish the run before switching the model", 2.0)
+        if !route.model_switch_allowed(self.review_busy()) {
+            self.set_hint("finish what is going on before switching the model", 2.0)
             return
         }
         let cur = (self.model_ref or self.b.models[0]).to_str()
@@ -1879,8 +1882,19 @@ impl Ui {
                 }
                 self.commit_items(items)
             }
-            "usage"  => self.show_usage()
-            "export" => self.export_session(args)
+            "usage"     => self.show_usage()
+            "export"    => self.export_session(args)
+            "conflicts" => self.show_conflicts()
+            "annotate" => {
+                if self.need_idle("/annotate") {
+                    self.annotate_command(args)
+                }
+            }
+            "fresh" => {
+                if self.need_idle("/fresh") {
+                    self.fresh_provider_session()
+                }
+            }
             "todo" => {
                 if self.live.todos.is_empty() {
                     self.notice(transcript.Level.Dim, "no todos")
@@ -3741,6 +3755,83 @@ impl Ui {
                 }
             }
             err(e) => self.notice(transcript.Level.Error, e.message())
+        }
+    }
+
+    /// `/fresh`: the next model call carries a new session (routing) header value, so the
+    /// provider starts from a clean slate (no cached prompt prefix, no stuck sticky stream). The
+    /// conversation is untouched; the first call afterwards re-sends the whole prompt uncached.
+    fn fresh_provider_session(self) {
+        let salt = "{time.now()}-{rand.int(0, 4294967295)}"
+        let id = providers.fresh_routing_id(self.b.cwd, salt)
+        os.set_env(providers.SESSION_OVERRIDE_ENV, id)
+        self.notice(
+            transcript.Level.Dim,
+            "fresh provider session {id[0..8]}: the conversation is kept; the next call is a cache miss",
+        )
+    }
+
+    /// `/annotate <note>` pins a note the model sees before the next prompt; without arguments it
+    /// lists the notes; `/annotate -d N` deletes note N.
+    fn annotate_command(self, args: str) {
+        let a = args.trim()
+        if a.is_empty() {
+            let notes = self.agent.notes()
+            if notes.is_empty() {
+                self.notice(transcript.Level.Dim, "no notes: /annotate <note> pins one")
+                return
+            }
+            for l in annotations.listing(notes) {
+                self.notice(transcript.Level.Dim, l)
+            }
+            return
+        }
+        if a == "-d" || a.starts_with("-d ") {
+            let n = str.parse_int((a.get(2..a.len()) or "").trim()) or 0
+            match self.agent.delete_note(n) {
+                ok(note) => self.notice(
+                    transcript.Level.Dim,
+                    if note.sent {
+                        "deleted note {n} (the model has already seen it)"
+                    } else {
+                        "deleted note {n}"
+                    },
+                )
+                err(e) => self.notice(transcript.Level.Warn, "/annotate -d N: {e.message()}")
+            }
+            return
+        }
+        match self.agent.annotate(a) {
+            ok(n) => self.notice(
+                transcript.Level.Dim,
+                "note {n} pinned: the model sees it with your next message",
+            )
+            err(e) => self.notice(transcript.Level.Error, "cannot save the note: {e.message()}")
+        }
+    }
+
+    /// `/conflicts`: the files `git` lists as unmerged, with how many conflict hunks each has.
+    fn show_conflicts(self) {
+        match conflicts.conflicted_files(self.b.cwd) {
+            ok(files) => {
+                if files.is_empty() {
+                    self.notice(transcript.Level.Dim, "no files with merge conflicts")
+                    return
+                }
+                self.notice(
+                    transcript.Level.Warn,
+                    "{files.len()} file(s) with merge conflicts: ask the model to resolve them",
+                )
+                for f in files {
+                    let text = fs.read("{self.b.cwd}/{f}") or ""
+                    let n = conflicts.parse(text).len()
+                    self.notice(
+                        transcript.Level.Dim,
+                        "  {f}  {if n > 0 { "{n} hunk(s)" } else { "no markers left (git add it)" }}",
+                    )
+                }
+            }
+            err(e) => self.notice(transcript.Level.Warn, "/conflicts: {e.message()}")
         }
     }
 

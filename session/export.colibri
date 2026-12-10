@@ -5,6 +5,7 @@
 import fs
 import json
 import str
+import agent.annotations
 import agent.store
 import ai.types
 import session.jsonl
@@ -86,13 +87,16 @@ pub fn cut_result(text: str) -> str {
 fn blocks_of(entries: List[store.Entry]) -> List[Block] {
     let calls = Map[str, types.ToolCall]()
     let out: List[Block] = []
-    for e in store.active_branch(entries) {
+    let branch = store.active_branch(entries)
+    let live = annotations.from_entries(branch).map(fn(n) => n.id)
+    for e in branch {
         if e.kind == store.KIND_COMPACTION {
             out.push(Block.Note(kind: "compaction", text: "earlier conversation compacted"))
             continue
         }
         if e.kind == store.KIND_CUSTOM {
-            if (jsonx.get_str(e.data, "custom_type") or "") == "annotation" {
+            if (jsonx.get_str(e.data, "custom_type") or "") == annotations.TYPE
+                && live.contains(e.id) {
                 out.push(
                     Block.Note(kind: "annotation", text: jsonx.get_str(e.data, "value") or ""),
                 )
@@ -376,6 +380,9 @@ fn sample() -> List[store.Entry] {
     let custom = jsonx.obj()
     custom.str("custom_type", "annotation")
     custom.str("value", "remember <this>")
+    let gone = jsonx.obj()
+    gone.str("custom_type", "annotation")
+    gone.str("value", "deleted note")
     return [
         store.Entry {
             id: "u",
@@ -393,6 +400,12 @@ fn sample() -> List[store.Entry] {
             ),
         },
         store.Entry { id: "n", kind: store.KIND_CUSTOM, data: custom.build() },
+        store.Entry { id: "g", kind: store.KIND_CUSTOM, data: gone.build() },
+        store.Entry {
+            id: "d",
+            kind: store.KIND_CUSTOM,
+            data: annotations.data(annotations.DELETE_TYPE, "g"),
+        },
         assistant("done", []),
     ]
 }
@@ -411,6 +424,7 @@ test "markdown: turns, a collapsed tool result cut to its limit, the annotation,
     assert(md.contains("<details><summary>tool: read a.txt (ok)</summary>"))
     assert(md.contains("… 20 more lines"))
     assert(md.contains("> **annotation**: remember <this>"))
+    assert(!md.contains("deleted note"))
     assert(!md.contains("sk-secret-1234567890abcdef"))
 }
 
@@ -430,7 +444,7 @@ test "html is one self-contained page: escaped, collapsed, redacted, no external
 test "jsonl keeps the active branch as one JSON object per line, redacted" {
     let out = render(sample(), Meta {}, "jsonl", masking()).expect("jsonl")
     let ls = out.lines()
-    assert_eq(ls.len(), 5)
+    assert_eq(ls.len(), 7)
     for l in ls {
         assert(json.parse(l).is_ok())
     }

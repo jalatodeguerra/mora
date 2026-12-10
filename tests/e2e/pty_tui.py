@@ -1397,5 +1397,42 @@ t.send("\x04")
 t.finish()
 os.remove(out_file)
 
+# --- scenario: /annotate, /fresh and /export ------------------------------------------------
+reqlog = os.path.join(os.path.dirname(proj), "requests.jsonl")
+pid, fd = start(["--model", "mock/plain"], {"MORA_HOME": shome})
+t = Term(pid, fd)
+t.wait_for("coding agent")
+t.send("/annotate prefer tabs here\r")
+check("/annotate pins a note", wait_plain(t, "note 1 pinned", 10), tail(t))
+t.send("/annotate\r")
+check("/annotate with no arguments lists the notes", wait_plain(t, "1. prefer tabs here", 10), tail(t))
+t.send("/annotate -d 7\r")
+check("/annotate -d with a bad number says so", wait_plain(t, "no note 7", 10), tail(t))
+before = os.path.getsize(reqlog) if os.path.exists(reqlog) else 0
+t.send("hello there\r")
+check("the answer arrives", wait_plain(t, "answers (user messages:", 20), tail(t))
+posts = []
+with open(reqlog) as f:
+    f.seek(before)
+    for line in f:
+        e = json.loads(line)
+        if e.get("method") == "POST" and "body" in e:
+            posts.append(e)
+check("the note reached the request as a system reminder before the prompt",
+      posts and "prefer tabs here" in json.dumps(posts[-1]["body"]["messages"]) and "<system-reminder>" in json.dumps(posts[-1]["body"]["messages"]), json.dumps(posts[-1:])[:600])
+t.send("/fresh\r")
+check("/fresh starts a new provider session id and keeps the conversation", wait_plain(t, "fresh provider session", 10) and wait_plain(t, "cache miss", 5), tail(t))
+t.send("again\r")
+check("the conversation continues after /fresh", wait_plain(t, "answers (user messages: 2)", 20), tail(t))
+t.send("/export notes.html\r")
+check("/export writes the conversation", wait_plain(t, "exported", 10), tail(t))
+exp = os.path.join(proj, "notes.html")
+html = open(exp).read() if os.path.exists(exp) else ""
+check("the html export holds the turns and the note, with no external URL",
+      "hello there" in html and "prefer tabs here" in html and "http://" not in html and "https://" not in html, html[:300])
+os.path.exists(exp) and os.remove(exp)
+t.send("\x04")
+t.finish()
+
 
 sys.exit(0 if all(RESULTS) else 1)

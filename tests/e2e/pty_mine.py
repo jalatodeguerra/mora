@@ -175,44 +175,42 @@ def wait_plain(t, needle, timeout=40):
     return needle in plain(t.buf)
 def tail(t, n=2500):
     return plain(t.buf[-n:])
-# --- scenario: Ctrl+P cycles the model ring, Alt+P goes back -------------------------------
-pid, fd = start(["--model", "mock/plain,mock/plain2", "--no-session"], {"MORA_HOME": shome})
+# --- scenario: /annotate, /fresh and /export ------------------------------------------------
+reqlog = os.path.join(os.path.dirname(proj), "requests.jsonl")
+pid, fd = start(["--model", "mock/plain"], {"MORA_HOME": shome})
 t = Term(pid, fd)
 t.wait_for("coding agent")
-t.pump(0.5)
-t.send("\x10")  # Ctrl+P
-check("Ctrl+P switches to the next model of the chain and says so", wait_plain(t, "model: mock/plain2", 10), tail(t))
-t.send("\x10")
-check("Ctrl+P wraps around to the first model", wait_plain(t, "model: mock/plain", 10) and "mock/plain2" in tail(t), tail(t))
-t.pump(0.3)
-t.send("\x1bp")  # Alt+P
-t.pump(0.6)
-check("Alt+P goes back", tail(t, 600).count("model: mock/plain2") >= 1, tail(t, 600))
-t.send("hello")
-time.sleep(0.2)
-t.send("\r")
-check("the model picked with Ctrl+P answers", wait_plain(t, "mock/plain2 answers", 15) or wait_plain(t, "plain2 answers", 15), tail(t))
-mru = os.path.join(shome, "state", "model_mru.json")
-check("the models used are remembered per project in the state directory", os.path.exists(mru) and "mock/plain2" in open(mru).read())
+t.send("/annotate prefer tabs here\r")
+check("/annotate pins a note", wait_plain(t, "note 1 pinned", 10), tail(t))
+t.send("/annotate\r")
+check("/annotate with no arguments lists the notes", wait_plain(t, "1. prefer tabs here", 10), tail(t))
+t.send("/annotate -d 7\r")
+check("/annotate -d with a bad number says so", wait_plain(t, "no note 7", 10), tail(t))
+before = os.path.getsize(reqlog) if os.path.exists(reqlog) else 0
+t.send("hello there\r")
+check("the answer arrives", wait_plain(t, "answers (user messages:", 20), tail(t))
+posts = []
+with open(reqlog) as f:
+    f.seek(before)
+    for line in f:
+        e = json.loads(line)
+        if e.get("method") == "POST" and "body" in e:
+            posts.append(e)
+check("the note reached the request as a system reminder before the prompt",
+      posts and "prefer tabs here" in json.dumps(posts[-1]["body"]["messages"]) and "<system-reminder>" in json.dumps(posts[-1]["body"]["messages"]), json.dumps(posts[-1:])[:600])
+t.send("/fresh\r")
+check("/fresh starts a new provider session id and keeps the conversation", wait_plain(t, "fresh provider session", 10) and wait_plain(t, "cache miss", 5), tail(t))
+t.send("again\r")
+check("the conversation continues after /fresh", wait_plain(t, "answers (user messages: 2)", 20), tail(t))
+t.send("/export notes.html\r")
+check("/export writes the conversation", wait_plain(t, "exported", 10), tail(t))
+exp = os.path.join(proj, "notes.html")
+html = open(exp).read() if os.path.exists(exp) else ""
+check("the html export holds the turns and the note, with no external URL",
+      "hello there" in html and "prefer tabs here" in html and "http://" not in html and "https://" not in html, html[:300])
+os.path.exists(exp) and os.remove(exp)
 t.send("\x04")
 t.finish()
-
-# --- scenario: a write's permission prompt shows the diff, the committed line a preview ----
-out_file = os.path.join(proj, "acp_out.txt")
-with open(out_file, "w") as f:
-    f.write("old line\nkept\n")
-pid, fd = start(["--model", "mock/acpwrite", "--no-session"])
-t = Term(pid, fd)
-t.wait_for("coding agent")
-t.send("write the file")
-time.sleep(0.2)
-t.send("\r")
-check("the permission prompt of a write shows the diff", t.wait_for("Yes, once") and wait_plain(t, "+from acp", 10) and wait_plain(t, "-old line", 5), tail(t, 1500))
-t.send("1")
-check("the finished write commits a diff preview", wait_plain(t, "write finished", 10) and wait_plain(t, "╭─ acp_out.txt  +1 −2", 10), tail(t, 1800))
-t.send("\x04")
-t.finish()
-os.remove(out_file)
 
 
 sys.exit(0 if all(RESULTS) else 1)

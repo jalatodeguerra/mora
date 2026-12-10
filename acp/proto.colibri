@@ -124,14 +124,14 @@ pub fn error_response(id: json.Value?, code: int, message: str) -> str {
 /// `other`).
 pub fn tool_kind(name: str) -> str {
     return match name {
-        "read"                             => "read"
-        "write" | "edit" | "hashline_edit" => "edit"
-        "bash" | "python"                  => "execute"
-        "grep" | "find" | "ls"             => "search"
-        "web_fetch"                        => "fetch"
-        "web_search"                       => "search"
-        "todo"                             => "think"
-        _                                  => "other"
+        "read"                                                  => "read"
+        "write" | "edit" | "hashline_edit" | "resolve_conflict" => "edit"
+        "bash" | "python"                                       => "execute"
+        "grep" | "find" | "ls"                                  => "search"
+        "web_fetch"                                             => "fetch"
+        "web_search"                                            => "search"
+        "todo"                                                  => "think"
+        _                                                       => "other"
     }
 }
 
@@ -146,9 +146,9 @@ pub fn tool_meta(name: str) -> json.Value {
 /// Tools that ask the client for permission, and the group an "always" answer applies to.
 pub fn permission_group(name: str) -> str? {
     return match name {
-        "write" | "edit" | "hashline_edit" => some("edit")
-        "bash"                             => some("execute")
-        _                                  => none
+        "write" | "edit" | "hashline_edit" | "resolve_conflict" => some("edit")
+        "bash"                                                  => some("execute")
+        _                                                       => none
     }
 }
 
@@ -189,21 +189,22 @@ fn raw_title_for(call: types.ToolCall, windows: bool) -> str {
     let a = args_of(call)
     let path = native_path_for(arg(a, "path"), windows)
     return match call.name {
-        "read"           => "Read {path}"
-        "write"          => "Write {path}"
-        "edit"           => "Edit {path}"
-        "hashline_edit"  => "Edit {path}"
-        "bash"           => "Run: {clip(arg(a, "command"), 100)}"
-        "python"         => "Run Python: {clip(arg(a, "code"), 100)}"
-        "grep"           => "Search for {clip(arg(a, "pattern"), 60)}"
-        "find"           => "Find {clip(arg(a, "pattern"), 60)}"
-        "ls"             => "List {path}"
-        "web_fetch"      => "Fetch {arg(a, "url")}"
-        "web_search"     => "Search the web for {clip(arg(a, "query"), 60)}"
-        "todo"           => "Update the todo list"
-        "report_problem" => "Report a problem: {clip(arg(a, "summary"), 80)}"
-        "task"           => "Subagent: {clip(jsonx.get_str(a, "description") or arg(a, "prompt"), 80)}"
-        _                => call.name
+        "read"             => "Read {path}"
+        "write"            => "Write {path}"
+        "edit"             => "Edit {path}"
+        "hashline_edit"    => "Edit {path}"
+        "resolve_conflict" => "Resolve conflict in {path}"
+        "bash"             => "Run: {clip(arg(a, "command"), 100)}"
+        "python"           => "Run Python: {clip(arg(a, "code"), 100)}"
+        "grep"             => "Search for {clip(arg(a, "pattern"), 60)}"
+        "find"             => "Find {clip(arg(a, "pattern"), 60)}"
+        "ls"               => "List {path}"
+        "web_fetch"        => "Fetch {arg(a, "url")}"
+        "web_search"       => "Search the web for {clip(arg(a, "query"), 60)}"
+        "todo"             => "Update the todo list"
+        "report_problem"   => "Report a problem: {clip(arg(a, "summary"), 80)}"
+        "task"             => "Subagent: {clip(jsonx.get_str(a, "description") or arg(a, "prompt"), 80)}"
+        _                  => call.name
     }
 }
 
@@ -219,7 +220,8 @@ pub fn tool_locations_for(call: types.ToolCall, cwd: str, windows: bool) -> List
     if call.name == "read"
         || call.name == "write"
         || call.name == "edit"
-        || call.name == "hashline_edit" {
+        || call.name == "hashline_edit"
+        || call.name == "resolve_conflict" {
         if let some(p) = jsonx.get_str(a, "path") {
             let o = jsonx.obj()
             o.str("path", native_path_for(support.resolve_for(cwd, p, windows), windows))

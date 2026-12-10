@@ -211,7 +211,7 @@ an unknown `/name` is sent unchanged. `mora config` lists everything that was di
 Other sections: `web_search` (see [web_search tool](#web_search-tool)), `web_fetch` (`allow_private`, see [web_fetch tool](#web_fetch-tool)),
 `sandbox` (see [Sandbox](#sandbox)), `python` (see [Python kernel](#python-kernel-python-tool)), `env` (see [Secrets in child processes](#secrets-in-child-processes-and-redaction)), `notify`
 and `pricing` (see [Notify and usage](#notify-and-usage)), `lsp`, `models` (see [Model roles](#model-roles)), `advisor`, `review` (`{"model": "p/m"}`, see [Review](#review)), `vision`,
-`orchestrator`, `compaction`, `permissions` (see [Permissions](#permissions)).
+`orchestrator`, `compaction`, `permissions` (see [Permissions](#permissions)). `tui` (`show_thinking`, `diff_preview`: see [Interactive mode](#interactive-mode)).
 
 `/provider` in the interactive UI edits this file for you: pick a provider and a model (saved as
 `default_model`), or add a custom provider with a short form (id, wire, base URL, the *name* of the
@@ -344,10 +344,25 @@ only the status line above the input box shows it.
 | Tab | complete `/command` or `@file` |
 | Shift+Tab | cycle the permission mode: default, accept edits, plan (shown in the footer) |
 | Up / Down, PageUp / PageDown, Home / End | in a menu or picker: move the selection (Home / End only in pickers, they keep moving the cursor in the `/` and `@` menus); typing filters (fuzzy), Enter picks, Esc closes |
+| Ctrl+P, Alt+P | switch the model: next / previous of the ring (the default role's chain, then the models you used recently in this project; kept in `$MORA_HOME/state/model_mru.json`, five per project). A hint line shows the new model. Shift+Ctrl+P is not distinguishable from Ctrl+P on most terminals, so Alt+P goes back (a terminal with Kitty keys also sends Shift+Ctrl+P as "back"). Idle only |
 | Ctrl+T | show/hide thinking (committed in full for later turns) |
 | Ctrl+G, `/editor` | edit the message in `$VISUAL`, else `$EDITOR`, else `vi` (`notepad` on Windows); the text comes back into the input box when the editor exits 0 (refused in panels, questions, while typing an API key and while a run, `!cmd` or /compact is in progress) |
 | Ctrl+Z | suspend mora like a shell job (`fg` continues, and the screen is repainted); not available on Windows |
 | Ctrl+A/E, Alt+B/F, Ctrl+W, Ctrl+U/K, Alt+Backspace | editing |
+
+Edit previews: when `write`, `edit`, `hashline_edit` or `resolve_conflict` finish, the committed line is
+followed by a compact diff of what changed (the file's own diff, not the arguments): `╭─ path  +N −M`, the
+first 8 changed lines on a numbered gutter in leaf and rose, and `… N more`. `tui.diff_preview: false` in
+`config.json` (or the Diff preview row of `/settings`) keeps the line alone. The permission prompt of an
+edit shows the same change before it runs, computed from the file as it is now (`write`: against the
+current file, `edit`: the file after the replacement, `hashline_edit`: the file after the patch); the
+first lines are under the question and `e` opens the whole diff (PageUp / PageDown scroll). A file a
+`Read` deny rule covers is not read for this, and the safety reviewer of `smart` mode does not get the diff.
+
+Other commands: `/export [path]` writes the conversation (`.md`, `.html`, `.jsonl`; Markdown without an
+extension, `mora-session-<id>.md` without a path), `/annotate <note>` pins a note the model sees with
+your next message (`/annotate` lists, `/annotate -d N` deletes), `/fresh` starts a new provider session
+id, and `/conflicts` lists the files `git` reports as unmerged.
 
 Large pastes (more than 10 lines or 1000 characters) show as `[paste #1 +42 lines]` and are
 expanded when sent. Images show as `[image #1 name.png]` (see Images).
@@ -1079,6 +1094,50 @@ Read a promising result with `web_fetch`. Backends (`tools/web_search.colibri`):
 `$MORA_HOME/config.json`: `{"web_search": {"provider": "auto", "enabled": true}}`; `"enabled": false`
 removes the tool, an unknown provider is a config error. 20 s timeout, the abort handle cancels the
 request, it runs in parallel with other tools. The planner of orchestrator mode may use it by default.
+
+### Merge conflicts
+
+`read` of a file that has conflict markers (`<<<<<<<`, `=======`, `>>>>>>>`, and the `|||||||` base
+section of `merge.conflictStyle=diff3`) ends with a numbered list of the hunks (`hunk 2: lines 40-52,
+ours (HEAD) 3 lines, theirs (topic) 5 lines`). The `resolve_conflict` tool rewrites one hunk:
+`{"path": "src/a.rs", "hunk": 2, "take": "ours" | "theirs" | "base" | "both" | "custom", "text": "..."}`
+(`both` is ours then theirs, `base` needs a diff3 file, `custom` needs `text`). Hunks renumber as they are
+resolved, so the result says how many remain. It is an `Edit` for the permission engine (rules,
+`accept_edits`, plan mode, protected paths), checkpoints the file like `edit`, shows its diff in the
+transcript, gets the LSP diagnostics of an edit, and is in both tool presets and both edit modes. Look for
+the files with `/conflicts` (`git diff --name-only --diff-filter=U`).
+
+### Session export
+
+`/export [path]` in the interactive UI and `mora sessions export <id|latest|file> [--format md|html|jsonl]
+[--out FILE|-]` write the active branch of a session: your messages, the answers, every tool call as a
+collapsed block (arguments and the first 40 lines of the result) and the notes you pinned. Secrets are
+masked as everywhere else. `html` is one self-contained page (inline style in the UI's Neon blackberry
+palette, no scripts, no external assets or links); `md` uses `<details>` for the tool calls; `jsonl` is
+the entries in the session file's format. `<id>` is the 8-digit id from the session's file name or a
+prefix of it. There is no upload or share link: the export is a file.
+
+### Annotations and `/fresh`
+
+`/annotate <note>` stores the note in the session (a `custom` entry, so `--continue`, `/fork` and
+`/resume` keep it) and shows it to the model once, in a `<system-reminder>` before your next message;
+it then stays in the conversation like any message. `/annotate` lists the notes, `/annotate -d N`
+deletes one (a note the model has already seen stays in what it was told). Notes appear in exports.
+
+`/fresh` keeps the conversation and gives the provider a new session id: mora sets the session header
+(`x-opencode-session`, see Prompt-cache routing) to a one-off value for the rest of the run, for the main
+agent and its subagents. A provider that keys its cache or sticky stream on that header starts clean: the
+next call does not reuse a stuck stream, and it is a cache miss (the whole prompt is processed and billed
+uncached once, then cached again under the new id). It does nothing for providers without the header.
+
+### Shell completions
+
+`mora completions bash|zsh|fish|powershell` prints a completion script for the subcommands, the flags
+(generated from the CLI's own flag table, so new flags show up) and the fixed values of a few of them
+(`--wire`, `--edit-mode`, `--tools`, `--permission-mode`, `--advisor-every`). Models are not completed.
+Examples: `source <(mora completions bash)`, `mora completions zsh > ~/.zfunc/_mora`,
+`mora completions fish > ~/.config/fish/completions/mora.fish`, and for PowerShell add
+`mora completions powershell | Out-String | Invoke-Expression` to `$PROFILE`.
 
 ### Lean tool preset
 

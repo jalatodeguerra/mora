@@ -7,6 +7,7 @@ import ai.history
 import ai.request
 import ai.types
 import agent.advisor
+import agent.annotations
 import agent.budget
 import agent.checkpoint
 import agent.compaction
@@ -225,6 +226,8 @@ pub class Agent {
     last_tracker: budget.Tracker? = none
     /// Problems the model reported with `report_problem` in the current run.
     problems: List[events.ProblemReport] = []
+    /// The user's pinned notes (`/annotate`).
+    notes: List[annotations.Note] = []
 }
 
 impl Agent {
@@ -268,6 +271,7 @@ impl Agent {
             none    => self.todos.load(json.Value.list([]))
         }
         self.fired_rules = r.rules
+        self.notes = annotations.from_entries(entries)
         for e in entries {
             if e.kind == store.KIND_CUSTOM
                 && (jsonx.get_str(e.data, "custom_type") or "") == vision.CUSTOM_TYPE {
@@ -279,6 +283,69 @@ impl Agent {
             }
         }
         return ok(self.history.len())
+    }
+
+    /// The pinned notes, oldest first.
+    pub fn notes(self) -> List[annotations.Note] => self.notes
+
+    /// Pins a note to the conversation: it is stored in the session now and shown to the model
+    /// before the next prompt. Returns how many notes there are.
+    pub fn annotate(self, text: str) -> Result[int] {
+        let id = self.cfg.store.append(
+            store.Entry {
+                id: "",
+                parent_id: self.last_id,
+                kind: store.KIND_CUSTOM,
+                data: annotations.data(annotations.TYPE, text),
+            },
+        )?
+        self.last_id = some(id)
+        self.notes.push(annotations.Note { id: id, text: text })
+        return ok(self.notes.len())
+    }
+
+    /// Removes note `n` (1-based). A note the model has seen stays in what it was told before.
+    pub fn delete_note(self, n: int) -> Result[annotations.Note] {
+        if n < 1 || n > self.notes.len() {
+            return err("no note {n} (there are {self.notes.len()})")
+        }
+        let note = self.notes[n - 1]
+        let id = self.cfg.store.append(
+            store.Entry {
+                id: "",
+                parent_id: self.last_id,
+                kind: store.KIND_CUSTOM,
+                data: annotations.data(annotations.DELETE_TYPE, note.id),
+            },
+        )?
+        self.last_id = some(id)
+        self.notes.remove(n - 1)
+        return ok(note)
+    }
+
+    /// Records the reminder that shows the undelivered notes, before the prompt of the turn.
+    fn deliver_notes(self) -> Result[()] {
+        let due = annotations.pending(self.notes)
+        if due.is_empty() {
+            return ok(())
+        }
+        self.record(types.Message.user(annotations.reminder(due)))?
+        let id = self.cfg.store.append(
+            store.Entry {
+                id: "",
+                parent_id: self.last_id,
+                kind: store.KIND_CUSTOM,
+                data: annotations.data(
+                    annotations.SENT_TYPE,
+                    due.map(fn(n) => n.id).join(","),
+                ),
+            },
+        )?
+        self.last_id = some(id)
+        for n in due {
+            n.sent = true
+        }
+        return ok(())
     }
 
     /// The user messages of the active branch, newest first: the points `rewind` can return to.
@@ -935,6 +1002,9 @@ impl Agent {
                     )
                 }
             }
+        }
+        self.deliver_notes() or |e| {
+            return self.finish(st, types.StopReason.Error, some("cannot save message: {e}"))
         }
         let mut prompt_context = ""
         match self.cfg.hooks.on_prompt(prompt) {
