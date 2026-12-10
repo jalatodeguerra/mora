@@ -54,6 +54,20 @@ const IMAGE_MARKERS = [
     "text-only",
 ]
 
+const TOOLS_MARKERS = [
+    "does not support tools",
+    "doesn't support tools",
+    "does not support tool",
+    "tools are not supported",
+    "tool use is not supported",
+    "tool calling is not supported",
+    "tool_choice",
+    "tool choice",
+    "tool-call-parser",
+    "tools param",
+    "tools is not supported",
+]
+
 const TRANSIENT_MARKERS = ["overloaded", "rate limit", "rate_limit", "try again", "temporarily"]
 
 /// Whether an error message says the prompt did not fit the context window.
@@ -86,6 +100,27 @@ pub fn explain_images(message: str) -> str {
     return message
 }
 
+/// Whether an error message says the model or server does not take OpenAI tool definitions
+/// (Ollama: `... does not support tools`; vLLM: `"auto" tool choice requires
+/// --enable-auto-tool-choice and --tool-call-parser`; llama.cpp: `tools param requires --jinja`).
+pub fn is_tools_unsupported(message: str) -> bool {
+    let low = message.to_lower()
+    for m in TOOLS_MARKERS {
+        if low.contains(m) {
+            return true
+        }
+    }
+    return false
+}
+
+/// `message`, with a plain explanation put in front when the server refused tool calling.
+pub fn explain_tools(message: str) -> str {
+    if is_tools_unsupported(message) {
+        return "this model or server does not support tool calling, which mora needs: pick a model with tool support (Ollama: one tagged `tools`), start llama.cpp with --jinja, or vLLM with --enable-auto-tool-choice and a --tool-call-parser ({message})"
+    }
+    return message
+}
+
 /// Whether an HTTP status is worth retrying.
 pub fn is_retryable_status(status: int) -> bool {
     return status == 408 || status == 409 || status == 425 || status == 429 || status >= 500
@@ -94,7 +129,7 @@ pub fn is_retryable_status(status: int) -> bool {
 /// Classifies a non-2xx HTTP response. The provider's JSON error message is extracted when the
 /// body has one.
 pub fn from_http(status: int, body: str) -> ApiError {
-    let message = explain_images(extract_message(body, status))
+    let message = explain_tools(explain_images(extract_message(body, status)))
     let overflow = is_context_overflow(message) || (status == 413)
     return ApiError {
         status: status,
@@ -186,7 +221,7 @@ pub fn from_transport(message: str) -> ApiError {
 
 /// An error event received inside a stream; `kind` is the provider's error type if any.
 pub fn from_stream(raw_message: str, kind: str) -> ApiError {
-    let message = explain_images(raw_message)
+    let message = explain_tools(explain_images(raw_message))
     let overflow = is_context_overflow(message)
     let low = "{kind} {message}".to_lower()
     let mut transient = false

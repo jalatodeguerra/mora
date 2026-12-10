@@ -25,6 +25,8 @@ $ colibri run . -- -p "And now add docs" --continue              # resume the la
 $ colibri run . -- -p "..." --json                               # events as JSON lines
 $ colibri run . -- models opencode-go                            # list a provider's models (--all adds embedding models, -v names)
 $ colibri run . -- models command-code                          # ids differ per provider: check before using one
+$ colibri run . -- -p "..." --model ollama/qwen2.5-coder:14b      # a local server (see Local models)
+$ colibri run . -- login openrouter                              # sign in with the browser (see Login); `logout PROVIDER` removes a key
 $ colibri run . -- usage --since 7d                             # tokens and estimated cost by model and by day (--json for JSON)
 $ colibri build . -o mora && ./mora -p "..."                      # one executable
 ```
@@ -360,7 +362,7 @@ arrive, a provider that fails shows a dim error row. Type to filter, or type `pr
 press Enter when nothing matches to use an id by hand. The advisor picker has an `off` row first
 (it removes `advisor.model`).
 
-Commands (type `/` for the menu): `/model` (picker; or `/model provider/id`), `/provider` (picker of
+Commands (type `/` for the menu): `/model` (picker; or `/model provider/id`), `/login` and `/logout` (credentials, see [Login](#login)), `/provider` (picker of
 providers with wire, base URL and key status, then of its models; the choice is saved as `default_model`
 in `config.json`; "+ Add a custom provider…" runs a form, Esc cancels it; `/provider remove ID` for
 providers of `config.json`), `/settings` (interactive panel of the settings saved in `config.json`: Up/Down select,
@@ -1675,6 +1677,7 @@ Providers are data (`ai/providers.colibri`, `ProviderSpec`):
 | `opencode-go` | OpenAI `…/inference/go/openai/v1/chat/completions`, Anthropic `…/inference/go/anthropic/v1/messages` | `OPENCODE_API_KEY` (Bearer), else the OpenCode CLI's `auth.json` (see below) | sends `User-Agent: mora/0.1.0` and a stable `x-opencode-session: <session id>`; model ids containing `claude` use the Anthropic wire |
 | `command-code` | `…/provider/v1/chat/completions`, `…/provider/v1/messages` | `COMMAND_CODE_API_KEY` or `COMMANDCODE_API_KEY`, else `~/.commandcode/auth.json` | wire chosen from `GET /models` `supported_endpoints` (once per run, cached), `claude` models fall back to `/messages` |
 | `openrouter` | OpenAI `https://openrouter.ai/api/v1/chat/completions`, catalog `…/api/v1/models` (`context_length`) | `OPENROUTER_API_KEY`, else the `openrouter` entry of the OpenCode CLI's `auth.json` | model ids are `openrouter/<vendor>/<model>` (e.g. `openrouter/anthropic/claude-sonnet-4.5`); sends the app-attribution headers `HTTP-Referer: https://github.com/jalatodeguerra/mora` and `X-Title: mora`; explicit `cache_control` breakpoints are sent (OpenRouter passes them to Anthropic and Gemini models, others cache on their own); cache reads/writes come from `prompt_tokens_details.cached_tokens` / `cache_write_tokens`, reasoning from `delta.reasoning` |
+| `ollama`, `lmstudio`, `llamacpp`, `vllm`, `litellm` | OpenAI-compatible, local (see [Local models](#local-models)) | none needed; optional `OLLAMA_API_KEY`, `LMSTUDIO_API_KEY`, `LLAMACPP_API_KEY`, `VLLM_API_KEY`, `LITELLM_API_KEY` | model ids are `ollama/qwen2.5-coder:14b`; no cache-routing headers |
 | any (`--base-url`, `config.json`) | OpenAI-compatible or Anthropic-compatible | optional env var | Anthropic-compatible uses `x-api-key` |
 
 **OpenCode CLI credentials.** When `OPENCODE_API_KEY` is unset, `opencode-go` reads the key from the
@@ -1706,6 +1709,78 @@ back-off). State is per process. `-v` prints a line per rotation (`mora: key …
 (HTTP 429), cooling down 30s; rotating to key …wxyz`), showing the last four characters only; in the
 interactive UI the line is shown as a warning. `/provider` shows `· N keys` and offers `Add another key…`
 next to `Set API key…` (typed hidden, saved to `auth.json`; keys are never displayed in full).
+
+### Local models
+
+Five presets talk to servers on your machine or network. None needs a key (an optional one is sent as
+`Authorization: Bearer` when set), and none gets the cache-routing headers of the hosted providers.
+
+| id | default base URL | base URL from the environment | notes |
+| --- | --- | --- | --- |
+| `ollama` | `http://localhost:11434` (OpenAI endpoints under `/v1`) | `OLLAMA_HOST` (`host`, `host:port`, `:port`, `0.0.0.0`, `http://host:port`), else `OLLAMA_BASE_URL` | models from `/api/tags`; window from `/api/show` |
+| `lmstudio` | `http://localhost:1234/v1` | `LMSTUDIO_BASE_URL` | |
+| `llamacpp` | `http://localhost:8080/v1` | `LLAMACPP_BASE_URL` (or `LLAMA_CPP_BASE_URL`) | start `llama-server` with `--jinja` for tool calling |
+| `vllm` | `http://localhost:8000/v1` | `VLLM_BASE_URL` | `max_model_len` is the window; needs `--enable-auto-tool-choice` and a `--tool-call-parser` |
+| `litellm` | `http://localhost:4000/v1` | `LITELLM_BASE_URL` (or `LITELLM_PROXY_API_BASE`) | `LITELLM_API_KEY` / `LITELLM_MASTER_KEY` when the proxy has one |
+
+```
+mora --model ollama/qwen2.5-coder:14b -p "explain this repo"
+OLLAMA_HOST=gpu-box:11434 mora models ollama     # what that server has installed
+```
+
+A URL without a path gets `/v1` (except Ollama's). `config.json` overrides the environment: an entry
+with the preset's `id` and no `wire` changes just the preset (everything else about it stays):
+
+```json
+{"providers": [{"id": "ollama", "base_url": "http://gpu-box:11434", "context_window": 32768}]}
+```
+
+`base_url` may be left out (the environment or the default applies), `api_key_env` names one more variable
+for the optional key, and `context_window` sets the window of every model of that provider. With a `wire`
+the entry is a plain custom provider as before. Provider base URLs are your configuration and always
+allowed; the `web_fetch` guard against `localhost` is separate and unchanged.
+
+**Models.** `/model`, `/provider` and `mora models <id>` list what the server has: Ollama's
+`/api/tags` first, then the OpenAI-style `/models` that every preset serves. The request has a one second
+timeout and the list is cached for the run; nothing waits for it at startup. A local server that is not
+running is left out of the all-models picker (pick it from `/provider` to see the reason), and a
+model id you type is always accepted.
+
+**Context window.** For `ollama` mora asks `POST /api/show` (one second at most, once per model and run): the
+model's `num_ctx` parameter when it has one, else `OLLAMA_CONTEXT_LENGTH` when set in mora's environment, else the
+`<arch>.context_length` of `model_info`. vLLM and LM Studio report theirs in the model list. Otherwise a
+conservative 32768 tokens is assumed (or the global `context_window`). Precedence: `context_windows` entry of
+the model, the provider's `context_window`, what the server said, the global `context_window`, 32768. Note that
+Ollama's OpenAI endpoint cannot set `num_ctx` per request: it runs each model with the server's context length
+(`OLLAMA_CONTEXT_LENGTH`, or a `PARAMETER num_ctx` in the Modelfile), so set that to what you want mora to use.
+
+**Tool calling.** mora needs OpenAI-style tools. Many local models support them, some do not. When a server
+refuses them (`... does not support tools`, `"auto" tool choice requires --enable-auto-tool-choice`, llama.cpp's
+`--jinja` requirement), mora prints a plain message naming the fix instead of the raw error.
+
+### Login
+
+`mora login [PROVIDER]` and `/login [PROVIDER]` (interactive UI) add credentials; `mora logout PROVIDER` and
+`/logout PROVIDER` remove them. Without a provider they list the providers (the UI opens a picker).
+
+- **API keys** (every provider: `opencode-go`, `command-code`, `openrouter`, custom ones, and the optional keys of
+  the local presets): the key is typed hidden (or piped on stdin: `echo $KEY | mora login opencode-go`) and saved
+  in `<MORA_HOME>/auth.json` like `/provider` → `Set API key…`; it is never printed. In the UI `/login ID`
+  starts the same hidden entry.
+- **OpenRouter** signs in with its OAuth PKCE flow for apps
+  ([docs](https://openrouter.ai/docs/use-cases/oauth-pkce)): mora starts a listener on `127.0.0.1` (a free port),
+  opens `https://openrouter.ai/auth?callback_url=http://localhost:PORT/callback&code_challenge=…&code_challenge_method=S256`
+  (printed too, in case no browser starts), waits up to 5 minutes for the redirect, then `POST`s the code and
+  the PKCE verifier to `https://openrouter.ai/api/v1/auth/keys` and saves the key it returns. The verifier is a
+  fresh 256-bit random value, the state is checked, and the key comes back over HTTPS only. `--no-browser` only
+  prints the URL; `--manual` (`/login openrouter manual`) skips the listener for machines the browser cannot reach
+  (SSH, containers): OpenRouter's page shows a code, you paste it. The same fallback is used when no listener can
+  start. `--paste-key` (`/login openrouter key`) pastes a key instead. In the UI `/login cancel` ends the wait.
+- **Claude and ChatGPT subscriptions are not supported.** Anthropic and OpenAI do not allow subscription tokens
+  (Claude Pro/Max, ChatGPT Plus/Pro) in third-party tools, so `mora login anthropic` and `mora login openai` only
+  explain that API keys are what works (use an API key with `--base-url`, or OpenRouter for those models).
+- **Logout** removes the keys mora saved for the provider (the UI asks first); keys from environment variables or
+  other tools' auth files stay, and mora says when the provider still has one.
 
 ### Windows
 
