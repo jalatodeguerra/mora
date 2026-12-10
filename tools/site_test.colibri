@@ -1,0 +1,438 @@
+import httpd
+import json
+import url
+import agent.tool
+import tools.site
+import tools.site_all
+import tools.site_arxiv
+import tools.site_crates
+import tools.site_github
+import tools.site_hn
+import tools.site_npm
+import tools.site_pypi
+import tools.site_reddit
+import tools.site_stackex
+import tools.web_fetch
+import util.abort
+
+const TOKEN = "ghp_testtoken1234567890"
+
+const REPO = r#"{"full_name":"octo/hello","description":"Says hello","stargazers_count":42,"forks_count":3,"open_issues_count":7,"language":"Rust","license":{"spdx_id":"MIT"},"default_branch":"main","homepage":"https://hello.dev","topics":["cli","greeting"],"archived":false,"pushed_at":"2024-05-01T10:00:00Z"}"#
+const README = "# Hello\n\nInstall with cargo."
+const ISSUE = r#"{"number":5,"title":"Crash on start","state":"open","user":{"login":"alice"},"labels":[{"name":"bug"}],"comments":2,"created_at":"2024-04-01T00:00:00Z","body":"It crashes.\n\nSteps: run it."}"#
+const PULL_ISSUE = r#"{"number":6,"title":"Fix crash","state":"closed","user":{"login":"bob"},"labels":[],"comments":0,"created_at":"2024-04-02T00:00:00Z","body":"Fixes #5","pull_request":{"url":"x"}}"#
+const PULL = r#"{"merged":true,"draft":false,"head":{"label":"bob:fix"},"base":{"label":"octo:main"},"changed_files":3,"additions":10,"deletions":2,"commits":1}"#
+const COMMENTS = r#"[{"user":{"login":"carol"},"created_at":"2024-04-03T00:00:00Z","body":"Same here."},{"user":null,"created_at":"2024-04-04T00:00:00Z","body":"Me too."}]"#
+const GIST = r#"{"description":"a gist","files":{"a.py":{"content":"print(1)\n"},"b.txt":{"content":"two"}}}"#
+const NPM = r##"{"name":"left-pad","dist-tags":{"latest":"1.3.0","next":"2.0.0-beta"},"time":{"1.3.0":"2018-03-14T10:00:00.000Z"},"readme":"# left-pad\n\nPads strings.","versions":{"1.3.0":{"description":"String left pad","license":"WTFPL","homepage":"https://x.test/lp","repository":{"url":"git+https://github.com/o/lp.git"},"keywords":["pad"],"dependencies":{"a":"^1","b":"^2"}}}}"##
+const PYPI = r##"{"info":{"name":"requests","version":"2.31.0","summary":"HTTP for humans","license":"Apache-2.0","requires_python":">=3.7","author":"Kenneth","project_urls":{"Source":"https://github.com/psf/requests"},"requires_dist":["urllib3<3"],"description":"# Requests\n\nPython HTTP."},"urls":[{"upload_time":"2023-05-22T15:12:44"}]}"##
+const CRATE = r#"{"crate":{"name":"serde","max_version":"1.0.200","max_stable_version":"1.0.200","description":"Serialization framework","downloads":1000,"recent_downloads":50,"repository":"https://github.com/serde-rs/serde","documentation":"https://docs.rs/serde"},"versions":[{"num":"1.0.200","license":"MIT OR Apache-2.0"},{"num":"1.0.199","license":"MIT"}]}"#
+const CRATE_README = "<h1>Serde</h1><p>Derive <b>things</b>.</p>"
+const ARXIV = r#"<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom"><title type="html">ArXiv Query</title>
+<entry><id>http://arxiv.org/abs/1706.03762v7</id><updated>2023-08-02T00:41:18Z</updated><published>2017-06-12T17:57:34Z</published>
+<title>Attention Is
+ All You Need</title><summary>  The dominant sequence models &amp; more.
+ We propose the Transformer.</summary>
+<author><name>Ashish Vaswani</name></author><author><name>Noam Shazeer</name></author>
+<arxiv:doi xmlns:arxiv="http://arxiv.org/schemas/atom">10.5555/3295222</arxiv:doi>
+<link href="http://arxiv.org/abs/1706.03762v7" rel="alternate" type="text/html"/><link title="pdf" href="http://arxiv.org/pdf/1706.03762v7" rel="related" type="application/pdf"/>
+<category term="cs.CL" scheme="http://arxiv.org/schemas/atom"/><category term="cs.LG" scheme="http://arxiv.org/schemas/atom"/></entry></feed>"#
+const ARXIV_ERR = r#"<feed xmlns="http://www.w3.org/2005/Atom"><title>ArXiv Query</title><entry><title>Error</title><summary>incorrect id format</summary></entry></feed>"#
+const SE_Q = r#"{"items":[{"question_id":11,"title":"How do I &quot;exit&quot; Vim?","body":"<p>I am <b>stuck</b>.</p>","score":99,"creation_date":1262304000,"tags":["vim"],"answer_count":2,"accepted_answer_id":22,"owner":{"display_name":"newbie"}}]}"#
+const SE_A = r#"{"items":[{"answer_id":33,"score":500,"body":"<p>Top voted.</p>","owner":{"display_name":"guru"}},{"answer_id":22,"score":40,"body":"<p>Type <code>:q</code>.</p>","owner":{"display_name":"helper"}}]}"#
+const REDDIT = r#"[{"data":{"children":[{"data":{"title":"Rust is fun","subreddit":"rust","author":"ferris","score":120,"num_comments":2,"is_self":true,"selftext":"Discuss.","url":"https://reddit.com/x"}}]}},{"data":{"children":[{"data":{"author":"a","score":10,"body":"Agreed.","replies":{"data":{"children":[{"data":{"author":"b","score":3,"body":"Me too.","replies":""}}]}}}},{"data":{"author":"c","score":2,"body":"Hmm.","replies":""}}]}}]"#
+const HN_STORY = r#"{"id":123,"type":"story","by":"pg","score":300,"title":"Show HN: Mora","url":"https://mora.dev","descendants":3,"kids":[201,202]}"#
+const HN_C1 = r#"{"id":201,"by":"dang","text":"First <i>comment</i>.","kids":[301]}"#
+const HN_C2 = r#"{"id":202,"deleted":true}"#
+const HN_C3 = r#"{"id":301,"by":"reply","text":"A reply."}"#
+
+fn guard(server: httpd.Server, seconds: float) {
+    wait(seconds)
+    server.stop(0.0)
+}
+
+fn client(server: httpd.Server, body: fn(str)) {
+    defer server.stop(0.0)
+    body("http://{server.addr()}")
+}
+
+fn json_ok(text: str) -> Result[httpd.Response] => ok(
+    httpd.bytes(200, text.to_bytes(), "application/json"),
+)
+
+/// Runs `body(base)` against a local mock of every site API; `seen` collects the request paths and
+/// the Authorization header of each (`path|auth`).
+fn with_server(seen: List[str], body: fn(str)) {
+    let router = httpd.Router()
+    router.get(
+        "/github/repos/:o/:r",
+        fn(req) {
+            seen.push("{req.path}|{req.header("authorization") or ""}")
+            if (req.header("authorization") or "") != "Bearer {TOKEN}" {
+                return ok(httpd.text(401, "bad credentials"))
+            }
+            return json_ok(REPO)
+        },
+    )
+    router.get("/github/repos/:o/:r/readme", fn(req) => ok(httpd.text(200, README)))
+    router.get(
+        "/github/repos/:o/:r/issues/:n",
+        fn(req) => json_ok(if req.param("n") == some("5") { ISSUE } else { PULL_ISSUE }),
+    )
+    router.get("/github/repos/:o/:r/pulls/:n", fn(req) => json_ok(PULL))
+    router.get("/github/repos/:o/:r/issues/:n/comments", fn(req) => json_ok(COMMENTS))
+    router.get("/github/gists/:id", fn(req) => json_ok(GIST))
+    router.get(
+        "/raw/:o/:r/*rest",
+        fn(req) => ok(httpd.text(200, "l1\nl2\nl3\nl4\nl5\n")),
+    )
+    router.get("/npm/:name", fn(req) => json_ok(NPM))
+    router.get("/pypi/pypi/:name/json", fn(req) => json_ok(PYPI))
+    router.get("/crates/api/v1/crates/:name", fn(req) => json_ok(CRATE))
+    router.get(
+        "/crates/api/v1/crates/:name/:ver/readme",
+        fn(req) => ok(httpd.html(200, CRATE_README)),
+    )
+    router.get(
+        "/arxiv/api/query",
+        fn(req) {
+            let id = req.query_value("id_list") or ""
+            return ok(
+                httpd.bytes(
+                    200,
+                    (if id == "9999.99999" { ARXIV_ERR } else { ARXIV }).to_bytes(),
+                    "application/atom+xml",
+                ),
+            )
+        },
+    )
+    router.get(
+        "/stackex/2.3/questions/:id",
+        fn(req) {
+            if (req.query_value("site") or "") != "stackoverflow" {
+                return ok(httpd.text(400, "bad site"))
+            }
+            return json_ok(SE_Q)
+        },
+    )
+    router.get("/stackex/2.3/questions/:id/answers", fn(req) => json_ok(SE_A))
+    router.get("/reddit/r/:s/comments/:id/:slug", fn(req) => json_ok(REDDIT))
+    router.get(
+        "/hn/v0/item/:file",
+        fn(req) {
+            let f = req.param("file") or ""
+            let text = match f {
+                "123.json" => HN_STORY
+                "201.json" => HN_C1
+                "202.json" => HN_C2
+                "301.json" => HN_C3
+                _          => "null"
+            }
+            return json_ok(text)
+        },
+    )
+    let server = httpd.listen("127.0.0.1:0").expect("listen")
+    let group = CoGroup()
+    group.go(guard(server, 60.0))
+    group.go(client(server, body))
+    server.serve(router.handler()).expect("serve")
+    group.cancel()
+}
+
+fn fetch_site(
+    base: str,
+    u: str,
+    max_chars: int = 20000,
+    blocked: fn(str) -> str? = fn(x) => none,
+) -> tool.ToolResult {
+    let t = web_fetch.WebFetchTool { allow_private: true, site_base: base, site_token: some(TOKEN) }
+    let ctx = tool.ToolContext { cwd: ".", abort: abort.Abort.new(), url_blocked: blocked }
+    let args = json.parse("\{\"url\":\"{u}\",\"max_chars\":{max_chars},\"timeout\":5\}")
+        .expect("json")
+    return t.run(args, ctx).expect("runs")
+}
+
+fn parsed(u: str) -> url.Url => url.parse(u).expect("url")
+
+test "url matchers pick out the packages, papers and threads" {
+    assert_eq(
+        site_npm.parse(parsed("https://www.npmjs.com/package/left-pad")),
+        some(("left-pad", none)),
+    )
+    assert_eq(
+        site_npm.parse(parsed("https://npmjs.com/package/@types/node/v/20.1.0")),
+        some(("@types/node", some("20.1.0"))),
+    )
+    assert_eq(site_npm.parse(parsed("https://npmjs.com/search?q=x")), none)
+    assert_eq(site_npm.registry_path("@types/node"), "/@types%2fnode")
+    assert_eq(
+        site_pypi.parse(parsed("https://pypi.org/project/requests/2.31.0/")),
+        some(("requests", some("2.31.0"))),
+    )
+    assert_eq(site_pypi.parse(parsed("https://pypi.org/simple/requests/")), none)
+    assert_eq(site_crates.parse(parsed("https://crates.io/crates/serde")), some(("serde", none)))
+    assert_eq(
+        site_crates.parse(parsed("https://crates.io/crates/serde/1.0.1")),
+        some(("serde", some("1.0.1"))),
+    )
+    assert_eq(site_arxiv.parse(parsed("https://arxiv.org/abs/1706.03762v7")), some("1706.03762v7"))
+    assert_eq(site_arxiv.parse(parsed("https://arxiv.org/pdf/1706.03762.pdf")), some("1706.03762"))
+    assert_eq(
+        site_arxiv.parse(parsed("https://arxiv.org/abs/hep-th/9901001")),
+        some("hep-th/9901001"),
+    )
+    assert_eq(site_arxiv.parse(parsed("https://arxiv.org/list/cs.CL/recent")), none)
+    assert_eq(site_arxiv.parse(parsed("https://arxiv.org/abs/not-an-id")), none)
+    assert_eq(
+        site_stackex.parse(parsed("https://stackoverflow.com/questions/11/how-do-i")),
+        some(("stackoverflow", 11)),
+    )
+    assert_eq(site_stackex.parse(parsed("https://math.stackexchange.com/q/77")), some(("math", 77)))
+    assert_eq(site_stackex.parse(parsed("https://stackoverflow.com/users/1/x")), none)
+    assert_eq(site_stackex.parse(parsed("https://example.com/questions/1")), none)
+    assert_eq(
+        site_reddit.parse(parsed("https://old.reddit.com/r/rust/comments/abc/t/")),
+        some("/r/rust/comments/abc/t"),
+    )
+    assert_eq(site_reddit.parse(parsed("https://www.reddit.com/r/rust/")), none)
+    assert_eq(site_hn.parse(parsed("https://news.ycombinator.com/item?id=123")), some(123))
+    assert_eq(site_hn.parse(parsed("https://news.ycombinator.com/news")), none)
+}
+
+test "github urls: only repositories, files, issues, pulls and gists are handled" {
+    let env = site.Env { get: fn(u, h) => err("no network in this test") }
+    for u in [
+        "https://github.com/features/actions",
+        "https://github.com/octo",
+        "https://github.com/octo/hello/actions/runs/1",
+        "https://example.com/octo/hello",
+        "https://github.com/octo/hello/issues/notanumber",
+    ] {
+        assert(site_github.read(env, parsed(u)).is_none(), u)
+    }
+    assert(
+        site_github.read(env, parsed("https://github.com/octo/hello")).expect("handled").is_err(),
+    )
+    assert_eq(site_github.line_range(some("L2-L4")), some((2, 4)))
+    assert_eq(site_github.line_range(some("L7")), some((7, 7)))
+    assert_eq(site_github.line_range(some("L9-L2")), none)
+    assert_eq(site_github.line_range(some("section")), none)
+    assert_eq(site_github.line_range(none), none)
+}
+
+test "github: repository, file lines, issue, pull request and gist; the token is sent and never shown" {
+    let seen: List[str] = []
+    with_server(
+        seen,
+        fn(base) {
+            let repo = fetch_site(base, "https://github.com/octo/hello")
+            assert(!repo.is_error)
+            assert(repo.content.contains("# octo/hello"))
+            assert(repo.content.contains("Says hello"))
+            assert(repo.content.contains("Stars: 42"))
+            assert(repo.content.contains("License: MIT"))
+            assert(repo.content.contains("## README\n\n# Hello\n\nInstall with cargo."))
+            assert(!repo.content.contains(TOKEN))
+            let blob = fetch_site(base, "https://github.com/octo/hello/blob/main/src/lib.rs#L2-L3")
+            assert(!blob.is_error)
+            assert(blob.content.contains("lines 2-3"))
+            assert(blob.content.contains("l2\nl3"))
+            assert(!blob.content.contains("l4"))
+            let issue = fetch_site(base, "https://github.com/octo/hello/issues/5")
+            assert(issue.content.contains("# Issue #5: Crash on start"))
+            assert(issue.content.contains("Labels: bug"))
+            assert(issue.content.contains("### carol on 2024-04-03\n\nSame here."))
+            assert(issue.content.contains("### ghost on"))
+            let pull = fetch_site(base, "https://github.com/octo/hello/pull/6")
+            assert(pull.content.contains("# Pull request #6: Fix crash"))
+            assert(pull.content.contains("State: merged"))
+            assert(pull.content.contains("bob:fix into octo:main"))
+            assert(pull.content.contains("3 files, +10 -2"))
+            let gist = fetch_site(base, "https://gist.github.com/someone/abcdef")
+            assert(gist.content.contains("## a.py\n\n```\nprint(1)\n```"))
+            assert(gist.content.contains("## b.txt"))
+        },
+    )
+    assert(seen.len() >= 1)
+    assert(seen[0].ends_with("|Bearer {TOKEN}"))
+}
+
+test "package registries: npm, pypi and crates.io" {
+    let seen: List[str] = []
+    with_server(
+        seen,
+        fn(base) {
+            let npm = fetch_site(base, "https://www.npmjs.com/package/left-pad")
+            assert(!npm.is_error)
+            assert(npm.content.contains("# left-pad 1.3.0"))
+            assert(npm.content.contains("String left pad"))
+            assert(npm.content.contains("License: WTFPL"))
+            assert(npm.content.contains("Repository: git+https://github.com/o/lp.git"))
+            assert(npm.content.contains("Dependencies (2): a, b"))
+            assert(npm.content.contains("Dist-tags: latest=1.3.0, next=2.0.0-beta"))
+            assert(npm.content.contains("## README\n\n# left-pad\n\nPads strings."))
+            let scoped = fetch_site(base, "https://www.npmjs.com/package/@types/left-pad/v/1.3.0")
+            assert(scoped.content.contains("# left-pad 1.3.0"))
+            assert(site_npm.format(json.parse(NPM).expect("json"), some("9.9.9")).is_err())
+            let py = fetch_site(base, "https://pypi.org/project/requests/")
+            assert(py.content.contains("# requests 2.31.0"))
+            assert(py.content.contains("HTTP for humans"))
+            assert(py.content.contains("Requires Python: >=3.7"))
+            assert(py.content.contains("Source: https://github.com/psf/requests"))
+            assert(py.content.contains("Released: 2023-05-22"))
+            assert(py.content.contains("## Description\n\n# Requests"))
+            let cr = fetch_site(base, "https://crates.io/crates/serde")
+            assert(cr.content.contains("# serde 1.0.200"))
+            assert(cr.content.contains("Downloads: 1000 (50 recent)"))
+            assert(cr.content.contains("License: MIT OR Apache-2.0"))
+            assert(cr.content.contains("Recent versions: 1.0.200, 1.0.199"))
+            assert(cr.content.contains("# Serde"))
+            assert(cr.content.contains("Derive"))
+        },
+    )
+}
+
+test "arxiv, stack exchange, reddit and hacker news" {
+    let seen: List[str] = []
+    with_server(
+        seen,
+        fn(base) {
+            let ax = fetch_site(base, "https://arxiv.org/pdf/1706.03762v7")
+            assert(!ax.is_error)
+            assert(ax.content.contains("# Attention Is All You Need"))
+            assert(ax.content.contains("Authors: Ashish Vaswani, Noam Shazeer"))
+            assert(ax.content.contains("Categories: cs.CL, cs.LG"))
+            assert(ax.content.contains("DOI: 10.5555/3295222"))
+            assert(ax.content.contains("Submitted: 2017-06-12"))
+            assert(ax.content.contains("PDF: https://arxiv.org/pdf/1706.03762v7"))
+            assert(
+                ax.content.contains(
+                    "## Abstract\n\nThe dominant sequence models & more. We propose the Transformer.",
+                ),
+            )
+            let so = fetch_site(base, "https://stackoverflow.com/questions/11/how-do-i-exit-vim")
+            assert(so.content.contains("# How do I \"exit\" Vim?"))
+            assert(so.content.contains("asked 2010-01-01"))
+            assert(so.content.contains("I am **stuck**."))
+            assert(so.content.contains("## Accepted answer (score 40, helper)\n\nType `:q`."))
+            assert(so.content.contains("## Answer (score 500, guru)"))
+            assert(
+                so.content.find("Accepted answer").expect("a") <
+                    so.content.find("## Answer (score 500").expect("b"),
+            )
+            let rd = fetch_site(base, "https://www.reddit.com/r/rust/comments/abc/rust_is_fun/")
+            assert(rd.content.contains("# Rust is fun"))
+            assert(rd.content.contains("r/rust, by u/ferris, 120 points"))
+            assert(rd.content.contains("**a** (10 points)\nAgreed."))
+            assert(rd.content.contains("> **b** (3 points)\n> Me too."))
+            let hn = fetch_site(base, "https://news.ycombinator.com/item?id=123")
+            assert(hn.content.contains("# Show HN: Mora"))
+            assert(hn.content.contains("Link: https://mora.dev"))
+            assert(hn.content.contains("**dang**\nFirst *comment*."))
+            assert(hn.content.contains("> **reply**\n> A reply."))
+            assert(!hn.content.contains("202"))
+        },
+    )
+}
+
+test "a failing API gives the handler an error, other urls give none" {
+    let env = site.Env { get: fn(u, h) => err("refused"), base: "http://127.0.0.1:1" }
+    assert(site_all.read(env, "https://registry.npmjs.org/x").is_none())
+    assert(site_all.read(env, "https://news.ycombinator.com/news").is_none())
+    assert(site_all.read(env, "not a url").is_none())
+    assert(site_all.read(env, "ftp://github.com/o/r").is_none())
+    for u in [
+        "https://www.npmjs.com/package/x",
+        "https://pypi.org/project/x",
+        "https://crates.io/crates/x",
+        "https://arxiv.org/abs/1706.03762",
+        "https://stackoverflow.com/questions/1",
+        "https://www.reddit.com/r/a/comments/b/c",
+        "https://news.ycombinator.com/item?id=1",
+        "https://github.com/o/r",
+    ] {
+        assert(site_all.read(env, u).expect("handled").is_err(), u)
+    }
+}
+
+test "an arXiv error entry is an error" {
+    assert(site_arxiv.format(ARXIV_ERR, "9999.99999").is_err())
+    assert(site_arxiv.format("<feed></feed>", "x").is_err())
+}
+
+test "WebFetch rules are checked against the API host that is contacted" {
+    let seen: List[str] = []
+    with_server(
+        seen,
+        fn(base) {
+            let asked: List[str] = []
+            let r = fetch_site(
+                base,
+                "https://pypi.org/project/requests/",
+                20000,
+                fn(u) {
+                    asked.push(u)
+                    return if u.contains("/pypi/pypi/") {
+                        some("denied by the rule WebFetch(domain:pypi.org)")
+                    } else {
+                        none
+                    }
+                },
+            )
+            assert(asked.any(fn(u) => u.contains("/pypi/pypi/requests/json")))
+            assert(!r.content.contains("# requests 2.31.0"))
+        },
+    )
+    assert(seen.is_empty())
+}
+
+test "an extra header goes to the host asked for and the sites switch turns handlers off" {
+    let seen: List[str] = []
+    with_server(
+        seen,
+        fn(base) {
+            let t = web_fetch.WebFetchTool { allow_private: true, sites: false }
+            let ctx = tool.ToolContext { cwd: ".", abort: abort.Abort.new() }
+            let r = t.run(
+                json.parse("\{\"url\":\"{base}/github/gists/x\",\"timeout\":5\}").expect("json"),
+                ctx,
+            )
+                .expect("runs")
+            assert(r.content.contains("a gist"))
+            assert(!r.content.contains("## a.py"))
+            let off = web_fetch.configure([web_fetch.WebFetchTool {}], true, false)
+            assert_eq(off.len(), 1)
+        },
+    )
+}
+
+test "day_from_epoch and clip" {
+    assert_eq(site_stackex.day_from_epoch(0), "1970-01-01")
+    assert_eq(site_stackex.day_from_epoch(1262304000), "2010-01-01")
+    assert_eq(site_stackex.day_from_epoch(1709210096), "2024-02-29")
+    assert_eq(site.clip("abc", 5), "abc")
+    assert(site.clip("abcdef", 3).starts_with("abc\n[... 3 more characters cut]"))
+    assert_eq(site.day("2024-05-01T10:00:00Z"), "2024-05-01")
+}
+
+test "main content: the body of <main> replaces the page when it is large enough" {
+    let big = "<p>{"word ".repeat(150)}</p>"
+    let page = "<html><head><title>T</title></head><body><div>SIDEBAR</div><main id=x>{big}</main><footer>FOOT</footer></body></html>"
+    let r = web_fetch.render(
+        "https://x.test/",
+        web_fetch.Fetched { status: 200, content_type: "text/html", body: page.to_bytes() },
+        5000,
+    )
+    assert(r.content.contains("word word"))
+    assert(r.content.contains("Title: T"))
+    assert(!r.content.contains("SIDEBAR"))
+    assert(!r.content.contains("FOOT"))
+    let small = "<body><div>SIDEBAR</div><main>short</main></body>"
+    let r2 = web_fetch.render(
+        "https://x.test/",
+        web_fetch.Fetched { status: 200, content_type: "text/html", body: small.to_bytes() },
+        5000,
+    )
+    assert(r2.content.contains("SIDEBAR"))
+}

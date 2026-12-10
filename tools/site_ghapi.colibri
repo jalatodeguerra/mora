@@ -1,0 +1,163 @@
+/// The GitHub REST API as `web_fetch` (site handler) and the `github` tool use it: token lookup,
+/// request headers and the markdown for repositories, issues, pull requests and comments.
+///
+/// The token comes from `GITHUB_TOKEN`, then `GH_TOKEN` (`gh auth token` is a fallback for the
+/// `github` tool only). It goes into the `Authorization` header of requests to GitHub hosts and is
+/// never written to a result.
+import json
+import os
+import process
+import tools.site
+
+/// The REST API.
+pub const API = "https://api.github.com"
+/// Raw file contents.
+pub const RAW = "https://raw.githubusercontent.com"
+
+/// `GITHUB_TOKEN`, else `GH_TOKEN` (blank values count as unset).
+pub fn env_token() -> str? {
+    for name in ["GITHUB_TOKEN", "GH_TOKEN"] {
+        let v = (os.env(name) or "").trim()
+        if !v.is_empty() {
+            return some(v)
+        }
+    }
+    return none
+}
+
+/// The token `gh auth token` prints, when the GitHub CLI is installed and logged in. `gh` is run
+/// with an argument vector (no shell).
+pub fn cli_token() -> str? {
+    let o = process.run("gh", ["auth", "token"]) or return none
+    if o.status != 0 {
+        return none
+    }
+    let t = o.stdout.trim()
+    return if t.is_empty() || t.contains("\n") { none } else { some(t) }
+}
+
+/// Headers for a GitHub API request; `accept` is the media type wanted.
+pub fn headers(token: str?, accept: str) -> Map[str, str] {
+    let h = Map[str, str]()
+    h["Accept"] = accept
+    h["X-GitHub-Api-Version"] = "2022-11-28"
+    if let some(t) = token {
+        h["Authorization"] = "Bearer {t}"
+    }
+    return h
+}
+
+/// The usual JSON media type.
+pub const JSON_ACCEPT = "application/vnd.github+json"
+/// The raw (text) media type of file, README and diff endpoints.
+pub const RAW_ACCEPT = "application/vnd.github.raw+json"
+/// A pull request as a unified diff.
+pub const DIFF_ACCEPT = "application/vnd.github.diff"
+
+/// The login of the user object at `key`, or `ghost`.
+fn who(v: json.Value, key: str) -> str {
+    let u = site.obj(v, key)
+    let l = site.s(u, "login")
+    return if l.is_empty() { "ghost" } else { l }
+}
+
+/// Markdown for `GET /repos/o/r`.
+pub fn format_repo(r: json.Value) -> str {
+    let sb = StrBuilder()
+    sb.push("# {site.s(r, "full_name")}\n")
+    let desc = site.s(r, "description")
+    if !desc.is_empty() {
+        sb.push("\n{desc}\n")
+    }
+    sb.push("\n")
+    sb.push(
+        "- Stars: {site.n(r, "stargazers_count")}, forks: {site.n(r, "forks_count")}, open issues: {site.n(r, "open_issues_count")}\n",
+    )
+    let lang = site.s(r, "language")
+    if !lang.is_empty() {
+        sb.push("- Language: {lang}\n")
+    }
+    let lic = site.s(site.obj(r, "license"), "spdx_id")
+    if !lic.is_empty() {
+        sb.push("- License: {lic}\n")
+    }
+    sb.push("- Default branch: {site.s(r, "default_branch")}\n")
+    let home = site.s(r, "homepage")
+    if !home.is_empty() {
+        sb.push("- Homepage: {home}\n")
+    }
+    let topics = site.list(r, "topics").filter_map(fn(t) => t.as_str())
+    if !topics.is_empty() {
+        sb.push("- Topics: {topics.join(", ")}\n")
+    }
+    if jsonx_bool(r, "archived") {
+        sb.push("- Archived\n")
+    }
+    sb.push("- Updated: {site.day(site.s(r, "pushed_at"))}\n")
+    return sb.to_str()
+}
+
+fn jsonx_bool(v: json.Value, key: str) -> bool {
+    return (v.get(key) or json.Value.bool(false)).as_bool() or false
+}
+
+/// The label names of an issue.
+fn labels(i: json.Value) -> List[str] {
+    return site.list(i, "labels")
+        .map(fn(l) => if let some(s) = l.as_str() { s } else { site.s(l, "name") })
+}
+
+/// Markdown for an issue or pull request header and body (`GET /repos/o/r/issues/N`); `pr` is the
+/// extra detail of `GET /repos/o/r/pulls/N`, when there is one.
+pub fn format_issue(i: json.Value, pr: json.Value?) -> str {
+    let is_pr = i.get("pull_request").is_some() || pr.is_some()
+    let kind = if is_pr { "Pull request" } else { "Issue" }
+    let sb = StrBuilder()
+    sb.push("# {kind} #{site.n(i, "number")}: {site.s(i, "title")}\n\n")
+    let mut state = site.s(i, "state")
+    if let some(p) = pr {
+        if jsonx_bool(p, "merged") {
+            state = "merged"
+        } else if jsonx_bool(p, "draft") {
+            state = "{state} (draft)"
+        }
+    }
+    sb.push("- State: {state}\n")
+    sb.push("- Author: {who(i, "user")}, opened {site.day(site.s(i, "created_at"))}\n")
+    let ls = labels(i)
+    if !ls.is_empty() {
+        sb.push("- Labels: {ls.join(", ")}\n")
+    }
+    if let some(p) = pr {
+        sb.push(
+            "- Branches: {site.s(site.obj(p, "head"), "label")} into {site.s(site.obj(p, "base"), "label")}\n",
+        )
+        sb.push(
+            "- Changes: {site.n(p, "changed_files")} files, +{site.n(p, "additions")} -{site.n(p, "deletions")}, {site.n(p, "commits")} commits\n",
+        )
+    }
+    sb.push("- Comments: {site.n(i, "comments")}\n")
+    let body = site.s(i, "body").trim()
+    sb.push("\n{if body.is_empty() { "(no description)" } else { body }}\n")
+    return sb.to_str()
+}
+
+/// Markdown for the comments of an issue or pull request (`GET .../issues/N/comments`), at most
+/// `max` of them.
+pub fn format_comments(cs: List[json.Value], max: int) -> str {
+    if cs.is_empty() {
+        return ""
+    }
+    let sb = StrBuilder()
+    sb.push("\n## Comments\n")
+    for (i, c) in cs.iter().enumerate() {
+        if i >= max {
+            sb.push("\n[{cs.len() - max} more comments not shown]\n")
+            break
+        }
+        sb.push(
+            "\n### {who(c, "user")} on {site.day(site.s(c, "created_at"))}\n\n{site.s(c, "body").trim()}\n",
+        )
+    }
+    return sb.to_str()
+}

@@ -1,0 +1,104 @@
+/// npmjs.com package pages for `web_fetch`, read from the registry (`registry.npmjs.org`).
+import json
+import url
+import tools.site
+
+pub const REGISTRY = "https://registry.npmjs.org"
+
+/// The package name and optional version of an npmjs.com URL, or `none`.
+pub fn parse(u: url.Url) -> (str, str?)? {
+    if site.host_of(u) != "npmjs.com" {
+        return none
+    }
+    let seg = site.segments(u)
+    if seg.len() < 2 || seg[0] != "package" {
+        return none
+    }
+    let mut name = seg[1]
+    let mut next = 2
+    if name.starts_with("@") {
+        if seg.len() < 3 {
+            return none
+        }
+        name = "{name}/{seg[2]}"
+        next = 3
+    }
+    if seg.len() >= next + 2 && seg[next] == "v" {
+        return some((name, some(seg[next + 1])))
+    }
+    return some((name, none))
+}
+
+/// The registry path of a package: a scoped name keeps its `@` and encodes the `/`.
+pub fn registry_path(name: str) -> str {
+    return "/{name.replace("/", "%2f")}"
+}
+
+/// Markdown for a registry document (the "packument") at version `want` (default `latest`).
+pub fn format(doc: json.Value, want: str?) -> Result[str] {
+    let latest = site.s(site.obj(doc, "dist-tags"), "latest")
+    let ver = want or latest
+    let versions = site.obj(doc, "versions")
+    let v = versions.get(ver) or return err("version {ver} not found")
+    let sb = StrBuilder()
+    sb.push("# {site.s(doc, "name")} {ver}\n\n")
+    let desc = site.s(v, "description")
+    if !desc.is_empty() {
+        sb.push("{desc}\n\n")
+    }
+    sb.push("- Latest version: {latest}\n")
+    let published = site.s(site.obj(doc, "time"), ver)
+    if !published.is_empty() {
+        sb.push("- Published: {site.day(published)}\n")
+    }
+    let lic = v.get("license") or json.Value.str("")
+    if let some(l) = lic.as_str() {
+        if !l.is_empty() {
+            sb.push("- License: {l}\n")
+        }
+    }
+    let home = site.s(v, "homepage")
+    if !home.is_empty() {
+        sb.push("- Homepage: {home}\n")
+    }
+    let repo = v.get("repository") or json.Value.str("")
+    let repo_url = repo.as_str() or site.s(repo, "url")
+    if !repo_url.is_empty() {
+        sb.push("- Repository: {repo_url}\n")
+    }
+    let kws = site.list(v, "keywords").filter_map(fn(k) => k.as_str())
+    if !kws.is_empty() {
+        sb.push("- Keywords: {kws.join(", ")}\n")
+    }
+    let deps = site.obj(v, "dependencies").keys()
+    if !deps.is_empty() {
+        sb.push("- Dependencies ({deps.len()}): {deps.join(", ")}\n")
+    }
+    let tags = site.obj(doc, "dist-tags").keys()
+    if tags.len() > 1 {
+        sb.push(
+            "- Dist-tags: {tags.map(fn(t) => "{t}={site.s(site.obj(doc, "dist-tags"), t)}").join(", ")}\n",
+        )
+    }
+    let readme = site.s(doc, "readme").trim()
+    if !readme.is_empty() {
+        sb.push("\n## README\n\n{readme}\n")
+    }
+    return ok(sb.to_str())
+}
+
+/// The text of an npmjs.com package URL, or `none`.
+pub fn read(env: site.Env, u: url.Url) -> Result[str]? {
+    let (name, ver) = parse(u) or return none
+    let doc = site.get_json(
+        env,
+        site.endpoint(env, "npm", REGISTRY, registry_path(name)),
+        site.json_headers(),
+    )
+    return some(format_doc(doc, ver))
+}
+
+fn format_doc(doc: Result[json.Value], ver: str?) -> Result[str] {
+    let d = doc?
+    return format(d, ver)
+}
