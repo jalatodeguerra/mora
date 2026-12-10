@@ -137,8 +137,16 @@ pub fn env_policy(cfg: Config) -> envscrub.Policy => envscrub.parse(cfg.env) or 
 /// The context window to assume for `model` (`provider/model`): the per-model entry, then the
 /// global one, then the built-in default.
 pub fn context_window_for(cfg: Config, model: str) -> int {
-    return cfg.context_windows.get(model)
-        or (cfg.context_window or compaction.DEFAULT_CONTEXT_WINDOW)
+    if let some(n) = cfg.context_windows.get(model) {
+        return n
+    }
+    let pid = model.split_once("/").map(fn(p) => p.0) or ""
+    for p in cfg.providers {
+        if p.id == pid && p.window > 0 {
+            return p.window
+        }
+    }
+    return cfg.context_window or compaction.DEFAULT_CONTEXT_WINDOW
 }
 
 /// Parses config JSON text.
@@ -147,12 +155,40 @@ pub fn parse(text: str) -> Result[Config] {
     let specs: List[providers.ProviderSpec] = []
     for p in jsonx.get_list(v, "providers") or [] {
         let id = jsonx.get_str(p, "id") or return err("provider entry without an `id`")
-        let base = jsonx.get_str(p, "base_url") or return err("provider `{id}` needs a `base_url`")
+        let preset = providers.LOCAL_IDS.contains(id) && p.get("wire").is_none()
+        let base = match jsonx.get_str(p, "base_url") {
+            some(b) => b
+            none    => if preset { "" } else { return err("provider `{id}` needs a `base_url`") }
+        }
         let wire_name = jsonx.get_str(p, "wire") or "openai"
         let wire = providers.Wire.parse(wire_name) or {
             return err("provider `{id}`: unknown wire `{wire_name}` (use openai or anthropic)")
         }
-        let spec = providers.custom(id, wire, base, jsonx.get_str(p, "api_key_env") or "")
+        // `ollama`, `lmstudio`, ... without a `wire` change the base URL of the built-in preset
+        // (its environment variable still applies when `base_url` is left out)
+        let mut spec = if preset {
+            let from_env = providers.local_preset_in(id, fn(n) => os.env(n)) or return err(
+                "unknown provider `{id}`",
+            )
+            if base.is_empty() {
+                from_env
+            } else {
+                providers.local_with_base(id, base) or return err("unknown provider `{id}`")
+            }
+        } else {
+            providers.custom(id, wire, base, jsonx.get_str(p, "api_key_env") or "")
+        }
+        if preset {
+            if let some(env) = jsonx.get_str(p, "api_key_env") {
+                spec.key_envs.insert(0, env)
+            }
+        }
+        if let some(w) = jsonx.get_int(p, "context_window") {
+            if w < 1 {
+                return err("provider `{id}`: `context_window` must be positive")
+            }
+            spec.window = w
+        }
         if let some(hs) = p.get("headers") {
             for k in hs.keys() {
                 if let some(val) = jsonx.get_str(hs, k) {

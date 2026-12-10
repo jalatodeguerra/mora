@@ -6,6 +6,7 @@ import http
 import io
 import json
 import os
+import str
 import time
 import ai.errors
 import ai.keystore
@@ -76,6 +77,13 @@ pub struct ProviderSpec {
     pub explicit_cache: bool = false
     /// Fail early when no API key can be found (false for local servers).
     pub requires_key: bool = true
+    /// A server on the user's machine or network (Ollama, LM Studio, ...): its models are
+    /// discovered with a short timeout and it never gets cache-routing headers.
+    pub local: bool = false
+    /// Root of Ollama's native API (`/api/tags`, `/api/show`), or empty for other servers.
+    pub api_root: str = ""
+    /// Context window (tokens) the user set for this provider in config.json, 0 for none.
+    pub window: int = 0
 }
 
 /// OpenCode Go: OpenAI and Anthropic wires, mandatory `User-Agent`, sticky session header.
@@ -133,8 +141,231 @@ pub fn openrouter() -> ProviderSpec {
     }
 }
 
-/// All built-in providers.
-pub fn builtin() -> List[ProviderSpec] => [opencode_go(), command_code(), openrouter()]
+/// Ids of the built-in local model server presets.
+pub const LOCAL_IDS = ["ollama", "lmstudio", "llamacpp", "vllm", "litellm"]
+
+/// Context window assumed for a local model when nothing says better (a conservative size:
+/// local servers often run with a few thousand tokens unless started otherwise).
+pub const LOCAL_DEFAULT_WINDOW = 32768
+
+/// Seconds a local server may take to answer a model list or a model-info request.
+pub const LOCAL_TIMEOUT = 1.0
+
+/// Default base URL of a local preset (with `/v1` where the OpenAI endpoints live; Ollama's is
+/// its root).
+pub fn local_default_url(id: str) -> str {
+    return match id {
+        "ollama"   => "http://localhost:11434"
+        "lmstudio" => "http://localhost:1234/v1"
+        "llamacpp" => "http://localhost:8080/v1"
+        "vllm"     => "http://localhost:8000/v1"
+        "litellm"  => "http://localhost:4000/v1"
+        _          => ""
+    }
+}
+
+/// The environment variables that override the base URL of a local preset, best first.
+pub fn local_url_envs(id: str) -> List[str] {
+    return match id {
+        "ollama"   => ["OLLAMA_HOST", "OLLAMA_BASE_URL"]
+        "lmstudio" => ["LMSTUDIO_BASE_URL", "LM_STUDIO_BASE_URL"]
+        "llamacpp" => ["LLAMACPP_BASE_URL", "LLAMA_CPP_BASE_URL", "LLAMA_SERVER_URL"]
+        "vllm"     => ["VLLM_BASE_URL"]
+        "litellm"  => ["LITELLM_BASE_URL", "LITELLM_PROXY_API_BASE"]
+        _          => []
+    }
+}
+
+/// The environment variables of the (optional) key of a local preset.
+pub fn local_key_envs(id: str) -> List[str] {
+    return match id {
+        "ollama"   => ["OLLAMA_API_KEY"]
+        "lmstudio" => ["LMSTUDIO_API_KEY", "LM_API_TOKEN"]
+        "llamacpp" => ["LLAMACPP_API_KEY", "LLAMA_API_KEY"]
+        "vllm"     => ["VLLM_API_KEY"]
+        "litellm"  => ["LITELLM_API_KEY", "LITELLM_MASTER_KEY"]
+        _          => []
+    }
+}
+
+/// Whether `url` has a path after the host (`http://h:1/v1`, not `http://h:1`).
+fn has_path(url: str) -> bool {
+    let rest = match url.split_once("://") {
+        some(p) => p.1
+        none    => url
+    }
+    return rest.contains("/")
+}
+
+/// An `OLLAMA_HOST` value (`host`, `host:port`, `:port`, `0.0.0.0`, `http://host:port`) as a root
+/// URL without a trailing slash or `/v1`. Ollama's default port is 11434; a wildcard bind address
+/// means this machine.
+pub fn normalize_ollama_host(raw: str) -> str {
+    let t = raw.trim()
+    if t.is_empty() {
+        return local_default_url("ollama")
+    }
+    let mut scheme = "http"
+    let mut rest = t
+    if let some(p) = t.split_once("://") {
+        scheme = p.0
+        rest = p.1
+    }
+    let mut path = ""
+    if let some(p) = rest.split_once("/") {
+        rest = p.0
+        path = "/{p.1}"
+    }
+    let mut host = rest
+    let mut port = ""
+    if rest.starts_with("[") {
+        // `[::1]` or `[::1]:11434`
+        if let some(p) = rest.rsplit_once("]") {
+            host = "{p.0}]"
+            port = p.1.trim_start_matches(":")
+        }
+    } else if let some(p) = rest.rsplit_once(":") {
+        host = p.0
+        port = p.1
+    }
+    if host.is_empty() || host == "0.0.0.0" || host == "[::]" {
+        host = "127.0.0.1"
+    }
+    if port.is_empty() && scheme == "http" {
+        port = "11434"
+    }
+    let hp = if port.is_empty() { host } else { "{host}:{port}" }
+    let root = "{scheme}://{hp}{path}".trim_end_matches("/")
+    return if root.ends_with("/v1") { root[0..root.len() - 3] } else { root }
+}
+
+/// The base URL of local preset `id` for the value `raw` (an environment or config value): Ollama
+/// values are normalized, the others get `/v1` when they name no path. Empty `raw`: the default.
+pub fn local_base_for(id: str, raw: str) -> str {
+    let t = raw.trim()
+    if t.is_empty() {
+        return local_default_url(id)
+    }
+    if id == "ollama" {
+        return normalize_ollama_host(t)
+    }
+    let b = trim_slashes(t)
+    let b2 = if b.contains("://") { b } else { "http://{b}" }
+    return if has_path(b2) { b2 } else { "{b2}/v1" }
+}
+
+/// The spec of local preset `id` with `base` (see `local_base_for`) as its base URL, or `none`
+/// when `id` is no preset.
+pub fn local_with_base(id: str, base: str) -> ProviderSpec? {
+    if !LOCAL_IDS.contains(id) {
+        return none
+    }
+    let b = local_base_for(id, base)
+    let hs = {"User-Agent": USER_AGENT}
+    let spec = if id == "ollama" {
+        ProviderSpec {
+            id: id,
+            openai_base: "{b}/v1",
+            models_url: "{b}/v1/models",
+            api_root: b,
+            key_envs: local_key_envs(id),
+            headers: hs,
+            requires_key: false,
+            local: true,
+        }
+    } else {
+        ProviderSpec {
+            id: id,
+            openai_base: b,
+            models_url: "{b}/models",
+            key_envs: local_key_envs(id),
+            headers: hs,
+            requires_key: false,
+            local: true,
+        }
+    }
+    return some(spec)
+}
+
+/// Local preset `id` with its base URL from the environment (`lookup`), else the default.
+pub fn local_preset_in(id: str, lookup: fn(str) -> str?) -> ProviderSpec? {
+    let mut raw = ""
+    for name in local_url_envs(id) {
+        if let some(v) = lookup(name) {
+            if !v.trim().is_empty() {
+                raw = v
+                break
+            }
+        }
+    }
+    return local_with_base(id, raw)
+}
+
+/// The local presets with their base URLs from the process environment.
+pub fn local_presets() -> List[ProviderSpec] {
+    let out: List[ProviderSpec] = []
+    for id in LOCAL_IDS {
+        if let some(s) = local_preset_in(id, fn(n) => os.env(n)) {
+            out.push(s)
+        }
+    }
+    return out
+}
+
+/// The context window to use for a local model: what the user set for the provider, else what
+/// the server reported (`discovered`, 0 for nothing), else the global `context_window` of the
+/// config (`global`, 0 for none), else the conservative default.
+pub fn local_window(spec: ProviderSpec, discovered: int, global: int) -> int {
+    if spec.window > 0 {
+        return spec.window
+    }
+    if discovered > 0 {
+        return discovered
+    }
+    if global > 0 {
+        return global
+    }
+    return LOCAL_DEFAULT_WINDOW
+}
+
+/// The context length in the reply of Ollama's `POST /api/show`: `num_ctx` from the model's
+/// parameters (what it runs with), else `server_default` (`OLLAMA_CONTEXT_LENGTH`, 0 for none),
+/// else the `<arch>.context_length` of `model_info`. 0 when the reply says nothing.
+pub fn parse_show_context(text: str, server_default: int) -> int {
+    let v = json.parse(text) or return 0
+    if let some(p) = jsonx.get_str(v, "parameters") {
+        for line in p.split("\n") {
+            let parts = line.trim().replace("\t", " ").split(" ").filter(fn(w) => !w.is_empty())
+            if parts.len() == 2 && parts[0] == "num_ctx" {
+                let n = str.parse_int(parts[1]) or 0
+                if n > 0 {
+                    return n
+                }
+            }
+        }
+    }
+    if server_default > 0 {
+        return server_default
+    }
+    if let some(mi) = v.get("model_info") {
+        for k in mi.keys() {
+            if k.ends_with(".context_length") {
+                let n = jsonx.get_int(mi, k) or 0
+                if n > 0 {
+                    return n
+                }
+            }
+        }
+    }
+    return 0
+}
+
+/// All built-in providers: the hosted ones and the local server presets.
+pub fn builtin() -> List[ProviderSpec] {
+    let out = [opencode_go(), command_code(), openrouter()]
+    out.extend(local_presets())
+    return out
+}
 
 fn trim_slashes(s: str) -> str => s.trim().trim_end_matches("/")
 
@@ -530,7 +761,13 @@ pub fn parse_models(text: str) -> Result[List[ModelInfo]] {
                 id: id,
                 name: jsonx.get_str(it, "name") or id,
                 context_length: jsonx.get_int(it, "context_length")
-                    or (jsonx.get_int(it, "context_window") or 0),
+                    or (
+                        jsonx.get_int(it, "context_window")
+                            or (
+                                jsonx.get_int(it, "max_model_len")
+                                    or (jsonx.get_int(it, "max_context_length") or 0)
+                            )
+                    ),
                 endpoints: eps,
                 images: input_modalities(it).map(fn(m) => m.contains("image")),
             },
@@ -545,22 +782,51 @@ pub struct Reply {
     pub body: str
 }
 
-fn http_get(url: str, headers: Map[str, str]) -> Result[Reply] {
+fn http_call(
+    method: str,
+    seconds: float,
+    url: str,
+    headers: Map[str, str],
+    body: str,
+) -> Result[Reply] {
     let c = http.client()
-    c.set_timeout(30.0)
+    c.set_timeout(seconds)
     let mut opts = http.options()
     opts.headers = headers
-    let r = c.request("GET", url, opts) or |e| {
+    if method == "POST" {
+        opts.body = body
+    }
+    let r = c.request(method, url, opts) or |e| {
         return err(errors.from_transport("{e}"))
     }
     return ok(Reply { status: r.status, body: r.body })
+}
+
+fn http_get(url: str, headers: Map[str, str]) -> Result[Reply] {
+    return http_call("GET", 30.0, url, headers, "")
+}
+
+/// The transport for the model list of `spec`: a local server gets `LOCAL_TIMEOUT`, so a server
+/// that is down or hangs never holds anything up for long.
+fn getter_for(spec: ProviderSpec) -> fn(str, Map[str, str]) -> Result[Reply] {
+    if spec.local {
+        return fn(url: str, headers: Map[str, str]) -> Result[Reply] {
+            return http_call("GET", LOCAL_TIMEOUT, url, headers, "")
+        }
+    }
+    return http_get
 }
 
 /// Fetches the model catalog of `spec`. Candidate keys are tried in order while they are
 /// rejected (401/403); when all are, the request is retried once without credentials (catalogs
 /// are usually public) and a single warning goes to stderr.
 pub fn fetch_models(spec: ProviderSpec) -> Result[List[ModelInfo]] {
-    return fetch_models_with(spec, resolve_api_keys(spec), http_get, fn(m) { io.eprintln(m) })
+    return fetch_models_with(
+        spec,
+        resolve_api_keys(spec),
+        getter_for(spec),
+        fn(m) { io.eprintln(m) },
+    )
 }
 
 fn catalog_headers(spec: ProviderSpec, key: str?) -> Map[str, str] {
@@ -577,6 +843,9 @@ pub fn fetch_models_with(
     get: fn(str, Map[str, str]) -> Result[Reply],
     warn: fn(str),
 ) -> Result[List[ModelInfo]] {
+    if spec.local {
+        return discover_local(spec, keys.first(), get)
+    }
     if spec.models_url.is_empty() {
         return err("provider `{spec.id}` has no model catalog URL")
     }
@@ -597,6 +866,75 @@ pub fn fetch_models_with(
         return err(errors.from_http(r.status, r.body))
     }
     return parse_models(r.body)
+}
+
+/// The models a local server has: Ollama's `/api/tags` first (the installed models), then the
+/// OpenAI-style `/models` that every preset serves. The first list that comes back wins; when
+/// none does, the error says which server could not be reached. A key is sent when there is one.
+pub fn discover_local(
+    spec: ProviderSpec,
+    key: str?,
+    get: fn(str, Map[str, str]) -> Result[Reply],
+) -> Result[List[ModelInfo]] {
+    let urls: List[str] = []
+    if !spec.api_root.is_empty() {
+        urls.push("{trim_slashes(spec.api_root)}/api/tags")
+    }
+    if !spec.models_url.is_empty() {
+        urls.push(spec.models_url)
+    }
+    let mut last = "provider `{spec.id}` has no model list URL"
+    for u in urls {
+        match get(u, catalog_headers(spec, key)) {
+            ok(r) => {
+                if r.status >= 200 && r.status < 300 {
+                    if let ok(ms) = parse_models(r.body) {
+                        return ok(ms)
+                    }
+                    last = "{u} did not return a model list"
+                } else {
+                    last = "{errors.from_http(r.status, r.body)}"
+                }
+            }
+            err(e) => last = "cannot reach {spec.id} at {u}: {e}"
+        }
+    }
+    return err(last)
+}
+
+/// `OLLAMA_CONTEXT_LENGTH` (the server's default window, when mora runs where Ollama does), or 0.
+fn ollama_env_window() -> int {
+    let v = os.env("OLLAMA_CONTEXT_LENGTH") or return 0
+    return str.parse_int(v.trim()) or 0
+}
+
+/// The context window Ollama reports for `model` (`POST /api/show`), or 0 when the server does not
+/// say. `post` is the transport (url, headers, body).
+pub fn fetch_ollama_window(
+    spec: ProviderSpec,
+    model: str,
+    key: str?,
+    server_default: int,
+    post: fn(str, Map[str, str], str) -> Result[Reply],
+) -> int {
+    if spec.api_root.is_empty() {
+        return 0
+    }
+    let body = jsonx.obj()
+    body.str("model", model)
+    let h = build_headers(spec, Wire.OpenAi, key, "")
+    h["accept"] = "application/json"
+    let r = post(
+        "{trim_slashes(spec.api_root)}/api/show",
+        h,
+        json.encode(body.build()).expect("encodes"),
+    ) or {
+        return 0
+    }
+    if r.status < 200 || r.status >= 300 {
+        return 0
+    }
+    return parse_show_context(r.body, server_default)
 }
 
 /// What a test of one key against the model catalog found.
@@ -677,6 +1015,8 @@ pub class Registry {
     clock: (fn() -> float)? = none
     /// Keys an embedding program supplies directly (`set_keys`), tried before every other source.
     given: Map[str, List[str]] = Map[str, List[str]]()
+    /// Context windows a local server reported, per `provider/model` (0: it said nothing).
+    windows: Map[str, int] = Map[str, int]()
 }
 
 impl Registry {
@@ -898,7 +1238,12 @@ impl Registry {
         if let some(c) = self.catalogs.get(spec.id) {
             return ok(c)
         }
-        let c = fetch_models_with(spec, self.resolve(spec), http_get, fn(m) { self.warn(m) })?
+        let c = fetch_models_with(
+            spec,
+            self.resolve(spec),
+            getter_for(spec),
+            fn(m) { self.warn(m) },
+        )?
         self.catalogs[spec.id] = c
         return ok(c)
     }
@@ -917,6 +1262,37 @@ impl Registry {
             }
         }
         return none
+    }
+
+    /// The context window of `model` on the local provider `id`: see `local_window`; asks
+    /// Ollama (`/api/show`, one second at most, once per model and run) when `explicit` (what the
+    /// user set for the model) is 0. `none` when `id` is not a local provider. `global` is the
+    /// config's `context_window`, 0 for none.
+    pub fn local_window_for(self, id: str, model: str, explicit: int, global: int) -> int? {
+        let spec = self.specs.get(id)?
+        if !spec.local {
+            return none
+        }
+        if explicit > 0 {
+            return some(explicit)
+        }
+        let name = "{id}/{model}"
+        if !self.windows.contains_key(name) {
+            let mut n = 0
+            if spec.window <= 0 {
+                n = fetch_ollama_window(
+                    spec,
+                    model,
+                    self.resolve(spec).first(),
+                    ollama_env_window(),
+                    fn(u: str, h: Map[str, str], b: str) -> Result[Reply] {
+                        return http_call("POST", LOCAL_TIMEOUT, u, h, b)
+                    },
+                )
+            }
+            self.windows[name] = n
+        }
+        return some(local_window(spec, self.windows.get(name) or 0, global))
     }
 
     /// The wire for `model` on `spec`, consulting (and caching) the catalog when the provider

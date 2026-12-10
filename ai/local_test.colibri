@@ -1,0 +1,397 @@
+import fs
+import http
+import httpd
+import os
+import time
+import ai.errors
+import ai.providers
+
+fn none_env(n: str) -> str? => none
+
+fn env_of(pairs: Map[str, str]) -> fn(str) -> str? {
+    return fn(n: str) -> str? => pairs.get(n)
+}
+
+fn guard(server: httpd.Server, seconds: float) {
+    wait(seconds)
+    server.stop(0.0)
+}
+
+/// Runs `body(base url)` against a server answering with `router`, then stops the server.
+fn with_server(router: httpd.Router, body: fn(str)) {
+    let server = httpd.listen("127.0.0.1:0").expect("listen")
+    let group = CoGroup()
+    group.go(guard(server, 30.0))
+    group.go(
+        (
+            fn() {
+                body("http://{server.addr()}")
+                server.stop(0.0)
+            }
+        )(),
+    )
+    server.serve(router.handler()).expect("serve")
+    group.cancel()
+}
+
+fn get_within(seconds: float) -> fn(str, Map[str, str]) -> Result[providers.Reply] {
+    return fn(u: str, h: Map[str, str]) -> Result[providers.Reply] {
+        let c = http.client()
+        c.set_timeout(seconds)
+        let mut opts = http.options()
+        opts.headers = h
+        let r = c.request("GET", u, opts) or |e| {
+            return err("{e}")
+        }
+        return ok(providers.Reply { status: r.status, body: r.body })
+    }
+}
+
+fn post_within(seconds: float) -> fn(str, Map[str, str], str) -> Result[providers.Reply] {
+    return fn(u: str, h: Map[str, str], b: str) -> Result[providers.Reply] {
+        let c = http.client()
+        c.set_timeout(seconds)
+        let mut opts = http.options()
+        opts.headers = h
+        opts.body = b
+        let r = c.request("POST", u, opts) or |e| {
+            return err("{e}")
+        }
+        return ok(providers.Reply { status: r.status, body: r.body })
+    }
+}
+
+test "the five local presets have their default URLs and need no key" {
+    let want = [
+        ("ollama", "http://localhost:11434/v1"),
+        ("lmstudio", "http://localhost:1234/v1"),
+        ("llamacpp", "http://localhost:8080/v1"),
+        ("vllm", "http://localhost:8000/v1"),
+        ("litellm", "http://localhost:4000/v1"),
+    ]
+    for (id, base) in want {
+        let s = providers.local_preset_in(id, none_env).expect("preset")
+        assert_eq(s.id, id)
+        assert_eq(s.openai_base, base)
+        assert_eq(s.models_url, "{base}/models")
+        assert(!s.requires_key)
+        assert(s.local)
+        assert(s.anthropic_base.is_empty())
+        assert(s.session_header.is_empty())
+        assert(!s.explicit_cache)
+        assert_eq(providers.endpoint_url(s, providers.Wire.OpenAi), "{base}/chat/completions")
+        assert_eq(providers.pick_wire(s, "claude-x", []), providers.Wire.OpenAi)
+    }
+    assert(providers.local_preset_in("openrouter", none_env).is_none())
+    assert_eq(
+        providers.local_preset_in("ollama", none_env).expect("p").api_root,
+        "http://localhost:11434",
+    )
+    assert(providers.local_preset_in("vllm", none_env).expect("p").api_root.is_empty())
+}
+
+test "the registry holds the local presets next to the hosted providers" {
+    let r = providers.Registry.new()
+    for id in providers.LOCAL_IDS {
+        assert(r.get(id).is_some())
+    }
+    assert(r.get("opencode-go").is_some())
+    assert_eq(r.get("ollama").expect("p").local, true)
+    assert_eq(r.get("openrouter").expect("p").local, false)
+}
+
+test "base URLs come from the environment: OLLAMA_HOST in its several forms" {
+    let host = fn(v: str) => providers.local_preset_in("ollama", env_of({"OLLAMA_HOST": v}))
+        .expect("p")
+    assert_eq(host("127.0.0.1:9999").api_root, "http://127.0.0.1:9999")
+    assert_eq(host("127.0.0.1:9999").openai_base, "http://127.0.0.1:9999/v1")
+    assert_eq(host("myhost").api_root, "http://myhost:11434")
+    assert_eq(host("0.0.0.0").api_root, "http://127.0.0.1:11434")
+    assert_eq(host("0.0.0.0:11500").api_root, "http://127.0.0.1:11500")
+    assert_eq(host(":11500").api_root, "http://127.0.0.1:11500")
+    assert_eq(host("http://box.lan:8000/").api_root, "http://box.lan:8000")
+    assert_eq(host("https://ollama.example.com").api_root, "https://ollama.example.com")
+    assert_eq(host("http://box.lan:8000/v1").api_root, "http://box.lan:8000")
+    assert_eq(host("  ").api_root, "http://localhost:11434")
+    assert_eq(host("[::1]:11434").api_root, "http://[::1]:11434")
+}
+
+test "base URLs of the other presets: environment, /v1 added when the URL has no path" {
+    let lm = providers.local_preset_in("lmstudio", env_of({"LMSTUDIO_BASE_URL": "http://pc:1234"}))
+        .expect("p")
+    assert_eq(lm.openai_base, "http://pc:1234/v1")
+    assert_eq(lm.models_url, "http://pc:1234/v1/models")
+    let vl = providers.local_preset_in("vllm", env_of({"VLLM_BASE_URL": "http://gpu:8000/v1/"}))
+        .expect("p")
+    assert_eq(vl.openai_base, "http://gpu:8000/v1")
+    let ll = providers.local_preset_in("litellm", env_of({"LITELLM_PROXY_API_BASE": "gw:4000"}))
+        .expect("p")
+    assert_eq(ll.openai_base, "http://gw:4000/v1")
+    let cp = providers.local_preset_in("llamacpp", env_of({"LLAMA_CPP_BASE_URL": "http://h:9/api"}))
+        .expect("p")
+    assert_eq(cp.openai_base, "http://h:9/api")
+}
+
+test "the optional key of a local preset comes from its environment variable" {
+    let s = providers.local_preset_in("litellm", none_env).expect("p")
+    let keys = providers.resolve_api_keys_in(s, env_of({"LITELLM_API_KEY": "sk-1"}), "", "")
+    assert_eq(keys, ["sk-1"])
+    assert_eq(providers.resolve_api_keys_in(s, none_env, "", ""), [])
+    let h = providers.build_headers_with(s, providers.Wire.OpenAi, none, "sess", none)
+    assert(!h.contains_key("authorization"))
+    assert(!h.contains_key("x-opencode-session"))
+}
+
+test "model discovery: Ollama /api/tags and OpenAI /v1/models bodies parse" {
+    let tags = r#"{"models":[{"name":"qwen2.5-coder:14b","model":"qwen2.5-coder:14b","size":9000000000,"details":{"family":"qwen2"}},{"name":"llama3.2:latest","model":"llama3.2:latest"}]}"#
+    let ms = providers.parse_models(tags).expect("parses")
+    assert_eq(ms.map(fn(m) => m.id), ["qwen2.5-coder:14b", "llama3.2:latest"])
+    let v1 = r#"{"object":"list","data":[{"id":"qwen2.5-coder:14b","object":"model","owned_by":"library"}]}"#
+    assert_eq(providers.parse_models(v1).expect("parses").map(fn(m) => m.id), ["qwen2.5-coder:14b"])
+    // vLLM reports the window of every model, LM Studio's native list too
+    let vllm = r#"{"data":[{"id":"Qwen/Qwen2.5-7B","max_model_len":32768}]}"#
+    assert_eq(providers.parse_models(vllm).expect("parses")[0].context_length, 32768)
+    // llama.cpp lists the models under both keys: `data` wins
+    let lcpp = r#"{"models":[{"name":"m.gguf","model":"m.gguf"}],"data":[{"id":"m.gguf"}]}"#
+    assert_eq(providers.parse_models(lcpp).expect("parses").map(fn(m) => m.id), ["m.gguf"])
+}
+
+test "discovery reads /api/tags from an Ollama server and sends no key when there is none" {
+    let seen: List[str] = []
+    let router = httpd.Router()
+    router.get(
+        "/api/tags",
+        fn(r) {
+            seen.push(r.header("authorization") or "-")
+            return ok(httpd.text(200, r#"{"models":[{"name":"qwen2.5-coder:14b"}]}"#))
+        },
+    )
+    let found: List[str] = []
+    with_server(
+        router,
+        fn(base: str) {
+            let spec = providers.local_with_base("ollama", base).expect("p")
+            let ms = providers.discover_local(spec, none, get_within(1.0)).expect("lists")
+            found.extend(ms.map(fn(m) => m.id))
+        },
+    )
+    assert_eq(found, ["qwen2.5-coder:14b"])
+    assert_eq(seen, ["-"])
+}
+
+test "discovery falls back to /v1/models and sends the optional key" {
+    let seen: List[str] = []
+    let router = httpd.Router()
+    router.get(
+        "/v1/models",
+        fn(r) {
+            seen.push(r.header("authorization") or "-")
+            return ok(httpd.text(200, r#"{"data":[{"id":"m1"},{"id":"m2"}]}"#))
+        },
+    )
+    let found: List[str] = []
+    with_server(
+        router,
+        fn(base: str) {
+            // /api/tags answers 404 here: the OpenAI list is used
+            let spec = providers.local_with_base("ollama", base).expect("p")
+            let ms = providers.discover_local(spec, some("sk-local"), get_within(1.0))
+                .expect("lists")
+            found.extend(ms.map(fn(m) => m.id))
+        },
+    )
+    assert_eq(found, ["m1", "m2"])
+    assert_eq(seen, ["Bearer sk-local"])
+}
+
+test "discovery of a vLLM-style server uses /v1/models and reports the window" {
+    let router = httpd.Router()
+    router.get(
+        "/v1/models",
+        fn(r) => ok(httpd.text(200, r#"{"data":[{"id":"qwen","max_model_len":65536}]}"#)),
+    )
+    let got: List[int] = []
+    with_server(
+        router,
+        fn(base: str) {
+            let spec = providers.local_with_base("vllm", "{base}/v1").expect("p")
+            let ms = providers.fetch_models_with(spec, [], get_within(1.0), fn(m) {})
+                .expect("lists")
+            got.push(ms[0].context_length)
+        },
+    )
+    assert_eq(got, [65536])
+}
+
+test "discovery gives up quickly on a server that hangs, and says which one" {
+    let router = httpd.Router()
+    router.get(
+        "/api/tags",
+        fn(r) {
+            wait(5.0)
+            return ok(httpd.text(200, r#"{"models":[]}"#))
+        },
+    )
+    router.get(
+        "/v1/models",
+        fn(r) {
+            wait(5.0)
+            return ok(httpd.text(200, r#"{"data":[]}"#))
+        },
+    )
+    let errors_seen: List[str] = []
+    let took: List[float] = []
+    with_server(
+        router,
+        fn(base: str) {
+            let t0 = time.now()
+            let spec = providers.local_with_base("ollama", base).expect("p")
+            match providers.discover_local(spec, none, get_within(0.3)) {
+                ok(_)  => errors_seen.push("unexpected success")
+                err(e) => errors_seen.push("{e}")
+            }
+            took.push(time.now() - t0)
+        },
+    )
+    assert_eq(errors_seen.len(), 1)
+    assert(errors_seen[0].contains("cannot reach ollama"))
+    assert(took[0] < 3.0)
+}
+
+test "a server that is down is a quick error, not a hang" {
+    let spec = providers.local_with_base("lmstudio", "http://127.0.0.1:1/v1").expect("p")
+    let r = providers.discover_local(spec, none, get_within(1.0))
+    assert(r.is_err())
+}
+
+test "an HTTP error from the server is reported" {
+    let router = httpd.Router()
+    router.get("/v1/models", fn(r) => ok(httpd.text(500, r#"{"error":{"message":"boom"}}"#)))
+    let got: List[str] = []
+    with_server(
+        router,
+        fn(base: str) {
+            let spec = providers.local_with_base("llamacpp", "{base}/v1").expect("p")
+            if let err(e) = providers.discover_local(spec, none, get_within(1.0)) {
+                got.push("{e}")
+            }
+        },
+    )
+    assert_eq(got.len(), 1)
+    assert(got[0].contains("boom"))
+}
+
+test "context window from /api/show: num_ctx first, then the server default, then model_info" {
+    let both = r#"{"parameters":"num_ctx                        8192\nstop    \"<|im_end|>\"","model_info":{"general.architecture":"qwen2","qwen2.context_length":32768}}"#
+    assert_eq(providers.parse_show_context(both, 0), 8192)
+    assert_eq(providers.parse_show_context(both, 4096), 8192)
+    let info_only = r#"{"parameters":"stop \"x\"","model_info":{"qwen2.context_length":32768}}"#
+    assert_eq(providers.parse_show_context(info_only, 0), 32768)
+    assert_eq(providers.parse_show_context(info_only, 16000), 16000)
+    assert_eq(
+        providers.parse_show_context(r#"{"model_info":{"llama.context_length":131072}}"#, 0),
+        131072,
+    )
+    assert_eq(providers.parse_show_context(r#"{"details":{}}"#, 0), 0)
+    assert_eq(providers.parse_show_context("not json", 0), 0)
+}
+
+test "fetch_ollama_window posts the model name to /api/show" {
+    let bodies: List[str] = []
+    let router = httpd.Router()
+    router.post(
+        "/api/show",
+        fn(r) {
+            bodies.push(r.text().expect("body"))
+            return ok(httpd.text(200, r#"{"model_info":{"qwen2.context_length":40960}}"#))
+        },
+    )
+    let got: List[int] = []
+    with_server(
+        router,
+        fn(base: str) {
+            let spec = providers.local_with_base("ollama", base).expect("p")
+            got.push(
+                providers.fetch_ollama_window(spec, "qwen2.5-coder:14b", none, 0, post_within(1.0)),
+            )
+            // a server that is not Ollama has no /api/show
+            let vl = providers.local_with_base("vllm", base).expect("p")
+            got.push(providers.fetch_ollama_window(vl, "m", none, 0, post_within(1.0)))
+        },
+    )
+    assert_eq(got, [40960, 0])
+    assert_eq(bodies.len(), 1)
+    assert(bodies[0].contains("qwen2.5-coder:14b"))
+}
+
+test "an unknown model or a failing /api/show gives no window" {
+    let router = httpd.Router()
+    router.post("/api/show", fn(r) => ok(httpd.text(404, r#"{"error":"model not found"}"#)))
+    let got: List[int] = []
+    with_server(
+        router,
+        fn(base: str) {
+            let spec = providers.local_with_base("ollama", base).expect("p")
+            got.push(providers.fetch_ollama_window(spec, "ghost", none, 0, post_within(1.0)))
+        },
+    )
+    assert_eq(got, [0])
+}
+
+test "window precedence for a local model: provider setting, server, global, default" {
+    let base = providers.local_preset_in("ollama", none_env).expect("p")
+    assert_eq(providers.local_window(base, 0, 0), providers.LOCAL_DEFAULT_WINDOW)
+    assert_eq(providers.local_window(base, 0, 64000), 64000)
+    assert_eq(providers.local_window(base, 8192, 64000), 8192)
+    let set = providers.ProviderSpec { id: "ollama", window: 16000, local: true }
+    assert_eq(providers.local_window(set, 8192, 64000), 16000)
+}
+
+test "the registry asks Ollama once per model and honours an explicit window" {
+    let hits: List[int] = []
+    let router = httpd.Router()
+    router.post(
+        "/api/show",
+        fn(r) {
+            hits.push(1)
+            return ok(httpd.text(200, r#"{"parameters":"num_ctx 12288"}"#))
+        },
+    )
+    let got: List[int] = []
+    with_server(
+        router,
+        fn(base: str) {
+            let reg = providers.Registry.new()
+            reg.add(providers.local_with_base("ollama", base).expect("p"))
+            got.push(reg.local_window_for("ollama", "m", 0, 0) or -1)
+            got.push(reg.local_window_for("ollama", "m", 0, 0) or -1)
+            got.push(reg.local_window_for("ollama", "m", 5000, 0) or -1)
+            got.push(reg.local_window_for("opencode-go", "m", 0, 0) or -1)
+        },
+    )
+    assert_eq(got, [12288, 12288, 5000, -1])
+    assert_eq(hits.len(), 1)
+}
+
+test "a model of a server that is down gets the conservative default window" {
+    let reg = providers.Registry.new()
+    reg.add(providers.local_with_base("ollama", "http://127.0.0.1:1").expect("p"))
+    assert_eq(reg.local_window_for("ollama", "m", 0, 0), some(providers.LOCAL_DEFAULT_WINDOW))
+}
+
+test "a tools error of a local server gets a plain explanation" {
+    let e = errors.from_http(
+        400,
+        r#"{"error":{"message":"registry.ollama.ai/library/gemma:2b does not support tools"}}"#,
+    )
+    assert(e.message.contains("does not support tool calling"))
+    assert(e.message.contains("gemma:2b"))
+    assert(!e.retryable)
+    let v = errors.from_http(
+        400,
+        r#"{"message":"\"auto\" tool choice requires --enable-auto-tool-choice and --tool-call-parser to be set"}"#,
+    )
+    assert(v.message.contains("--enable-auto-tool-choice"))
+    assert(v.message.contains("does not support tool calling"))
+    assert_eq(errors.explain_tools("rate limited"), "rate limited")
+}
