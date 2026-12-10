@@ -10,6 +10,7 @@ import json
 import path
 import rand
 import agent.ask
+import agent.budget
 import agent.events
 import agent.hooks
 import agent.permhooks
@@ -96,6 +97,8 @@ pub struct Env {
     pub home: str?
     pub compaction: compaction.Settings = compaction.Settings {}
     pub max_steps: int = 50
+    /// Time and turn limits for every prompt (a prompt's `_meta` can set its own).
+    pub limits: budget.Limits = budget.Limits {}
     pub version: str = "0.1.0"
     /// Whether a provider id is one the backend can call (`session/set_config_option` refuses a
     /// model of an unknown provider instead of failing at the first prompt).
@@ -1146,6 +1149,30 @@ impl Server {
         }
     }
 
+    /// The limits of one prompt: `_meta.timeLimit` (seconds or `15m`) and `_meta.maxTurns` over
+    /// the server's defaults.
+    fn prompt_limits(self, meta: json.Value) -> Result[budget.Limits, str] {
+        let mut l = self.env.limits
+        if let some(t) = meta.get("timeLimit") {
+            let text = match t.as_str() {
+                some(x) => x
+                none    => "{jsonx.get_int(meta, "timeLimit") or 0}"
+            }
+            l.time_secs = some(
+                budget.parse_duration(text) or {
+                    return err("_meta.timeLimit must be seconds or a duration like 15m")
+                },
+            )
+        }
+        if let some(n) = jsonx.get_int(meta, "maxTurns") {
+            if n < 1 {
+                return err("_meta.maxTurns must be at least 1")
+            }
+            l.turns = some(n)
+        }
+        return ok(l)
+    }
+
     fn on_prompt(self, id: json.Value, params: json.Value) {
         let sid = jsonx.get_str(params, "sessionId") or ""
         let s = self.sessions.get(sid) or {
@@ -1169,6 +1196,13 @@ impl Server {
         if text.trim().is_empty() && images.is_empty() {
             return self.reply_err(id, proto.INVALID_PARAMS, "the prompt is empty")
         }
+        let meta_in = params.get("_meta") or jsonx.empty_obj()
+        let limits = match self.prompt_limits(meta_in) {
+            ok(l)  => l
+            err(e) => return self.reply_err(id, proto.INVALID_PARAMS, e)
+        }
+        s.agent.set_limits(limits)
+        s.agent.set_max_steps(some(limits.turns or self.env.max_steps))
         s.running = true
         s.cancelled = false
         s.turn += 1
@@ -1237,9 +1271,17 @@ impl Server {
                 self.announce_usage(s)
                 let r = jsonx.obj()
                 r.str("stopReason", reason)
+                let meta = jsonx.obj()
+                let mut has_meta = false
                 if let some(m) = structured_meta {
-                    let meta = jsonx.obj()
                     meta.val("mora.structuredOutput", m)
+                    has_meta = true
+                }
+                if !outcome.problems.is_empty() {
+                    meta.list("mora.problems", outcome.problems.map(fn(p) => p.to_value()))
+                    has_meta = true
+                }
+                if has_meta {
                     r.val("_meta", meta.build())
                 }
                 self.reply_ok(id, r.build())
@@ -1660,6 +1702,16 @@ impl Server {
                 }
             }
             AdvisorError(_) => {}
+            // a problem the model reported (`report_problem`): a thought chunk while the run goes
+            // on, and the list in the `_meta` of the prompt response (`mora.problems`)
+            Problem(p) => {
+                if prefix.is_empty() {
+                    self.notify(
+                        s.id,
+                        proto.text_chunk("agent_thought_chunk", "[problem {p.kind}] {p.summary}\n"),
+                    )
+                }
+            }
             Warning(text) => {
                 if prefix.is_empty() {
                     self.notify(s.id, proto.text_chunk("agent_thought_chunk", "[warning] {text}\n"))

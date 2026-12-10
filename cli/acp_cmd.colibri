@@ -2,6 +2,7 @@
 import io
 import json
 import agent.advisor
+import agent.budget
 import agent.roles
 import agent.vision
 import tools.look_at_image
@@ -57,6 +58,10 @@ pub struct Options {
     pub edit_mode: str
     pub settings: compaction.Settings
     pub max_steps: int
+    /// Time and turn limits applied to every prompt unless its `_meta` sets its own.
+    pub limits: budget.Limits = budget.Limits {}
+    /// Whether the `report_problem` tool is offered (default on: ACP runs are unattended).
+    pub report_problem: bool = true
     pub no_session: bool
     pub no_mcp: bool
     pub no_skills: bool
@@ -279,7 +284,8 @@ pub fn run(o: Options) -> int {
         backend: provider.RegistryBackend { registry: o.registry },
         home: if o.no_session { none } else { some(o.home) },
         compaction: o.settings,
-        max_steps: o.max_steps,
+        max_steps: o.limits.turns or o.max_steps,
+        limits: o.limits,
         version: providers.VERSION,
         known_provider: fn(id) => o.registry.get(id).is_some(),
         redactor: o.redactor,

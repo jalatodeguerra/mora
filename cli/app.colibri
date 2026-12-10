@@ -10,6 +10,7 @@ import json
 import path
 import term
 import agent.advisor
+import agent.budget
 import agent.roles
 import agent.vision
 import tools.look_at_image
@@ -101,6 +102,14 @@ pub fn make_parser() -> args.Parser {
     )
     p.option("cwd", help: "Working directory (default: current directory)")
     p.int_option("max-steps", default: MAX_STEPS_DEFAULT, help: "Stop after this many model calls")
+    p.int_option(
+        "max-turns",
+        help: "Like --max-steps, and the model is told the limit and how much of it is used (config.json: limits.turns)",
+    )
+    p.option(
+        "time-limit",
+        help: "Wall-clock limit of a run: seconds or 90s, 15m, 1h; the model is told, the run stops at the limit (config.json: limits.time)",
+    )
     p.option(
         "context-window",
         help: "Model context window in tokens (default: config.json, then {compaction.DEFAULT_CONTEXT_WINDOW})",
@@ -525,6 +534,11 @@ pub fn run(front: fn(Wiring) -> int) -> int {
                 edit_mode: edit_mode,
                 settings: settings,
                 max_steps: parsed.int_option("max-steps") or MAX_STEPS_DEFAULT,
+                limits: match limit_settings(parsed, cfg) {
+                    ok(l)  => l
+                    err(e) => return fail("{e}")
+                },
+                report_problem: cfg.tools_report_problem or true,
                 no_session: parsed.flag("no-session"),
                 no_mcp: parsed.flag("no-mcp"),
                 no_skills: parsed.flag("no-skills"),
@@ -1071,6 +1085,7 @@ pub fn build(
         d.rules
     }
     let advisor_cfg = advisor_settings(parsed, cfg)?
+    let limits = limit_settings(parsed, cfg)?
     let vision_cfg = vision_settings(parsed, cfg, reg)?
     if vision_cfg.model.is_some() {
         tool_list.push(
@@ -1231,7 +1246,8 @@ pub fn build(
         backend: provider.RegistryBackend { registry: reg },
         store: st,
         tools: tool_list,
-        max_steps: some(parsed.int_option("max-steps") or MAX_STEPS_DEFAULT),
+        max_steps: some(limits.turns or (parsed.int_option("max-steps") or MAX_STEPS_DEFAULT)),
+        limits: limits,
         on_event: on_event,
         cwd: cwd,
         session_id: session_id,
@@ -1282,6 +1298,25 @@ pub fn build(
         }
     }
     return ok(built)
+}
+
+/// The limits of a run from `--time-limit` / `--max-turns`, then `limits` of the config.
+pub fn limit_settings(parsed: args.Parsed, cfg: config.Config) -> Result[budget.Limits] {
+    let mut secs = cfg.limits_time
+    if let some(t) = parsed.option("time-limit") {
+        secs = some(
+            budget.parse_duration(t) or {
+                return err("--time-limit: `{t}` is not a duration (use seconds, 90s, 15m or 1h)")
+            },
+        )
+    }
+    let turns = parsed.int_option("max-turns") or cfg.limits_turns
+    if let some(n) = turns {
+        if n < 1 {
+            return err("--max-turns must be at least 1")
+        }
+    }
+    return ok(budget.Limits { time_secs: secs, turns: turns })
 }
 
 /// The advisor from `--advisor` / `--advisor-every`, then `config.json`; none when no model is named.

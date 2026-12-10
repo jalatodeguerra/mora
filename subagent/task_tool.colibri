@@ -6,6 +6,7 @@
 /// `on_event` wrapped in `Event.Subagent`. Several `task` calls can run at the same time: the
 /// tool keeps no per-run state other than a counter used for ids.
 import json
+import agent.budget
 import agent.events
 import agent.compaction
 import agent.hooks
@@ -340,6 +341,13 @@ impl tool.Tool for TaskTool {
                 tools: tools,
                 hooks: (self.cfg.make_hooks)() or self.cfg.hooks,
                 max_steps: some(self.cfg.max_steps),
+                // a child works within what is left of the parent's time limit
+                limits: budget.Limits {
+                    time_secs: match (ctx.time_left)() {
+                        some(left) => some(if left < 1.0 { 1.0 } else { left })
+                        none       => none
+                    },
+                },
                 on_event: forward,
                 cwd: child_cwd,
                 session_id: if ctx.session_id.is_empty() {

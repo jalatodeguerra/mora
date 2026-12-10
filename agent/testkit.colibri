@@ -4,6 +4,7 @@ import ai.errors
 import ai.request
 import ai.types
 import agent.advisor
+import agent.budget
 import agent.compaction
 import agent.events
 import agent.hooks
@@ -170,6 +171,8 @@ pub fn make_agent(
     model_id: str = "p/m",
     redactor: redact.Redactor = redact.Redactor.new(),
     pricing: Map[str, usage.Price] = Map[str, usage.Price](),
+    limits: budget.Limits = budget.Limits {},
+    clock: (fn() -> float)? = none,
 ) -> loop.Agent {
     if let some(o) = orch {
         for t in o.tools() {
@@ -195,6 +198,8 @@ pub fn make_agent(
             vision: vis,
             redactor: redactor,
             pricing: pricing,
+            limits: limits,
+            clock: clock,
         },
     )
 }
@@ -224,6 +229,7 @@ pub fn event_names(evs: List[events.Event]) -> List[str] {
             Advice(_)           => "advice"
             AdvisorError(_)     => "advisor_error"
             Warning(_)          => "warning"
+            Problem(p)          => "problem:{p.kind}"
             Phase(p, r, _)      => "phase:{p}:{r}"
             SteeringInjected(t) => "steer{t.len()}"
             AgentEnd(_)         => "end"

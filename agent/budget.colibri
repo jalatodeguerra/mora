@@ -1,0 +1,298 @@
+/// Limits of a run and the signals that tell the model about them.
+///
+/// A run can have a wall-clock limit and a turn limit (model calls). The model is told about a
+/// limit once at the start and again when 50%, 75% and 90% of it are used; it is also told when
+/// the context window first reaches 75% and 90%. A notice is a `<system-reminder>` user message
+/// appended right before a model call, so the cached prefix of the conversation never changes.
+/// Without limits and with a context that is not nearly full nothing is ever said. The hard
+/// limits themselves are enforced by the agent loop; the notices are the soft part.
+import str
+
+/// The limits of one run. `none`: no limit (and no notices for it).
+pub struct Limits {
+    /// Wall-clock seconds the run may take.
+    pub time_secs: float? = none
+    /// Model calls the run may make that the model is told about (the loop's `max_steps` is the
+    /// hard stop; this is the same number, set only when the user asked for it).
+    pub turns: int? = none
+}
+
+impl Limits {
+    /// Whether any limit is set.
+    pub fn any(self) -> bool => self.time_secs.is_some() || self.turns.is_some()
+}
+
+/// Shares of a limit at which the model is told how much is left.
+pub const MARKS = [90, 75, 50]
+
+/// Shares of the context window at which the model is told it is filling up.
+pub const CONTEXT_MARKS = [90, 75]
+
+/// Reads a duration: seconds (`90`, `1.5`) or parts with units (`90s`, `15m`, `1h`, `1h30m`,
+/// `2d`). `none` for anything else and for zero.
+pub fn parse_duration(s: str) -> float? {
+    let t = s.trim().to_lower()
+    if t.is_empty() {
+        return none
+    }
+    let mut total = 0.0
+    let mut num = ""
+    let mut have_unit = false
+    for c in t.chars() {
+        if c.is_digit() || c == '.' {
+            num = "{num}{c}"
+            continue
+        }
+        let mult = match c {
+            's' => 1.0
+            'm' => 60.0
+            'h' => 3600.0
+            'd' => 86400.0
+            _   => return none
+        }
+        if num.is_empty() {
+            return none
+        }
+        let v = str.parse_float(num) or return none
+        total += v * mult
+        num = ""
+        have_unit = true
+    }
+    if !num.is_empty() {
+        // a bare number is seconds, but not after units (`1h30`)
+        if have_unit {
+            return none
+        }
+        total = str.parse_float(num) or return none
+    }
+    if total <= 0.0 {
+        return none
+    }
+    return some(total)
+}
+
+/// A duration for the model and for messages: `45s`, `7m 30s`, `1h 30m`.
+pub fn format_duration(secs: float) -> str {
+    let n = if secs < 0.0 { 0 } else { int(secs + 0.5) }
+    if n < 60 {
+        return "{n}s"
+    }
+    if n < 3600 {
+        let m = n / 60
+        let r = n % 60
+        return if r == 0 { "{m}m" } else { "{m}m {r}s" }
+    }
+    let h = n / 3600
+    let m = (n % 3600) / 60
+    return if m == 0 { "{h}h" } else { "{h}h {m}m" }
+}
+
+fn wrap(parts: List[str]) -> str {
+    return "<system-reminder>\n{parts.join("\n")}\n</system-reminder>"
+}
+
+/// What the model is told at the start of a run that has limits.
+pub fn start_text(l: Limits) -> str {
+    let have: List[str] = []
+    if let some(t) = l.time_secs {
+        have.push("{format_duration(t)} of time")
+    }
+    if let some(n) = l.turns {
+        have.push("{n} model calls")
+    }
+    return wrap(
+        [
+            "You have {have.join(" and ")} for this task. Use the time you need to do it properly and finish within the limit; there is no need to rush. You will be told when a good part of the limit is used.",
+        ],
+    )
+}
+
+fn time_text(l: Limits, mark: int, elapsed: float) -> str {
+    let total = l.time_secs or 0.0
+    let left = if total > elapsed { total - elapsed } else { 0.0 }
+    let mut s = "Time: {mark}% of the {format_duration(total)} limit is used ({format_duration(elapsed)} elapsed, {format_duration(left)} remaining)."
+    if mark >= 90 {
+        s = "{s} Finish up now: complete what you can and state what remains undone in your final answer. The run stops at the limit."
+    }
+    return s
+}
+
+fn turn_text(limit: int, mark: int, steps: int) -> str {
+    let mut s = "Turns: {steps} of {limit} model calls are used ({mark}%), {limit - steps} remain."
+    if mark >= 90 {
+        s = "{s} Finish up now: complete what you can and state what remains undone in your final answer. The run stops at the limit."
+    }
+    return s
+}
+
+fn context_text(mark: int, tokens: int, window: int, compaction_on: bool) -> str {
+    let how = if compaction_on {
+        "Older messages are summarized automatically when it is full; keep outputs short and prefer finishing the current step."
+    } else {
+        "Keep outputs short and prefer finishing the current step."
+    }
+    return "Context: about {mark}% of the context window is used ({tokens} of {window} tokens). {how}"
+}
+
+/// Which notices of one run were already given. Create one per run.
+pub class Tracker {
+    /// When the run started (the agent's clock, seconds).
+    pub started: float = 0.0
+    announced: bool = false
+    time_mark: int = 0
+    turn_mark: int = 0
+    ctx_mark: int = 0
+}
+
+impl Tracker {
+    /// A tracker for a run that started at `now`.
+    pub fn new(now: float) -> Tracker => Tracker { started: now }
+
+    /// The reminder to append before the next model call, or none. `elapsed` is the seconds the
+    /// run has taken, `steps` the model calls made so far, `tokens` the estimated context size and
+    /// `window` the context window. Each notice comes once; when several marks were crossed since
+    /// the last check only the highest is said.
+    pub fn check(
+        self,
+        l: Limits,
+        elapsed: float,
+        steps: int,
+        tokens: int,
+        window: int,
+        compaction_on: bool,
+    ) -> str? {
+        let parts: List[str] = []
+        if !self.announced {
+            self.announced = true
+            if l.any() {
+                return some(start_text(l))
+            }
+        }
+        if let some(total) = l.time_secs {
+            let pct = int(elapsed * 100.0 / total)
+            for m in MARKS {
+                if pct >= m {
+                    if m > self.time_mark {
+                        self.time_mark = m
+                        parts.push(time_text(l, m, elapsed))
+                    }
+                    break
+                }
+            }
+        }
+        if let some(limit) = l.turns {
+            let pct = if limit > 0 { steps * 100 / limit } else { 0 }
+            for m in MARKS {
+                if pct >= m {
+                    if m > self.turn_mark {
+                        self.turn_mark = m
+                        parts.push(turn_text(limit, m, steps))
+                    }
+                    break
+                }
+            }
+        }
+        if window > 0 {
+            let pct = tokens * 100 / window
+            for m in CONTEXT_MARKS {
+                if pct >= m {
+                    if m > self.ctx_mark {
+                        self.ctx_mark = m
+                        parts.push(context_text(m, tokens, window, compaction_on))
+                    }
+                    break
+                }
+            }
+        }
+        if parts.is_empty() {
+            return none
+        }
+        return some(wrap(parts))
+    }
+}
+
+/// Whether the time limit is used up after `elapsed` seconds.
+pub fn time_exceeded(l: Limits, elapsed: float) -> bool {
+    let total = l.time_secs or return false
+    return elapsed >= total
+}
+
+/// The `stop reason` text of a run that hit its time limit; `agent.loop` returns it as the
+/// outcome's reason and front ends recognize the `time_limit` prefix.
+pub fn time_reason(l: Limits) -> str => "time_limit ({format_duration(l.time_secs or 0.0)}) reached"
+
+test "durations: seconds, units and combinations" {
+    assert_eq(parse_duration("90"), some(90.0))
+    assert_eq(parse_duration("90s"), some(90.0))
+    assert_eq(parse_duration("15m"), some(900.0))
+    assert_eq(parse_duration(" 1h "), some(3600.0))
+    assert_eq(parse_duration("1h30m"), some(5400.0))
+    assert_eq(parse_duration("1.5h"), some(5400.0))
+    assert_eq(parse_duration("2D"), some(172800.0))
+    assert_eq(parse_duration(""), none)
+    assert_eq(parse_duration("0"), none)
+    assert_eq(parse_duration("m"), none)
+    assert_eq(parse_duration("abc"), none)
+    assert_eq(parse_duration("1h30"), none)
+    assert_eq(parse_duration("-5"), none)
+}
+
+test "durations are shown compactly" {
+    assert_eq(format_duration(45.0), "45s")
+    assert_eq(format_duration(450.0), "7m 30s")
+    assert_eq(format_duration(900.0), "15m")
+    assert_eq(format_duration(5400.0), "1h 30m")
+    assert_eq(format_duration(7200.0), "2h")
+    assert_eq(format_duration(-3.0), "0s")
+}
+
+test "no limits and a quiet context: no notices at all" {
+    let t = Tracker.new(0.0)
+    let l = Limits {}
+    assert_eq(t.check(l, 0.0, 0, 1000, 128000, true), none)
+    assert_eq(t.check(l, 99999.0, 400, 50000, 128000, true), none)
+}
+
+test "each time mark is said once, the start once" {
+    let t = Tracker.new(0.0)
+    let l = Limits { time_secs: some(1000.0) }
+    let start = t.check(l, 0.0, 0, 0, 128000, true) or ""
+    assert(start.starts_with("<system-reminder>"))
+    assert(start.contains("16m 40s of time"))
+    assert_eq(t.check(l, 100.0, 1, 0, 128000, true), none)
+    let m50 = t.check(l, 500.0, 2, 0, 128000, true) or ""
+    assert(m50.contains("50%"))
+    assert(m50.contains("8m 20s remaining"))
+    assert_eq(t.check(l, 600.0, 3, 0, 128000, true), none)
+    assert(t.check(l, 760.0, 4, 0, 128000, true).expect("75").contains("75%"))
+    // a jump over a mark says only the highest
+    let m90 = t.check(l, 950.0, 5, 0, 128000, true).expect("90")
+    assert(m90.contains("90%"))
+    assert(m90.contains("Finish up"))
+    assert(!m90.contains("75%"))
+    assert_eq(t.check(l, 990.0, 6, 0, 128000, true), none)
+}
+
+test "turn marks and context marks" {
+    let t = Tracker.new(0.0)
+    let l = Limits { turns: some(20) }
+    assert(t.check(l, 0.0, 0, 0, 1000, true).expect("start").contains("20 model calls"))
+    assert_eq(t.check(l, 1.0, 9, 0, 1000, true), none)
+    assert(t.check(l, 1.0, 10, 0, 1000, true).expect("50").contains("10 of 20"))
+    assert(t.check(l, 1.0, 18, 0, 1000, true).expect("90").contains("Finish up"))
+    // context alone, no limits
+    let c = Tracker.new(0.0)
+    assert_eq(c.check(Limits {}, 0.0, 1, 700, 1000, true), none)
+    assert(c.check(Limits {}, 0.0, 2, 760, 1000, true).expect("75").contains("75%"))
+    assert_eq(c.check(Limits {}, 0.0, 3, 800, 1000, true), none)
+    assert(c.check(Limits {}, 0.0, 4, 920, 1000, false).expect("90").contains("90%"))
+    assert_eq(c.check(Limits {}, 0.0, 5, 990, 1000, true), none)
+}
+
+test "the hard limit" {
+    let l = Limits { time_secs: some(60.0) }
+    assert(!time_exceeded(l, 59.0))
+    assert(time_exceeded(l, 60.0))
+    assert(!time_exceeded(Limits {}, 1.0e9))
+    assert_eq(time_reason(l), "time_limit (1m) reached")
+}

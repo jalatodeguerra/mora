@@ -1,10 +1,12 @@
 /// The agent loop: prompt -> model -> tools -> model ... until the model stops asking for tools.
 import json
+import time
 import ai.errors
 import ai.history
 import ai.request
 import ai.types
 import agent.advisor
+import agent.budget
 import agent.checkpoint
 import agent.compaction
 import agent.events
@@ -35,6 +37,12 @@ pub struct AgentConfig {
     pub hooks: hooks.Hooks = hooks.NoHooks {}
     /// Stop after this many model calls (`none` for no limit).
     pub max_steps: int? = none
+    /// Time and turn limits the model is told about (see `agent.budget`). The time limit is a
+    /// hard stop too; the turn limit is enforced by `max_steps`, which the caller sets to the
+    /// same number.
+    pub limits: budget.Limits = budget.Limits {}
+    /// The clock (seconds) for the time limit; `time.now` when unset (tests replace it).
+    pub clock: (fn() -> float)? = none
     pub on_event: fn(events.Event) = fn(e) {}
     pub cwd: str = "."
     pub session_id: str = ""
@@ -107,6 +115,10 @@ class RunState {
     exec_steps: int = 0
     /// Times a Stop hook made the run go on.
     stop_continues: int = 0
+    /// Which limit and context notices were given in this run.
+    tracker: budget.Tracker = budget.Tracker.new(0.0)
+    /// The limits in force for this run.
+    limits: budget.Limits = budget.Limits {}
 }
 
 /// Most times Stop hooks can keep one run going after a final answer.
@@ -185,6 +197,10 @@ pub class Agent {
     vision_usage: types.Usage = types.Usage {}
     /// Calls tools made by running tools (`ToolContext.call_tool`) so far: their numbering.
     nested_count: int = 0
+    /// When the time limit of the current run ends (the agent's clock), if it has one.
+    deadline: float? = none
+    /// Problems the model reported with `report_problem` in the current run.
+    problems: List[events.ProblemReport] = []
 }
 
 impl Agent {
@@ -387,6 +403,27 @@ impl Agent {
         self.cfg.advisor = a
     }
 
+    /// Sets the time and turn limits the model is told about, for the runs that follow. The turn
+    /// limit is enforced by `max_steps` (`set_max_steps`).
+    pub fn set_limits(self, l: budget.Limits) {
+        self.cfg.limits = l
+    }
+
+    /// Sets the hard stop on model calls for the runs that follow.
+    pub fn set_max_steps(self, n: int?) {
+        self.cfg.max_steps = n
+    }
+
+    /// The limits in force.
+    pub fn limits(self) -> budget.Limits => self.cfg.limits
+
+    fn now(self) -> float {
+        if let some(c) = self.cfg.clock {
+            return c()
+        }
+        return time.now()
+    }
+
     /// The compaction settings in force.
     pub fn compaction_settings(self) -> compaction.Settings => self.cfg.compaction
 
@@ -430,7 +467,13 @@ impl Agent {
         self.child_usage = types.Usage {}
         self.vision_usage = types.Usage {}
         self.bind_hooks()
-        let st = RunState { task: prompt }
+        let st = RunState { task: prompt, limits: self.cfg.limits }
+        st.tracker = budget.Tracker.new(self.now())
+        self.deadline = match self.cfg.limits.time_secs {
+            some(t) => some(st.tracker.started + t)
+            none    => none
+        }
+        self.problems = []
         self.emit(events.Event.AgentStart)
         let outcome = self.drive(prompt, st)
         self.cp.finish()
@@ -726,6 +769,7 @@ impl Agent {
             vision: self.vision_usage,
             planner: st.planner_usage,
             steps: st.steps,
+            problems: self.problems.clone(),
             reason: self.cfg.redactor.apply_opt(reason),
         }
     }
@@ -858,11 +902,17 @@ impl Agent {
                     )
                 }
             }
+            if budget.time_exceeded(st.limits, self.now() - st.tracker.started) {
+                return self.finish(st, types.StopReason.Length, some(budget.time_reason(st.limits)))
+            }
             self.auto_compact(st)
             if self.current.is_aborted() {
                 return self.finish(st, types.StopReason.Aborted, none)
             }
             if !redo {
+                self.notify_budget(st) or |e| {
+                    return self.finish(st, types.StopReason.Error, some("cannot save message: {e}"))
+                }
                 st.steps += 1
                 self.emit(events.Event.TurnStart(turn: st.steps))
             }
@@ -990,6 +1040,21 @@ impl Agent {
                 return self.finish(st, types.StopReason.Error, some("cannot save message: {e}"))
             }
         }
+    }
+
+    /// Appends the limit and context notices that are due as the last message, right before a
+    /// model call (so nothing earlier changes and the prompt cache stays valid).
+    fn notify_budget(self, st: RunState) -> Result[()] {
+        let w = self.cfg.compaction.context_window
+        let text = st.tracker.check(
+            st.limits,
+            self.now() - st.tracker.started,
+            st.steps,
+            self.context_tokens(),
+            w,
+            self.cfg.compaction.enabled,
+        ) or return ok(())
+        return self.record(types.Message.user(text))
     }
 
     /// Asks the Stop hooks whether the final answer `msg` may end the run; when one says to go
@@ -1749,6 +1814,19 @@ impl Agent {
             redact: fn(s) => self.cfg.redactor.apply(s),
             waited: fn() => self.cfg.hooks.waited(),
             call_tool: fn(name, a) => self.nested(call, name, a),
+            time_left: fn() => match self.deadline {
+                some(d) => some(d - self.now())
+                none    => none
+            },
+            on_problem: fn(kind, summary, details) {
+                let p = events.ProblemReport {
+                    kind: self.cfg.redactor.apply(kind),
+                    summary: self.cfg.redactor.apply(summary),
+                    details: self.cfg.redactor.apply(details),
+                }
+                self.problems.push(p)
+                self.emit(events.Event.Problem(report: p))
+            },
         }
         return t.run(args, ctx) or |e| => tool.ToolResult.error("Tool `{call.name}` failed: {e}")
     }
