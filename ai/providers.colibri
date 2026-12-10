@@ -693,6 +693,12 @@ pub fn project_routing_id(root: str) -> str {
     return hex[0..32]
 }
 
+/// A routing id for `/fresh`: like `project_routing_id`, but of `root` and a one-off `salt`, so
+/// it differs from the project's id and from every other salt. Set as `$MORA_SESSION_HEADER`, it
+/// makes the provider see a new conversation: its cached prompt prefix and any sticky stream
+/// state under the old id are not reused (the next call is a cache miss).
+pub fn fresh_routing_id(root: str, salt: str) -> str => project_routing_id("{root}#fresh#{salt}")
+
 /// The value of the session header: the override when one is set (non-empty), else `session_id`.
 pub fn routing_id(session_id: str, override: str?) -> str {
     if let some(o) = override {
@@ -1414,4 +1420,17 @@ test "registry: accepts_images reads the cached catalog" {
     assert_eq(r.accepts_images("openrouter", "x/y"), some(false))
     assert_eq(r.accepts_images("openrouter", "other"), none)
     assert_eq(r.accepts_images("nope", "x/y"), none)
+}
+
+test "a fresh routing id differs from the project's and from other salts, and is what the header carries" {
+    let project = project_routing_id("/work/proj")
+    let a = fresh_routing_id("/work/proj", "1")
+    let b = fresh_routing_id("/work/proj", "2")
+    assert_eq(a.len(), 32)
+    assert(a != project && a != b)
+    assert_eq(a, fresh_routing_id("/work/proj", "1"))
+    let before = build_headers_with(opencode_go(), Wire.OpenAi, some("k"), "sess", some(project))
+    let after = build_headers_with(opencode_go(), Wire.OpenAi, some("k"), "sess", some(a))
+    assert_eq(before["x-opencode-session"], project)
+    assert_eq(after["x-opencode-session"], a)
 }

@@ -4,6 +4,7 @@ import json
 import path
 import agent.tool
 import tools.support
+import util.linediff
 
 /// Writes a whole file.
 pub class WriteTool {}
@@ -34,7 +35,8 @@ impl tool.Tool for WriteTool {
             return ok(r)
         }
         let full = support.resolve(ctx.cwd, p)
-        let content = match support.restore_masked(fs.read(full) or "", raw, ctx.redact) {
+        let before = fs.read(full) or ""
+        let content = match support.restore_masked(before, raw, ctx.redact) {
             ok(t)  => t
             err(m) => return ok(tool.ToolResult.error("Cannot write `{p}`: {m}"))
         }
@@ -51,6 +53,11 @@ impl tool.Tool for WriteTool {
         fs.write(full, content) or |e| {
             return ok(tool.ToolResult.error("Cannot write `{p}`: {e.message()}"))
         }
-        return ok(tool.ToolResult.text("Wrote {content.len()} bytes to {p}"))
+        return ok(
+            tool.ToolResult.with_diff(
+                "Wrote {content.len()} bytes to {p}",
+                linediff.unified(before, content, 2),
+            ),
+        )
     }
 }

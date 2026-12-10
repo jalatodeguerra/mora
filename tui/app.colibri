@@ -7,8 +7,10 @@ import fs
 import io
 import os
 import process
+import rand
 import term
 import time
+import agent.annotations
 import agent.ask
 import agent.events
 import agent.loop
@@ -32,8 +34,10 @@ import resources.templates
 import resources.trust
 import subagent.commit
 import subagent.review
+import session.export
 import session.jsonl
 import tools.bash
+import tools.conflicts
 import tui.agents
 import tui.ansi
 import tui.banner
@@ -41,6 +45,7 @@ import tui.commands
 import tui.editor
 import tui.external
 import tui.history
+import tui.modelcycle
 import str
 import tui.picker
 import cli.login
@@ -189,6 +194,8 @@ class Ui {
     model_name: str = ""
     /// Model picked with `/model`; `/new` and `/resume` build their agent with it.
     model_ref: types.ModelRef? = none
+    /// Models recently used in this project (newest first), the tail of the Ctrl+P ring.
+    model_mru: List[str] = []
     branch: str = ""
     home_dir: str = ""
     files: List[str] = []
@@ -1298,6 +1305,31 @@ impl Ui {
                 )
             }
             PullQueue => self.pull_queue()
+            NextModel => self.cycle_model(1)
+            PrevModel => self.cycle_model(-1)
+        }
+    }
+
+    /// Ctrl+P / Alt+P: the next / previous model of the ring (the default role's chain, then the
+    /// models used recently in this project).
+    fn cycle_model(self, dir: int) {
+        if !route.model_switch_allowed(self.review_busy()) {
+            self.set_hint("finish what is going on before switching the model", 2.0)
+            return
+        }
+        let cur = (self.model_ref or self.b.models[0]).to_str()
+        let chain: List[str] = []
+        for m in self.b.models {
+            chain.push(m.to_str())
+        }
+        let items = modelcycle.ring(chain, self.model_mru)
+        let next = modelcycle.step(items, cur, dir) or return
+        if next == cur {
+            self.set_hint("model: {cur} (the only one: use /model or add fallbacks)", 2.5)
+            return
+        }
+        if let some(full) = self.apply_model(next) {
+            self.set_hint("model: {full}", 2.5)
         }
     }
 
@@ -1984,7 +2016,19 @@ impl Ui {
                 }
                 self.commit_items(items)
             }
-            "usage" => self.show_usage()
+            "usage"     => self.show_usage()
+            "export"    => self.export_session(args)
+            "conflicts" => self.show_conflicts()
+            "annotate" => {
+                if self.need_idle("/annotate") {
+                    self.annotate_command(args)
+                }
+            }
+            "fresh" => {
+                if self.need_idle("/fresh") {
+                    self.fresh_provider_session()
+                }
+            }
             "todo" => {
                 if self.live.todos.is_empty() {
                     self.notice(transcript.Level.Dim, "no todos")
@@ -2135,6 +2179,8 @@ impl Ui {
                 }
                 self.refresh_ctx()
                 self.notice(transcript.Level.Dim, "model: {full}")
+                self.model_mru = modelcycle.push_mru(self.model_mru, full)
+                modelcycle.save_mru(self.b.home, self.b.cwd, self.model_mru)
                 return some(full)
             }
             err(e) => {
@@ -2514,6 +2560,10 @@ impl Ui {
         if key == "tui.show_thinking" {
             let on = if let some(v) = ch.val { v.as_bool() or false } else { false }
             self.live.show_thinking = on
+            return
+        }
+        if key == "tui.diff_preview" {
+            self.live.diff_preview = if let some(v) = ch.val { v.as_bool() or true } else { true }
             return
         }
         if key.starts_with("compaction.") || key == "context_window" {
@@ -4017,6 +4067,128 @@ impl Ui {
     }
 
     /// `/fork`: copies the branch into a new session file and continues there.
+    /// `/export [path]`: writes the conversation to a file; the extension picks the format
+    /// (`.md`, `.html`, `.jsonl`; Markdown without one). Without a path: `mora-session-<id>.md`
+    /// in the working directory.
+    fn export_session(self, arg: str) {
+        if self.b.no_session || self.session_path.is_empty() {
+            self.notice(transcript.Level.Warn, "no session to export (--no-session)")
+            return
+        }
+        let s = match jsonl.JsonlStore.open_file(self.session_path) {
+            ok(s) => s
+            err(_) => {
+                self.notice(transcript.Level.Warn, "nothing to export yet")
+                return
+            }
+        }
+        let entries = match s.load() {
+            ok(l) => l
+            err(e) => {
+                self.notice(transcript.Level.Error, "cannot read the session: {e}")
+                return
+            }
+        }
+        let (target, fmt) = export.target_for(arg, self.b.cwd, s.id)
+        match export.render(
+            entries,
+            export.meta_of(s),
+            fmt,
+            self.b.agent_cfg.redactor,
+        ) {
+            ok(text) => {
+                match fs.write(target, text) {
+                    ok(_) => self.notice(
+                        transcript.Level.Dim,
+                        "exported {entries.len()} entries to {target}",
+                    )
+                    err(e) => self.notice(
+                        transcript.Level.Error,
+                        "cannot write {target}: {e.message()}",
+                    )
+                }
+            }
+            err(e) => self.notice(transcript.Level.Error, e.message())
+        }
+    }
+
+    /// `/fresh`: the next model call carries a new session (routing) header value, so the
+    /// provider starts from a clean slate (no cached prompt prefix, no stuck sticky stream). The
+    /// conversation is untouched; the first call afterwards re-sends the whole prompt uncached.
+    fn fresh_provider_session(self) {
+        let salt = "{time.now()}-{rand.int(0, 4294967295)}"
+        let id = providers.fresh_routing_id(self.b.cwd, salt)
+        os.set_env(providers.SESSION_OVERRIDE_ENV, id)
+        self.notice(
+            transcript.Level.Dim,
+            "fresh provider session {id[0..8]}: the conversation is kept; the next call is a cache miss",
+        )
+    }
+
+    /// `/annotate <note>` pins a note the model sees before the next prompt; without arguments it
+    /// lists the notes; `/annotate -d N` deletes note N.
+    fn annotate_command(self, args: str) {
+        let a = args.trim()
+        if a.is_empty() {
+            let notes = self.agent.notes()
+            if notes.is_empty() {
+                self.notice(transcript.Level.Dim, "no notes: /annotate <note> pins one")
+                return
+            }
+            for l in annotations.listing(notes) {
+                self.notice(transcript.Level.Dim, l)
+            }
+            return
+        }
+        if a == "-d" || a.starts_with("-d ") {
+            let n = str.parse_int((a.get(2..a.len()) or "").trim()) or 0
+            match self.agent.delete_note(n) {
+                ok(note) => self.notice(
+                    transcript.Level.Dim,
+                    if note.sent {
+                        "deleted note {n} (the model has already seen it)"
+                    } else {
+                        "deleted note {n}"
+                    },
+                )
+                err(e) => self.notice(transcript.Level.Warn, "/annotate -d N: {e.message()}")
+            }
+            return
+        }
+        match self.agent.annotate(a) {
+            ok(n) => self.notice(
+                transcript.Level.Dim,
+                "note {n} pinned: the model sees it with your next message",
+            )
+            err(e) => self.notice(transcript.Level.Error, "cannot save the note: {e.message()}")
+        }
+    }
+
+    /// `/conflicts`: the files `git` lists as unmerged, with how many conflict hunks each has.
+    fn show_conflicts(self) {
+        match conflicts.conflicted_files(self.b.cwd) {
+            ok(files) => {
+                if files.is_empty() {
+                    self.notice(transcript.Level.Dim, "no files with merge conflicts")
+                    return
+                }
+                self.notice(
+                    transcript.Level.Warn,
+                    "{files.len()} file(s) with merge conflicts: ask the model to resolve them",
+                )
+                for f in files {
+                    let text = fs.read("{self.b.cwd}/{f}") or ""
+                    let n = conflicts.parse(text).len()
+                    self.notice(
+                        transcript.Level.Dim,
+                        "  {f}  {if n > 0 { "{n} hunk(s)" } else { "no markers left (git add it)" }}",
+                    )
+                }
+            }
+            err(e) => self.notice(transcript.Level.Warn, "/conflicts: {e.message()}")
+        }
+    }
+
     fn fork_session(self) {
         if self.b.no_session || self.session_path.is_empty() {
             self.notice(transcript.Level.Warn, "no session file to fork (--no-session)")
@@ -4238,6 +4410,7 @@ fn run(b: cli_app.Built, ch: Channel[Msg]) -> int {
         scr: screen.Screen.stdout(w, h),
         ed: editor.Editor.new(),
         hist: history.History.load("{b.home}/history.jsonl"),
+        model_mru: modelcycle.load_mru(b.home, b.cwd),
         live: transcript.Live.new(),
         q: commands.Queue.new(),
         st: viewkit.detect(),
@@ -4264,6 +4437,7 @@ fn run(b: cli_app.Built, ch: Channel[Msg]) -> int {
         ui.scr.clear_live()
     }
     ui.live.show_thinking = b.cfg.show_thinking or false
+    ui.live.diff_preview = b.cfg.diff_preview or true
     ui.refresh_ctx()
     let sig = os.interrupted()
     let _ = go watch_signals(sig, ch)

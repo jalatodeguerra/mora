@@ -1024,3 +1024,54 @@ test "details fall back to the last batch once the group is closed" {
     assert(live.group.is_empty())
     assert_eq(live.last.len(), 1)
 }
+
+fn edit_done(live: transcript.Live, diff: str) -> List[transcript.Item] {
+    return run_tool(
+        live,
+        "1",
+        "edit",
+        r#"{"path":"src/a.colibri","old_string":"x","new_string":"y"}"#,
+        tool.ToolResult.with_diff("Edited", diff),
+        0.0,
+    )
+}
+
+test "a finished edit commits its line followed by a compact diff preview" {
+    let live = transcript.Live.new()
+    let items = edit_done(live, "@@ -1,3 +1,3 @@\n a\n-b\n+c\n d\n")
+    let ls = plain(transcript.render_item(items[0], 60, ST))
+    assert(ls[0].starts_with("◆ edit src/a.colibri"))
+    assert(ls.any(fn(l) => l.contains("╭─ src/a.colibri  +1 −1")))
+    assert(ls.any(fn(l) => l.contains("│   2 - b")))
+    assert(ls.any(fn(l) => l.contains("│   2 + c")))
+    assert(!ls.any(fn(l) => l.contains("│   1")))
+    assert_fits(transcript.render_item(items[0], 60, ST), 60)
+    assert_fits(transcript.render_item(items[0], 14, ST), 14)
+}
+
+test "the diff preview shows 8 changed lines, then how many more" {
+    let live = transcript.Live.new()
+    let rows = (1..21).map(fn(i) => "+line {i}").join("\n")
+    let items = edit_done(live, "@@ -0,0 +1,20 @@\n{rows}\n")
+    let ls = plain(transcript.render_item(items[0], 60, ST))
+    assert(ls.any(fn(l) => l.contains("+20 −0")))
+    assert_eq(ls.filter(fn(l) => l.contains("│") && l.contains(" + line")).len(), 8)
+    assert(ls.any(fn(l) => l.contains("… 12 more")))
+}
+
+test "tui.diff_preview off keeps the committed line alone; failed edits show no diff" {
+    let live = transcript.Live.new()
+    live.diff_preview = false
+    let items = edit_done(live, "@@ -1,1 +1,1 @@\n-b\n+c\n")
+    assert_eq(transcript.render_item(items[0], 60, ST).len(), 1)
+    let live2 = transcript.Live.new()
+    let failed = run_tool(
+        live2,
+        "2",
+        "edit",
+        r#"{"path":"p","old_string":"x","new_string":"y"}"#,
+        tool.ToolResult { content: "no match", is_error: true, diff: "@@ -1 +1 @@\n-x\n+y\n" },
+        0.0,
+    )
+    assert_eq(transcript.render_item(failed[0], 60, ST).len(), 1)
+}

@@ -1,3 +1,4 @@
+import fs
 import agent.permissions
 import ai.types
 
@@ -546,4 +547,62 @@ test "read of a URL is a web fetch and read of archive!entry is a read of the ar
     assert_eq(decide(e, call("read", r#"{"path": "notes!.txt"}"#)), "allow")
     let allowed = engine(permissions.Mode.Default, ["WebFetch(domain:good.org)"], [], [])
     assert_eq(decide(allowed, call("read", r#"{"path": "https://good.org/a"}"#)), "allow")
+}
+
+fn diff_engine(dir: str) -> permissions.Engine {
+    let s = permissions.Settings {
+        cwd: dir,
+        root: dir,
+        home: "/home/me",
+        mora_home: "/home/me/.mora",
+        additional: [],
+    }
+    return permissions.Engine.new(s, permissions.Mode.Default, [])
+}
+
+test "proposed_diff: write against the file, edit as replaced, other calls none" {
+    let dir = fs.make_temp_dir("mora-pdiff-").expect("tmp")
+    defer fs.remove_tree(dir)
+    fs.write("{dir}/f.txt", "a\nb\nc\n").expect("w")
+    let e = diff_engine(dir)
+    let w = e.proposed_diff(call("write", r#"{"path":"f.txt","content":"a\nB\nc\n"}"#))
+    assert_eq(w, "@@ -1,3 +1,3 @@\n a\n-b\n+B\n c\n")
+    let ed = e.proposed_diff(
+        call("edit", r#"{"path":"f.txt","old_string":"c","new_string":"c\nd"}"#),
+    )
+    assert(ed.contains("+d"))
+    assert(ed.contains("@@ -1,3 +1,4 @@") || ed.contains("@@ -2,2 +2,3 @@"))
+    let fresh = e.proposed_diff(call("write", r#"{"path":"new.txt","content":"x\n"}"#))
+    assert_eq(fresh, "@@ -1,0 +1,1 @@\n+x\n")
+    assert_eq(e.proposed_diff(call("bash", r#"{"command":"ls"}"#)), "")
+    assert_eq(e.proposed_diff(call("edit", "not json")), "")
+}
+
+test "proposed_diff: an edit whose text is not unique falls back to old against new" {
+    let dir = fs.make_temp_dir("mora-pdiff-").expect("tmp")
+    defer fs.remove_tree(dir)
+    fs.write("{dir}/f.txt", "x\nx\n").expect("w")
+    let d = diff_engine(dir).proposed_diff(
+        call("edit", r#"{"path":"f.txt","old_string":"x","new_string":"y"}"#),
+    )
+    assert_eq(d, "@@ -1,1 +1,1 @@\n-x\n+y\n")
+}
+
+test "proposed_diff does not read a file a Read rule denies" {
+    let dir = fs.make_temp_dir("mora-pdiff-").expect("tmp")
+    defer fs.remove_tree(dir)
+    fs.write("{dir}/secret.txt", "TOP\n").expect("w")
+    let s = permissions.Settings {
+        cwd: dir,
+        root: dir,
+        home: "/home/me",
+        mora_home: "/home/me/.mora",
+        additional: [],
+    }
+    let e = permissions.Engine.new(
+        s,
+        permissions.Mode.Default,
+        [rule(permissions.Kind.Deny, "Read(secret.txt)")],
+    )
+    assert_eq(e.proposed_diff(call("write", r#"{"path":"secret.txt","content":"x\n"}"#)), "")
 }

@@ -1,0 +1,495 @@
+/// Exports a conversation as Markdown, a single self-contained HTML page or JSON lines. Only the
+/// active branch is written. Everything goes through the redactor, tool results are collapsed
+/// (`<details>`) and cut after `MAX_RESULT_LINES`, and the HTML page loads nothing from the
+/// network: the style is inline, in the Neon blackberry palette of the UI.
+import fs
+import json
+import str
+import agent.annotations
+import agent.store
+import ai.types
+import session.jsonl
+import util.jsonx
+import util.redact
+
+/// Lines of a tool result kept in an export.
+pub const MAX_RESULT_LINES = 40
+/// Characters of a tool result kept in an export.
+pub const MAX_RESULT_CHARS = 4000
+
+/// Where the conversation comes from.
+pub struct Meta {
+    pub id: str = ""
+    pub cwd: str = ""
+    pub created: str = ""
+}
+
+/// `md`, `html` or `jsonl` (also `markdown`); the canonical name.
+pub fn format_of(s: str) -> Result[str] {
+    return match s.trim().to_lower() {
+        "md" | "markdown" => ok("md")
+        "html"            => ok("html")
+        "jsonl" | "json"  => ok("jsonl")
+        other             => err("unknown export format `{other}` (use md, html or jsonl)")
+    }
+}
+
+/// A block of the conversation, format independent.
+enum Block {
+    /// A heading line (who speaks), the text.
+    Turn(who: str, text: str)
+    /// A tool call with its result: the one-line description, the arguments, the shown result,
+    /// whether it failed.
+    Tool(title: str, args: str, result: str, failed: bool)
+    /// A note of the system: an annotation or a compaction.
+    Note(kind: str, text: str)
+}
+
+fn short_args(args: str) -> str {
+    let v = json.parse(args).ok() or return args.trim()
+    for k in ["path", "command", "pattern", "url", "query", "prompt", "description"] {
+        if let some(s) = jsonx.get_str(v, k) {
+            return s.replace("\n", " ")
+        }
+    }
+    return args.trim()
+}
+
+fn cut(s: str, max: int) -> str {
+    let t = s.replace("\n", " ")
+    return if t.len() > max { "{t[0..max]}..." } else { t }
+}
+
+/// `text` cut to the export's result limits.
+pub fn cut_result(text: str) -> str {
+    let ls = text.lines()
+    let mut out = text
+    let mut note = ""
+    if ls.len() > MAX_RESULT_LINES {
+        let kept: List[str] = []
+        for i in 0..MAX_RESULT_LINES {
+            kept.push(ls[i])
+        }
+        out = kept.join("\n")
+        note = "… {ls.len() - MAX_RESULT_LINES} more lines"
+    }
+    if out.len() > MAX_RESULT_CHARS {
+        let mut end = MAX_RESULT_CHARS
+        while end > 0 && !out.is_char_boundary(end) {
+            end -= 1
+        }
+        out = out[0..end]
+        note = "… cut"
+    }
+    return if note.is_empty() { out } else { "{out}\n{note}" }
+}
+
+fn blocks_of(entries: List[store.Entry]) -> List[Block] {
+    let calls = Map[str, types.ToolCall]()
+    let out: List[Block] = []
+    let branch = store.active_branch(entries)
+    let live = annotations.from_entries(branch).map(fn(n) => n.id)
+    for e in branch {
+        if e.kind == store.KIND_COMPACTION {
+            out.push(Block.Note(kind: "compaction", text: "earlier conversation compacted"))
+            continue
+        }
+        if e.kind == store.KIND_CUSTOM {
+            if (jsonx.get_str(e.data, "custom_type") or "") == annotations.TYPE
+                && live.contains(e.id) {
+                out.push(
+                    Block.Note(kind: "annotation", text: jsonx.get_str(e.data, "value") or ""),
+                )
+            }
+            continue
+        }
+        match e.message {
+            User(text, images) => {
+                let imgs = images.map(
+                    fn(i) => "[image: {if i.name.is_empty() { i.media_type } else { i.name }}]",
+                )
+                let all = if imgs.is_empty() { text } else { "{text}\n{imgs.join(" ")}" }
+                out.push(Block.Turn(who: "You", text: all))
+            }
+            Assistant(m) => {
+                for c in m.tool_calls {
+                    calls[c.id] = c
+                }
+                let who = if m.model.is_empty() { "mora" } else { "mora ({m.model})" }
+                if !m.text.trim().is_empty() {
+                    out.push(Block.Turn(who: who, text: m.text))
+                }
+                if let some(msg) = m.error {
+                    out.push(Block.Note(kind: "error", text: msg))
+                }
+            }
+            ToolResult(id, name, content, is_error, images) => {
+                let c = calls.get(id)
+                let args = if let some(call) = c { call.arguments } else { "" }
+                let title = "{name} {cut(short_args(args), 100)}".trim()
+                let imgs = images.len()
+                let extra = if imgs > 0 { "\n[{imgs} image(s)]" } else { "" }
+                out.push(
+                    Block.Tool(
+                        title: title,
+                        args: args,
+                        result: cut_result("{content}{extra}"),
+                        failed: is_error,
+                    ),
+                )
+            }
+        }
+    }
+    return out
+}
+
+fn fence_for(text: str) -> str {
+    let mut n = 3
+    let mut run = 0
+    for c in text.chars() {
+        if c == '`' {
+            run += 1
+            n = n.max(run + 1)
+        } else {
+            run = 0
+        }
+    }
+    return "`".repeat(n)
+}
+
+fn markdown(entries: List[store.Entry], meta: Meta) -> str {
+    let sb = StrBuilder()
+    sb.push("# mora session {meta.id}\n\n")
+    if !meta.cwd.is_empty() {
+        sb.push("- project: `{meta.cwd}`\n")
+    }
+    if !meta.created.is_empty() {
+        sb.push("- started: {meta.created}\n")
+    }
+    sb.push("\n")
+    for b in blocks_of(entries) {
+        match b {
+            Turn(who, text) => sb.push("## {who}\n\n{text}\n\n")
+            Tool(title, args, result, failed) => {
+                let f = fence_for("{args}{result}")
+                let mark = if failed { "failed" } else { "ok" }
+                sb.push("<details><summary>tool: {title} ({mark})</summary>\n\n")
+                if !args.trim().is_empty() {
+                    sb.push("{f}json\n{args.trim()}\n{f}\n\n")
+                }
+                sb.push("{f}text\n{result}\n{f}\n\n</details>\n\n")
+            }
+            Note(kind, text) => sb.push("> **{kind}**: {text.replace("\n", "\n> ")}\n\n")
+        }
+    }
+    return sb.to_str()
+}
+
+/// `s` with the characters HTML cares about escaped.
+pub fn esc(s: str) -> str {
+    return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
+}
+
+const CSS = r#"
+:root { color-scheme: dark; }
+body { margin: 0; background: #0f0c18; color: #e7e3f3; font: 15px/1.55 ui-monospace, "SF Mono", Menlo, Consolas, monospace; }
+main { max-width: 56rem; margin: 0 auto; padding: 2rem 1.25rem 4rem; }
+h1 { color: #b197fc; font-size: 1.15rem; margin: 0 0 .25rem; }
+.meta { color: #8c86a3; margin-bottom: 2rem; }
+.turn { margin: 1.25rem 0; }
+.who { color: #b197fc; font-weight: 700; }
+.you .who { color: #7dd3fc; }
+.you .body { background: #15121f; border-left: 3px solid #b197fc; padding: .5rem .8rem; }
+.body { white-space: pre-wrap; word-wrap: break-word; }
+details { margin: .6rem 0; border: 1px solid #3a3450; border-radius: 6px; background: #15121f; }
+summary { cursor: pointer; padding: .35rem .7rem; color: #c9c3dc; }
+summary .ok { color: #5ee6a0; }
+summary .bad { color: #ff8fa3; }
+pre { margin: 0; padding: .6rem .8rem; border-top: 1px solid #3a3450; color: #c9c3dc; overflow-x: auto; white-space: pre-wrap; word-wrap: break-word; }
+.note { margin: 1rem 0; padding: .4rem .8rem; border-left: 3px solid #fbbf77; color: #fbbf77; background: #15121f; }
+.note.error { border-color: #ff8fa3; color: #ff8fa3; }
+"#
+
+fn html(entries: List[store.Entry], meta: Meta) -> str {
+    let sb = StrBuilder()
+    sb.push("<!DOCTYPE html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">\n")
+    sb.push("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n")
+    sb.push("<title>mora session {esc(meta.id)}</title>\n<style>{CSS}</style></head><body><main>\n")
+    sb.push("<h1>mora session {esc(meta.id)}</h1>\n<div class=\"meta\">{esc(meta.cwd)}")
+    if !meta.created.is_empty() {
+        sb.push(" · {esc(meta.created)}")
+    }
+    sb.push("</div>\n")
+    for b in blocks_of(entries) {
+        match b {
+            Turn(who, text) => {
+                let cls = if who == "You" { "turn you" } else { "turn" }
+                sb.push(
+                    "<div class=\"{cls}\"><div class=\"who\">{esc(who)}</div><div class=\"body\">{esc(text)}</div></div>\n",
+                )
+            }
+            Tool(title, args, result, failed) => {
+                let mark = if failed {
+                    "<span class=\"bad\">failed</span>"
+                } else {
+                    "<span class=\"ok\">ok</span>"
+                }
+                sb.push("<details><summary>{esc(title)} · {mark}</summary>")
+                if !args.trim().is_empty() {
+                    sb.push("<pre>{esc(args.trim())}</pre>")
+                }
+                sb.push("<pre>{esc(result)}</pre></details>\n")
+            }
+            Note(kind, text) => {
+                let cls = if kind == "error" { "note error" } else { "note" }
+                sb.push("<div class=\"{cls}\"><b>{esc(kind)}</b>: {esc(text)}</div>\n")
+            }
+        }
+    }
+    sb.push("</main></body></html>\n")
+    return sb.to_str()
+}
+
+fn jsonl_text(entries: List[store.Entry], redactor: redact.Redactor) -> str {
+    let sb = StrBuilder()
+    for e in store.active_branch(entries) {
+        let o = jsonx.obj()
+        o.str("type", e.kind)
+        o.str("id", e.id)
+        o.str_opt("parent_id", e.parent_id)
+        if e.kind == store.KIND_MESSAGE {
+            o.val("message", e.message.to_value())
+        } else {
+            o.val("data", e.data)
+        }
+        let masked = jsonx.map_strings(o.build(), fn(t) => redactor.apply(t))
+        sb.push("{jsonx.stable_encode(masked)}\n")
+    }
+    return sb.to_str()
+}
+
+/// The conversation as `format` (`md`, `html` or `jsonl`), secrets masked. An unknown format is
+/// an error.
+pub fn render(
+    entries: List[store.Entry],
+    meta: Meta,
+    format: str,
+    redactor: redact.Redactor,
+) -> Result[str] {
+    let f = format_of(format)?
+    if f == "jsonl" {
+        return ok(jsonl_text(entries, redactor))
+    }
+    let text = if f == "html" { html(entries, meta) } else { markdown(entries, meta) }
+    return ok(redactor.apply(text))
+}
+
+/// The session `id` (the 8-hex id, a prefix of it, `latest`, or the path of a session file):
+/// the sessions of `cwd` first, then every project's.
+pub fn locate(home: str, cwd: str, id: str) -> Result[jsonl.JsonlStore] {
+    if id.ends_with(".jsonl") && fs.exists(id) {
+        return jsonl.JsonlStore.open_file(id)
+    }
+    if id == "latest" {
+        let found = jsonl.JsonlStore.latest(home, cwd)?
+        return match found {
+            some(s) => ok(s)
+            none    => err("no session for {cwd}")
+        }
+    }
+    if id.len() < 3 {
+        return err(
+            "give at least 3 characters of the session id (see the file names under {home}/sessions)",
+        )
+    }
+    let root = "{home}/sessions"
+    let dirs: List[str] = []
+    dirs.push("{root}/{jsonl.cwd_slug(cwd)}")
+    for d in fs.list(root) or [] {
+        if !dirs.contains("{root}/{d}") {
+            dirs.push("{root}/{d}")
+        }
+    }
+    let mut hit = ""
+    for dir in dirs {
+        for f in fs.list(dir) or [] {
+            // <timestamp>_<id>.jsonl
+            if f.ends_with(".jsonl") {
+                let stem = f[0..f.len() - 6]
+                let sid = stem.split("_").last() or ""
+                if sid.starts_with(id) && (hit.is_empty() || "{dir}/{f}" > hit) {
+                    hit = "{dir}/{f}"
+                }
+            }
+        }
+    }
+    if hit.is_empty() {
+        return err("no session `{id}` found")
+    }
+    return jsonl.JsonlStore.open_file(hit)
+}
+
+/// Where `/export ARG` writes and in which format: `arg` is empty (a default file name in `cwd`),
+/// a directory-less or absolute file name whose extension picks the format (`.html`, `.jsonl`,
+/// else Markdown), or an existing directory.
+pub fn target_for(arg: str, cwd: str, id: str) -> (str, str) {
+    let a = arg.trim()
+    let name = "mora-session-{id}"
+    if a.is_empty() {
+        return ("{cwd}/{name}.md", "md")
+    }
+    let full = if a.starts_with("/") || a.contains(":") || a.starts_with("~") {
+        a
+    } else {
+        "{cwd}/{a}"
+    }
+    if fs.is_dir(full) {
+        return ("{full}/{name}.md", "md")
+    }
+    if full.ends_with(".html") || full.ends_with(".htm") {
+        return (full, "html")
+    }
+    if full.ends_with(".jsonl") || full.ends_with(".json") {
+        return (full, "jsonl")
+    }
+    return (full, "md")
+}
+
+/// The header facts of a stored session.
+pub fn meta_of(s: jsonl.JsonlStore) -> Meta {
+    let first = (fs.read(s.path) or "").lines().first() or ""
+    let created = if let some(v) = json.parse(first).ok() {
+        jsonx.get_str(v, "created") or ""
+    } else {
+        ""
+    }
+    return Meta { id: s.id, cwd: s.cwd, created: created }
+}
+
+fn assistant(text: str, calls: List[types.ToolCall]) -> store.Entry {
+    return store.Entry {
+        id: "a",
+        message: types.Message.Assistant(
+            msg: types.AssistantMessage { text: text, tool_calls: calls, model: "p/m" },
+        ),
+    }
+}
+
+fn sample() -> List[store.Entry] {
+    let call = types.ToolCall { id: "c1", name: "read", arguments: r#"{"path":"a.txt"}"# }
+    let custom = jsonx.obj()
+    custom.str("custom_type", "annotation")
+    custom.str("value", "remember <this>")
+    let gone = jsonx.obj()
+    gone.str("custom_type", "annotation")
+    gone.str("value", "deleted note")
+    return [
+        store.Entry {
+            id: "u",
+            message: types.Message.user("fix <b>it</b> with key sk-secret-1234567890abcdef"),
+        },
+        assistant("looking", [call]),
+        store.Entry {
+            id: "t",
+            message: types.Message.ToolResult(
+                call_id: "c1",
+                name: "read",
+                content: "line\n".repeat(60),
+                is_error: false,
+                images: [],
+            ),
+        },
+        store.Entry { id: "n", kind: store.KIND_CUSTOM, data: custom.build() },
+        store.Entry { id: "g", kind: store.KIND_CUSTOM, data: gone.build() },
+        store.Entry {
+            id: "d",
+            kind: store.KIND_CUSTOM,
+            data: annotations.data(annotations.DELETE_TYPE, "g"),
+        },
+        assistant("done", []),
+    ]
+}
+
+fn masking() -> redact.Redactor {
+    let r = redact.Redactor.new()
+    r.add("sk-secret-1234567890abcdef")
+    return r
+}
+
+test "markdown: turns, a collapsed tool result cut to its limit, the annotation, redaction" {
+    let md = render(sample(), Meta { id: "abc", cwd: "/p" }, "md", masking()).expect("md")
+    assert(md.contains("# mora session abc"))
+    assert(md.contains("## You"))
+    assert(md.contains("## mora (p/m)"))
+    assert(md.contains("<details><summary>tool: read a.txt (ok)</summary>"))
+    assert(md.contains("… 20 more lines"))
+    assert(md.contains("> **annotation**: remember <this>"))
+    assert(!md.contains("deleted note"))
+    assert(!md.contains("sk-secret-1234567890abcdef"))
+}
+
+test "html is one self-contained page: escaped, collapsed, redacted, no external URLs" {
+    let h = render(sample(), Meta { id: "abc", cwd: "/p" }, "html", masking()).expect("html")
+    assert(h.starts_with("<!DOCTYPE html>"))
+    assert(h.contains("<details><summary>read a.txt"))
+    assert(h.contains("fix &lt;b&gt;it&lt;/b&gt;"))
+    assert(h.contains("remember &lt;this&gt;"))
+    assert(h.contains("#b197fc"))
+    assert(!h.contains("sk-secret-1234567890abcdef"))
+    for bad in ["http://", "https://", "src=", "href=", "@import", "url("] {
+        assert(!h.contains(bad), "external reference {bad}")
+    }
+}
+
+test "jsonl keeps the active branch as one JSON object per line, redacted" {
+    let out = render(sample(), Meta {}, "jsonl", masking()).expect("jsonl")
+    let ls = out.lines()
+    assert_eq(ls.len(), 7)
+    for l in ls {
+        assert(json.parse(l).is_ok())
+    }
+    assert(!out.contains("sk-secret-1234567890abcdef"))
+}
+
+test "only the active branch is exported" {
+    let entries = [
+        store.Entry { id: "1", message: types.Message.user("first") },
+        store.Entry { id: "2", parent_id: some("1"), message: types.Message.user("abandoned") },
+        store.Entry { id: "3", kind: store.KIND_CUSTOM, data: store.leaf_data(some("1")) },
+        store.Entry { id: "4", parent_id: some("1"), message: types.Message.user("kept") },
+    ]
+    let md = render(entries, Meta {}, "md", redact.Redactor.new()).expect("md")
+    assert(md.contains("kept") && !md.contains("abandoned"))
+}
+
+test "a fence longer than any backtick run in the result keeps the markdown intact" {
+    assert_eq(fence_for("a ``` b"), "````")
+    assert_eq(fence_for("plain"), "```")
+}
+
+test "unknown formats are errors; names are normalised" {
+    assert_eq(format_of("MD").expect("md"), "md")
+    assert_eq(format_of("markdown").expect("md"), "md")
+    assert(format_of("pdf").is_err())
+}
+
+test "locate finds a session by id, prefix, latest and file path" {
+    let home = fs.make_temp_dir("mora-exp-").expect("tmp")
+    defer fs.remove_tree(home)
+    let s = jsonl.JsonlStore.create(home, "/work/p").expect("create")
+    let found = locate(home, "/elsewhere", s.id).expect("by id")
+    assert_eq(found.path, s.path)
+    assert_eq(locate(home, "/elsewhere", s.id[0..4]).expect("prefix").path, s.path)
+    assert_eq(locate(home, "/work/p", "latest").expect("latest").path, s.path)
+    assert_eq(locate(home, "/x", s.path).expect("path").path, s.path)
+    assert(locate(home, "/x", "zzzzzz").is_err())
+    assert_eq(meta_of(found).cwd, "/work/p")
+    assert(!meta_of(found).created.is_empty())
+}
+
+test "/export picks the format from the extension and the folder from the argument" {
+    assert_eq(target_for("", "/w", "ab"), ("/w/mora-session-ab.md", "md"))
+    assert_eq(target_for("out.html", "/w", "ab"), ("/w/out.html", "html"))
+    assert_eq(target_for("/t/x.jsonl", "/w", "ab"), ("/t/x.jsonl", "jsonl"))
+    assert_eq(target_for("notes.txt", "/w", "ab"), ("/w/notes.txt", "md"))
+}
