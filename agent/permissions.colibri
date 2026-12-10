@@ -170,6 +170,7 @@ fn canonical_tool(t: str) -> str {
         "edit" | "MultiEdit" => "Edit"
         "web_fetch"          => "WebFetch"
         "web_search"         => "WebSearch"
+        "github"             => "Github"
         "task" | "Agent"     => "Task"
         "python"             => "Python"
         "grep"               => "Grep"
@@ -1316,6 +1317,12 @@ impl Call {
             }
             "web_fetch"  => cat = Cat.Fetch
             "web_search" => cat = Cat.Search
+            // read-only GitHub API calls: a network fetch of api.github.com, covered by `Github`
+            // and `WebFetch(domain:api.github.com)` rules
+            "github" => {
+                cat = Cat.Fetch
+                names = ["github", "Github", "WebFetch"]
+            }
             "task" => {
                 cat = Cat.Task
                 names = ["task", "Task", "Agent"]
@@ -1335,7 +1342,11 @@ impl Call {
             names: names,
             path: path,
             command: jsonx.get_str(args, "command"),
-            url: jsonx.get_str(args, "url"),
+            url: if name == "github" {
+                some("https://api.github.com")
+            } else {
+                jsonx.get_str(args, "url")
+            },
         }
     }
 

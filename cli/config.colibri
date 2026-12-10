@@ -14,7 +14,7 @@
 ///   "vision": {"model": "openrouter/google/gemini-2.5-flash", "models": {"opencode-go/glm-5.1": false}},
 ///   "tui": {"show_thinking": false},
 ///   "limits": {"time": "15m", "turns": 40},
-///   "tools": {"report_problem": true},
+///   "tools": {"report_problem": true, "github": true},
 ///   "memory": {"reflect": "suggest", "reflect_print": "off", "max_chars": 2000},
 ///   "sandbox": {"enabled": false, "network": false, "allow_write": [], "deny_read": []},
 ///   "env": {"scrub": true, "allow": ["AWS_REGION", "MY_PREFIX_*"]},
@@ -131,6 +131,9 @@ pub struct Config {
     pub tools_report_problem: bool? = none
     /// `tools.preset`: `full` (default, every built-in tool) or `lean` (no grep, find, ls).
     pub tools_preset: str? = none
+    /// `tools.github`: force the `github` tool on or off (default: on under `full`, off under
+    /// `lean`).
+    pub tools_github: bool? = none
 }
 
 /// The environment scrubbing policy of the config.
@@ -284,6 +287,7 @@ pub fn parse(text: str) -> Result[Config] {
             limits_turns: limits_turns,
             tools_report_problem: jsonx.get_bool(tools_sec, "report_problem"),
             tools_preset: tools_preset,
+            tools_github: jsonx.get_bool(tools_sec, "github"),
             default_model: jsonx.get_str(v, "default_model"),
             edit_mode: jsonx.get_str(v, "edit_mode"),
             shell: jsonx.get_str(v, "shell"),
@@ -802,6 +806,10 @@ test "config reads limits and the report_problem switch" {
     assert_eq(d.tools_preset, none)
     assert_eq(parse(r#"{"tools":{"preset":"lean"}}"#).expect("parses").tools_preset, some("lean"))
     assert(parse(r#"{"tools":{"preset":"tiny"}}"#).is_err())
+    assert_eq(d.tools_github, none)
+    assert_eq(parse(r#"{"tools":{"github":true}}"#).expect("parses").tools_github, some(true))
+    assert(d.web_fetch_sites)
+    assert(!parse(r#"{"web_fetch":{"sites":false}}"#).expect("parses").web_fetch_sites)
     assert(parse(r#"{"limits":{"time":"soon"}}"#).is_err())
     assert(parse(r#"{"limits":{"turns":0}}"#).is_err())
 }

@@ -5,6 +5,7 @@ import tools.bash
 import tools.bash_jobs
 import tools.edit
 import tools.find
+import tools.github
 import tools.grep
 import tools.hashline
 import tools.jobs
@@ -36,6 +37,7 @@ fn common_tools(sb: sandbox.Sandbox) -> List[tool.Tool] {
     out.push(todo.TodoTool {})
     out.push(web_fetch.WebFetchTool {})
     out.push(web_search.WebSearchTool {})
+    out.push(github.GithubTool {})
     return out
 }
 
@@ -46,7 +48,7 @@ fn with_files(files: List[tool.Tool], sb: sandbox.Sandbox) -> List[tool.Tool] {
     return files
 }
 
-/// read, write, edit, bash (with bash_output and bash_kill), grep, find, ls, todo, web_fetch and web_search.
+/// read, write, edit, bash (with bash_output and bash_kill), grep, find, ls, todo, web_fetch, web_search and github.
 pub fn default_tools() -> List[tool.Tool] {
     return with_files([read.ReadTool {}, write.WriteTool {}, edit.EditTool {}], sandbox.disabled())
 }
@@ -54,12 +56,16 @@ pub fn default_tools() -> List[tool.Tool] {
 /// The default tool preset: every built-in tool.
 pub const PRESET_FULL = "full"
 
-/// The `lean` preset: the searches `grep`, `find` and `ls` are left out because `bash` does the
-/// same with a simpler, more general interface. Everything that enforces a boundary stays.
+/// The `lean` preset: the searches `grep`, `find` and `ls` and the `github` tool are left out
+/// because `bash` does the same with a simpler, more general interface. Everything that enforces a boundary stays.
 pub const PRESET_LEAN = "lean"
 
-/// The built-in tools `lean` drops (when `bash` is there to replace them).
-pub const LEAN_DROPPED = ["grep", "find", "ls"]
+/// The built-in tools `lean` drops (when `bash` is there to replace them): `grep`, `find` and `ls`
+/// are plain shell commands, and `github` is what `gh` does (`web_fetch` still reads a GitHub URL
+/// the model has; the `github` tool's lists, searches and CI logs are `gh pr list`, `gh run view
+/// --log-failed`). Its schema is about 700 tokens that every request of a session would carry.
+/// `tools.github: true` in config.json keeps it.
+pub const LEAN_DROPPED = ["grep", "find", "ls", "github"]
 
 /// Checks a preset name (`--tools`, `tools.preset`): `full` or `lean`.
 pub fn parse_preset(name: str) -> Result[str, str] {
@@ -130,7 +136,7 @@ test "full is the default and keeps every search tool" {
         names(full),
         names(tools_with_preset("hashline", sandbox.disabled(), "full").expect("full")),
     )
-    for n in ["bash", "grep", "find", "ls", "read", "todo"] {
+    for n in ["bash", "grep", "find", "ls", "read", "todo", "github"] {
         assert(names(full).contains(n), n)
     }
 }
