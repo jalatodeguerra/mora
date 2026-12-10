@@ -346,7 +346,7 @@ only the status line above the input box shows it.
 | Tab | complete `/command` or `@file` |
 | Shift+Tab | cycle the permission mode: default, accept edits, plan (shown in the footer) |
 | Up / Down, PageUp / PageDown, Home / End | in a menu or picker: move the selection (Home / End only in pickers, they keep moving the cursor in the `/` and `@` menus); typing filters (fuzzy), Enter picks, Esc closes |
-| Ctrl+P, Alt+P | switch the model: next / previous of the ring (the default role's chain, then the models you used recently in this project; kept in `$MORA_HOME/state/model_mru.json`, five per project). A hint line shows the new model. Shift+Ctrl+P is not distinguishable from Ctrl+P on most terminals, so Alt+P goes back (a terminal with Kitty keys also sends Shift+Ctrl+P as "back"). Idle only |
+| Ctrl+P, Alt+P | switch the model: next / previous of the ring (the default role's chain, then the models you used recently in this project; kept in `$MORA_HOME/state/model_mru.json`, five per project, the 50 most recently used projects). A hint line shows the new model. Shift+Ctrl+P is not distinguishable from Ctrl+P on most terminals, so Alt+P goes back (a terminal with Kitty keys also sends Shift+Ctrl+P as "back"). Idle only |
 | Ctrl+T | show/hide thinking (committed in full for later turns) |
 | Ctrl+G, `/editor` | edit the message in `$VISUAL`, else `$EDITOR`, else `vi` (`notepad` on Windows); the text comes back into the input box when the editor exits 0 (refused in panels, questions, while typing an API key and while a run, `!cmd` or /compact is in progress) |
 | Ctrl+Z | suspend mora like a shell job (`fg` continues, and the screen is repainted); not available on Windows |
@@ -356,7 +356,7 @@ Edit previews: when `write`, `edit`, `hashline_edit` or `resolve_conflict` finis
 followed by a compact diff of what changed (the file's own diff, not the arguments): `╭─ path  +N −M`, the
 first 8 changed lines on a numbered gutter in leaf and rose, and `… N more`. `tui.diff_preview: false` in
 `config.json` (or the Diff preview row of `/settings`) keeps the line alone. The permission prompt of an
-edit shows the same change before it runs, computed from the file as it is now (`write`: against the
+edit shows the same change before it runs (no diff for a file over 2 MB: the prompt says so), computed from the file as it is now (`write`: against the
 current file, `edit`: the file after the replacement, `hashline_edit`: the file after the patch); the
 first lines are under the question and `e` opens the whole diff (PageUp / PageDown scroll). A file a
 `Read` deny rule covers is not read for this, and the safety reviewer of `smart` mode does not get the diff.
@@ -1074,16 +1074,17 @@ the draft comes back afterwards). The question and the answer are committed to t
   Colibri std, a small tar reader); nothing is extracted to disk. Entry names that are absolute, contain `..`, a backslash or a drive
   letter are refused; an entry over 10 MB or an archive over 200 MB is refused.
 - **SQLite** (`.db`, `.sqlite`, `.sqlite3`): lists tables and views with their schema and row counts; `query: "SELECT ..."` runs one
-  read-only statement (SELECT, WITH, VALUES, EXPLAIN, or a PRAGMA that sets nothing), at most 200 rows. It uses `sqlite3 -readonly` when installed,
-  otherwise Python's `sqlite3` module opened with a `mode=ro` URI and an authorizer that allows only reads. Without either, it says so.
+  read-only statement (SELECT, WITH, VALUES, EXPLAIN, or a PRAGMA that sets nothing), at most 200 rows. It uses `sqlite3 -safe -readonly` (the query on standard input, no dot-commands, no `readfile`/`writefile`/`load_extension`)
+  when `sqlite3` is installed and is 3.37 or newer, otherwise Python's `sqlite3` module opened with a `mode=ro` URI and an authorizer that allows only reads and denies those functions. Without either, it says so.
 - **http(s) URLs**: `path` may be a URL; it is exactly `web_fetch` (same code, `web_fetch.allow_private`, redirect checks and
   private-address guard). Permission rules treat it as `WebFetch(domain:...)`, not `Read`.
 - Not supported: `ssh://` and remote paths (they would need credentials and a host-key policy; use `bash` with `ssh`).
 
-Over ACP these are always read by mora, not from the client's text buffers. All of these are reads: the `Read` rules and protected paths apply (for `archive.zip!entry` the rule sees `archive.zip`), `read_hidden` and
+Over ACP these are always read by mora, not from the client's text buffers. All of these are reads: the `Read` rules and protected paths apply (for `archive.zip!entry` the rules see `archive.zip` and the virtual path `archive.zip/entry`, so `Read(**/.env)` also hides `a.zip!.env`; listings read at most 10000 entries), `read_hidden` and
 secret redaction apply to the output. Helper programs (`pdftotext`, `pdfinfo`, `sqlite3`, `python`) are found on `PATH` (absolute entries
 only), started with an argument list and never a shell, in their own process group with a 30 s timeout, and with the secrets of mora's
-environment removed (`env` config, like `bash`).
+environment removed (`env` config, like `bash`). A helper's output is cut at 20 MB (the helper is killed); decoded PDF streams at 50 MB. On Windows only `.exe` programs are used (`python` before `python3`), and `git`/`gh` are found the same way (never in the current directory).
+`read` of a URL honours `web_fetch.sites`, the GitHub token is dropped when a redirect changes scheme or host, and command hooks see such a read as `WebFetch` too.
 
 ### web_fetch tool
 
@@ -1211,7 +1212,7 @@ the files with `/conflicts` (`git diff --name-only --diff-filter=U`).
 
 ### Session export
 
-`/export [path]` in the interactive UI and `mora sessions export <id|latest|file> [--format md|html|jsonl]
+`/export [path]` (a leading `~/` is your home directory) in the interactive UI and `mora sessions export <id|latest|file> [--format md|html|jsonl]
 [--out FILE|-]` write the active branch of a session: your messages, the answers, every tool call as a
 collapsed block (arguments and the first 40 lines of the result) and the notes you pinned. Secrets are
 masked as everywhere else. `html` is one self-contained page (inline style in the UI's Neon blackberry
@@ -1715,9 +1716,9 @@ the `smol` role, else the session's model chain. When the last 20 `git log` subj
 Conventional Commits, the model is told to use that style; the subjects are always given as examples.
 
 `mora commit` prints the plan and then the resulting `hash subject` lines, and exits 1 if anything failed
-(a hook refusing a commit, a plan that does not match the changes) and 130 if interrupted; a clean tree
+(a hook refusing a commit, a plan that does not match the changes; it works from any subdirectory of the repository, and files that are not valid UTF-8 are committed whole, never split by hunk) and 130 if interrupted; a clean tree
 prints `Nothing to commit` and exits 0. If a commit fails (for example a pre-commit hook), the run stops:
-the commits before it stay, the index is reset (nothing stays staged), the working tree keeps every change
+the commits before it stay, the index goes back to what you had staged before the run, the working tree keeps every change
 and the error names the failing commit and shows the hook's output. In the UI, `/commit` shows the plan in
 the transcript and asks `Commit` / `Cancel` first (with `--dry-run` it only shows the plan). There is no
 `--push`.
@@ -1903,7 +1904,7 @@ refuses them (`... does not support tools`, `"auto" tool choice requires --enabl
   opens `https://openrouter.ai/auth?callback_url=http://localhost:PORT/callback&code_challenge=…&code_challenge_method=S256`
   (printed too, in case no browser starts), waits up to 5 minutes for the redirect, then `POST`s the code and
   the PKCE verifier to `https://openrouter.ai/api/v1/auth/keys` and saves the key it returns. The verifier is a
-  fresh 256-bit random value, the state is checked, and the key comes back over HTTPS only. `--no-browser` only
+  fresh 256-bit random value from the operating system (with none, the login stops instead of using a weaker source), the state must come back unchanged (a request with another or no state gets a 400 and the listener keeps waiting), and the key comes back over HTTPS only. `--no-browser` only
   prints the URL; `--manual` (`/login openrouter manual`) skips the listener for machines the browser cannot reach
   (SSH, containers): OpenRouter's page shows a code, you paste it. The same fallback is used when no listener can
   start. `--paste-key` (`/login openrouter key`) pastes a key instead. In the UI `/login cancel` ends the wait.
