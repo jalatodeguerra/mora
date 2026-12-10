@@ -139,9 +139,17 @@ pub fn counts(rs: List[Row]) -> (int, int) {
     return (plus, minus)
 }
 
+/// The longest text `unified` compares (2 MB).
+pub const MAX_BYTES = 2097152
+
 /// The diff of `old` against `new` in unified format without file headers: `@@ -a,b +c,d @@`
-/// hunks with `context` unchanged lines around the changes. Empty when nothing changed.
+/// hunks with `context` unchanged lines around the changes. Empty when nothing changed, and when
+/// either text is longer than `MAX_BYTES` (a diff of a huge file costs time and memory for little
+/// use).
 pub fn unified(old: str, new: str, context: int) -> str {
+    if old.len() > MAX_BYTES || new.len() > MAX_BYTES {
+        return ""
+    }
     let rs = rows(old, new)
     let changed: List[int] = []
     for (i, r) in rs.iter().enumerate() {
@@ -275,4 +283,10 @@ test "a unified diff parses back with line numbers" {
 test "creating a file is all additions" {
     let d = unified("", "a\nb\n", 3)
     assert_eq(d, "@@ -1,0 +1,2 @@\n+a\n+b\n")
+}
+
+test "unified gives no diff for a text over the limit" {
+    let big = "x\n".repeat(1100000)
+    assert_eq(unified(big, big + "y\n", 2), "")
+    assert(unified("a\n", "b\n", 0).contains("+b"))
 }

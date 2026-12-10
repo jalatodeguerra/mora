@@ -578,6 +578,25 @@ test "proposed_diff: write against the file, edit as replaced, other calls none"
     assert_eq(e.proposed_diff(call("edit", "not json")), "")
 }
 
+test "proposed_diff: a file over 2 MB is not read, the prompt says so" {
+    let dir = fs.make_temp_dir("mora-pdiff-").expect("tmp")
+    defer fs.remove_tree(dir)
+    fs.write("{dir}/big.txt", "x\n".repeat(1100000)).expect("w")
+    let e = diff_engine(dir)
+    let d = e.proposed_diff(call("edit", r#"{"path":"big.txt","old_string":"x","new_string":"y"}"#))
+    assert_eq(d, permissions.NO_DIFF_NOTE)
+    assert_eq(
+        e.proposed_diff(call("write", r#"{"path":"big.txt","content":"small\n"}"#)),
+        permissions.NO_DIFF_NOTE,
+    )
+    fs.write("{dir}/s.txt", "a\n").expect("w")
+    let huge = "y".repeat(2200000)
+    assert_eq(
+        e.proposed_diff(call("write", "\{\"path\":\"s.txt\",\"content\":\"{huge}\"\}")),
+        permissions.NO_DIFF_NOTE,
+    )
+}
+
 test "proposed_diff: an edit whose text is not unique falls back to old against new" {
     let dir = fs.make_temp_dir("mora-pdiff-").expect("tmp")
     defer fs.remove_tree(dir)

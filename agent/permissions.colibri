@@ -302,6 +302,9 @@ pub class Engine {
     pub hash_patch: fn(str, json.Value) -> str? = fn(t, e) => none
 }
 
+/// What a prompt shows instead of a diff of a file that is too large to compare.
+pub const NO_DIFF_NOTE = "(no diff shown: the file is larger than 2 MB)"
+
 impl Engine {
     pub fn new(s: Settings, mode: Mode, rules: List[Rule]) -> Engine {
         let a = permpath.Anchors {
@@ -1203,9 +1206,18 @@ impl Engine {
             .ok() or return ""
         let rel = jsonx.get_str(args, "path") or return ""
         let full = self.resolve(rel)
+        // a huge file is not read for a diff
+        if let ok(st) = fs.stat(full) {
+            if st.size > linediff.MAX_BYTES {
+                return NO_DIFF_NOTE
+            }
+        }
         let current = if self.read_denied(full) { none } else { fs.read(full).ok() }
         if call.name == "write" {
             let content = jsonx.get_str(args, "content") or return ""
+            if content.len() > linediff.MAX_BYTES {
+                return NO_DIFF_NOTE
+            }
             if self.read_denied(full) {
                 return ""
             }

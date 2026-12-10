@@ -79,15 +79,43 @@ pub fn load_mru(home: str, cwd: str) -> List[str] {
     return out
 }
 
-/// Stores `mru` for `cwd`; failures are ignored (it is only a convenience).
+/// Most project directories whose models are remembered; the least recently used go first.
+pub const MAX_DIRS = 50
+
+/// The key that lists the directories, most recently used first.
+const ORDER_KEY = "__order"
+
+/// The directories in `entries`, most recent first (`order` as stored, then any not in it).
+pub fn dir_order(v: json.Value, cwd: str) -> List[str] {
+    let out: List[str] = [cwd]
+    for it in jsonx.get_list(v, ORDER_KEY) or [] {
+        if let some(s) = it.as_str() {
+            if !out.contains(s) && v.get(s).is_some() {
+                out.push(s)
+            }
+        }
+    }
+    for k in v.keys() {
+        if k != ORDER_KEY && !out.contains(k) {
+            out.push(k)
+        }
+    }
+    return out
+}
+
+/// Stores `mru` for `cwd`; failures are ignored (it is only a convenience). At most `MAX_DIRS`
+/// directories are kept.
 pub fn save_mru(home: str, cwd: str, mru: List[str]) {
     let v = read_all(home)
     let entries = Map[str, json.Value]()
-    for k in v.keys() {
+    let keep = dir_order(v, cwd)
+    let kept = keep[0..keep.len().min(MAX_DIRS)]
+    for k in kept {
         if let some(x) = v.get(k) {
             entries[k] = x
         }
     }
+    entries[ORDER_KEY] = json.Value.list(kept.map(fn(d) => json.Value.str(d)))
     let items: List[json.Value] = []
     for m in mru {
         items.push(json.Value.str(m))
@@ -131,4 +159,17 @@ test "the MRU is stored per project under the state directory" {
     assert_eq(load_mru(dir, "/p"), ["a/1", "b/2"])
     assert_eq(load_mru(dir, "/q"), ["c/3"])
     assert(fs.exists("{dir}/state/model_mru.json"))
+    // only the 50 most recently used directories stay
+    for i in 0..60 {
+        save_mru(dir, "/d{i}", ["m/{i}"])
+    }
+    assert_eq(load_mru(dir, "/d59"), ["m/59"])
+    assert_eq(load_mru(dir, "/d10"), ["m/10"])
+    assert_eq(load_mru(dir, "/d9"), [])
+    assert_eq(load_mru(dir, "/p"), [])
+    // using an old one again keeps it
+    save_mru(dir, "/d10", ["m/10", "x/1"])
+    save_mru(dir, "/new", ["n/1"])
+    assert_eq(load_mru(dir, "/d10"), ["m/10", "x/1"])
+    assert_eq(load_mru(dir, "/d11"), [])
 }
