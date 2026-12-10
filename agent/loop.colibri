@@ -48,6 +48,10 @@ pub struct AgentConfig {
     pub max_retries: int = 2
     /// Delay before the first retry in seconds; doubles each time.
     pub retry_base_delay: float = 1.0
+    /// Move on to the next model also after a non-retryable error (a rejected key, an unknown
+    /// model id), not only after retryable ones. Off: such an error ends the run. For programs
+    /// that embed mora and promise their users a fallback chain.
+    pub fallback_on_error: bool = false
     /// Context window and when/how much to compact (see `agent.compaction`).
     pub compaction: compaction.Settings = compaction.Settings {}
     /// Stream rules (see `agent.rules`); each fires at most once per session.
@@ -1331,6 +1335,19 @@ impl Agent {
                             none      => false
                         }
                         if !retryable {
+                            if self.cfg.fallback_on_error && mi + 1 < chain.len() {
+                                self.emit(
+                                    events.Event.Retry(
+                                        model: model.to_str(),
+                                        attempt: attempt,
+                                        delay: 0.0,
+                                        reason: self.cfg.redactor.apply(
+                                            "giving up on {model.to_str()}: {e}",
+                                        ),
+                                    ),
+                                )
+                                break
+                            }
                             return err(e)
                         }
                         let skip = match e.as[errors.ApiError]() {

@@ -675,6 +675,8 @@ pub class Registry {
     notice_sink: (fn(str))? = none
     /// The clock (seconds); replaced in tests.
     clock: (fn() -> float)? = none
+    /// Keys an embedding program supplies directly (`set_keys`), tried before every other source.
+    given: Map[str, List[str]] = Map[str, List[str]]()
 }
 
 impl Registry {
@@ -716,9 +718,44 @@ impl Registry {
         return key_source_in(spec, fn(n) => os.env(n), platform.user_home(), self.key_store)
     }
 
-    /// Candidate keys for `spec`, best first (see `sourced_keys_in`).
+    /// Candidate keys for `spec`, best first (see `sourced_keys_in`): the keys given with
+    /// `set_keys` come first.
     fn resolve(self, spec: ProviderSpec) -> List[str] {
-        return resolve_api_keys_in(spec, fn(n) => os.env(n), platform.user_home(), self.key_store)
+        let out: List[str] = []
+        for k in self.given.get(spec.id) or [] {
+            if !out.contains(k) {
+                out.push(k)
+            }
+        }
+        let rest = resolve_api_keys_in(
+            spec,
+            fn(n) => os.env(n),
+            platform.user_home(),
+            self.key_store,
+        )
+        for k in rest {
+            if !out.contains(k) {
+                out.push(k)
+            }
+        }
+        return out
+    }
+
+    /// Gives the keys of provider `id` directly, for a program that embeds mora and keeps its own
+    /// credentials: they are tried before the environment, the key store and the auth files,
+    /// which stay as fallbacks. Blank keys are ignored; an empty list takes the keys back.
+    pub fn set_keys(self, id: str, keys: List[str]) {
+        let clean: List[str] = []
+        for k in keys {
+            if !k.trim().is_empty() {
+                clean.push(k.trim())
+            }
+        }
+        if clean.is_empty() {
+            self.given.remove(id)
+        } else {
+            self.given[id] = clean
+        }
     }
 
     fn warn(self, m: str) {
@@ -893,6 +930,18 @@ impl Registry {
         }
         return pick_wire(spec, model, self.catalogs.get(spec.id) or [])
     }
+}
+
+test "registry: keys given by the embedding program come first and need no environment" {
+    let r = Registry.new()
+    let spec = custom("emb", Wire.OpenAi, "http://h/v1", "MORA_TEST_NO_SUCH_KEY_ENV")
+    r.add(spec)
+    assert_eq(r.keys_for(spec), [])
+    r.set_keys("emb", [" k1 ", "", "k2"])
+    assert_eq(r.keys_for(spec), ["k1", "k2"])
+    assert_eq(r.usable_keys_for(spec), ["k1", "k2"])
+    r.set_keys("emb", [])
+    assert_eq(r.keys_for(spec), [])
 }
 
 test "registry: remove forgets a provider" {
