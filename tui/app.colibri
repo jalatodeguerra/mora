@@ -31,6 +31,7 @@ import resources.skills as skilldirs
 import resources.templates
 import resources.trust
 import subagent.review
+import session.export
 import session.jsonl
 import tools.bash
 import tui.agents
@@ -1878,7 +1879,8 @@ impl Ui {
                 }
                 self.commit_items(items)
             }
-            "usage" => self.show_usage()
+            "usage"  => self.show_usage()
+            "export" => self.export_session(args)
             "todo" => {
                 if self.live.todos.is_empty() {
                     self.notice(transcript.Level.Dim, "no todos")
@@ -3697,6 +3699,51 @@ impl Ui {
     }
 
     /// `/fork`: copies the branch into a new session file and continues there.
+    /// `/export [path]`: writes the conversation to a file; the extension picks the format
+    /// (`.md`, `.html`, `.jsonl`; Markdown without one). Without a path: `mora-session-<id>.md`
+    /// in the working directory.
+    fn export_session(self, arg: str) {
+        if self.b.no_session || self.session_path.is_empty() {
+            self.notice(transcript.Level.Warn, "no session to export (--no-session)")
+            return
+        }
+        let s = match jsonl.JsonlStore.open_file(self.session_path) {
+            ok(s) => s
+            err(_) => {
+                self.notice(transcript.Level.Warn, "nothing to export yet")
+                return
+            }
+        }
+        let entries = match s.load() {
+            ok(l) => l
+            err(e) => {
+                self.notice(transcript.Level.Error, "cannot read the session: {e}")
+                return
+            }
+        }
+        let (target, fmt) = export.target_for(arg, self.b.cwd, s.id)
+        match export.render(
+            entries,
+            export.meta_of(s),
+            fmt,
+            self.b.agent_cfg.redactor,
+        ) {
+            ok(text) => {
+                match fs.write(target, text) {
+                    ok(_) => self.notice(
+                        transcript.Level.Dim,
+                        "exported {entries.len()} entries to {target}",
+                    )
+                    err(e) => self.notice(
+                        transcript.Level.Error,
+                        "cannot write {target}: {e.message()}",
+                    )
+                }
+            }
+            err(e) => self.notice(transcript.Level.Error, e.message())
+        }
+    }
+
     fn fork_session(self) {
         if self.b.no_session || self.session_path.is_empty() {
             self.notice(transcript.Level.Warn, "no session file to fork (--no-session)")

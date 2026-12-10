@@ -63,6 +63,7 @@ import tools.all
 import tools.ask_user
 import tools.memory as memtools
 import cli.learn
+import session.export
 import session.search as session_search
 import tools.session_search as session_tool
 import tools.pytool
@@ -249,11 +250,15 @@ pub fn make_parser() -> args.Parser {
     p.option("filter", help: "With `bench`: only tasks whose name contains this")
     p.option(
         "out",
-        help: "With `bench`: write every run as JSON to this file (see `bench compare`)",
+        help: "With `bench`: write every run as JSON to this file (see `bench compare`); with `sessions export`: the output file (`-`: standard output)",
     )
     p.flag(
         "keep",
         help: "With `bench`: keep the workspaces of the runs (they are in the temp folder)",
+    )
+    p.option(
+        "format",
+        help: "With `sessions export`: md (default), html (one self-contained page) or jsonl",
     )
     p.flag("version", help: "Print the version")
     return p
@@ -362,6 +367,49 @@ fn usage_command(home: str, cfg: config.Config, since: str?, as_json: bool) -> i
 
 /// `mora sessions search <words> [--all] [--json]`: the sessions of this project (every project
 /// with `--all`) whose messages contain every word.
+/// `mora sessions export <id> [--format md|html|jsonl] [--out FILE|-]`: the conversation of a
+/// stored session (`<id>`: its id or a prefix, `latest`, or a session file), secrets masked.
+fn export_command(
+    home: str,
+    redactor: redact.Redactor,
+    cwd: str,
+    positional: List[str],
+    format: str?,
+    out: str?,
+) -> int {
+    let id = positional.get(2) or return fail(
+        "usage: mora sessions export <id|latest> [--format md|html|jsonl] [--out FILE|-]",
+    )
+    let fmt = match export.format_of(format or "md") {
+        ok(f)  => f
+        err(e) => return fail("{e.message()}")
+    }
+    let s = match export.locate(home, cwd, id) {
+        ok(s)  => s
+        err(e) => return fail("{e.message()}")
+    }
+    let entries = match s.load() {
+        ok(l)  => l
+        err(e) => return fail("cannot read the session: {e.message()}")
+    }
+    // known secret values are not in the registry here, but the patterns and the session's own
+    // masking (applied when it was written) hold
+    let text = match export.render(entries, export.meta_of(s), fmt, redactor) {
+        ok(t)  => t
+        err(e) => return fail("{e.message()}")
+    }
+    let target = out or "{cwd}/mora-session-{s.id}.{fmt}"
+    if target == "-" {
+        io.write(text)
+        return 0
+    }
+    if let err(e) = fs.write(target, text) {
+        return fail("cannot write {target}: {e.message()}")
+    }
+    io.write("exported {entries.len()} entries to {target}\n")
+    return 0
+}
+
 fn sessions_command(
     home: str,
     redactor: redact.Redactor,
@@ -369,9 +417,16 @@ fn sessions_command(
     positional: List[str],
     all: bool,
     as_json: bool,
+    format: str?,
+    out: str?,
 ) -> int {
+    if positional.get(1) == some("export") {
+        return export_command(home, redactor, cwd, positional, format, out)
+    }
     if positional.get(1) != some("search") || positional.len() < 3 {
-        return fail("usage: mora sessions search <words...> [--all] [--json]")
+        return fail(
+            "usage: mora sessions search <words...> [--all] [--json] | mora sessions export <id> [--format md|html|jsonl] [--out FILE]",
+        )
     }
     let query = positional[2..positional.len()].join(" ")
     let hits = session_search.search(home, cwd, query, all, 20)
@@ -525,6 +580,8 @@ pub fn run(front: fn(Wiring) -> int) -> int {
             positional,
             parsed.flag("all"),
             parsed.flag("json"),
+            parsed.option("format"),
+            parsed.option("out"),
         )
     }
     let edit_mode = parsed.option("edit-mode")

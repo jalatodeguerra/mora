@@ -124,6 +124,20 @@ OUT="$(mora -p "and again" --model mock/default --continue 2>/dev/null)"
 [ "$(req_query 'len(posts[0]["body"]["messages"])')" = 6 ] && ok "--continue replays 4 stored messages + system + new prompt" || bad "--continue message count: $(req_query 'len(posts[0]["body"]["messages"])')"
 [ "$(ls "$MORA_HOME"/sessions/*/*.jsonl | wc -l)" = 1 ] && ok "--continue reuses the session file" || bad "--continue reuses file"
 
+echo "== sessions export"
+SID="$(basename "$SESSION" .jsonl | sed 's/.*_//')"
+mora sessions export "$SID" --format html --out "$WORK/export.html" >/dev/null 2>&1
+[ -s "$WORK/export.html" ] && contains "$(cat "$WORK/export.html")" "<details>" && contains "$(cat "$WORK/export.html")" "hello from mora" && ok "sessions export html" || bad "sessions export html"
+! grep -qE 'https?://|secret-key' "$WORK/export.html" && ok "the html export has no external URL and no key" || bad "html export leaks a URL or the key"
+EXPMD="$(mora sessions export latest --format md --out - 2>&1)"
+contains "$EXPMD" "## You" && contains "$EXPMD" "tool: read" && ok "sessions export md to stdout" || bad "sessions export md: $EXPMD"
+mora sessions export latest --format jsonl --out "$WORK/export.jsonl" >/dev/null 2>&1 && "${PY[@]}" -c '
+import json,sys
+ls=[json.loads(l) for l in open(sys.argv[1])]
+assert ls and all("type" in l for l in ls)
+' "$WORK/export.jsonl" && ok "sessions export jsonl" || bad "sessions export jsonl"
+mora sessions export zzzzzz >/dev/null 2>&1 && bad "an unknown session id fails" || ok "an unknown session id fails"
+
 echo "== --continue --fork"
 FORK_HOME="$WORK/fork_home"
 MORA_HOME="$FORK_HOME" mora -p "Read hello.txt" --model mock/default >/dev/null 2>&1
