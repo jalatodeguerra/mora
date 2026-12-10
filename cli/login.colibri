@@ -1,0 +1,625 @@
+/// `mora login [provider]` and `mora logout provider` (and the `/login` and `/logout` commands of
+/// the interactive UI): adding and removing the credentials of a provider.
+///
+/// Every provider takes an API key, pasted and saved in mora's own key store
+/// (`<MORA_HOME>/auth.json`, see `ai.keystore`). OpenRouter also offers its OAuth PKCE flow for
+/// apps (https://openrouter.ai/docs/use-cases/oauth-pkce): mora listens on `127.0.0.1` for the
+/// redirect, the browser opens OpenRouter's page, and the code that comes back is exchanged,
+/// with the PKCE verifier, for an API key that is saved like a pasted one. Where no listener or
+/// browser is possible, OpenRouter's page can show the code instead and it is pasted.
+///
+/// There is no login that reuses a Claude or ChatGPT subscription: those providers do not allow
+/// their subscription tokens in other tools, so `anthropic` and `openai` only get an explanation.
+import base64
+import hash
+import http
+import httpd
+import io
+import json
+import os
+import process
+import rand
+import str
+import term
+import time
+import url
+import ai.errors
+import ai.keystore
+import ai.providers
+import util.jsonx
+import util.platform
+
+/// OpenRouter's authorization page.
+pub const AUTH_URL = "https://openrouter.ai/auth"
+
+/// OpenRouter's endpoint that turns the code into a key.
+pub const KEYS_URL = "https://openrouter.ai/api/v1/auth/keys"
+
+/// How long the local listener waits for the browser to come back.
+pub const CALLBACK_WAIT = 300.0
+
+/// Path the browser is sent back to.
+pub const CALLBACK_PATH = "/callback"
+
+/// Whether `id` can sign in through the browser (OAuth PKCE), as opposed to pasting a key.
+pub fn has_oauth(id: str) -> bool => id == "openrouter"
+
+/// Why `id` has no login of its own, when it names a subscription provider whose tokens other
+/// tools may not use; `none` for every other id.
+pub fn subscription_note(id: str) -> str? {
+    let name = match id.to_lower() {
+        "anthropic" | "claude" | "claude-code" | "claude-pro" | "claude-max" => "Claude (Anthropic)"
+        "openai" | "chatgpt" | "codex" | "chatgpt-plus" | "chatgpt-pro"      => "ChatGPT (OpenAI)"
+        _                                                                    => return none
+    }
+    return some(
+        "mora cannot sign in with a {name} subscription: that provider does not allow its subscription tokens in third-party tools. API keys are supported: add a provider that takes one (`mora login openrouter` gives access to those models), or set the key of your own endpoint with --base-url and --api-key-env.",
+    )
+}
+
+// ---- PKCE ----
+
+/// The S256 code challenge of `verifier`: the base64url (no padding) of its SHA-256.
+pub fn pkce_challenge(verifier: str) -> str {
+    return base64.encode_url(hash.sha256(verifier.to_bytes()))
+}
+
+/// A PKCE verifier (RFC 7636: 43 to 128 characters of `A-Z a-z 0-9 - . _ ~`) made of `entropy`:
+/// the base64url of its SHA-256, 43 characters.
+pub fn verifier_from(entropy: str) -> str {
+    return base64.encode_url(hash.sha256(entropy.to_bytes()))
+}
+
+/// Random bytes from the operating system as hex text, or empty when it gives none.
+fn os_entropy() -> str {
+    if platform.is_windows() {
+        let script = "$b=New-Object byte[] 32;$g=New-Object Security.Cryptography.RNGCryptoServiceProvider;$g.GetBytes($b);[BitConverter]::ToString($b)"
+        let o = process.run(
+            "powershell",
+            ["-NoProfile", "-NonInteractive", "-Command", script],
+        ) or {
+            return ""
+        }
+        return if o.status == 0 { o.stdout.trim() } else { "" }
+    }
+    let o = process.run("sh", ["-c", "head -c 32 /dev/urandom | od -An -tx1"]) or {
+        return ""
+    }
+    return if o.status == 0 { o.stdout.replace("\n", "").replace(" ", "") } else { "" }
+}
+
+/// A fresh random verifier: the operating system's randomness (`/dev/urandom`, the Windows
+/// cryptographic generator) mixed with the clock, the process id and the program's own generator.
+pub fn new_verifier() -> str {
+    let mix = StrBuilder()
+    mix.push(os_entropy())
+    mix.push("|{time.now()}|{os.pid()}")
+    for _ in 0..4 {
+        mix.push("|{rand.int(0, 4294967295)}")
+    }
+    return verifier_from(mix.to_str())
+}
+
+/// The URL the user opens. `callback` is where OpenRouter redirects to (`http://localhost:PORT/callback`);
+/// empty for the headless form, where OpenRouter shows the code instead. `state` comes back on the
+/// redirect.
+pub fn auth_url(base: str, callback: str, challenge: str, state: str) -> str {
+    let pairs: List[(str, str)] = []
+    if !callback.is_empty() {
+        pairs.push(("callback_url", callback))
+    }
+    pairs.push(("code_challenge", challenge))
+    pairs.push(("code_challenge_method", "S256"))
+    if !callback.is_empty() && !state.is_empty() {
+        pairs.push(("state", state))
+    }
+    pairs.push(("key_label", "mora"))
+    return "{base}?{url.format_query(pairs)}"
+}
+
+/// The code of a redirect to the callback listener: `query` is the parsed query string. A
+/// refusal on OpenRouter's page (`error`), a missing code or a `state` that is not ours is an
+/// error; a redirect without `state` is accepted (the PKCE verifier is what binds the code to
+/// this run).
+pub fn parse_callback(query: Map[str, List[str]], state: str) -> Result[str] {
+    let first = fn(k: str) -> str? {
+        let l = query.get(k)?
+        return l.first()
+    }
+    if let some(e) = first("error") {
+        let d = first("error_description") or ""
+        return err("OpenRouter refused the sign-in: {e}{if d.is_empty() { "" } else { " ({d})" }}")
+    }
+    if let some(s) = first("state") {
+        if !state.is_empty() && s != state {
+            return err("the sign-in answer does not belong to this run (state mismatch); try again")
+        }
+    }
+    let code = first("code") or return err("the sign-in answer has no code")
+    if code.trim().is_empty() {
+        return err("the sign-in answer has no code")
+    }
+    return ok(code.trim())
+}
+
+/// The body of the request that turns the code into a key.
+pub fn exchange_body(code: str, verifier: str) -> str {
+    let b = jsonx.obj()
+    b.str("code", code)
+    b.str("code_verifier", verifier)
+    b.str("code_challenge_method", "S256")
+    return json.encode(b.build()).expect("encodes")
+}
+
+/// Posts JSON to `target` (`POST`, `Content-Type: application/json`, 30 s).
+fn post_json(target: str, body: str) -> Result[providers.Reply] {
+    let c = http.client()
+    c.set_timeout(30.0)
+    let mut opts = http.options()
+    opts.headers = {"content-type": "application/json", "user-agent": providers.USER_AGENT}
+    opts.body = body
+    let r = c.request("POST", target, opts) or |e| {
+        return err("cannot reach {target}: {e}")
+    }
+    return ok(providers.Reply { status: r.status, body: r.body })
+}
+
+/// The key in the reply of the exchange (`{"key": "sk-or-..."}`), or why there is none. The
+/// message never carries the key.
+pub fn parse_exchange(status: int, body: str) -> Result[str] {
+    if status >= 200 && status < 300 {
+        let v = json.parse(body).map_err(fn(e) => error("OpenRouter's answer is not JSON"))?
+        let k = jsonx.get_str(v, "key") or return err("OpenRouter's answer has no key")
+        if k.trim().is_empty() {
+            return err("OpenRouter's answer has an empty key")
+        }
+        return ok(k.trim())
+    }
+    let e = errors.from_http(status, body)
+    if status == 403 {
+        return err(
+            "OpenRouter refused the code ({e.message}): it is wrong or expired (codes last 10 minutes), or you are not signed in there; run the login again",
+        )
+    }
+    return err("OpenRouter refused the code: {e}")
+}
+
+/// Turns the one-time `code` into an API key at `keys_url`, with the `verifier` of the same run.
+pub fn exchange(
+    keys_url: str,
+    code: str,
+    verifier: str,
+    post: fn(str, str) -> Result[providers.Reply],
+) -> Result[str] {
+    let r = post(keys_url, exchange_body(code, verifier))?
+    return parse_exchange(r.status, r.body)
+}
+
+/// `exchange` over the network.
+pub fn exchange_online(code: str, verifier: str) -> Result[str] {
+    return exchange(KEYS_URL, code, verifier, post_json)
+}
+
+// ---- the browser and the listener ----
+
+/// The page the browser shows once the redirect arrived.
+fn done_page(ok_text: bool, detail: str) -> str {
+    let msg = if ok_text {
+        "You are signed in. You can close this tab and go back to mora."
+    } else {
+        "Sign-in failed: {detail}"
+    }
+    return "<!doctype html><html><head><meta charset=\"utf-8\"><title>mora</title></head><body style=\"font-family:sans-serif;margin:3em\"><h2>mora</h2><p>{msg}</p></body></html>"
+}
+
+/// The port of an address like `127.0.0.1:41231`.
+pub fn port_of(addr: str) -> str {
+    return match addr.rsplit_once(":") {
+        some(p) => p.1
+        none    => addr
+    }
+}
+
+/// Opens `target` in the user's browser; true when a launcher was started (it says nothing about
+/// the page loading).
+pub fn open_browser(target: str) -> bool {
+    let attempt = fn(prog: str, argv: List[str]) -> bool {
+        let o = process.run(prog, argv) or {
+            return false
+        }
+        return o.status == 0
+    }
+    if platform.is_windows() {
+        // no shell involved, so the `&` of the URL stays what it is
+        return attempt("rundll32", ["url.dll,FileProtocolHandler", target])
+    }
+    if os.platform() == "macos" {
+        return attempt("open", [target])
+    }
+    return attempt("xdg-open", [target])
+}
+
+/// What a sign-in needs from its surroundings; tests replace them.
+pub struct Env {
+    /// Shows the user a line (the URL to open).
+    pub say: fn(str)
+    /// Opens a URL in the browser.
+    pub open: fn(str) -> bool
+    /// Where the user is sent first.
+    pub auth_base: str = AUTH_URL
+    /// Where the code is exchanged.
+    pub keys_url: str = KEYS_URL
+    /// Seconds the listener waits.
+    pub wait: float = CALLBACK_WAIT
+    /// Set to `[true]` to end the wait early (the user gave up).
+    pub cancel: List[bool] = []
+}
+
+fn guard(server: httpd.Server, wait_secs: float, cancel: List[bool]) {
+    let mut left = wait_secs
+    while left > 0.0 && !cancel.contains(true) {
+        wait(0.25)
+        left -= 0.25
+    }
+    server.stop(0.0)
+}
+
+/// The browser sign-in of OpenRouter with a local listener: starts the listener on a free port
+/// of `127.0.0.1`, shows and opens the URL, waits for the redirect and exchanges the code.
+/// Returns the API key. An `err` whose text starts with `no listener` means the listener could
+/// not start (use `manual_url` and `finish_manual` then).
+pub fn browser_login(env: Env) -> Result[str] {
+    let server = httpd.listen("127.0.0.1:0") or |e| {
+        return err("no listener: {e}")
+    }
+    let verifier = new_verifier()
+    let state = verifier_from("state|{verifier}|{time.now()}").get(0..24) or "state"
+    let callback = "http://localhost:{port_of(server.addr())}{CALLBACK_PATH}"
+    let target = auth_url(env.auth_base, callback, pkce_challenge(verifier), state)
+    let codes: List[str] = []
+    let failures: List[str] = []
+    let router = httpd.Router()
+    router.get(
+        CALLBACK_PATH,
+        fn(r) {
+            let q = r.query_values()
+            match parse_callback(q, state) {
+                ok(c) => {
+                    codes.push(c)
+                    server.stop(2.0)
+                    return ok(httpd.html(200, done_page(true, "")))
+                }
+                err(e) => {
+                    failures.push("{e}")
+                    server.stop(2.0)
+                    return ok(httpd.html(400, done_page(false, "{e}")))
+                }
+            }
+        },
+    )
+    let group = CoGroup()
+    group.go(guard(server, env.wait, env.cancel))
+    env.say(target)
+    if !env.open(target) {
+        env.say("(could not start a browser: open the address above yourself)")
+    }
+    let served = server.serve(router.handler())
+    group.cancel()
+    if let err(e) = served {
+        if !env.cancel.contains(true) {
+            return err("the sign-in listener failed: {e.message()}")
+        }
+    }
+    if let some(f) = failures.first() {
+        return err(f)
+    }
+    let code = codes.first() or {
+        return err(
+            if env.cancel.contains(true) {
+                "sign-in cancelled"
+            } else {
+                "timed out waiting for the browser (no answer in {int(env.wait)} s)"
+            },
+        )
+    }
+    return exchange(env.keys_url, code, verifier, post_json)
+}
+
+/// A sign-in done by hand, where no listener can reach the browser (SSH, containers): the URL
+/// to open and the verifier to keep until the code is pasted.
+pub struct Manual {
+    pub url: str
+    pub verifier: str
+}
+
+/// Starts a manual sign-in (`callback_url` is left out, so OpenRouter shows the code).
+pub fn manual_start(base: str = AUTH_URL) -> Manual {
+    let v = new_verifier()
+    return Manual { url: auth_url(base, "", pkce_challenge(v), ""), verifier: v }
+}
+
+/// Finishes a manual sign-in with the pasted `code`.
+pub fn manual_finish(m: Manual, code: str, keys_url: str = KEYS_URL) -> Result[str] {
+    let c = code.trim()
+    if c.is_empty() {
+        return err("the code is empty")
+    }
+    return exchange(keys_url, c, m.verifier, post_json)
+}
+
+// ---- saving and removing keys ----
+
+/// Why `text` cannot be an API key, or `none` (the text is never echoed).
+pub fn check_key(text: str) -> str? {
+    let t = text.trim()
+    if t.is_empty() {
+        return some("the key is empty")
+    }
+    for c in t.graphemes() {
+        if c == " " || c == "\t" || c == "\n" || c == "\r" {
+            return some("a key has no spaces or line breaks; paste only the key")
+        }
+    }
+    return none
+}
+
+/// Saves `key` as the key of `id` in mora's store of `home`.
+pub fn save_key(home: str, id: str, key: str) -> Result[()] {
+    if let some(why) = check_key(key) {
+        return err(why)
+    }
+    return keystore.set(keystore.path_in(home), id, key)
+}
+
+/// Removes the keys of `id` from mora's store of `home`; true when there were some.
+pub fn logout(home: str, id: str) -> Result[bool] {
+    return keystore.remove(keystore.path_in(home), id)
+}
+
+/// What a provider asks for, in one line (for the list of `mora login`).
+pub fn describe(spec: providers.ProviderSpec) -> str {
+    let envs = if spec.key_envs.is_empty() { "" } else { " (${spec.key_envs[0]})" }
+    if has_oauth(spec.id) {
+        return "sign in with the browser, or paste an API key{envs}"
+    }
+    if spec.local {
+        return "a local server; a key is optional{envs}"
+    }
+    return "paste an API key{envs}"
+}
+
+// ---- the command line ----
+
+/// A secret read from the terminal without echo (`*` per character), or a line from a pipe.
+pub fn read_secret(prompt: str) -> str {
+    io.eprint(prompt)
+    if !term.is_tty(term.Stream.Stdin) {
+        let line = match io.read_line() {
+            ok(some(l)) => l
+            _           => ""
+        }
+        io.eprintln("")
+        return line.trim()
+    }
+    let raw = match term.raw() {
+        ok(r)  => r
+        err(_) => return ""
+    }
+    let mut text = ""
+    let mut done = false
+    while !done {
+        match term.read_event() {
+            ok(e) => match e {
+                Key(k) => {
+                    if k.ctrl && (k.code == .Char('c') || k.code == .Char('d')) {
+                        text = ""
+                        done = true
+                    } else if k.code == .Enter {
+                        done = true
+                    } else if k.code == .Esc {
+                        text = ""
+                        done = true
+                    } else if k.code == .Backspace {
+                        if !text.is_empty() {
+                            let gs = text.graphemes()
+                            text = gs[0..gs.len() - 1].join("")
+                        }
+                    } else if let .Char(c) = k.code {
+                        if !k.ctrl && !k.alt {
+                            text = "{text}{c}"
+                        }
+                    }
+                }
+                Paste(t) => text = "{text}{t.trim()}"
+                _        => {}
+            }
+            err(_) => done = true
+        }
+    }
+    raw.restore()
+    io.eprintln("")
+    return text.trim()
+}
+
+fn say(m: str) {
+    io.write("{m}\n")
+}
+
+/// Saves a pasted key for `id`, tests nothing (the TUI does), and says so.
+fn paste_key(home: str, spec: providers.ProviderSpec) -> int {
+    let key = read_secret("API key for {spec.id} (input hidden, Enter saves, Esc cancels): ")
+    if key.is_empty() {
+        io.eprintln("mora: login cancelled: no key given")
+        return 1
+    }
+    if let err(e) = save_key(home, spec.id, key) {
+        io.eprintln("mora: key not saved: {e.message()}")
+        return 1
+    }
+    say("saved the key of {spec.id} in {keystore.path_in(home)} ({keystore.mask(key)})")
+    if spec.local {
+        say("(a key is optional for {spec.id}; it is sent as a bearer token)")
+    }
+    return 0
+}
+
+/// Options of `mora login`.
+pub struct LoginOptions {
+    /// Do not open a browser; print the URL.
+    pub no_browser: bool = false
+    /// Skip the local listener: the page shows a code to paste.
+    pub manual: bool = false
+    /// Paste an API key instead of signing in with the browser.
+    pub paste_key: bool = false
+}
+
+fn login_oauth(home: str, spec: providers.ProviderSpec, o: LoginOptions) -> int {
+    let finish = fn(r: Result[str]) -> int {
+        return match r {
+            ok(key) => match save_key(home, spec.id, key) {
+                ok(_) => {
+                    say(
+                        "signed in: saved the OpenRouter key in {keystore.path_in(home)} ({keystore.mask(key)})",
+                    )
+                    0
+                }
+                err(e) => {
+                    io.eprintln("mora: key not saved: {e.message()}")
+                    1
+                }
+            }
+            err(e) => {
+                io.eprintln("mora: {e.message()}")
+                1
+            }
+        }
+    }
+    let by_hand = fn() -> int {
+        let m = manual_start()
+        say("Open this address, sign in to OpenRouter, authorize mora and copy the code it shows:")
+        say(m.url)
+        if !o.no_browser {
+            let _ = open_browser(m.url)
+        }
+        let code = read_secret("Code: ")
+        if code.is_empty() {
+            io.eprintln("mora: login cancelled: no code given")
+            return 1
+        }
+        return finish(manual_finish(m, code))
+    }
+    if o.manual {
+        return by_hand()
+    }
+    let env = Env {
+        say: fn(u: str) {
+            say(
+                "Sign in to OpenRouter in your browser (waiting up to {int(CALLBACK_WAIT / 60.0)} minutes):",
+            )
+            say(u)
+        },
+        open: fn(u: str) => if o.no_browser { false } else { open_browser(u) },
+    }
+    return match browser_login(env) {
+        ok(key) => finish(ok(key))
+        err(e) => {
+            if e.message().starts_with("no listener") {
+                io.eprintln("mora: {e.message()}; falling back to a pasted code")
+                return by_hand()
+            }
+            finish(err(e))
+        }
+    }
+}
+
+/// `mora login [PROVIDER]`: the exit code.
+pub fn login_command(
+    home: str,
+    reg: providers.Registry,
+    words: List[str],
+    o: LoginOptions,
+) -> int {
+    let mut name = words.get(1) or ""
+    if name.is_empty() {
+        say("Providers you can log in to (mora login PROVIDER):")
+        for id in reg.ids() {
+            if let some(s) = reg.get(id) {
+                say("  {id.pad_right(14)} {describe(s)}")
+            }
+        }
+        say("")
+        say("OpenRouter sign-in opens your browser (--manual if it cannot reach this machine).")
+        say(
+            "`mora logout PROVIDER` removes a saved key. Subscription logins (Claude, ChatGPT) are not supported.",
+        )
+        if !term.is_tty(term.Stream.Stdin) || !term.is_tty(term.Stream.Stdout) {
+            return 0
+        }
+        io.eprint("Provider: ")
+        name = match io.read_line() {
+            ok(some(l)) => l.trim()
+            _           => ""
+        }
+        if name.is_empty() {
+            return 0
+        }
+    }
+    if let some(why) = subscription_note(name) {
+        io.eprintln("mora: {why}")
+        return 1
+    }
+    let spec = match reg.get(name) {
+        some(s) => s
+        none => {
+            io.eprintln("mora: unknown provider `{name}` (known: {reg.ids().join(", ")})")
+            return 1
+        }
+    }
+    if has_oauth(spec.id) && !o.paste_key {
+        return login_oauth(home, spec, o)
+    }
+    return paste_key(home, spec)
+}
+
+/// `mora logout PROVIDER`: the exit code.
+pub fn logout_command(home: str, reg: providers.Registry, words: List[str]) -> int {
+    let name = words.get(1) or {
+        io.eprintln("usage: mora logout PROVIDER (the keys saved by `mora login` are removed)")
+        return 2
+    }
+    if let some(why) = subscription_note(name) {
+        io.eprintln("mora: {why}")
+        return 1
+    }
+    if reg.get(name).is_none() {
+        io.eprintln("mora: unknown provider `{name}` (known: {reg.ids().join(", ")})")
+        return 1
+    }
+    match logout(home, name) {
+        ok(true) => {
+            say("removed the saved key of {name}")
+            if let some(spec) = reg.get(name) {
+                let src = providers.key_source_in(
+                    spec,
+                    fn(n) => os.env(n),
+                    platform.user_home(),
+                    keystore.path_in(home),
+                )
+                if src != providers.KeySource.None {
+                    say(
+                        "{name} still has a key from elsewhere (an environment variable or another tool's login)",
+                    )
+                }
+            }
+            return 0
+        }
+        ok(false) => {
+            say("no key of {name} is saved in mora")
+            return 0
+        }
+        err(e) => {
+            io.eprintln("mora: key not removed: {e.message()}")
+            return 1
+        }
+    }
+}

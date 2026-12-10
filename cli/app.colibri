@@ -40,6 +40,7 @@ import cli.attach
 import cli.bench
 import cli.config
 import cli.listing
+import cli.login
 import cli.notify
 import cli.permcfg
 import cli.prompt
@@ -82,7 +83,7 @@ pub const MAX_STEPS_DEFAULT = 50
 pub fn make_parser() -> args.Parser {
     let p = args.parser(
         "mora",
-        about: "A minimal coding agent. Usage: mora [-p PROMPT | PROMPT...] | mora models [PROVIDER] | mora review [TARGET] [-- INSTRUCTIONS] | mora bench [SUITE] | mora acp",
+        about: "A minimal coding agent. Usage: mora [-p PROMPT | PROMPT...] | mora models [PROVIDER] | mora login [PROVIDER] | mora logout PROVIDER | mora review [TARGET] [-- INSTRUCTIONS] | mora bench [SUITE] | mora acp",
     )
     p.option("prompt", short: "p", help: "Prompt to run in print mode")
     p.option(
@@ -124,6 +125,12 @@ pub fn make_parser() -> args.Parser {
         "keep-recent-tokens",
         help: "Recent tokens kept verbatim by compaction (default 20000)",
     )
+    p.flag(
+        "manual",
+        help: "With `login openrouter`: no local listener, paste the code the page shows",
+    )
+    p.flag("no-browser", help: "With `login`: print the sign-in URL instead of opening a browser")
+    p.flag("paste-key", help: "With `login openrouter`: paste an API key instead of signing in")
     p.flag("no-compact", help: "Never compact the conversation")
     p.flag("continue", short: "c", help: "Resume the latest session of this directory")
     p.flag(
@@ -472,6 +479,21 @@ pub fn run(front: fn(Wiring) -> int) -> int {
             err(e) => fail("{e}")
         }
     }
+    if is_subcommand(positional, parsed.option("prompt"), "login", 2) {
+        return login.login_command(
+            home,
+            reg,
+            positional,
+            login.LoginOptions {
+                no_browser: parsed.flag("no-browser"),
+                manual: parsed.flag("manual"),
+                paste_key: parsed.flag("paste-key"),
+            },
+        )
+    }
+    if is_subcommand(positional, parsed.option("prompt"), "logout", 2) {
+        return login.logout_command(home, reg, positional)
+    }
     if parsed.flag("trust-project") {
         let dir = parsed.option("cwd") or (os.cwd() or ".")
         if let err(e) = trust.set(home, trust.project_root(dir), true) {
@@ -555,6 +577,21 @@ pub fn run(front: fn(Wiring) -> int) -> int {
         }
         io.write(listing.render(home, dir, edit_mode))
         return 0
+    }
+    // a model on a local server: its context window from the server, else a conservative default
+    // (one second at most, once per model; nothing for a hosted model)
+    if !is_subcommand(positional, parsed.option("prompt"), "models", 99) {
+        for m in models {
+            let given = cfg.context_windows.get(m.to_str()) or 0
+            if let some(w) = reg.local_window_for(
+                m.provider,
+                m.model,
+                given,
+                cfg.context_window or 0,
+            ) {
+                cfg.context_windows[m.to_str()] = w
+            }
+        }
     }
     if is_subcommand(positional, parsed.option("prompt"), "models", 99) {
         let name = positional.get(1) or models[0].provider

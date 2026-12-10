@@ -1,0 +1,366 @@
+import fs
+import http
+import httpd
+import json
+import url
+import ai.keystore
+import ai.providers
+import cli.config
+import cli.login
+
+/// The sample of RFC 7636, appendix B.
+const RFC_VERIFIER = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+const RFC_CHALLENGE = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+
+fn guard(server: httpd.Server, seconds: float) {
+    wait(seconds)
+    server.stop(0.0)
+}
+
+fn query_of(u: str) -> Map[str, str] {
+    let parsed = url.parse(u).expect("url")
+    return url.parse_query_map(parsed.query or "").expect("query")
+}
+
+test "the S256 challenge of the RFC 7636 verifier" {
+    assert_eq(login.pkce_challenge(RFC_VERIFIER), RFC_CHALLENGE)
+    assert_eq(login.pkce_challenge("a"), "ypeBEsobvcr6wjGzmiPcTaeG7_gUfE5yuYB3ha_uSLs")
+}
+
+test "verifiers are 43 URL-safe characters and never repeat" {
+    let a = login.new_verifier()
+    let b = login.new_verifier()
+    assert_eq(a.len(), 43)
+    assert(a != b)
+    for c in a.graphemes() {
+        let ok_char = (c >= "a" && c <= "z")
+            || (c >= "A" && c <= "Z")
+            || (c >= "0" && c <= "9")
+            || c == "-"
+            || c == "_"
+        assert(ok_char)
+    }
+    assert_eq(login.verifier_from("x"), login.verifier_from("x"))
+    assert(login.verifier_from("x") != login.verifier_from("y"))
+}
+
+test "the sign-in URL carries the callback, the S256 challenge and the state" {
+    let u = login.auth_url(
+        login.AUTH_URL,
+        "http://localhost:41231/callback",
+        RFC_CHALLENGE,
+        "st4te",
+    )
+    assert(u.starts_with("https://openrouter.ai/auth?"))
+    let q = query_of(u)
+    assert_eq(q["callback_url"], "http://localhost:41231/callback")
+    assert_eq(q["code_challenge"], RFC_CHALLENGE)
+    assert_eq(q["code_challenge_method"], "S256")
+    assert_eq(q["state"], "st4te")
+    assert_eq(q["key_label"], "mora")
+}
+
+test "the headless sign-in URL has no callback and no state" {
+    let q = query_of(login.auth_url(login.AUTH_URL, "", RFC_CHALLENGE, "ignored"))
+    assert(!q.contains_key("callback_url"))
+    assert(!q.contains_key("state"))
+    assert_eq(q["code_challenge_method"], "S256")
+    let m = login.manual_start()
+    assert_eq(query_of(m.url)["code_challenge"], login.pkce_challenge(m.verifier))
+}
+
+test "the redirect: a code, a refusal, a foreign state" {
+    let q = fn(pairs: List[(str, str)]) -> Map[str, List[str]] {
+        let m = Map[str, List[str]]()
+        for (k, v) in pairs {
+            m[k] = [v]
+        }
+        return m
+    }
+    assert_eq(login.parse_callback(q([("code", " abc "), ("state", "s")]), "s").expect("ok"), "abc")
+    assert_eq(login.parse_callback(q([("code", "abc")]), "s").expect("ok"), "abc")
+    assert(login.parse_callback(q([("code", "abc"), ("state", "other")]), "s").is_err())
+    assert(login.parse_callback(q([("state", "s")]), "s").is_err())
+    assert(login.parse_callback(q([("code", "  ")]), "s").is_err())
+    let denied = login.parse_callback(q([("error", "access_denied"), ("code", "abc")]), "s")
+    assert(denied.is_err())
+}
+
+test "the exchange body and the reply of OpenRouter" {
+    let b = json.parse(login.exchange_body("the-code", RFC_VERIFIER)).expect("json")
+    assert_eq(b.get("code").expect("c").as_str(), some("the-code"))
+    assert_eq(b.get("code_verifier").expect("v").as_str(), some(RFC_VERIFIER))
+    assert_eq(b.get("code_challenge_method").expect("m").as_str(), some("S256"))
+    assert_eq(
+        login.parse_exchange(200, r#"{"key":" sk-or-v1-abc "}"#).expect("key"),
+        "sk-or-v1-abc",
+    )
+    assert(login.parse_exchange(200, r#"{"nokey":1}"#).is_err())
+    assert(login.parse_exchange(200, "<html>").is_err())
+    match login.parse_exchange(403, r#"{"error":{"message":"Invalid code or code_verifier"}}"#) {
+        ok(_) => assert(false)
+        err(e) => {
+            assert(e.message().contains("expired"))
+            assert(e.message().contains("Invalid code"))
+        }
+    }
+}
+
+/// A mock of OpenRouter's key endpoint: answers a good code with `sk-or-test` and notes the bodies.
+fn keys_router(seen: List[str]) -> httpd.Router {
+    let router = httpd.Router()
+    router.post(
+        "/api/v1/auth/keys",
+        fn(r) {
+            let body = r.text().expect("body")
+            seen.push(body)
+            let v = json.parse(body).expect("json")
+            if v.get("code").and_then(fn(c) => c.as_str()) != some("good-code") {
+                return ok(
+                    httpd.text(403, r#"{"error":{"message":"Invalid code or code_verifier"}}"#),
+                )
+            }
+            return ok(httpd.text(200, r#"{"key":"sk-or-test"}"#))
+        },
+    )
+    return router
+}
+
+test "the code is exchanged for a key against a local mock server" {
+    let seen: List[str] = []
+    let server = httpd.listen("127.0.0.1:0").expect("listen")
+    let base = "http://{server.addr()}"
+    let results: List[str] = []
+    let group = CoGroup()
+    group.go(guard(server, 30.0))
+    group.go(
+        (
+            fn() {
+                let keys_url = "{base}/api/v1/auth/keys"
+                let m = login.manual_start()
+                results.push(login.manual_finish(m, " good-code ", keys_url).expect("key"))
+                match login.manual_finish(m, "bad", keys_url) {
+                    ok(_)  => results.push("unexpected")
+                    err(e) => results.push(e.message())
+                }
+                server.stop(0.0)
+            }
+        )(),
+    )
+    server.serve(keys_router(seen).handler()).expect("serve")
+    group.cancel()
+    assert_eq(results[0], "sk-or-test")
+    assert(results[1].contains("refused the code"))
+    assert_eq(seen.len(), 2)
+    let first = json.parse(seen[0]).expect("json")
+    assert_eq(first.get("code").expect("c").as_str(), some("good-code"))
+    assert_eq(first.get("code_challenge_method").expect("m").as_str(), some("S256"))
+    assert_eq(first.get("code_verifier").expect("v").as_str().expect("s").len(), 43)
+}
+
+/// Runs `browser_login` against a mock key endpoint; `act(callback_url, state)` plays the browser.
+fn run_login(
+    act: fn(str, str),
+    wait_secs: float,
+    seen: List[str],
+    said: List[str],
+) -> Result[str] {
+    let keys = httpd.listen("127.0.0.1:0").expect("listen")
+    let group = CoGroup()
+    group.go(guard(keys, 30.0))
+    group.go(keys.serve(keys_router(seen).handler()))
+    let env = login.Env {
+        say: fn(u: str) { said.push(u) },
+        open: fn(u: str) -> bool {
+            let q = query_of(u)
+            group.go(act(q["callback_url"], q["state"]))
+            return true
+        },
+        auth_base: "https://openrouter.ai/auth",
+        keys_url: "http://{keys.addr()}/api/v1/auth/keys",
+        wait: wait_secs,
+    }
+    let r = login.browser_login(env)
+    keys.stop(0.0)
+    group.cancel()
+    return r
+}
+
+fn visit(target: str) -> int {
+    let c = http.client()
+    c.set_timeout(5.0)
+    let r = c.request("GET", target, http.options()) or {
+        return -1
+    }
+    return r.status
+}
+
+test "browser sign-in: the redirect to the local listener ends in a saved-ready key" {
+    let seen: List[str] = []
+    let said: List[str] = []
+    let statuses: List[int] = []
+    let r = run_login(
+        fn(cb: str, state: str) {
+            statuses.push(visit("{cb}?code=good-code&state={state}"))
+        },
+        20.0,
+        seen,
+        said,
+    )
+    assert_eq(r.expect("key"), "sk-or-test")
+    assert_eq(statuses, [200])
+    assert_eq(said.len(), 1)
+    assert(said[0].starts_with("https://openrouter.ai/auth?"))
+    assert_eq(seen.len(), 1)
+    // the verifier sent to the exchange matches the challenge in the URL
+    let q = query_of(said[0])
+    let body = json.parse(seen[0]).expect("json")
+    let verifier = body.get("code_verifier").expect("v").as_str().expect("s")
+    assert_eq(login.pkce_challenge(verifier), q["code_challenge"])
+    assert(q["callback_url"].starts_with("http://localhost:"))
+    assert(q["callback_url"].ends_with("/callback"))
+}
+
+test "browser sign-in: a redirect with another state is refused and nothing is exchanged" {
+    let seen: List[str] = []
+    let said: List[str] = []
+    let statuses: List[int] = []
+    let r = run_login(
+        fn(cb: str, state: str) {
+            statuses.push(visit("{cb}?code=good-code&state=forged"))
+        },
+        20.0,
+        seen,
+        said,
+    )
+    assert(r.is_err())
+    assert(r.is_err() && "{r}".contains("state"))
+    assert_eq(statuses, [400])
+    assert_eq(seen.len(), 0)
+}
+
+test "browser sign-in: a refusal on OpenRouter's page ends the wait" {
+    let seen: List[str] = []
+    let said: List[str] = []
+    let r = run_login(
+        fn(cb: str, state: str) {
+            let _ = visit("{cb}?error=access_denied")
+        },
+        20.0,
+        seen,
+        said,
+    )
+    assert(r.is_err())
+    assert_eq(seen.len(), 0)
+}
+
+test "browser sign-in: no answer in time is a timeout" {
+    let seen: List[str] = []
+    let said: List[str] = []
+    let r = run_login(fn(cb: str, state: str) {}, 0.5, seen, said)
+    match r {
+        ok(_)  => assert(false)
+        err(e) => assert(e.message().contains("timed out"))
+    }
+}
+
+test "browser sign-in: cancelling ends the wait" {
+    let seen: List[str] = []
+    let cancel = [true]
+    let env = login.Env {
+        say: fn(u: str) {},
+        open: fn(u: str) => false,
+        wait: 20.0,
+        cancel: cancel,
+    }
+    match login.browser_login(env) {
+        ok(_)  => assert(false)
+        err(e) => assert(e.message().contains("cancelled"))
+    }
+    assert_eq(seen.len(), 0)
+}
+
+test "subscription logins are explained, not implemented" {
+    for id in ["anthropic", "openai", "claude", "ChatGPT", "codex"] {
+        let note = login.subscription_note(id).expect("note")
+        assert(note.contains("API key"))
+        assert(note.contains("subscription"))
+    }
+    assert(login.subscription_note("openrouter").is_none())
+    assert(login.subscription_note("ollama").is_none())
+    assert(login.has_oauth("openrouter"))
+    assert(!login.has_oauth("opencode-go"))
+}
+
+test "login saves the key like a pasted one and logout removes only that entry" {
+    let dir = fs.make_temp_dir("mora-login-").expect("tmp")
+    defer fs.remove_tree(dir)
+    let p = keystore.path_in(dir)
+    assert(login.save_key(dir, "openrouter", " sk-or-1 ").is_ok())
+    assert(login.save_key(dir, "opencode-go", "oc-1").is_ok())
+    assert_eq(keystore.get(p, "openrouter"), some("sk-or-1"))
+    assert(login.save_key(dir, "openrouter", "has space").is_err())
+    assert(login.save_key(dir, "openrouter", "  ").is_err())
+    assert_eq(login.logout(dir, "openrouter").expect("out"), true)
+    assert_eq(login.logout(dir, "openrouter").expect("out"), false)
+    assert_eq(keystore.get(p, "openrouter"), none)
+    assert_eq(keystore.get(p, "opencode-go"), some("oc-1"))
+}
+
+test "mora logout and login name their providers" {
+    let dir = fs.make_temp_dir("mora-login-").expect("tmp")
+    defer fs.remove_tree(dir)
+    let reg = providers.Registry.new()
+    assert_eq(login.save_key(dir, "openrouter", "sk-or-1").is_ok(), true)
+    assert_eq(login.logout_command(dir, reg, ["logout", "openrouter"]), 0)
+    assert_eq(keystore.get(keystore.path_in(dir), "openrouter"), none)
+    assert_eq(login.logout_command(dir, reg, ["logout", "nope"]), 1)
+    assert_eq(login.logout_command(dir, reg, ["logout", "anthropic"]), 1)
+    assert_eq(login.logout_command(dir, reg, ["logout"]), 2)
+    assert_eq(login.login_command(dir, reg, ["login", "anthropic"], login.LoginOptions {}), 1)
+    assert_eq(login.login_command(dir, reg, ["login", "openai"], login.LoginOptions {}), 1)
+    assert_eq(login.login_command(dir, reg, ["login", "ghost"], login.LoginOptions {}), 1)
+}
+
+test "config.json: an `ollama` entry without a wire changes the preset's base URL" {
+    let c = config.parse(
+        r#"{"providers":[{"id":"ollama","base_url":"http://gpu-box:11434"},{"id":"lmstudio","base_url":"http://pc:1234"}]}"#,
+    )
+        .expect("parses")
+    assert_eq(c.providers.len(), 2)
+    assert_eq(c.providers[0].api_root, "http://gpu-box:11434")
+    assert_eq(c.providers[0].openai_base, "http://gpu-box:11434/v1")
+    assert(c.providers[0].local)
+    assert_eq(c.providers[1].openai_base, "http://pc:1234/v1")
+    assert(!c.providers[1].requires_key)
+}
+
+test "config.json: a local preset needs no base_url; an explicit wire makes it a plain custom provider" {
+    let c = config.parse(
+        r#"{"providers":[{"id":"vllm","context_window":16000},{"id":"litellm","wire":"openai","base_url":"http://x/v1"}]}"#,
+    )
+        .expect("parses")
+    assert_eq(c.providers[0].openai_base, "http://localhost:8000/v1")
+    assert_eq(c.providers[0].window, 16000)
+    assert(c.providers[0].local)
+    assert(!c.providers[1].local)
+    assert(config.parse(r#"{"providers":[{"id":"other"}]}"#).is_err())
+    assert(config.parse(r#"{"providers":[{"id":"vllm","context_window":0}]}"#).is_err())
+}
+
+test "config.json: the context window of a provider sits between the model's and the global one" {
+    let c = config.parse(
+        r#"{"context_window":64000,"context_windows":{"ollama/big":200000},"providers":[{"id":"ollama","context_window":16000}]}"#,
+    )
+        .expect("parses")
+    assert_eq(config.context_window_for(c, "ollama/big"), 200000)
+    assert_eq(config.context_window_for(c, "ollama/small"), 16000)
+    assert_eq(config.context_window_for(c, "other/x"), 64000)
+}
+
+test "config.json: an api_key_env on a preset is tried before its own variables" {
+    let c = config.parse(r#"{"providers":[{"id":"litellm","api_key_env":"MY_GW_KEY"}]}"#)
+        .expect("parses")
+    assert_eq(c.providers[0].key_envs[0], "MY_GW_KEY")
+    assert(c.providers[0].key_envs.contains("LITELLM_API_KEY"))
+}

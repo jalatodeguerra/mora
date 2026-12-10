@@ -177,6 +177,27 @@ echo "== models subcommand"
 OUT="$(mora models --model mock/x 2>&1)"
 contains "$OUT" "mock/mock-a  ctx=1000  [/chat/completions]" && contains "$OUT" "mock/mock-b  [/messages]" && ok "models lists the catalog" || bad "models: $OUT"
 
+echo "== local presets and login"
+OUT="$(OLLAMA_HOST="127.0.0.1:$PORT" mora models ollama --model mock/x 2>&1)"
+contains "$OUT" "ollama/mock-a  ctx=1000" && ok "ollama preset lists models from OLLAMA_HOST (falls back to /v1/models)" || bad "ollama models: $OUT"
+OUT="$(LMSTUDIO_BASE_URL="$BASE" mora models lmstudio --model mock/x 2>&1)"
+contains "$OUT" "lmstudio/mock-b" && ok "lmstudio preset takes LMSTUDIO_BASE_URL" || bad "lmstudio models: $OUT"
+OUT="$(mora models vllm --model mock/x 2>&1)"; RC=$?
+[ "$RC" = 1 ] && contains "$OUT" "cannot list models of" && ok "a local server that is down is a clear error" || bad "vllm down: $RC $OUT"
+OUT="$(mora login anthropic --model mock/x 2>&1)"; RC=$?
+[ "$RC" = 1 ] && contains "$OUT" "does not allow its subscription tokens" && ok "login anthropic explains that subscriptions are not supported" || bad "login anthropic: $RC $OUT"
+OUT="$(mora login openai --model mock/x 2>&1)"; RC=$?
+[ "$RC" = 1 ] && contains "$OUT" "API keys are supported" && ok "login openai explains that subscriptions are not supported" || bad "login openai: $RC $OUT"
+OUT="$(mora login --model mock/x </dev/null 2>&1)"
+contains "$OUT" "openrouter" && contains "$OUT" "ollama" && ok "login lists the providers" || bad "login list: $OUT"
+OUT="$(echo "sk-e2e-login-key-1234" | mora login opencode-go --model mock/x 2>&1)"; RC=$?
+[ "$RC" = 0 ] && contains "$OUT" "saved the key of opencode-go" && ! contains "$OUT" "sk-e2e-login-key-1234" && ok "login saves a piped key and never prints it" || bad "login paste: $RC $OUT"
+contains "$(cat "$MORA_HOME/auth.json")" "sk-e2e-login-key-1234" && ok "the key is in auth.json" || bad "auth.json"
+OUT="$(mora logout opencode-go --model mock/x 2>&1)"; RC=$?
+[ "$RC" = 0 ] && contains "$OUT" "removed the saved key of opencode-go" && ! contains "$(cat "$MORA_HOME/auth.json")" "sk-e2e" && ok "logout removes the key" || bad "logout: $RC $OUT"
+OUT="$(mora logout opencode-go --model mock/x 2>&1)"
+contains "$OUT" "no key of opencode-go is saved" && ok "logout without a key says so" || bad "logout twice: $OUT"
+
 echo "== hashline mode (default), skills, context files, prompt templates"
 mkdir -p "$PROJ/.mora/skills/demo" "$PROJ/.mora/prompts" "$PROJ/.claude/commands"
 printf -- '---\nname: demo\ndescription: Demo skill for tests\n---\n# Demo\n' > "$PROJ/.mora/skills/demo/SKILL.md"

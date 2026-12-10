@@ -42,6 +42,7 @@ import tui.external
 import tui.history
 import str
 import tui.picker
+import cli.login
 import tui.provider
 import tui.question
 import tui.route
@@ -81,6 +82,10 @@ pub enum Msg {
     )
     /// The test of the key just saved for provider `id` (request number `seq`) ended.
     KeyChecked(id: str, seq: int, probe: providers.KeyProbe)
+    /// The sign-in URL of `/login openrouter` (to show; the browser was asked to open it).
+    LoginUrl(url: str)
+    /// The sign-in ended: the key, or why there is none (`error` empty: `key` is set).
+    LoginDone(key: str, error: str)
     /// A `/compact` finished (`error` set when it failed).
     CompactDone(error: str?)
     /// A `/review` finished: the markdown report, or the error.
@@ -207,6 +212,12 @@ class Ui {
     back_queue: str = ""
     /// Provider a pending `/provider remove` confirmation is about.
     confirm_id: str = ""
+    /// Provider a pending `/logout` confirmation is about.
+    logout_id: str = ""
+    /// `/login openrouter manual`: the sign-in waiting for the pasted code.
+    login_pending: login.Manual? = none
+    /// Set to `[true]` to end the browser sign-in's wait.
+    login_cancel: List[bool] = []
     /// The question of the model on screen, where its answer goes, and what the editor held
     /// before it (given back afterwards).
     asking: question.Panel? = none
@@ -464,6 +475,22 @@ fn load_provider_models(reg: providers.Registry, id: str, added: bool, ch: Chann
                 added: added,
             ),
         )
+    }
+}
+
+/// The OpenRouter browser sign-in, off the UI loop.
+fn login_job(env: login.Env, ch: Channel[Msg]) {
+    match login.browser_login(env) {
+        ok(key) => ch.send(Msg.LoginDone(key: key, error: ""))
+        err(e)  => ch.send(Msg.LoginDone(key: "", error: e.message()))
+    }
+}
+
+/// The exchange of a code pasted after a sign-in by hand.
+fn login_code_job(m: login.Manual, code: str, ch: Channel[Msg]) {
+    match login.manual_finish(m, code) {
+        ok(key) => ch.send(Msg.LoginDone(key: key, error: ""))
+        err(e)  => ch.send(Msg.LoginDone(key: "", error: e.message()))
     }
 }
 
@@ -810,6 +837,11 @@ impl Ui {
                 self.on_provider_models(id, items, windows, error, added)
             }
             KeyChecked(id, seq, probe) => self.on_key_checked(id, seq, probe)
+            LoginUrl(u) => self.notice(
+                transcript.Level.Dim,
+                "sign in to OpenRouter in your browser (it was asked to open); if it did not, open: {u}",
+            )
+            LoginDone(key, error) => self.on_login_done(key, error)
             CompactDone(error) => {
                 self.busy = ""
                 if let some(e) = error {
@@ -1456,6 +1488,7 @@ impl Ui {
                 }
                 self.pick = none
                 self.confirm_id = ""
+                self.logout_id = ""
                 self.action_id = ""
                 // back to the panel (when a row of it opened this menu)
                 self.set_key = ""
@@ -1928,6 +1961,8 @@ impl Ui {
                 }
             }
             "provider" => self.provider_command(args)
+            "login"    => self.login_command(args)
+            "logout"   => self.logout_command(args)
             "agents"   => self.open_agents()
             "settings" => {
                 if self.need_idle("/settings") {
@@ -1960,6 +1995,18 @@ impl Ui {
         return true
     }
 
+    /// The window of a local-server model: what config.json sets for the model, the provider's
+    /// `context_window`, what Ollama reports, the global `context_window`, else a conservative
+    /// default. `none` for a model of any other provider.
+    fn local_window(self, ref: types.ModelRef) -> int? {
+        return self.b.registry.local_window_for(
+            ref.provider,
+            ref.model,
+            self.b.cfg.context_windows.get(ref.to_str()) or 0,
+            self.b.cfg.context_window or 0,
+        )
+    }
+
     fn switch_model(self, spec: str) {
         let _ = self.apply_model(spec)
     }
@@ -1973,7 +2020,7 @@ impl Ui {
                 self.model_name = ref.model
                 let full = ref.to_str()
                 self.ctx_window = self.windows.get(full)
-                    or config.context_window_for(self.b.cfg, full)
+                    or (self.local_window(ref) or config.context_window_for(self.b.cfg, full))
                 // compaction measures against the window of the model now in use
                 if self.ctx_window > 0 {
                     let mut cs = self.agent.compaction_settings()
@@ -2414,6 +2461,169 @@ impl Ui {
         self.notice(transcript.Level.Warn, "usage: /provider  |  /provider remove ID")
     }
 
+    // ---- /login and /logout ----
+
+    /// `/login`: a menu of the providers; `/login ID` adds a key (OpenRouter: signs in with the
+    /// browser; `/login openrouter key` pastes a key, `/login openrouter manual` pastes the code
+    /// its page shows when the browser cannot reach this machine).
+    fn login_command(self, args: str) {
+        let parts = args.trim().split(" ").filter(fn(p) => !p.is_empty())
+        if parts.is_empty() {
+            let rows: List[commands.MenuItem] = []
+            for id in self.b.registry.ids() {
+                let spec = self.b.registry.get(id) or continue
+                rows.push(
+                    commands.MenuItem {
+                        value: "login:{id}",
+                        label: id,
+                        desc: login.describe(spec),
+                    },
+                )
+            }
+            self.ed.clear()
+            self.menu = some(
+                commands.Menu.new(
+                    commands.MenuKind.Choice,
+                    "log in to (Enter picks, Esc cancels)",
+                    rows,
+                ),
+            )
+            return
+        }
+        let id = parts[0]
+        if id == "cancel" {
+            self.login_cancel.push(true)
+            self.notice(transcript.Level.Dim, "login: cancelling the browser sign-in")
+            return
+        }
+        if let some(why) = login.subscription_note(id) {
+            self.notice(transcript.Level.Warn, why)
+            return
+        }
+        if self.b.registry.get(id).is_none() {
+            self.notice(
+                transcript.Level.Error,
+                "unknown provider `{id}` (known: {self.b.registry.ids().join(", ")})",
+            )
+            return
+        }
+        let how = parts.get(1) or ""
+        if login.has_oauth(id) && how != "key" {
+            self.ed.clear()
+            if how == "manual" {
+                self.login_manual_start()
+            } else {
+                self.login_browser()
+            }
+            return
+        }
+        self.start_entry(provider.EntryKind.ApiKey, id)
+    }
+
+    fn login_browser(self) {
+        self.login_cancel = [false]
+        self.notice(
+            transcript.Level.Dim,
+            "starting the OpenRouter sign-in (a local listener waits for the browser for up to 5 minutes; /login openrouter manual if it cannot reach this machine)",
+        )
+        let ch = self.ch
+        let env = login.Env {
+            say: fn(u: str) { ch.send(Msg.LoginUrl(url: u)) },
+            open: fn(u: str) => login.open_browser(u),
+            cancel: self.login_cancel,
+        }
+        let _ = go login_job(env, ch)
+    }
+
+    fn login_manual_start(self) {
+        let m = login.manual_start()
+        self.login_pending = some(m)
+        self.notice(
+            transcript.Level.Dim,
+            "open {m.url} , sign in to OpenRouter, authorize mora and paste the code it shows",
+        )
+        self.start_entry(provider.EntryKind.OAuthCode, "openrouter")
+    }
+
+    /// The code typed after a sign-in by hand: exchanged in the background.
+    fn login_code(self, text: str) {
+        let m = self.login_pending or {
+            self.end_entry()
+            return
+        }
+        let code = text.trim()
+        if code.is_empty() {
+            self.notice(transcript.Level.Error, "the code is empty (Esc cancels)")
+            return
+        }
+        self.end_entry()
+        self.login_pending = none
+        let _ = go login_code_job(m, code, self.ch)
+    }
+
+    fn on_login_done(self, key: str, error: str) {
+        if !error.is_empty() {
+            if error.starts_with("no listener") {
+                self.notice(transcript.Level.Warn, "{error}; signing in by hand instead")
+                self.login_manual_start()
+                return
+            }
+            self.notice(transcript.Level.Error, "login failed: {error}")
+            return
+        }
+        let id = "openrouter"
+        if let err(e) = login.save_key(self.b.home, id, key) {
+            self.notice(transcript.Level.Error, "key not saved: {e.message()}")
+            return
+        }
+        self.b.agent_cfg.redactor.add(key)
+        self.refresh_provider(id)
+        self.notice(
+            transcript.Level.Dim,
+            "signed in: saved the OpenRouter key ({keystore.mask(key)}); /model lists its models",
+        )
+    }
+
+    /// `/logout ID`: asks, then removes the key mora saved for the provider.
+    fn logout_command(self, args: str) {
+        let id = args.trim()
+        if id.is_empty() {
+            let saved = keystore.ids(keystore.path_in(self.b.home))
+            if saved.is_empty() {
+                self.notice(transcript.Level.Dim, "no key is saved in mora")
+            } else {
+                self.notice(
+                    transcript.Level.Dim,
+                    "usage: /logout PROVIDER (keys saved for: {saved.join(", ")})",
+                )
+            }
+            return
+        }
+        if let some(why) = login.subscription_note(id) {
+            self.notice(transcript.Level.Warn, why)
+            return
+        }
+        if keystore.get(keystore.path_in(self.b.home), id).is_none() {
+            self.notice(transcript.Level.Dim, "no key of {id} is saved in mora")
+            return
+        }
+        self.logout_id = id
+        self.ed.clear()
+        self.menu = some(
+            commands.Menu.new(
+                commands.MenuKind.Choice,
+                "Enter removes the saved key of `{id}`, Esc cancels",
+                [
+                    commands.MenuItem {
+                        value: "logout",
+                        label: "Remove the key of {id}",
+                        desc: "from mora's auth.json",
+                    },
+                ],
+            ),
+        )
+    }
+
     /// Opens the model picker of provider `id` (after `/provider` or the add form); `extra` is
     /// `provider/model` to offer as the current one.
     fn open_provider_models(self, id: str, extra: str, added: bool) {
@@ -2466,9 +2676,15 @@ impl Ui {
     /// The picker's menu from the catalogs so far; a selection the user moved stays on its row.
     fn rebuild_picker(self, query: str) {
         let spec = self.pick or return
+        // a local server that is not running is left out of the list of all models
+        let ids = self.b.registry.ids().filter(
+            fn(id) => !(
+                spec.scope.is_empty() && self.cat_err.contains_key(id) && self.is_local(id)
+            ),
+        )
         let rows = picker.rows(
             spec,
-            self.b.registry.ids(),
+            ids,
             self.cat_rows,
             self.cat_err,
             self.cat_loading,
@@ -2934,6 +3150,7 @@ impl Ui {
                 self.env_in_use(en.id),
                 true,
             )
+            OAuthCode => "OpenRouter sign-in code  Enter finishes · Esc cancels"
             BaseUrl => {
                 let spec = self.b.registry.get(en.id)
                 let url = if let some(sp) = spec {
@@ -2944,6 +3161,11 @@ impl Ui {
                 provider.url_header(en.id, url)
             }
         }
+    }
+
+    fn is_local(self, id: str) -> bool {
+        let spec = self.b.registry.get(id) or return false
+        return spec.local
     }
 
     fn is_custom(self, id: str) -> bool {
@@ -3015,7 +3237,10 @@ impl Ui {
         self.end_entry()
         self.notice(
             transcript.Level.Dim,
-            if en.kind.is_key() {
+            if en.kind == provider.EntryKind.OAuthCode {
+                self.login_pending = none
+                "login: cancelled"
+            } else if en.kind.is_key() {
                 "set API key: cancelled"
             } else {
                 "edit base URL: cancelled"
@@ -3026,9 +3251,10 @@ impl Ui {
     fn entry_submit(self, text: str) {
         let en = self.entry or return
         match en.kind {
-            ApiKey  => self.save_key(en.id, text)
-            AddKey  => self.add_key(en.id, text)
-            BaseUrl => self.save_url(en.id, text)
+            ApiKey    => self.save_key(en.id, text)
+            AddKey    => self.add_key(en.id, text)
+            BaseUrl   => self.save_url(en.id, text)
+            OAuthCode => self.login_code(text)
         }
     }
 
@@ -3326,6 +3552,28 @@ impl Ui {
                 return
             }
             self.advance_form()
+            return
+        }
+        if value.starts_with("login:") {
+            self.login_command(value.get(6..value.len()) or "")
+            return
+        }
+        if value == "logout" && !self.logout_id.is_empty() {
+            let id = self.logout_id
+            self.logout_id = ""
+            match login.logout(self.b.home, id) {
+                ok(_) => {
+                    self.refresh_provider(id)
+                    self.notice(transcript.Level.Dim, "removed the saved key of {id}")
+                    if self.env_in_use(id).is_some() {
+                        self.notice(
+                            transcript.Level.Dim,
+                            "{id} still has a key from an environment variable",
+                        )
+                    }
+                }
+                err(e) => self.notice(transcript.Level.Error, "key not removed: {e.message()}")
+            }
             return
         }
         if value == "remove" && !self.confirm_id.is_empty() {
