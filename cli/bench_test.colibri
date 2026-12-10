@@ -652,12 +652,15 @@ test "the agent runs in its own mora home with only the model settings and the k
     assert(r.pass, "check did not pass: {r.check_status}")
 }
 
-test "the base flags ask for the full tool set, and --sandbox only when it is on" {
+test "the base flags leave the tool preset to the variant, and --sandbox only when it is on" {
     let t = task_of("/x/t", r#"{"prompt":"do it","check":"true"}"#)
     let v = bench.Variant { name: "base", args: [] }
     let a = bench.agent_args(bench.Agent { program: "mora", prefix: [] }, t, v, none, "/w")
-    let at = a.index_of("--tools") or 0
-    assert_eq(a[at..at + 2], ["--tools", "full"])
+    assert(!a.contains("--tools"))
+    let full = bench.Variant { name: "full", args: ["--tools", "full"] }
+    let f = bench.agent_args(bench.Agent { program: "mora", prefix: [] }, t, full, none, "/w")
+    let at = f.index_of("--tools") or 0
+    assert_eq(f[at..at + 2], ["--tools", "full"])
     assert(!a.contains("--sandbox"))
     let b = bench.agent_args(bench.Agent { program: "mora", prefix: [] }, t, v, none, "/w", true)
     assert(b.contains("--sandbox"))
