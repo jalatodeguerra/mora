@@ -40,6 +40,7 @@ import tui.commands
 import tui.editor
 import tui.external
 import tui.history
+import tui.modelcycle
 import str
 import tui.picker
 import tui.provider
@@ -179,6 +180,8 @@ class Ui {
     model_name: str = ""
     /// Model picked with `/model`; `/new` and `/resume` build their agent with it.
     model_ref: types.ModelRef? = none
+    /// Models recently used in this project (newest first), the tail of the Ctrl+P ring.
+    model_mru: List[str] = []
     branch: str = ""
     home_dir: str = ""
     files: List[str] = []
@@ -1165,6 +1168,31 @@ impl Ui {
                 )
             }
             PullQueue => self.pull_queue()
+            NextModel => self.cycle_model(1)
+            PrevModel => self.cycle_model(-1)
+        }
+    }
+
+    /// Ctrl+P / Alt+P: the next / previous model of the ring (the default role's chain, then the
+    /// models used recently in this project).
+    fn cycle_model(self, dir: int) {
+        if self.running || !self.busy.is_empty() {
+            self.set_hint("finish the run before switching the model", 2.0)
+            return
+        }
+        let cur = (self.model_ref or self.b.models[0]).to_str()
+        let chain: List[str] = []
+        for m in self.b.models {
+            chain.push(m.to_str())
+        }
+        let items = modelcycle.ring(chain, self.model_mru)
+        let next = modelcycle.step(items, cur, dir) or return
+        if next == cur {
+            self.set_hint("model: {cur} (the only one: use /model or add fallbacks)", 2.5)
+            return
+        }
+        if let some(full) = self.apply_model(next) {
+            self.set_hint("model: {full}", 2.5)
         }
     }
 
@@ -1982,6 +2010,8 @@ impl Ui {
                 }
                 self.refresh_ctx()
                 self.notice(transcript.Level.Dim, "model: {full}")
+                self.model_mru = modelcycle.push_mru(self.model_mru, full)
+                modelcycle.save_mru(self.b.home, self.b.cwd, self.model_mru)
                 return some(full)
             }
             err(e) => {
@@ -3857,6 +3887,7 @@ fn run(b: cli_app.Built, ch: Channel[Msg]) -> int {
         scr: screen.Screen.stdout(w, h),
         ed: editor.Editor.new(),
         hist: history.History.load("{b.home}/history.jsonl"),
+        model_mru: modelcycle.load_mru(b.home, b.cwd),
         live: transcript.Live.new(),
         q: commands.Queue.new(),
         st: viewkit.detect(),

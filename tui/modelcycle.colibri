@@ -1,0 +1,134 @@
+/// Ctrl+P: cycles the model of the default role. The ring is the default role's chain (the
+/// primary model and its fallbacks) followed by the models recently used in this project, kept
+/// as a small most-recently-used list in `<mora home>/state/model_mru.json` (project path ->
+/// list of `provider/model`). Pure functions except `load_mru` / `save_mru`.
+import fs
+import json
+import util.jsonx
+
+/// Models remembered per project.
+pub const MRU_MAX = 5
+
+/// The ring: `chain` first, then the `mru` entries not already in it; no repeats.
+pub fn ring(chain: List[str], mru: List[str]) -> List[str] {
+    let out: List[str] = []
+    for m in chain {
+        if !out.contains(m) {
+            out.push(m)
+        }
+    }
+    for m in mru {
+        if !out.contains(m) {
+            out.push(m)
+        }
+    }
+    return out
+}
+
+/// The entry after (`dir` 1) or before (`dir` -1) `cur` in `items`, wrapping around. A `cur` not in
+/// the list counts as just before the first (forward gives the first, backward the last).
+pub fn step(items: List[str], cur: str, dir: int) -> str? {
+    if items.is_empty() {
+        return none
+    }
+    let mut at = -1
+    for (i, m) in items.iter().enumerate() {
+        if m == cur {
+            at = i
+        }
+    }
+    let n = items.len()
+    if at < 0 {
+        return some(if dir >= 0 { items[0] } else { items[n - 1] })
+    }
+    return some(items[((at + dir) % n + n) % n])
+}
+
+/// `mru` with `model` moved to the front, at most `MRU_MAX` entries.
+pub fn push_mru(mru: List[str], model: str) -> List[str] {
+    let out: List[str] = [model]
+    for m in mru {
+        if m != model && out.len() < MRU_MAX {
+            out.push(m)
+        }
+    }
+    return out
+}
+
+fn state_file(home: str) -> str => "{home}/state/model_mru.json"
+
+fn read_all(home: str) -> json.Value {
+    let text = fs.read(state_file(home)) or return jsonx.empty_obj()
+    let v = json.parse(text) or return jsonx.empty_obj()
+    if v.kind() != "map" {
+        return jsonx.empty_obj()
+    }
+    return v
+}
+
+/// The remembered models of the project at `cwd` (newest first).
+pub fn load_mru(home: str, cwd: str) -> List[str] {
+    let out: List[str] = []
+    let v = read_all(home)
+    let l = jsonx.get_list(v, cwd) or return out
+    for it in l {
+        if let some(s) = it.as_str() {
+            out.push(s)
+        }
+    }
+    return out
+}
+
+/// Stores `mru` for `cwd`; failures are ignored (it is only a convenience).
+pub fn save_mru(home: str, cwd: str, mru: List[str]) {
+    let v = read_all(home)
+    let entries = Map[str, json.Value]()
+    for k in v.keys() {
+        if let some(x) = v.get(k) {
+            entries[k] = x
+        }
+    }
+    let items: List[json.Value] = []
+    for m in mru {
+        items.push(json.Value.str(m))
+    }
+    entries[cwd] = json.Value.list(items)
+    let dir = "{home}/state"
+    let _ = fs.create_dir(dir)
+    let tmp = "{state_file(home)}.tmp"
+    if fs.write(tmp, jsonx.stable_encode(json.Value.map(entries))).is_ok() {
+        let _ = fs.rename(tmp, state_file(home))
+    }
+}
+
+test "the ring is the chain then the recent models, without repeats" {
+    assert_eq(ring(["a/1", "b/2"], ["b/2", "c/3", "a/1", "d/4"]), ["a/1", "b/2", "c/3", "d/4"])
+    assert_eq(ring([], []), [])
+}
+
+test "stepping wraps in both directions and copes with an unknown current model" {
+    let r = ["a/1", "b/2", "c/3"]
+    assert_eq(step(r, "a/1", 1), some("b/2"))
+    assert_eq(step(r, "c/3", 1), some("a/1"))
+    assert_eq(step(r, "a/1", -1), some("c/3"))
+    assert_eq(step(r, "x/9", 1), some("a/1"))
+    assert_eq(step(r, "x/9", -1), some("c/3"))
+    assert_eq(step([], "a/1", 1), none)
+}
+
+test "the MRU puts the newest first, drops repeats and stays small" {
+    assert_eq(push_mru(["a/1", "b/2"], "b/2"), ["b/2", "a/1"])
+    let big = push_mru(["1/a", "2/a", "3/a", "4/a", "5/a"], "6/a")
+    assert_eq(big.len(), MRU_MAX)
+    assert_eq(big[0], "6/a")
+}
+
+test "the MRU is stored per project under the state directory" {
+    let dir = fs.make_temp_dir("mora-mru-").expect("tmp")
+    assert_eq(load_mru(dir, "/p"), [])
+    save_mru(dir, "/p", ["a/1", "b/2"])
+    save_mru(dir, "/q", ["c/3"])
+    assert_eq(load_mru(dir, "/p"), ["a/1", "b/2"])
+    assert_eq(load_mru(dir, "/q"), ["c/3"])
+    assert(fs.exists("{dir}/state/model_mru.json"))
+}
