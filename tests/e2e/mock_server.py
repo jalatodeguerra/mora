@@ -29,6 +29,9 @@ streaming SSE, plus GET /v1/models. The model name picks a behaviour:
   schema-retry  (openai wire) answers prose first; after a "did not match the required JSON Schema" follow-up
            it answers a fenced {"answer": 42}
   schema-bad    (openai wire) always answers prose
+  commitmock    (openai wire) plans commits: one per changed file listed in the prompt ("feat: change <path>"),
+           or {"message": "chore: update things"} when the system prompt is the single-commit one;
+           answers an invalid plan first when the prompt says "FAIL FIRST"
   reviewmock    (openai wire) a reviewer: first answers an invalid review, after the follow-up a valid one
 
   rule     streams "FORBIDDEN" in the text, slowly; once a request carries a stream-rule reminder
@@ -220,6 +223,26 @@ class Handler(BaseHTTPRequestHandler):
             except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                 log({"method": "ABORT"})
             return
+        if model == "commitmock" and wire == "openai":
+            self.sse_start()
+            system = body["messages"][0].get("content", "")
+            user = body["messages"][-1].get("content", "")
+            if isinstance(user, list):
+                user = " ".join(p.get("text", "") for p in user)
+            if system.startswith("You write the commit message"):
+                self.emit_text(wire, [json.dumps({"message": "chore: update things"})], usage=True)
+                return self.sse_end()
+            files = []
+            for line in user.split("Changed files:")[1].split("Diff:")[0].splitlines():
+                if line.startswith("- "):
+                    files.append(line[4:].split(" (")[0].split(",")[0].strip())
+            retried = "was rejected" in user
+            if "FAIL FIRST" in user and not retried:
+                plan = {"commits": [{"message": "feat: partial", "files": files[:1]}]}
+            else:
+                plan = {"commits": [{"message": "feat: change " + f, "files": [f]} for f in files]}
+            self.emit_text(wire, [json.dumps(plan)], usage=True)
+            return self.sse_end()
         if model in ("schema-retry", "schema-bad", "reviewmock") and wire == "openai":
             self.sse_start()
             retried = "did not match the required JSON Schema" in dump

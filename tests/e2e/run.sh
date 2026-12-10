@@ -74,7 +74,7 @@ contains "$(cat "$WORK/err1")" "[read] hello.txt" && ok "tool activity on stderr
 [ "$(req_query 'len(posts)')" = 2 ] && ok "two model calls" || bad "two model calls"
 [ "$(req_query 'posts[0]["headers"]["authorization"]')" = "Bearer secret-key" ] && ok "bearer auth" || bad "bearer auth"
 [ "$(req_query 'posts[0]["body"]["stream_options"]')" = "{'include_usage': True}" ] && ok "stream_options.include_usage" || bad "stream_options"
-[ "$(req_query '[t["function"]["name"] for t in posts[0]["body"]["tools"]]')" = "['bash', 'bash_kill', 'bash_output', 'edit', 'find', 'grep', 'ls', 'python', 'read', 'task', 'todo', 'web_fetch', 'web_search', 'write']" ] && ok "tools sent sorted by name" || bad "tools sorted"
+[ "$(req_query '[t["function"]["name"] for t in posts[0]["body"]["tools"]]')" = "['bash', 'bash_kill', 'bash_output', 'edit', 'python', 'read', 'report_problem', 'resolve_conflict', 'task', 'todo', 'web_fetch', 'web_search', 'write']" ] && ok "tools sent sorted by name (lean preset)" || bad "tools sorted: $(req_query '[t["function"]["name"] for t in posts[0]["body"]["tools"]]')"
 [ "$(req_query '"ask_user" in [t["function"]["name"] for t in posts[0]["body"]["tools"]]')" = "False" ] && ok "print mode has no ask_user tool" || bad "print mode ask_user"
 [ "$(req_query 'posts[1]["body"]["messages"][-1]["role"]')" = "tool" ] && ok "tool result sent back" || bad "tool result sent back"
 [ "$(req_query 'posts[1]["body"]["messages"][-2].get("reasoning_content")')" = "I should read the file." ] && ok "reasoning replayed" || bad "reasoning replayed"
@@ -104,6 +104,14 @@ assert end["steps"]==2 and end["stop"]=="stop", end
 assert end["usage"]["input"]==60+150 and end["usage"]["cache_read"]==40, end["usage"]
 ' && ok "JSONL events and usage totals" || bad "JSONL events and usage totals"
 
+echo "== shell completions"
+for SH in bash zsh fish powershell; do
+  COMP="$(mora completions "$SH" 2>&1)"
+  contains "$COMP" "sessions" && contains "$COMP" "permission-mode" && ok "completions $SH lists subcommands and flags" || bad "completions $SH"
+done
+mora completions bash > "$WORK/mora.bash" 2>&1 && bash -n "$WORK/mora.bash" && ok "the bash completion script parses" || bad "bash completion syntax"
+mora completions tcsh >/dev/null 2>&1 && bad "an unknown shell is refused" || ok "an unknown shell is refused"
+
 echo "== sessions and --continue"
 mora -p "Read hello.txt" --model mock/default >/dev/null 2>&1
 SESSION="$(ls "$MORA_HOME"/sessions/*/*.jsonl | head -1)"
@@ -115,6 +123,20 @@ sleep 1.1
 OUT="$(mora -p "and again" --model mock/default --continue 2>/dev/null)"
 [ "$(req_query 'len(posts[0]["body"]["messages"])')" = 6 ] && ok "--continue replays 4 stored messages + system + new prompt" || bad "--continue message count: $(req_query 'len(posts[0]["body"]["messages"])')"
 [ "$(ls "$MORA_HOME"/sessions/*/*.jsonl | wc -l)" = 1 ] && ok "--continue reuses the session file" || bad "--continue reuses file"
+
+echo "== sessions export"
+SID="$(basename "$SESSION" .jsonl | sed 's/.*_//')"
+mora sessions export "$SID" --format html --out "$WORK/export.html" >/dev/null 2>&1
+[ -s "$WORK/export.html" ] && contains "$(cat "$WORK/export.html")" "<details>" && contains "$(cat "$WORK/export.html")" "hello from mora" && ok "sessions export html" || bad "sessions export html"
+! grep -qE 'https?://|secret-key' "$WORK/export.html" && ok "the html export has no external URL and no key" || bad "html export leaks a URL or the key"
+EXPMD="$(mora sessions export latest --format md --out - 2>&1)"
+contains "$EXPMD" "## You" && contains "$EXPMD" "tool: read" && ok "sessions export md to stdout" || bad "sessions export md: $EXPMD"
+mora sessions export latest --format jsonl --out "$WORK/export.jsonl" >/dev/null 2>&1 && "${PY[@]}" -c '
+import json,sys
+ls=[json.loads(l) for l in open(sys.argv[1])]
+assert ls and all("type" in l for l in ls)
+' "$WORK/export.jsonl" && ok "sessions export jsonl" || bad "sessions export jsonl"
+mora sessions export zzzzzz >/dev/null 2>&1 && bad "an unknown session id fails" || ok "an unknown session id fails"
 
 echo "== --continue --fork"
 FORK_HOME="$WORK/fork_home"
@@ -177,6 +199,27 @@ echo "== models subcommand"
 OUT="$(mora models --model mock/x 2>&1)"
 contains "$OUT" "mock/mock-a  ctx=1000  [/chat/completions]" && contains "$OUT" "mock/mock-b  [/messages]" && ok "models lists the catalog" || bad "models: $OUT"
 
+echo "== local presets and login"
+OUT="$(OLLAMA_HOST="127.0.0.1:$PORT" mora models ollama --model mock/x 2>&1)"
+contains "$OUT" "ollama/mock-a  ctx=1000" && ok "ollama preset lists models from OLLAMA_HOST (falls back to /v1/models)" || bad "ollama models: $OUT"
+OUT="$(LMSTUDIO_BASE_URL="$BASE" mora models lmstudio --model mock/x 2>&1)"
+contains "$OUT" "lmstudio/mock-b" && ok "lmstudio preset takes LMSTUDIO_BASE_URL" || bad "lmstudio models: $OUT"
+OUT="$(mora models vllm --model mock/x 2>&1)"; RC=$?
+[ "$RC" = 1 ] && contains "$OUT" "cannot list models of" && ok "a local server that is down is a clear error" || bad "vllm down: $RC $OUT"
+OUT="$(mora login anthropic --model mock/x 2>&1)"; RC=$?
+[ "$RC" = 1 ] && contains "$OUT" "does not allow its subscription tokens" && ok "login anthropic explains that subscriptions are not supported" || bad "login anthropic: $RC $OUT"
+OUT="$(mora login openai --model mock/x 2>&1)"; RC=$?
+[ "$RC" = 1 ] && contains "$OUT" "API keys are supported" && ok "login openai explains that subscriptions are not supported" || bad "login openai: $RC $OUT"
+OUT="$(mora login --model mock/x </dev/null 2>&1)"
+contains "$OUT" "openrouter" && contains "$OUT" "ollama" && ok "login lists the providers" || bad "login list: $OUT"
+OUT="$(echo "sk-e2e-login-key-1234" | mora login opencode-go --model mock/x 2>&1)"; RC=$?
+[ "$RC" = 0 ] && contains "$OUT" "saved the key of opencode-go" && ! contains "$OUT" "sk-e2e-login-key-1234" && ok "login saves a piped key and never prints it" || bad "login paste: $RC $OUT"
+contains "$(cat "$MORA_HOME/auth.json")" "sk-e2e-login-key-1234" && ok "the key is in auth.json" || bad "auth.json"
+OUT="$(mora logout opencode-go --model mock/x 2>&1)"; RC=$?
+[ "$RC" = 0 ] && contains "$OUT" "removed the saved key of opencode-go" && ! contains "$(cat "$MORA_HOME/auth.json")" "sk-e2e" && ok "logout removes the key" || bad "logout: $RC $OUT"
+OUT="$(mora logout opencode-go --model mock/x 2>&1)"
+contains "$OUT" "no key of opencode-go is saved" && ok "logout without a key says so" || bad "logout twice: $OUT"
+
 echo "== hashline mode (default), skills, context files, prompt templates"
 mkdir -p "$PROJ/.mora/skills/demo" "$PROJ/.mora/prompts" "$PROJ/.claude/commands"
 printf -- '---\nname: demo\ndescription: Demo skill for tests\n---\n# Demo\n' > "$PROJ/.mora/skills/demo/SKILL.md"
@@ -186,7 +229,7 @@ printf -- '---\ndescription: Summarise\n---\nSummarise the repo.\n' > "$PROJ/.cl
 : > "$WORK/requests.jsonl"
 OUT="$(EDIT_MODE=hashline mora -p "Read hello.txt" --model mock/default --no-session 2>/dev/null)"
 contains "$OUT" "1:cf9|hello from mora" && ok "read shows LINE:HASH anchors in hashline mode" || bad "hashline read: $OUT"
-[ "$(req_query '[t["function"]["name"] for t in posts[0]["body"]["tools"]]')" = "['bash', 'bash_kill', 'bash_output', 'find', 'grep', 'hashline_edit', 'ls', 'python', 'read', 'task', 'todo', 'web_fetch', 'web_search', 'write']" ] && ok "hashline_edit replaces edit" || bad "hashline tool set"
+[ "$(req_query '[t["function"]["name"] for t in posts[0]["body"]["tools"]]')" = "['bash', 'bash_kill', 'bash_output', 'hashline_edit', 'python', 'read', 'report_problem', 'resolve_conflict', 'task', 'todo', 'web_fetch', 'web_search', 'write']" ] && ok "hashline_edit replaces edit" || bad "hashline tool set: $(req_query '[t["function"]["name"] for t in posts[0]["body"]["tools"]]')"
 SYS="$(req_query 'posts[0]["body"]["messages"][0]["content"]')"
 contains "$SYS" "<name>demo</name>" && contains "$SYS" "Demo skill for tests" && contains "$SYS" ".mora/skills/demo/SKILL.md" && ok "skills listed in the system prompt" || bad "skills in system prompt"
 contains "$SYS" "Claude-only project rules" && ok "CLAUDE.md used when AGENTS.md is absent" || bad "CLAUDE.md fallback"
@@ -259,7 +302,7 @@ assert end["usage"]["input"]>=150+100, end
 contains "$(req_query 'json.dumps(posts[2]["body"]["messages"][-1])')" "Advisor: Run the tests." && ok "guidance is the last message of the next call" || bad "advice in next call"
 [ "$(req_query 'posts[1]["body"]["max_tokens"]')" = 400 ] && ok "advisor budget is 400 tokens" || bad "advisor max_tokens: $(req_query 'posts[1]["body"].get("max_tokens")')"
 : > "$WORK/requests.jsonl"
-OUT="$(mora -p "read it" --model mock/advised --advisor mock/reviewer --no-session 2>"$WORK/err_a2")"
+OUT="$(mora -p "read it" --model mock/advised --advisor mock/reviewer --advisor-every turn --no-session 2>"$WORK/err_a2")"
 [ "$OUT" = "$(printf 'Let me look. \n\nHeeded advice.')" ] && [ "$(req_query 'len(posts)')" = 4 ] && ok "every=turn also reviews the final answer (OK adds nothing)" || bad "advisor every=turn: $OUT / $(req_query 'len(posts)')"
 mora -p hi --advisor nomodel >/dev/null 2>"$WORK/err_a3"; RC=$?
 [ "$RC" = 1 ] && ok "bad --advisor is rejected" || bad "bad --advisor (rc $RC)"
@@ -342,7 +385,7 @@ OUT="$(mora -p "delegate please" --model mock/delegate 2>"$WORK/err8")"
 [ "$OUT" = "delegate finished: child report" ] && ok "task tool result reached the parent" || bad "task stdout: $OUT"
 contains "$(cat "$WORK/err8")" "[task]" && ok "task call shown" || bad "task call shown"
 [ "$(req_query 'len(posts)')" = 3 ] && ok "parent, child, parent: three model calls" || bad "task request count: $(req_query 'len(posts)')"
-[ "$(req_query '[t["function"]["name"] for t in posts[1]["body"]["tools"]] == [t["function"]["name"] for t in posts[0]["body"]["tools"]]')" = "True" ] && ok "child has the parent's tool definitions (shared prefix)" || bad "child tools"
+[ "$(req_query '[t["function"]["name"] for t in posts[1]["body"]["tools"]] == [t["function"]["name"] for t in posts[0]["body"]["tools"]]')" = "True" ] && ok "child has the parent's tool definitions (shared prefix)" || bad "child tools: $(req_query '[[t["function"]["name"] for t in p["body"]["tools"]] for p in posts[:2]]')"
 SUBFILE="$(ls "$MORA_HOME"/sessions/*/subagents/*.jsonl 2>/dev/null | head -1)"
 [ -n "$SUBFILE" ] && contains "$(cat "$SUBFILE")" "child report" && ok "child session saved as its own file" || bad "child session file"
 JSON="$(mora -p "delegate please" --model mock/delegate --no-session --json 2>/dev/null)"
@@ -507,6 +550,47 @@ OUT="$(mora -p "x" --model mock/schema-bad --no-session --output-schema "$WORK/s
 mora -p "x" --model mock/schema-retry --no-session --output-schema "$WORK/missing.json" >/dev/null 2>"$WORK/err_s3"; RC=$?
 [ "$RC" = 1 ] && contains "$(cat "$WORK/err_s3")" "--output-schema" && ok "an unreadable schema file is an error" || bad "missing schema file"
 
+echo "== commit (mora commit)"
+if command -v git >/dev/null 2>&1; then
+  CPROJ="$WORK/commitproj"
+  mkdir -p "$CPROJ"
+  cgit() { git -C "$CPROJ" -c user.email=t@example.com -c user.name=T -c commit.gpgsign=false "$@"; }
+  cgit init -q -b main
+  cgit config user.email t@example.com; cgit config user.name T; cgit config commit.gpgsign false
+  printf 'one\n' > "$CPROJ/a.py"
+  cgit add -A && cgit commit -q -m "feat: init"
+  printf 'one\ntwo\n' > "$CPROJ/a.py"
+  printf 'new\n' > "$CPROJ/b.py"
+  printf 'TOKEN=topsecretvalue\n' > "$CPROJ/.env"
+  cmora() { "$COLIBRI" run "$ROOT" -- --cwd "$CPROJ" --base-url "$BASE" --api-key-env MOCK_KEY --no-lsp --no-memory --no-session "$@"; }
+  : > "$WORK/requests.jsonl"
+  OUT="$(cmora commit --dry-run --model mock/commitmock 2>"$WORK/err_c1")"; RC=$?
+  [ "$RC" = 0 ] && contains "$OUT" "2 commits for the changes" && contains "$OUT" "feat: change a.py" && contains "$OUT" "feat: change b.py" && contains "$OUT" "Dry run" && ok "mora commit --dry-run prints the plan" || bad "commit dry-run: rc=$RC out=$OUT err=$(cat "$WORK/err_c1")"
+  [ "$(cgit rev-list --count HEAD)" = 1 ] && ok "a dry run commits nothing" || bad "dry run committed"
+  [ "$(req_query 'len(posts[0]["body"].get("tools") or [])')" = 0 ] && ok "the commit model has no tools" || bad "commit tools: $(req_query 'posts[0]["body"].get("tools")')"
+  contains "$(req_query 'json.dumps(posts[0]["body"]["messages"][-1]["content"])')" "Conventional Commits" && ! contains "$(req_query 'json.dumps(posts[0]["body"]["messages"][-1]["content"])')" "topsecretvalue" && ok "the prompt has the style examples and not the secret file" || bad "commit prompt"
+  OUT="$(cmora commit --model mock/commitmock -- FAIL FIRST 2>"$WORK/err_c2")"; RC=$?
+  [ "$RC" = 0 ] && contains "$OUT" "feat: change a.py" && [ "$(cgit rev-list --count HEAD)" = 3 ] && [ "$(cgit log -1 --format=%s)" = "feat: change b.py" ] && ok "mora commit makes the commits (after the plan was corrected)" || bad "commit run: rc=$RC out=$OUT err=$(cat "$WORK/err_c2")"
+  [ "$(cgit status --porcelain)" = "?? .env" ] && ok "the secret-looking file stayed out" || bad "commit left: $(cgit status --porcelain)"
+  printf 'one\ntwo\nthree\n' > "$CPROJ/a.py"
+  printf 'x\n' > "$CPROJ/c.py"
+  cgit add c.py
+  OUT="$(cmora commit --model mock/commitmock 2>/dev/null)"; RC=$?
+  [ "$RC" = 0 ] && [ "$(cgit log -1 --format=%s)" = "feat: change c.py" ] && [ "$(cgit status --porcelain | head -1)" = " M a.py" ] && ok "with something staged only the staged changes are committed" || bad "commit staged: rc=$RC $OUT $(cgit status --porcelain)"
+  OUT="$(cmora commit --all --single --model mock/commitmock 2>/dev/null)"; RC=$?
+  [ "$RC" = 0 ] && [ "$(cgit log -1 --format=%s)" = "chore: update things" ] && ok "--single makes one commit with a generated message" || bad "commit single: rc=$RC $OUT"
+  OUT="$(cmora commit --model mock/commitmock 2>/dev/null)"
+  contains "$OUT" "Nothing to commit" && ok "nothing to commit is not an error" || bad "commit clean: $OUT"
+  printf 'hook\n' > "$CPROJ/d.py"
+  printf '#!/bin/sh\necho nope >&2\nexit 1\n' > "$CPROJ/.git/hooks/pre-commit"; chmod +x "$CPROJ/.git/hooks/pre-commit"
+  BEFORE="$(cgit rev-parse HEAD)"
+  cmora commit --model mock/commitmock >/dev/null 2>"$WORK/err_c3"; RC=$?
+  [ "$RC" = 1 ] && contains "$(cat "$WORK/err_c3")" "nope" && [ "$(cgit rev-parse HEAD)" = "$BEFORE" ] && [ -z "$(cgit diff --cached --name-only)" ] && ok "a failing hook is reported, exits 1 and leaves the index clean" || bad "commit hook: rc=$RC $(cat "$WORK/err_c3")"
+  rm -f "$CPROJ/.git/hooks/pre-commit"
+else
+  echo "  skip (git not found)"
+fi
+
 echo "== review (mora review)"
 if command -v git >/dev/null 2>&1; then
   REVPROJ="$WORK/revproj"
@@ -524,7 +608,7 @@ if command -v git >/dev/null 2>&1; then
   contains "$FIRST" "[P0]" && ok "findings are sorted by priority (P0 before P2)" || bad "review order: $OUT"
   [ "$(req_query 'sorted(set(r["body"]["model"] for r in posts))')" = "['reviewmock']" ] && ok "--review-model picks the reviewer's model" || bad "review model: $(req_query 'sorted(set(r["body"]["model"] for r in posts))')"
   contains "$(req_query 'json.dumps(posts[0]["body"]["messages"][-1]["content"])')" "+def mul" && ok "the reviewer was given the diff" || bad "review diff not in the prompt"
-  [ "$(req_query 'sorted(t["function"]["name"] for t in posts[0]["body"]["tools"])')" = "['bash', 'find', 'grep', 'ls', 'read']" ] && ok "the reviewer has read-only tools" || bad "reviewer tools: $(req_query 'sorted(t["function"]["name"] for t in posts[0]["body"]["tools"])')"
+  [ "$(req_query 'sorted(t["function"]["name"] for t in posts[0]["body"]["tools"])')" = "['bash', 'read']" ] && ok "the reviewer has read-only tools (lean preset: bash, read-only under plan mode, replaces grep/find/ls)" || bad "reviewer tools: $(req_query 'sorted(t["function"]["name"] for t in posts[0]["body"]["tools"])')"
   OUT="$(rmora review --json --model mock/default --review-model mock/reviewmock -- focus on crashes 2>/dev/null)"; RC=$?
   [ "$RC" = 0 ] && contains "$OUT" '"verdict":"needs changes"' && contains "$(req_query 'json.dumps(posts[-2]["body"]["messages"][-1]["content"])')" "focus on crashes" && ok "mora review --json prints JSON; instructions after -- reach the reviewer" || bad "review --json: rc=$RC out=$OUT"
   rgit add -A && rgit commit -q -m "add mul"

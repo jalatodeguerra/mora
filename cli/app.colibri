@@ -38,8 +38,10 @@ import lsp.setup
 import cli.acp_cmd
 import cli.attach
 import cli.bench
+import cli.completions
 import cli.config
 import cli.listing
+import cli.login
 import cli.notify
 import cli.permcfg
 import cli.prompt
@@ -56,17 +58,21 @@ import mcp.tools as mcp_tools
 import session.jsonl
 import subagent.agents
 import subagent.registry
+import subagent.commit
 import subagent.review
 import subagent.task_tool
 import tools.all
 import tools.ask_user
 import tools.memory as memtools
 import cli.learn
+import session.export
 import session.search as session_search
 import tools.session_search as session_tool
 import tools.pytool
+import tools.read
 import tools.report_problem
 import tools.sandbox
+import tools.github
 import tools.web_fetch
 import tools.web_search
 import util.abort
@@ -82,7 +88,7 @@ pub const MAX_STEPS_DEFAULT = 50
 pub fn make_parser() -> args.Parser {
     let p = args.parser(
         "mora",
-        about: "A minimal coding agent. Usage: mora [-p PROMPT | PROMPT...] | mora models [PROVIDER] | mora review [TARGET] [-- INSTRUCTIONS] | mora bench [SUITE] | mora acp",
+        about: "A minimal coding agent. Usage: mora [-p PROMPT | PROMPT...] | mora models [PROVIDER] | mora login [PROVIDER] | mora logout PROVIDER | mora review [TARGET] [-- INSTRUCTIONS] | mora commit [--dry-run] [--all] [--single] [-- INSTRUCTIONS] | mora bench [SUITE] | mora acp",
     )
     p.option("prompt", short: "p", help: "Prompt to run in print mode")
     p.option(
@@ -124,6 +130,12 @@ pub fn make_parser() -> args.Parser {
         "keep-recent-tokens",
         help: "Recent tokens kept verbatim by compaction (default 20000)",
     )
+    p.flag(
+        "manual",
+        help: "With `login openrouter`: no local listener, paste the code the page shows",
+    )
+    p.flag("no-browser", help: "With `login`: print the sign-in URL instead of opening a browser")
+    p.flag("paste-key", help: "With `login openrouter`: paste an API key instead of signing in")
     p.flag("no-compact", help: "Never compact the conversation")
     p.flag("continue", short: "c", help: "Resume the latest session of this directory")
     p.flag(
@@ -233,8 +245,10 @@ pub fn make_parser() -> args.Parser {
     p.option("commit", help: "With `review`: review this commit")
     p.flag(
         "all",
-        help: "With `models`: also list embedding models; with `sessions search`: every project",
+        help: "With `models`: also list embedding models; with `sessions search`: every project; with `commit`: commit the unstaged and untracked changes too, not only what is staged",
     )
+    p.flag("dry-run", help: "With `commit`: print the plan, commit nothing")
+    p.flag("single", help: "With `commit`: one commit with a generated message")
     p.int_option(
         "runs",
         default: 1,
@@ -248,11 +262,15 @@ pub fn make_parser() -> args.Parser {
     p.option("filter", help: "With `bench`: only tasks whose name contains this")
     p.option(
         "out",
-        help: "With `bench`: write every run as JSON to this file (see `bench compare`)",
+        help: "With `bench`: write every run as JSON to this file (see `bench compare`); with `sessions export`: the output file (`-`: standard output)",
     )
     p.flag(
         "keep",
         help: "With `bench`: keep the workspaces of the runs (they are in the temp folder)",
+    )
+    p.option(
+        "format",
+        help: "With `sessions export`: md (default), html (one self-contained page) or jsonl",
     )
     p.flag("version", help: "Print the version")
     return p
@@ -361,6 +379,49 @@ fn usage_command(home: str, cfg: config.Config, since: str?, as_json: bool) -> i
 
 /// `mora sessions search <words> [--all] [--json]`: the sessions of this project (every project
 /// with `--all`) whose messages contain every word.
+/// `mora sessions export <id> [--format md|html|jsonl] [--out FILE|-]`: the conversation of a
+/// stored session (`<id>`: its id or a prefix, `latest`, or a session file), secrets masked.
+fn export_command(
+    home: str,
+    redactor: redact.Redactor,
+    cwd: str,
+    positional: List[str],
+    format: str?,
+    out: str?,
+) -> int {
+    let id = positional.get(2) or return fail(
+        "usage: mora sessions export <id|latest> [--format md|html|jsonl] [--out FILE|-]",
+    )
+    let fmt = match export.format_of(format or "md") {
+        ok(f)  => f
+        err(e) => return fail("{e.message()}")
+    }
+    let s = match export.locate(home, cwd, id) {
+        ok(s)  => s
+        err(e) => return fail("{e.message()}")
+    }
+    let entries = match s.load() {
+        ok(l)  => l
+        err(e) => return fail("cannot read the session: {e.message()}")
+    }
+    // known secret values are not in the registry here, but the patterns and the session's own
+    // masking (applied when it was written) hold
+    let text = match export.render(entries, export.meta_of(s), fmt, redactor) {
+        ok(t)  => t
+        err(e) => return fail("{e.message()}")
+    }
+    let target = out or "{cwd}/mora-session-{s.id}.{fmt}"
+    if target == "-" {
+        io.write(text)
+        return 0
+    }
+    if let err(e) = fs.write(target, text) {
+        return fail("cannot write {target}: {e.message()}")
+    }
+    io.write("exported {entries.len()} entries to {target}\n")
+    return 0
+}
+
 fn sessions_command(
     home: str,
     redactor: redact.Redactor,
@@ -368,9 +429,16 @@ fn sessions_command(
     positional: List[str],
     all: bool,
     as_json: bool,
+    format: str?,
+    out: str?,
 ) -> int {
+    if positional.get(1) == some("export") {
+        return export_command(home, redactor, cwd, positional, format, out)
+    }
     if positional.get(1) != some("search") || positional.len() < 3 {
-        return fail("usage: mora sessions search <words...> [--all] [--json]")
+        return fail(
+            "usage: mora sessions search <words...> [--all] [--json] | mora sessions export <id> [--format md|html|jsonl] [--out FILE]",
+        )
     }
     let query = positional[2..positional.len()].join(" ")
     let hits = session_search.search(home, cwd, query, all, 20)
@@ -417,6 +485,17 @@ pub fn run(front: fn(Wiring) -> int) -> int {
     if parsed.flag("version") {
         io.write("mora {providers.VERSION}\n")
         return 0
+    }
+    let early = parsed.positionals()
+    if is_subcommand(early, parsed.option("prompt"), "completions", 2) {
+        let shell = early.get(1) or return fail("usage: mora completions bash|zsh|fish|powershell")
+        return match completions.script(shell, parser.help_text()) {
+            ok(s) => {
+                io.write(s)
+                0
+            }
+            err(e) => fail("{e.message()}")
+        }
     }
     let home = jsonl.mora_home()
     let cfg = match config.load(home).and_then(fn(c) => with_role_flags(c, args.list())) {
@@ -472,6 +551,21 @@ pub fn run(front: fn(Wiring) -> int) -> int {
             err(e) => fail("{e}")
         }
     }
+    if is_subcommand(positional, parsed.option("prompt"), "login", 2) {
+        return login.login_command(
+            home,
+            reg,
+            positional,
+            login.LoginOptions {
+                no_browser: parsed.flag("no-browser"),
+                manual: parsed.flag("manual"),
+                paste_key: parsed.flag("paste-key"),
+            },
+        )
+    }
+    if is_subcommand(positional, parsed.option("prompt"), "logout", 2) {
+        return login.logout_command(home, reg, positional)
+    }
     if parsed.flag("trust-project") {
         let dir = parsed.option("cwd") or (os.cwd() or ".")
         if let err(e) = trust.set(home, trust.project_root(dir), true) {
@@ -513,6 +607,8 @@ pub fn run(front: fn(Wiring) -> int) -> int {
             positional,
             parsed.flag("all"),
             parsed.flag("json"),
+            parsed.option("format"),
+            parsed.option("out"),
         )
     }
     let edit_mode = parsed.option("edit-mode")
@@ -536,9 +632,18 @@ pub fn run(front: fn(Wiring) -> int) -> int {
     // the orchestrator's planner has no bash: it keeps grep, find and ls under `lean`
     let keep_search = orchestrator_requested(parsed, cfg)
     let tool_list = match all.tools_with_preset(edit_mode, sb, tools_preset, keep_search) {
-        ok(t) => web_fetch.configure(
-            web_search.configure(t, cfg.web_search),
+        ok(t) => read.configure(
+            github.configure(
+                web_fetch.configure(
+                    web_search.configure(t, cfg.web_search),
+                    cfg.web_fetch_allow_private,
+                    cfg.web_fetch_sites,
+                ),
+                cfg.tools_github,
+            ),
             cfg.web_fetch_allow_private,
+            config.env_policy(cfg),
+            cfg.web_fetch_sites,
         )
         err(e) => return fail("{e}")
     }
@@ -555,6 +660,21 @@ pub fn run(front: fn(Wiring) -> int) -> int {
         }
         io.write(listing.render(home, dir, edit_mode))
         return 0
+    }
+    // a model on a local server: its context window from the server, else a conservative default
+    // (one second at most, once per model; nothing for a hosted model)
+    if !is_subcommand(positional, parsed.option("prompt"), "models", 99) {
+        for m in models {
+            let given = cfg.context_windows.get(m.to_str()) or 0
+            if let some(w) = reg.local_window_for(
+                m.provider,
+                m.model,
+                given,
+                cfg.context_window or 0,
+            ) {
+                cfg.context_windows[m.to_str()] = w
+            }
+        }
     }
     if is_subcommand(positional, parsed.option("prompt"), "models", 99) {
         let name = positional.get(1) or models[0].provider
@@ -628,6 +748,14 @@ pub fn run(front: fn(Wiring) -> int) -> int {
         2,
     ) {
         return run_review(parsed, home, cfg, reg, models, tool_list)
+    }
+    if is_subcommand(
+        words_before_dashes(positional, args.list()),
+        parsed.option("prompt"),
+        "commit",
+        1,
+    ) {
+        return run_commit(parsed, home, cfg, reg, models, tool_list)
     }
     let schema: json.Value? = match parsed.option("output-schema") {
         some(f) => match load_schema(f, parsed.option("cwd") or (os.cwd() or ".")) {
@@ -927,6 +1055,121 @@ fn run_review(
     }
 }
 
+/// `mora commit [--dry-run] [--all] [--single] [--model M] [-- INSTRUCTIONS]`: a model with no tools
+/// plans small atomic commits for the changes (the staged ones, or all of them with `--all`), then
+/// the plan is carried out with `git`.
+fn run_commit(
+    parsed: args.Parsed,
+    home: str,
+    cfg: config.Config,
+    reg: providers.Registry,
+    models: List[types.ModelRef],
+    tool_list: List[tool.Tool],
+) -> int {
+    let cwd = parsed.option("cwd") or (os.cwd() or ".")
+    let words: List[str] = []
+    for f in ["dry-run", "all", "single"] {
+        if parsed.flag(f) {
+            words.push("--{f}")
+        }
+    }
+    let argv = args.list()
+    let mut extra = ""
+    for i in 0..argv.len() {
+        if argv[i] == "--" {
+            extra = argv[i + 1..argv.len()].join(" ")
+            break
+        }
+    }
+    let req = match commit.parse_request(words) {
+        ok(r)  => r
+        err(e) => return fail("commit: {e.message()}")
+    }
+    let denied = match permcfg.build_engine(home, cwd, args.list(), none) {
+        ok(b)  => some(b.engine)
+        err(_) => none
+    }
+    let snap = match commit.gather(
+        cwd,
+        req.all,
+        fn(p) => match denied {
+            some(e) => e.read_denied(p)
+            none    => false
+        },
+    ) {
+        ok(s)  => s
+        err(e) => return fail("commit: {e.message()}")
+    }
+    if snap.files.is_empty() {
+        io.write("Nothing to commit: no changes.\n")
+        if !snap.skipped.is_empty() {
+            io.write(
+                "Skipped (look like secrets or are hidden by a Read rule): {snap.skipped.join(", ")}\n",
+            )
+        }
+        return 0
+    }
+    let renderer = render.Renderer.new(
+        render.Style { json: false, verbose: parsed.flag("verbose"), no_text: true },
+    )
+    let built = match build(
+        parsed,
+        home,
+        cfg,
+        reg,
+        models,
+        tool_list,
+        fn(e) { renderer.show(e) },
+        false,
+        none,
+    ) {
+        ok(b)  => b
+        err(e) => return fail("{e}")
+    }
+    defer built.close()
+    let committer = match built.committer(req.single) {
+        ok(t)  => t
+        err(e) => return fail("commit: {e.message()}")
+    }
+    let ab = abort.Abort.new()
+    let interrupts = os.interrupted()
+    let watcher = go watch_abort(interrupts, ab)
+    let ctx = tool.ToolContext {
+        cwd: cwd,
+        abort: ab,
+        session_id: built.session_id,
+        routing_id: built.session_id,
+    }
+    let result = commit.make_plan(
+        committer,
+        ctx,
+        snap,
+        extra,
+        req.single,
+        built.commit_model(parsed.option("model")),
+        fn(t) => built.agent_cfg.redactor.apply(t),
+    )
+    watcher.cancel()
+    if ab.is_aborted() {
+        return 130
+    }
+    let plan = match result {
+        ok(p)  => p
+        err(e) => return fail("commit failed: {e.message()}")
+    }
+    io.write(commit.render_plan(snap, plan))
+    if req.dry_run {
+        io.write("\nDry run: nothing was committed.\n")
+        return 0
+    }
+    let outcome = commit.execute(cwd, snap, plan)
+    io.write("\n{commit.render_made(outcome)}")
+    if let some(e) = outcome.error {
+        return fail("commit: {e}")
+    }
+    return 0
+}
+
 /// The positional words that come before a `--` on the command line (the ones after it are
 /// instructions, as in `mora review -- check the auth code`).
 pub fn words_before_dashes(positional: List[str], argv: List[str]) -> List[str] {
@@ -1048,6 +1291,39 @@ impl Built {
                 fn() => some(ph.child()),
             ),
         )
+    }
+
+    /// The `task` tool as the commit planner sees it: only the `committer` agent types, which
+    /// have no tools at all.
+    pub fn committer(self, single: bool) -> Result[task_tool.TaskTool] {
+        let tt = self.task or return err(
+            "subagents are off (--subagent-depth 0): commit needs them",
+        )
+        let b = permcfg.build_engine(self.home, self.cwd, args.list(), some("plan"))?
+        let ph = permhooks.PermissionHooks.new(
+            b.engine,
+            none,
+            none,
+            fn(r) => ok("(session)"),
+            "",
+            fn(m) { io.eprintln(m) },
+        )
+        return ok(tt.with_agents([commit.committer_agent(single)], fn() => some(ph.child())))
+    }
+
+    /// The model for commit messages: `explicit` (`--model`, `/commit --model`), else the
+    /// `commit` role, else the `smol` role, else the parent's current model chain.
+    pub fn commit_model(self, explicit: str?) -> str? {
+        if explicit.is_some() {
+            return explicit
+        }
+        let chain = roles.chain(self.cfg.roles, roles.COMMIT)
+            or roles.chain(self.cfg.roles, roles.SMOL)
+        if let some(c) = chain {
+            return some(c.map(fn(m) => m.to_str()).join(","))
+        }
+        let cur = self.agent.models().map(fn(m) => m.to_str())
+        return if cur.is_empty() { none } else { some(cur.join(",")) }
     }
 
     /// The reviewer's model: `--review-model`, `review.model`, the advisor model, else the
@@ -1270,6 +1546,13 @@ pub fn build(
         io.eprintln(perms.notice)
     }
     let agent_hooks = hooks.Chain { items: [cmd_hooks.hooks, perms.hooks, lsp_setup.hooks] }
+    // Before `task` takes its copy of the tool list: a child must carry the parent's exact tool
+    // definitions (a shared prompt-cache prefix), so it gets this tool too. On without a person at
+    // the terminal (print mode), off in the interactive UI unless the config says
+    // `tools.report_problem`.
+    if report_problem.enabled(cfg.tools_report_problem, asker.is_some()) {
+        tool_list.push(report_problem.ReportProblemTool.for_project(home, cwd))
+    }
     let (mcp_clients, mcp_blocked, task_found) = add_ecosystem_tools(
         tool_list,
         parsed,
@@ -1296,11 +1579,6 @@ pub fn build(
     // after the `task` tool took its copy of the tool list: subagents cannot ask the user
     if let some(a) = asker {
         tool_list.push(ask_user.AskUserTool { asker: a })
-    }
-    // on without a person at the terminal (print mode), off in the interactive UI unless the
-    // config says `tools.report_problem`
-    if report_problem.enabled(cfg.tools_report_problem, asker.is_some()) {
-        tool_list.push(report_problem.ReportProblemTool.for_project(home, cwd))
     }
     if let some(o) = orch {
         // after the `task` tool took its copy of the tools: subagents never orchestrate

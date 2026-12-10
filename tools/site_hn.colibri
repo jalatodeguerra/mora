@@ -1,0 +1,91 @@
+/// Hacker News items for `web_fetch` (`news.ycombinator.com/item?id=N`): the story and its top
+/// comments from the Firebase API, two levels deep, at most `MAX_REQUESTS` requests in all.
+import json
+import url
+import tools.site
+
+pub const BASE = "https://hacker-news.firebaseio.com"
+const TOP = 8
+const REPLIES = 2
+const MAX_REQUESTS = 26
+
+/// The item id of a Hacker News item URL, or `none`.
+pub fn parse(u: url.Url) -> int? {
+    if site.host_of(u) != "news.ycombinator.com" || u.path != "/item" {
+        return none
+    }
+    let m = u.query_map() or return none
+    let id = m.get("id") or return none
+    return site.parse_int(id)
+}
+
+fn item(env: site.Env, id: int) -> Result[json.Value] {
+    return site.get_json(
+        env,
+        site.endpoint(env, "hn", BASE, "/v0/item/{id}.json"),
+        site.json_headers(),
+    )
+}
+
+fn kids(v: json.Value) -> List[int] {
+    return site.list(v, "kids").filter_map(fn(k) => k.as_int())
+}
+
+fn comments(env: site.Env, sb: StrBuilder, ids: List[int], depth: int, budget: List[int]) {
+    let limit = if depth == 0 { TOP } else { REPLIES }
+    let mut shown = 0
+    for id in ids {
+        if shown >= limit || budget[0] <= 0 {
+            break
+        }
+        budget[0] = budget[0] - 1
+        let c = item(env, id) or continue
+        if jsonbool(c, "deleted") || jsonbool(c, "dead") || site.s(c, "text").is_empty() {
+            continue
+        }
+        let pad = "> ".repeat(depth)
+        sb.push("\n{pad}**{site.s(c, "by")}**\n")
+        for l in site.md(site.s(c, "text")).lines() {
+            sb.push("{pad}{l}\n")
+        }
+        shown += 1
+        if depth == 0 {
+            comments(env, sb, kids(c), depth + 1, budget)
+        }
+    }
+}
+
+fn jsonbool(v: json.Value, key: str) -> bool {
+    return (v.get(key) or json.Value.bool(false)).as_bool() or false
+}
+
+/// The text of a Hacker News item URL, or `none`.
+pub fn read(env: site.Env, u: url.Url) -> Result[str]? {
+    let id = parse(u) or return none
+    let story = item(env, id) or |e| {
+        return some(err(e.message()))
+    }
+    if story.is_null() {
+        return some(err("no such item"))
+    }
+    let sb = StrBuilder()
+    let title = site.s(story, "title")
+    sb.push("# {if title.is_empty() { "Hacker News item {id}" } else { title }}\n\n")
+    sb.push(
+        "- Type: {site.s(story, "type")}, by {site.s(story, "by")}, {site.n(story, "score")} points, {site.n(story, "descendants")} comments\n",
+    )
+    let link = site.s(story, "url")
+    if !link.is_empty() {
+        sb.push("- Link: {link}\n")
+    }
+    let text = site.s(story, "text")
+    if !text.is_empty() {
+        sb.push("\n{site.md(text)}\n")
+    }
+    let ids = kids(story)
+    if !ids.is_empty() {
+        sb.push("\n## Top comments\n")
+        comments(env, sb, ids, 0, [MAX_REQUESTS])
+    }
+    return some(ok(sb.to_str()))
+}

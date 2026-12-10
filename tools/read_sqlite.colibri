@@ -1,0 +1,299 @@
+/// SQLite databases for the `read` tool: tables with their schemas and row counts, or the rows of
+/// one read-only `SELECT`. Uses the `sqlite3` command line when it is 3.37 or newer (`-safe`
+/// -readonly, the query on standard input: no dot-commands, no `readfile`/`writefile`/
+/// `load_extension`), else Python's `sqlite3` module (a `mode=ro` URI plus an authorizer that
+/// allows nothing but reads and denies the file and extension functions).
+import csv
+import json
+import str
+import tools.readhelp
+import tools.support
+import util.abort
+import util.envscrub
+
+/// Most rows a query shows.
+pub const MAX_ROWS = 200
+
+/// Most tables counted in the overview.
+const MAX_TABLES = 40
+
+/// Longest cell and longest schema shown, in bytes.
+const MAX_CELL = 300
+const MAX_SCHEMA = 800
+
+/// Seconds a query may run.
+const TIMEOUT = 30.0
+
+pub const NO_SQLITE = "Cannot read the database: neither the `sqlite3` command nor Python was found. Install sqlite3 or Python, or process the file with the `python` tool."
+
+/// The Python side: opens the file read-only, allows reads only, prints {"columns", "rows"} with
+/// every value as text, or {"error"}.
+const SCRIPT = r#"import sys, json, sqlite3, pathlib
+p, q, n = sys.argv[1], sys.argv[2], int(sys.argv[3])
+SAFE = {"table_info", "table_xinfo", "index_list", "index_info", "index_xinfo", "foreign_key_list", "table_list", "schema_version", "user_version", "page_count", "page_size", "encoding", "database_list", "collation_list"}
+BAD_FN = {"load_extension", "readfile", "writefile", "edit", "fts3_tokenizer", "zipfile", "sqlar_compress"}
+def auth(a, x, y, z, w):
+    if a == sqlite3.SQLITE_FUNCTION:
+        return sqlite3.SQLITE_DENY if (y or "").lower() in BAD_FN else sqlite3.SQLITE_OK
+    if a in (sqlite3.SQLITE_SELECT, sqlite3.SQLITE_READ, sqlite3.SQLITE_RECURSIVE):
+        return sqlite3.SQLITE_OK
+    if a == sqlite3.SQLITE_PRAGMA and (x or "").lower() in SAFE:
+        return sqlite3.SQLITE_OK
+    return sqlite3.SQLITE_DENY
+def cv(v):
+    if v is None:
+        return "NULL"
+    if isinstance(v, (bytes, bytearray)):
+        return "<blob %d bytes>" % len(v)
+    return str(v)
+try:
+    c = sqlite3.connect(pathlib.Path(p).resolve().as_uri() + "?mode=ro", uri=True)
+    try:
+        c.enable_load_extension(False)
+    except Exception:
+        pass
+    c.set_authorizer(auth)
+    cur = c.execute(q)
+    cols = [d[0] for d in (cur.description or [])]
+    rows = cur.fetchmany(n + 1)
+    print(json.dumps({"columns": cols, "rows": [[cv(v) for v in r] for r in rows]}))
+except Exception as e:
+    print(json.dumps({"error": str(e)}))
+"#
+
+/// Rows of a result; `more` when the query had more than `MAX_ROWS`.
+pub struct Table {
+    pub columns: List[str]
+    pub rows: List[List[str]]
+    pub more: bool = false
+}
+
+/// Checks a query and returns it without a trailing `;`: it must start with `SELECT`, `WITH`,
+/// `VALUES`, `EXPLAIN` or a `PRAGMA` that sets nothing, and be a single statement.
+pub fn check_query(q: str) -> Result[str, str] {
+    let t = q.trim().trim_end_matches(";").trim()
+    if t.is_empty() {
+        return err("the query is empty")
+    }
+    if t.starts_with(".") {
+        return err(
+            "dot-commands are not allowed: only read-only queries (SELECT, WITH, VALUES, EXPLAIN, PRAGMA)",
+        )
+    }
+    for line in t.split("\n") {
+        if line.trim().starts_with(".") {
+            return err("a line that starts with `.` is not allowed in a query")
+        }
+    }
+    let first = t.split(" ")[0].split("\n")[0].split("\t")[0].split("(")[0].to_lower()
+    if !["select", "with", "values", "explain", "pragma"].contains(first) {
+        return err("only read-only queries are allowed (SELECT, WITH, VALUES, EXPLAIN, PRAGMA)")
+    }
+    if t.contains(";") {
+        return err("a single statement only")
+    }
+    if first == "pragma" && t.contains("=") {
+        return err("PRAGMA statements that set a value are not allowed")
+    }
+    return ok(t)
+}
+
+pub fn via_python(
+    py: str,
+    db: str,
+    sql: str,
+    cwd: str,
+    policy: envscrub.Policy,
+    ab: abort.Abort,
+) -> Result[Table, str] {
+    let ran = readhelp.run(
+        py,
+        ["-I", "-c", SCRIPT, db, sql, "{MAX_ROWS}"],
+        cwd,
+        policy,
+        TIMEOUT,
+        none,
+        ab,
+    )?
+    if ran.timed_out {
+        return err("the query took longer than {TIMEOUT.to_str()}s")
+    }
+    if ran.truncated {
+        return err("the result is too large")
+    }
+    let v = json.parse(ran.stdout.to_str_lossy().trim()) or |e| {
+        return err("python gave no result: {ran.stderr.trim()}")
+    }
+    if let some(m) = v.get("error") {
+        return err(m.as_str() or "error")
+    }
+    let cols = (v.get("columns").map(fn(c) => c.as_list() or []) or []).map(
+        fn(c) => c.as_str() or "",
+    )
+    let rows: List[List[str]] = []
+    for r in v.get("rows").map(fn(c) => c.as_list() or []) or [] {
+        rows.push((r.as_list() or []).map(fn(c) => c.as_str() or ""))
+    }
+    let more = rows.len() > MAX_ROWS
+    if more {
+        rows.pop()
+    }
+    return ok(Table { columns: cols, rows: rows, more: more })
+}
+
+/// Whether the output of `sqlite3 -version` names a version with `-safe` (3.37.0 or newer).
+pub fn safe_supported(version_text: str) -> bool {
+    let word = version_text.trim().split(" ")[0]
+    let parts = word.split(".")
+    if parts.len() < 2 {
+        return false
+    }
+    let major = str.parse_int(parts[0]) or return false
+    let minor = str.parse_int(parts[1]) or return false
+    return major > 3 || (major == 3 && minor >= 37)
+}
+
+/// `sqlite3` programs already asked about `-safe`, by path.
+let SAFE_CACHE = Map[str, bool]()
+
+/// Whether the `sqlite3` at `exe` takes `-safe`: asked once, then remembered.
+fn has_safe(exe: str, cwd: str, policy: envscrub.Policy, ab: abort.Abort) -> bool {
+    if let some(v) = SAFE_CACHE.get(exe) {
+        return v
+    }
+    let ok_ = match readhelp.run(exe, ["-version"], cwd, policy, 10.0, none, ab) {
+        ok(r)  => r.status == 0 && safe_supported(r.stdout.to_str_lossy())
+        err(_) => false
+    }
+    SAFE_CACHE[exe] = ok_
+    return ok_
+}
+
+/// The arguments of the command line (the query goes on standard input).
+pub fn cli_args(db: str) -> List[str] => ["-safe", "-readonly", "-bail", "-csv", "-header", db]
+
+fn via_cli(
+    exe: str,
+    db: str,
+    sql: str,
+    cwd: str,
+    policy: envscrub.Policy,
+    ab: abort.Abort,
+) -> Result[Table, str] {
+    // the row limit is applied by the database, so a huge result is never produced
+    let low = sql.to_lower()
+    let wrapped = if low.starts_with("select")
+        || low.starts_with("with")
+        || low.starts_with("values") {
+        "SELECT * FROM ({sql}\n) LIMIT {MAX_ROWS + 1}"
+    } else {
+        sql
+    }
+    let ran = readhelp.run(exe, cli_args(db), cwd, policy, TIMEOUT, some("{wrapped};\n"), ab)?
+    if ran.timed_out {
+        return err("the query took longer than {TIMEOUT.to_str()}s")
+    }
+    if ran.truncated {
+        return err(
+            "the result is larger than {readhelp.MAX_OUT / 1048576} MB: add a LIMIT or select fewer columns",
+        )
+    }
+    if ran.status != 0 {
+        return err(ran.stderr.trim())
+    }
+    let recs = csv.parse(ran.stdout.to_str_lossy()) or |e| {
+        return err("cannot read sqlite3's output: {e.message()}")
+    }
+    if recs.is_empty() {
+        return ok(Table { columns: [], rows: [] })
+    }
+    let rows = recs[1..recs.len()]
+    let more = rows.len() > MAX_ROWS
+    return ok(
+        Table { columns: recs[0], rows: if more { rows[0..MAX_ROWS] } else { rows }, more: more },
+    )
+}
+
+/// Runs `sql` read-only on the database file `db`.
+pub fn query(
+    db: str,
+    sql: str,
+    cwd: str,
+    policy: envscrub.Policy,
+    ab: abort.Abort,
+) -> Result[Table, str] {
+    let sql1 = check_query(sql)?
+    if let some(exe) = readhelp.find("sqlite3") {
+        if has_safe(exe, cwd, policy, ab) {
+            return via_cli(exe, db, sql1, cwd, policy, ab)
+        }
+    }
+    let py = readhelp.find_python() or return err(NO_SQLITE)
+    return via_python(py, db, sql1, cwd, policy, ab)
+}
+
+/// A table as text: a header line and tab-separated rows.
+pub fn render_table(t: Table) -> str {
+    let sb = StrBuilder()
+    if t.columns.is_empty() {
+        return "(no result)"
+    }
+    sb.push("{t.columns.join("\t")}\n")
+    for r in t.rows {
+        sb.push(
+            "{r.map(fn(c) => support.keep_head(c.replace("\n", "\\n"), MAX_CELL)).join("\t")}\n",
+        )
+    }
+    sb.push(
+        "[{t.rows.len()} row(s){if t.more { "; more rows exist, only the first {MAX_ROWS} are shown: add a LIMIT/OFFSET" } else { "" }}]\n",
+    )
+    return sb.to_str()
+}
+
+fn quote_ident(n: str) -> str => "\"{n.replace("\"", "\"\"")}\""
+
+/// The tables and views of the database with their schemas and row counts.
+pub fn overview(
+    db: str,
+    shown: str,
+    cwd: str,
+    policy: envscrub.Policy,
+    ab: abort.Abort,
+) -> Result[str, str] {
+    let t = query(
+        db,
+        "SELECT type, name, sql FROM sqlite_master WHERE type IN ('table','view') AND name NOT LIKE 'sqlite_%' ORDER BY type DESC, name",
+        cwd,
+        policy,
+        ab,
+    )?
+    if t.rows.is_empty() {
+        return ok("SQLite database {shown}: no tables")
+    }
+    // one query counts the rows of every table
+    let counts = Map[str, str]()
+    let parts: List[str] = []
+    for r in t.rows {
+        if r[0] == "table" && parts.len() < MAX_TABLES {
+            parts.push(
+                "SELECT '{r[1].replace("'", "''")}' AS n, count(*) AS c FROM {quote_ident(r[1])}",
+            )
+        }
+    }
+    if !parts.is_empty() {
+        if let ok(ct) = query(db, parts.join(" UNION ALL "), cwd, policy, ab) {
+            for r in ct.rows {
+                counts[r[0]] = r[1]
+            }
+        }
+    }
+    let sb = StrBuilder()
+    sb.push("SQLite database {shown}: {t.rows.len()} tables and views\n\n")
+    for r in t.rows {
+        let c = counts.get(r[1])
+        let rows = if let some(n) = c { ", {n} rows" } else { "" }
+        sb.push("## {r[1]} ({r[0]}{rows})\n{support.keep_head(r[2], MAX_SCHEMA)}\n\n")
+    }
+    sb.push("[run a read-only query with query=\"SELECT ...\" (at most {MAX_ROWS} rows)]\n")
+    return ok(sb.to_str())
+}

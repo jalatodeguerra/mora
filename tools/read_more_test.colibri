@@ -1,0 +1,602 @@
+import base64
+import fs
+import gzip
+import hex
+import httpd
+import json
+import process
+import zip
+import agent.tool
+import ai.image
+import tools.read
+import tools.read_archive
+import tools.read_notebook
+import tools.read_pdf
+import tools.read_sqlite
+import tools.readhelp
+import util.abort
+import util.envscrub
+
+fn scratch() -> str => fs.make_temp_dir("mora-readx-").expect("tmp")
+
+fn run_read(dir: str, args: str) -> tool.ToolResult {
+    let ctx = tool.ToolContext { cwd: dir, abort: abort.Abort.new() }
+    return read.ReadTool { allow_private: true }
+        .run(json.parse(args).expect("json"), ctx)
+        .expect("runs")
+}
+
+fn run_args(args: str) -> json.Value => json.parse(args).expect("json")
+
+// ---------------------------------------------------------------- PDF
+
+fn pdf_with(content: Bytes, filter: str) -> Bytes {
+    let b = BytesBuilder()
+    b.push_str("%PDF-1.4\n")
+    b.push_str("1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+    b.push_str("2 0 obj\n<< /Type /Pages /Kids [3 0 R 5 0 R] /Count 2 >>\nendobj\n")
+    b.push_str(
+        "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 7 0 R >> >> >>\nendobj\n",
+    )
+    b.push_str("4 0 obj\n<< /Length {content.len()} {filter}>>\nstream\n")
+    b.push_bytes(content)
+    b.push_str("\nendstream\nendobj\n")
+    b.push_str(
+        "5 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 6 0 R /Resources << /Font << /F1 7 0 R >> >> >>\nendobj\n",
+    )
+    let second = "BT /F1 12 Tf 72 700 Td (Second page) Tj ET"
+    b.push_str("6 0 obj\n<< /Length {second.len()} >>\nstream\n{second}\nendstream\nendobj\n")
+    b.push_str("7 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n")
+    b.push_str("trailer\n<< /Root 1 0 R /Size 8 >>\n%%EOF\n")
+    return b.to_bytes()
+}
+
+/// `text` with its (binary) stream `z` put back where it was lost to a lossy conversion.
+fn raw_bytes(text: str, z: Bytes) -> Bytes {
+    let marker = "stream\n"
+    let at = text.find(marker) or return text.to_bytes()
+    let from = at + marker.len()
+    let end = text.find("\nendstream") or return text.to_bytes()
+    let b = BytesBuilder()
+    b.push_str(text[0..from])
+    b.push_bytes(z)
+    b.push_str(text[end..text.len()])
+    return b.to_bytes()
+}
+
+const PLAIN = "BT /F1 12 Tf 72 700 Td (Hello \\(PDF\\) world) Tj 0 -14 Td [(Line) -300 (two)] TJ ET"
+
+test "pages arguments are parsed" {
+    assert_eq(read_pdf.parse_pages(none).expect("d").last, 20)
+    let one = read_pdf.parse_pages(some("3")).expect("3")
+    assert_eq((one.first, one.last), (3, 3))
+    let r = read_pdf.parse_pages(some("2-5")).expect("2-5")
+    assert_eq((r.first, r.last), (2, 5))
+    assert_eq(read_pdf.parse_pages(some("4-")).expect("4-").last, 23)
+    assert(read_pdf.parse_pages(some("5-2")).is_err())
+    assert(read_pdf.parse_pages(some("x")).is_err())
+    assert(read_pdf.parse_pages(some("0-3")).is_err())
+    assert(read_pdf.parse_pages(some("1-500")).is_err())
+}
+
+test "the built-in extractor reads plain content streams in page order" {
+    let data = pdf_with(PLAIN.to_bytes(), "")
+    let objs = read_pdf.objects(data)
+    let pages = read_pdf.page_objects(objs)
+    assert_eq(pages.len(), 2)
+    let text = read_pdf.content_text(PLAIN.to_bytes())
+    assert(text.contains("Hello (PDF) world"))
+    assert(text.contains("Line two"))
+    let dir = scratch()
+    defer fs.remove_tree(dir)
+    let out = read_pdf.with_builtin(
+        data,
+        read_pdf.Span { first: 1, last: 20 },
+        dir,
+        envscrub.Policy {},
+        abort.Abort.new(),
+    )
+        .expect("text")
+    assert(out.contains("--- page 1 ---"))
+    assert(out.contains("Hello (PDF) world"))
+    assert(out.contains("--- page 2 ---\nSecond page"))
+    assert(out.contains("[pages 1-2 of 2]"))
+    let only2 = read_pdf.with_builtin(
+        data,
+        read_pdf.Span { first: 2, last: 2 },
+        dir,
+        envscrub.Policy {},
+        abort.Abort.new(),
+    )
+        .expect("p2")
+    assert(!only2.contains("Hello"))
+    assert(only2.contains("Second page"))
+}
+
+fn python_here() -> bool => readhelp.find("python3").is_some() || readhelp.find("python").is_some()
+
+test "the built-in extractor inflates Flate streams through python when it is there" {
+    if !python_here() {
+        return
+    }
+    let z = hex.decode(
+        "789c730a51d077335430345208495330375230373050084951d070cecf2d284a2d2e4e4d51c848cdc9c9d75408c952700d01001d950d23",
+    )
+        .expect("hex")
+    let data = pdf_with(z, "/Filter /FlateDecode ")
+    let dir = scratch()
+    defer fs.remove_tree(dir)
+    let out = read_pdf.with_builtin(
+        data,
+        read_pdf.Span { first: 1, last: 1 },
+        dir,
+        envscrub.Policy {},
+        abort.Abort.new(),
+    )
+        .expect("text")
+    assert(out.contains("Compressed hello"))
+}
+
+test "a stream shared by pages is decoded and shown for each of them" {
+    if !python_here() {
+        return
+    }
+    let z = hex.decode(
+        "789c730a51d077335430345208495330375230373050084951d070cecf2d284a2d2e4e4d51c848cdc9c9d75408c952700d01001d950d23",
+    )
+        .expect("hex")
+    let raw = pdf_with(z, "/Filter /FlateDecode ").to_str_lossy()
+    let shared = raw.replace("/Contents 6 0 R", "/Contents 4 0 R")
+    let dir = scratch()
+    defer fs.remove_tree(dir)
+    let out = read_pdf.with_builtin(
+        raw_bytes(shared, z),
+        read_pdf.Span { first: 1, last: 2 },
+        dir,
+        envscrub.Policy {},
+        abort.Abort.new(),
+    )
+        .expect("text")
+    assert(out.contains("--- page 1 ---\nCompressed hello"))
+    assert(out.contains("--- page 2 ---\nCompressed hello"))
+}
+
+test "a helper that writes too much is killed and reported" {
+    let py = readhelp.find_python() or return
+    let dir = scratch()
+    defer fs.remove_tree(dir)
+    let r = readhelp.run_limit(
+        py,
+        [
+            "-I",
+            "-c",
+            "import sys\nfor _ in range(100):\n    sys.stdout.write('x' * 100000)\n    sys.stdout.flush()",
+        ],
+        dir,
+        envscrub.Policy {},
+        30.0,
+        none,
+        1000000,
+        abort.Abort.new(),
+    )
+        .expect("runs")
+    assert(r.truncated)
+    assert(r.stdout.len() <= 1000000)
+    let small = readhelp.run(
+        py,
+        ["-I", "-c", "print('hi')"],
+        dir,
+        envscrub.Policy {},
+        30.0,
+        none,
+        abort.Abort.new(),
+    )
+        .expect("runs")
+    assert(!small.truncated)
+    assert_eq(small.stdout.to_str_lossy().trim(), "hi")
+}
+
+test "read opens a pdf (poppler when installed, else the built-in extractor)" {
+    let dir = scratch()
+    defer fs.remove_tree(dir)
+    fs.write_bytes("{dir}/doc.pdf", pdf_with(PLAIN.to_bytes(), "")).expect("w")
+    let r = run_read(dir, r#"{"path":"doc.pdf"}"#)
+    assert(!r.is_error)
+    assert(r.content.contains("Hello"))
+    assert(r.content.contains("Second page"))
+    let p2 = run_read(dir, r#"{"path":"doc.pdf","pages":"2"}"#)
+    assert(p2.content.contains("Second page"))
+    assert(!p2.content.contains("Hello"))
+    let bad = run_read(dir, r#"{"path":"doc.pdf","pages":"zz"}"#)
+    assert(bad.is_error)
+    fs.write("{dir}/junk.pdf", "not a pdf").expect("w")
+    let junk = run_read(dir, r#"{"path":"junk.pdf"}"#)
+    assert(junk.is_error)
+}
+
+// ---------------------------------------------------------------- notebooks
+
+const NB = r##"{"cells":[
+ {"cell_type":"markdown","source":["# Title\n","text"]},
+ {"cell_type":"code","source":"print('hi')\n1/0","outputs":[
+   {"output_type":"stream","name":"stdout","text":["hi\n"]},
+   {"output_type":"error","ename":"ZeroDivisionError","evalue":"division by zero","traceback":["\u001b[0;31mZeroDivisionError\u001b[0m: division by zero"]}]},
+ {"cell_type":"code","source":["x"],"outputs":[
+   {"output_type":"execute_result","data":{"text/plain":["42"]}},
+   {"output_type":"display_data","data":{"image/png":"AAAA","text/plain":["<Figure>"]}}]}
+],"metadata":{},"nbformat":4,"nbformat_minor":5}"##
+
+test "notebook cells render in order with outputs, errors without ansi, and image notes" {
+    let s = read_notebook.render(NB, 1, 100, "nb.ipynb").expect("render")
+    assert(s.text.contains("# [cell 1] markdown\n# Title\ntext"))
+    assert(s.text.contains("# [cell 2] code\nprint('hi')\n1/0"))
+    assert(s.text.contains("## output\nhi"))
+    assert(s.text.contains("ZeroDivisionError: division by zero"))
+    assert(!s.text.contains("\u{1b}"))
+    assert(s.text.contains("# [cell 3] code\nx"))
+    assert(s.text.contains("42"))
+    assert(s.text.contains("[image output"))
+    let cut = read_notebook.render(NB, 2, 1, "nb.ipynb").expect("window")
+    assert(!cut.text.contains("[cell 1]"))
+    assert(cut.text.contains("[cell 2]"))
+    assert(!cut.text.contains("[cell 3]"))
+    assert(cut.text.contains("use offset=3"))
+    assert(read_notebook.render(NB, 9, 1, "nb").expect("past").text.contains("past the last cell"))
+    assert(read_notebook.render("nope", 1, 1, "nb").is_err())
+}
+
+test "a small real png output is attached" {
+    let png = image.tiny_png()
+    let nb = "\{\"cells\":[\{\"cell_type\":\"code\",\"source\":\"plot()\",\"outputs\":[\{\"output_type\":\"display_data\",\"data\":\{\"image/png\":\"{base64_of(png)}\"\}\}]\}]\}"
+    let s = read_notebook.render(nb, 1, 10, "nb.ipynb").expect("render")
+    assert_eq(s.images.len(), 1)
+    assert(s.text.contains("[image output attached]"))
+}
+
+fn base64_of(b: Bytes) -> str {
+    return base64.encode(b)
+}
+
+test "read opens a notebook file" {
+    let dir = scratch()
+    defer fs.remove_tree(dir)
+    fs.write("{dir}/a.ipynb", NB).expect("w")
+    let r = run_read(dir, r#"{"path":"a.ipynb","offset":3}"#)
+    assert(!r.is_error)
+    assert(r.content.contains("[cell 3]"))
+    assert(!r.content.contains("[cell 2]"))
+}
+
+// ---------------------------------------------------------------- archives
+
+fn octal_text(n: int) -> str {
+    if n == 0 {
+        return "0"
+    }
+    let mut v = n
+    let mut out = ""
+    while v > 0 {
+        out = "{v % 8}{out}"
+        v = v / 8
+    }
+    return out
+}
+
+fn tar_block(name: str, size: int, flag: int) -> Bytes {
+    let b = BytesBuilder()
+    b.push_str(name)
+    for _ in 0..(100 - name.len()) {
+        b.push(0)
+    }
+    b.push_str("0000644\u{0}0000000\u{0}0000000\u{0}")
+    b.push_str(octal_text(size).pad_left_with(11, '0'))
+    b.push(0)
+    b.push_str("00000000000\u{0}")
+    b.push_str("        ")
+    b.push(u8(flag))
+    for _ in 0..100 {
+        b.push(0)
+    }
+    b.push_str("ustar\u{0}00")
+    for _ in 0..(512 - b.len()) {
+        b.push(0)
+    }
+    return b.to_bytes()
+}
+
+fn tar_of(files: List[(str, str)]) -> Bytes {
+    let b = BytesBuilder()
+    for f in files {
+        b.push_bytes(tar_block(f.0, f.1.len(), 48))
+        b.push_str(f.1)
+        let pad = (512 - f.1.len() % 512) % 512
+        for _ in 0..pad {
+            b.push(0)
+        }
+    }
+    for _ in 0..1024 {
+        b.push(0)
+    }
+    return b.to_bytes()
+}
+
+test "zip archives are listed and one entry is read" {
+    let dir = scratch()
+    defer fs.remove_tree(dir)
+    let z = zip.pack(
+        [
+            zip.Member { name: "a.txt", data: "alpha\nbeta\n".to_bytes() },
+            zip.Member { name: "sub/b.bin", data: Bytes([0, 1, 2, 3]) },
+        ],
+    )
+        .expect("pack")
+    fs.write_bytes("{dir}/x.zip", z).expect("w")
+    let list = run_read(dir, r#"{"path":"x.zip"}"#)
+    assert(!list.is_error)
+    assert(list.content.contains("a.txt  (11 bytes)"))
+    assert(list.content.contains("sub/b.bin  (4 bytes)"))
+    assert(list.content.contains("x.zip!"))
+    let one = run_read(dir, r#"{"path":"x.zip!a.txt"}"#)
+    assert(!one.is_error)
+    assert(one.content.contains("     1\talpha"))
+    let by_arg = run_read(dir, r#"{"path":"x.zip","entry":"a.txt"}"#)
+    assert(by_arg.content.contains("beta"))
+    let bin = run_read(dir, r#"{"path":"x.zip!sub/b.bin"}"#)
+    assert(bin.content.contains("binary entry"))
+    let missing = run_read(dir, r#"{"path":"x.zip!nope"}"#)
+    assert(missing.is_error)
+    let jar = fs.copy("{dir}/x.zip", "{dir}/y.jar")
+    assert(jar.is_ok())
+    assert(run_read(dir, r#"{"path":"y.jar"}"#).content.contains("a.txt"))
+}
+
+test "tar and tar.gz archives are listed and read" {
+    let dir = scratch()
+    defer fs.remove_tree(dir)
+    let t = tar_of([("hello.txt", "hi there\n"), ("d/n.md", "# n\n")])
+    fs.write_bytes("{dir}/a.tar", t).expect("w")
+    fs.write_bytes("{dir}/a.tar.gz", gzip.compress(t)).expect("w")
+    fs.write_bytes("{dir}/a.tgz", gzip.compress(t)).expect("w")
+    for name in ["a.tar", "a.tar.gz", "a.tgz"] {
+        let l = run_read(dir, "\{\"path\":\"{name}\"\}")
+        assert(!l.is_error, l.content)
+        assert(l.content.contains("hello.txt  (9 bytes)"))
+        assert(l.content.contains("d/n.md  (4 bytes)"))
+        let one = run_read(dir, "\{\"path\":\"{name}!d/n.md\"\}")
+        assert(one.content.contains("# n"), one.content)
+    }
+}
+
+test "tar sizes in base-256 are read" {
+    let plain = tar_of([("big.bin", "hello")])
+    let b = BytesBuilder()
+    b.push_bytes(plain[0..124])
+    b.push_bytes(Bytes([128, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5]))
+    b.push_bytes(plain[136..plain.len()])
+    let data = b.to_bytes()
+    assert_eq(read_archive.tar_size(data[124..136]), 5)
+    assert_eq(read_archive.tar_size(plain[124..136]), 5)
+    assert_eq(
+        read_archive.tar_size(Bytes([255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255])),
+        -1,
+    )
+    assert_eq(
+        read_archive.tar_size(Bytes([128, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255])),
+        -1,
+    )
+    let dir = scratch()
+    defer fs.remove_tree(dir)
+    fs.write_bytes("{dir}/b.tar", data).expect("w")
+    let l = run_read(dir, r#"{"path":"b.tar"}"#)
+    assert(l.content.contains("big.bin  (5 bytes)"), l.content)
+    let r = run_read(dir, r#"{"path":"b.tar!big.bin"}"#)
+    assert(r.content.contains("hello"), r.content)
+}
+
+test "a listing cut at the entry limit says so" {
+    let es: List[read_archive.Entry] = []
+    for i in 0..read_archive.MAX_ENTRIES {
+        es.push(read_archive.Entry { name: "f{i}", size: 1, is_dir: false })
+    }
+    let l = read_archive.render_list("big.zip", es)
+    assert(l.contains("only the first 10000 entries"))
+    assert(l.contains("more entries not shown"))
+}
+
+test "entry names that climb out of a folder are refused" {
+    assert(read_archive.unsafe_name("../evil").is_some())
+    assert(read_archive.unsafe_name("a/../../evil").is_some())
+    assert(read_archive.unsafe_name("/etc/passwd").is_some())
+    assert(read_archive.unsafe_name("C:/x").is_some())
+    assert(read_archive.unsafe_name("a\\b").is_some())
+    assert(read_archive.unsafe_name("ok/file.txt").is_none())
+    let dir = scratch()
+    defer fs.remove_tree(dir)
+    let t = tar_of([("../evil.txt", "bad\n"), ("/abs.txt", "bad\n")])
+    fs.write_bytes("{dir}/e.tar", t).expect("w")
+    let l = run_read(dir, r#"{"path":"e.tar"}"#)
+    assert(l.content.contains("unsafe name"))
+    let r = run_read(dir, r#"{"path":"e.tar!../evil.txt"}"#)
+    assert(r.is_error)
+    assert(r.content.contains("refusing"))
+    assert(run_read(dir, r#"{"path":"e.tar!/abs.txt"}"#).is_error)
+}
+
+test "archive paths split at the bang only after an archive name" {
+    assert_eq(read_archive.split_path("a.zip!b/c.txt"), ("a.zip", some("b/c.txt")))
+    assert_eq(read_archive.split_path("a.tar.gz!x"), ("a.tar.gz", some("x")))
+    assert_eq(read_archive.split_path("hello!.txt"), ("hello!.txt", none))
+    assert_eq(read_archive.split_path("a.zip"), ("a.zip", none))
+}
+
+// ---------------------------------------------------------------- sqlite
+
+fn make_db(dir: str) -> bool {
+    let py = readhelp.find_python() or return false
+    let code = "import sqlite3,sys\nc=sqlite3.connect(sys.argv[1])\nc.execute('create table users(id integer primary key, name text)')\nc.executemany('insert into users(name) values (?)',[('ann',),('bob',),('cy',)])\nc.execute('create table empty(x)')\nc.commit()\nc.close()"
+    let r = process.run(py, ["-I", "-c", code, "{dir}/t.db"])
+    return match r {
+        ok(o)  => o.status == 0
+        err(_) => false
+    }
+}
+
+test "queries must be read-only" {
+    assert(read_sqlite.check_query("SELECT 1").is_ok())
+    assert(read_sqlite.check_query("  select * from t;  ").expect("q") == "select * from t")
+    assert(read_sqlite.check_query("WITH a AS (SELECT 1) SELECT * FROM a").is_ok())
+    assert(read_sqlite.check_query("PRAGMA table_info(users)").is_ok())
+    assert(read_sqlite.check_query("PRAGMA journal_mode=WAL").is_err())
+    assert(read_sqlite.check_query("DELETE FROM users").is_err())
+    assert(read_sqlite.check_query("INSERT INTO t VALUES (1)").is_err())
+    assert(read_sqlite.check_query("DROP TABLE users").is_err())
+    assert(read_sqlite.check_query("ATTACH 'x' AS y").is_err())
+    assert(read_sqlite.check_query("SELECT 1; DROP TABLE users").is_err())
+    assert(read_sqlite.check_query("").is_err())
+}
+
+test "a database lists its tables and runs read-only queries" {
+    let dir = scratch()
+    defer fs.remove_tree(dir)
+    if !make_db(dir) {
+        return
+    }
+    let l = run_read(dir, r#"{"path":"t.db"}"#)
+    assert(!l.is_error, l.content)
+    assert(l.content.contains("## users (table, 3 rows)"))
+    assert(l.content.contains("CREATE TABLE users"))
+    assert(l.content.contains("## empty (table, 0 rows)"))
+    let q = run_read(dir, r#"{"path":"t.db","query":"SELECT id, name FROM users ORDER BY id"}"#)
+    assert(!q.is_error, q.content)
+    assert(q.content.contains("id\tname\n1\tann\n2\tbob\n3\tcy"))
+    assert(q.content.contains("[3 row(s)]"))
+    let w = run_read(dir, r#"{"path":"t.db","query":"DELETE FROM users"}"#)
+    assert(w.is_error)
+    let w2 = run_read(dir, r#"{"path":"t.db","query":"WITH d AS (SELECT 1) DELETE FROM users"}"#)
+    assert(w2.is_error)
+    // nothing was changed
+    let again = run_read(dir, r#"{"path":"t.db","query":"SELECT count(*) AS n FROM users"}"#)
+    assert(again.content.contains("n\n3"))
+    let many = run_read(
+        dir,
+        r#"{"path":"t.db","query":"WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x < 500) SELECT x FROM c"}"#,
+    )
+    assert(many.content.contains("[200 row(s); more rows exist"))
+}
+
+test "dot-commands and multi-line dot lines are refused" {
+    assert(read_sqlite.check_query(".shell id").is_err())
+    assert(read_sqlite.check_query(".output /tmp/x").is_err())
+    assert(read_sqlite.check_query("SELECT 1\n.system id").is_err())
+}
+
+test "sqlite3 -safe needs 3.37" {
+    assert(read_sqlite.safe_supported("3.45.1 2024-01-30 16:01:20 abc (64-bit)"))
+    assert(read_sqlite.safe_supported("3.37.0 2021-11-27"))
+    assert(read_sqlite.safe_supported("4.0.0"))
+    assert(!read_sqlite.safe_supported("3.36.0 2021-06-18"))
+    assert(!read_sqlite.safe_supported("3.8.2"))
+    assert(!read_sqlite.safe_supported(""))
+    assert(!read_sqlite.safe_supported("garbage"))
+    let args = read_sqlite.cli_args("t.db")
+    assert(args.contains("-safe") && args.contains("-readonly"))
+    assert_eq(args[args.len() - 1], "t.db")
+}
+
+fn file_functions_refused(dir: str) {
+    let secret = "{dir}/secret.txt"
+    assert(fs.write(secret, "TOPSECRET").is_ok())
+    let qs = [
+        "SELECT writefile('{dir}/out.txt', 'x')",
+        "SELECT readfile('{secret}')",
+        "SELECT load_extension('/nonexistent/x')",
+        "SELECT edit('abc')",
+    ]
+    for q in qs {
+        let r = run_read(dir, "\{\"path\":\"t.db\",\"query\":\"{q}\"\}")
+        assert(r.is_error, q)
+        assert(!r.content.contains("TOPSECRET"), q)
+    }
+    assert(!fs.exists("{dir}/out.txt"))
+}
+
+test "sqlite file and extension functions are refused (command line and python)" {
+    let dir = scratch()
+    defer fs.remove_tree(dir)
+    if !make_db(dir) {
+        return
+    }
+    file_functions_refused(dir)
+    // the python path directly
+    if let some(py) = readhelp.find_python() {
+        let r = read_sqlite.via_python(
+            py,
+            "{dir}/t.db",
+            "SELECT writefile('{dir}/out2.txt', 'x')",
+            dir,
+            envscrub.Policy {},
+            abort.Abort.new(),
+        )
+        assert(r.is_err())
+        assert(!fs.exists("{dir}/out2.txt"))
+        let ok1 = read_sqlite.via_python(
+            py,
+            "{dir}/t.db",
+            "SELECT count(*) FROM users",
+            dir,
+            envscrub.Policy {},
+            abort.Abort.new(),
+        )
+        assert(ok1.is_ok())
+    }
+}
+
+// ---------------------------------------------------------------- URLs and permissions
+
+fn with_server(body: fn(str)) {
+    let router = httpd.Router()
+    router.get(
+        "/page",
+        fn(req) => ok(
+            httpd.html(200, "<html><head><title>T</title></head><body><h1>Hi</h1></body></html>"),
+        ),
+    )
+    let server = httpd.listen("127.0.0.1:0").expect("listen")
+    let group = CoGroup()
+    group.go(stop_later(server))
+    group.go(run_body("http://{server.addr()}", server, body))
+    server.serve(router.handler()).expect("serve")
+    group.cancel()
+}
+
+fn stop_later(server: httpd.Server) {
+    wait(60.0)
+    server.stop(0.0)
+}
+
+fn run_body(base: str, server: httpd.Server, body: fn(str)) {
+    defer server.stop(0.0)
+    body(base)
+}
+
+test "read of a URL fetches it like web_fetch, with the same private address guard" {
+    with_server(
+        fn(base) {
+            let r = run_read(".", "\{\"path\":\"{base}/page\"\}")
+            assert(!r.is_error, r.content)
+            assert(r.content.contains("# Hi"))
+            let ctx = tool.ToolContext { cwd: ".", abort: abort.Abort.new() }
+            let blocked = read.ReadTool {}
+                .run(run_args("\{\"path\":\"{base}/page\"\}"), ctx)
+                .expect("runs")
+            assert(blocked.is_error)
+            assert(blocked.content.contains("allow_private"))
+        },
+    )
+}
+
+test "urls are recognised" {
+    assert(read.is_url("https://example.com/x"))
+    assert(read.is_url(" HTTP://example.com"))
+    assert(!read.is_url("docs/https.md"))
+}

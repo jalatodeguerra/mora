@@ -1,0 +1,116 @@
+/// Reddit thread URLs for `web_fetch`: the post and its top comments from the `.json` form of the
+/// thread (the same URL with `.json` appended).
+import json
+import url
+import tools.site
+
+pub const BASE = "https://www.reddit.com"
+/// Top-level comments shown, replies shown per comment, and how many levels deep.
+const TOP = 12
+const REPLIES = 3
+const DEPTH = 3
+
+/// The thread path of a Reddit URL (`/r/rust/comments/abc/title`), or `none`.
+pub fn parse(u: url.Url) -> str? {
+    let h = site.host_of(u)
+    if h != "reddit.com" && h != "old.reddit.com" && h != "new.reddit.com" {
+        return none
+    }
+    let seg = site.segments(u)
+    let mut at = -1
+    for (i, s) in seg.iter().enumerate() {
+        if s == "comments" {
+            at = i
+            break
+        }
+    }
+    if at < 0 || at + 1 >= seg.len() {
+        return none
+    }
+    return some("/{seg.join("/")}")
+}
+
+fn listing(v: json.Value) -> List[json.Value] {
+    return site.list(site.obj(v, "data"), "children").map(fn(c) => site.obj(c, "data"))
+}
+
+fn comment(sb: StrBuilder, c: json.Value, depth: int) {
+    let pad = "> ".repeat(depth)
+    let body = site.s(c, "body").trim()
+    sb.push("\n{pad}**{site.s(c, "author")}** ({site.n(c, "score")} points)\n")
+    for l in body.lines() {
+        sb.push("{pad}{l}\n")
+    }
+    if depth >= DEPTH {
+        return
+    }
+    let rep = c.get("replies") or json.Value.str("")
+    if rep.kind() != "map" {
+        return
+    }
+    let mut shown = 0
+    for r in listing(rep) {
+        if site.s(r, "body").is_empty() {
+            continue
+        }
+        if shown >= REPLIES {
+            break
+        }
+        comment(sb, r, depth + 1)
+        shown += 1
+    }
+}
+
+/// Markdown for the two listings of a thread.
+pub fn format(doc: json.Value) -> Result[str] {
+    let parts = doc.as_list() or return err("not a Reddit thread")
+    if parts.len() < 2 {
+        return err("not a Reddit thread")
+    }
+    let posts = listing(parts[0])
+    if posts.is_empty() {
+        return err("no post in the thread")
+    }
+    let p = posts[0]
+    let sb = StrBuilder()
+    sb.push("# {site.s(p, "title")}\n\n")
+    sb.push(
+        "- r/{site.s(p, "subreddit")}, by u/{site.s(p, "author")}, {site.n(p, "score")} points, {site.n(p, "num_comments")} comments\n",
+    )
+    let link = site.s(p, "url")
+    let is_self = (p.get("is_self") or json.Value.bool(true)).as_bool() or true
+    if !link.is_empty() && !is_self {
+        sb.push("- Link: {link}\n")
+    }
+    let text = site.s(p, "selftext").trim()
+    if !text.is_empty() {
+        sb.push("\n{text}\n")
+    }
+    sb.push("\n## Top comments\n")
+    let mut shown = 0
+    for c in listing(parts[1]) {
+        if site.s(c, "body").is_empty() {
+            continue
+        }
+        if shown >= TOP {
+            break
+        }
+        comment(sb, c, 0)
+        shown += 1
+    }
+    return ok(sb.to_str())
+}
+
+/// The text of a Reddit thread URL, or `none`.
+pub fn read(env: site.Env, u: url.Url) -> Result[str]? {
+    let path = parse(u) or return none
+    let jpath = "{path}.json?raw_json=1&limit=40"
+    let doc = site.get_json(
+        env,
+        site.endpoint(env, "reddit", BASE, jpath),
+        site.json_headers(),
+    ) or |e| {
+        return some(err(e.message()))
+    }
+    return some(format(doc))
+}

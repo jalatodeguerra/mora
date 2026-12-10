@@ -1,0 +1,1100 @@
+/// `mora commit` and `/commit`: split the working tree's changes into small, atomic commits.
+///
+/// The changes are snapshotted as a git tree `S` (the index when something is staged and `--all`
+/// is not given, else HEAD plus every changed and untracked file, built in a temporary index so
+/// the real one is not touched). The diff `HEAD..S` goes to a model that gets no tools and
+/// answers with a plan: commits with a message, the files they take, and for a file split over
+/// several commits which of its hunks each takes. The plan is validated (every changed path in
+/// exactly one commit, or its hunks partitioned) and then carried out: the index is reset to
+/// HEAD, each commit stages its pieces (`git restore --source=S --staged` for whole files,
+/// `git apply --cached` with a generated patch for hunks) and runs `git commit -F` so the user's
+/// hooks run. Nothing here goes through the tool permission engine: it is an explicit user
+/// command, and the model cannot run anything.
+import fs
+import json
+import str
+import process
+import agent.tool
+import subagent.agents
+import subagent.review
+import tools.readhelp
+import util.jsonx
+
+/// Name of the agent type that writes the plan.
+pub const AGENT = "committer"
+/// Name of the one that only words a single commit.
+pub const AGENT_SINGLE = "committer-single"
+
+/// Bytes of diff given to the model in all, and for one file.
+pub const MAX_DIFF_BYTES = 200000
+pub const MAX_FILE_BYTES = 30000
+
+/// The hash of git's empty tree: the base of a repository with no commit yet.
+const EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+
+/// How many recent subjects the model sees as style examples.
+const STYLE_SUBJECTS = 20
+
+pub const COMMIT_PROMPT = r#"You split a developer's uncommitted changes into git commits and write the commit messages. You get the diff in the user turn and have no tools: everything you need is there.
+
+Rules for the plan:
+- Make small, atomic commits: one logical change each (a feature, a fix, a refactor, a test, docs, a config change). Do not mix unrelated changes in one commit. A very small change set is one commit.
+- Order the commits so that each one builds on the previous: put what others depend on first (a new helper before its callers, a refactor before the feature that uses it). Tests may follow the code they test or go in the same commit.
+- Every changed file must appear in exactly one commit's `files`. A file whose changes belong to different commits may instead be split by hunk: its path then appears in the `hunks` object of each commit that takes a part, with the hunk numbers shown in the diff (`[hunk N]`); together the commits must take every hunk of the file once. Split by hunk only when the changes are clearly independent, and only for files marked with hunk numbers.
+- Do not invent paths. Copy them exactly as listed.
+
+Rules for the messages:
+- The first line is the subject: imperative mood ("add", not "added"), at most 72 characters, no trailing period. Follow the repository's style shown in the recent subjects (when it uses Conventional Commits, use `type(scope): subject` with the same types and scopes).
+- Add a body (after a blank line, wrapped at about 72 columns) only when the why is not obvious from the subject. Do not list files and do not describe the diff line by line.
+- No signatures, trailers or attribution lines.
+- Follow the user's extra instructions when there are any."#
+
+/// The prompt of the single-commit mode.
+pub const SINGLE_PROMPT = r#"You write the commit message for a developer's uncommitted changes, which all go into one commit. You get the diff in the user turn and have no tools.
+
+- The first line is the subject: imperative mood ("add", not "added"), at most 72 characters, no trailing period. Follow the repository's style shown in the recent subjects (when it uses Conventional Commits, use `type(scope): subject`).
+- Add a body (after a blank line, wrapped at about 72 columns) only when the why is not obvious from the subject. Do not list files and do not describe the diff line by line.
+- No signatures, trailers or attribution lines.
+- Follow the user's extra instructions when there are any."#
+
+// ---- the request ---------------------------------------------------------------------------
+
+/// A parsed `/commit` or `mora commit` command line.
+pub struct Request {
+    pub dry_run: bool = false
+    pub all: bool = false
+    pub single: bool = false
+    pub model: str? = none
+    pub extra: str = ""
+}
+
+/// Parses `[--dry-run] [--all] [--single] [--model <m>] [-- extra instructions]`; the words of a
+/// slash command that are not options are extra instructions too.
+pub fn parse_request(words: List[str]) -> Result[Request] {
+    let mut r = Request {}
+    let mut i = 0
+    let free: List[str] = []
+    while i < words.len() {
+        let w = words[i]
+        if w == "--" {
+            for x in words[i + 1..words.len()] {
+                free.push(x)
+            }
+            break
+        }
+        if w == "--dry-run" {
+            r.dry_run = true
+        } else if w == "--all" {
+            r.all = true
+        } else if w == "--single" {
+            r.single = true
+        } else if w == "--model" {
+            r.model = some(words.get(i + 1) or return err("--model needs a value"))
+            i += 1
+        } else if w.starts_with("--model=") {
+            r.model = some(w[8..w.len()])
+        } else if w.starts_with("-") && free.is_empty() {
+            return err(
+                "unknown option `{w}` (use --dry-run, --all, --single, --model <m>, -- <instructions>)",
+            )
+        } else {
+            free.push(w)
+        }
+        i += 1
+    }
+    r.extra = free.join(" ")
+    return ok(r)
+}
+
+// ---- running git ----------------------------------------------------------------------------
+
+/// The result of one git call, output untrimmed (patches must keep their final newline).
+pub struct Out {
+    pub status: int
+    pub out: str
+    pub err: str
+}
+
+impl Out {
+    pub fn success(self) -> bool => self.status == 0
+
+    /// What went wrong, for a message.
+    pub fn problem(self) -> str {
+        let e = self.err.trim()
+        return if e.is_empty() { self.out.trim() } else { e }
+    }
+}
+
+fn git_with(cwd: str, args: List[str], env: Map[str, str]) -> Result[Out] {
+    let mut o = process.options()
+    o.cwd = some(cwd)
+    o.env["GIT_TERMINAL_PROMPT"] = "0"
+    // paths are paths, not patterns (a file called `[x]*`)
+    o.env["GIT_LITERAL_PATHSPECS"] = "1"
+    for k in env.keys() {
+        o.env[k] = env.get(k) or ""
+    }
+    // found on the PATH like any program mora starts, never in the current directory
+    let exe = readhelp.find("git") or return err(
+        error("git was not found on PATH; commit needs git"),
+    )
+    let r = process.run_with(exe, args, o).map_err(
+        fn(e) => error("cannot run git ({e.message()}); commit needs git"),
+    )?
+    return ok(Out { status: r.status, out: r.stdout, err: r.stderr })
+}
+
+fn git(cwd: str, args: List[str]) -> Result[Out] => git_with(cwd, args, Map[str, str]())
+
+/// `git args` that must succeed; its stdout.
+fn git_ok(cwd: str, args: List[str]) -> Result[str] {
+    let g = git(cwd, args)?
+    if !g.success() {
+        return err("git {args.join(" ")} failed: {g.problem()}")
+    }
+    return ok(g.out)
+}
+
+fn nul_list(s: str) -> List[str] => s.split("\0").filter(fn(x) => !x.is_empty())
+
+// ---- the changes ----------------------------------------------------------------------------
+
+/// One `@@` hunk of a file's diff.
+pub class Hunk {
+    pub old_start: int
+    pub old_len: int
+    pub new_start: int
+    pub new_len: int
+    /// What follows the closing `@@` of the header line (the function context, with its space).
+    pub tail: str = ""
+    /// The body lines (` `, `+`, `-` and `\ No newline at end of file`), without newlines.
+    pub lines: List[str] = []
+}
+
+/// The diff of one changed path.
+pub class FileDiff {
+    pub path: str
+    /// `A`dded, `M`odified, `D`eleted or `T`ypechanged.
+    pub status: str
+    /// The header lines before the first hunk.
+    pub head: List[str] = []
+    pub hunks: List[Hunk] = []
+    pub binary: bool = false
+    /// Whether the model sees this file's diff (not for withheld, truncated or omitted ones).
+    pub shown: bool = true
+    /// Why the diff is not shown (empty when it is).
+    pub note: str = ""
+    /// Whether a plan may split the file over commits by hunk.
+    pub splittable: bool = false
+}
+
+/// What there is to commit.
+pub class Snapshot {
+    /// Only what is staged (nothing was asked for `--all`, and something is staged).
+    pub staged_only: bool
+    pub has_head: bool
+    /// The tree the commits build up to.
+    pub tree: str
+    /// The top of the work tree: git paths are relative to it, and every command runs there.
+    pub root: str = ""
+    /// The index as it was before mora touched it (a tree), put back when a commit fails.
+    pub index_tree: str = ""
+    pub files: List[FileDiff] = []
+    /// Untracked files left out because they look like secrets or a Read rule hides them.
+    pub skipped: List[str] = []
+    /// The last subjects of `git log`.
+    pub subjects: List[str] = []
+}
+
+impl Snapshot {
+    pub fn base(self) -> str => if self.has_head { "HEAD" } else { EMPTY_TREE }
+
+    pub fn find(self, p: str) -> FileDiff? => self.files.find(fn(f) => f.path == p)
+}
+
+fn parse_range(s: str) -> (int, int) {
+    // `12,3` or `12` (a length of 1)
+    let (a, b) = s.split_once(",") or return (str.parse_int(s) or 0, 1)
+    return (str.parse_int(a) or 0, str.parse_int(b) or 0)
+}
+
+/// Parses `@@ -a,b +c,d @@ tail`; the hunk has no lines yet.
+fn parse_hunk_header(line: str) -> Hunk? {
+    if !line.starts_with("@@ -") {
+        return none
+    }
+    let rest = line[4..line.len()]
+    let close = rest.find(" @@")?
+    let ranges = rest[0..close]
+    let (o, n) = ranges.split_once(" +")?
+    let (os, ol) = parse_range(o)
+    let (ns, nl) = parse_range(n)
+    return some(
+        Hunk {
+            old_start: os,
+            old_len: ol,
+            new_start: ns,
+            new_len: nl,
+            tail: rest[close + 3..rest.len()],
+        },
+    )
+}
+
+/// Fills in `f` from the text of its diff (the lines of one `diff --git` section).
+fn parse_file_lines(f: FileDiff, lines: List[str]) {
+    let mut cur: Hunk? = none
+    for l in lines {
+        if l.starts_with("@@ ") {
+            if let some(h) = cur {
+                f.hunks.push(h)
+            }
+            cur = parse_hunk_header(l)
+            continue
+        }
+        if let some(h) = cur {
+            h.lines.push(l)
+            cur = some(h)
+        } else {
+            if l.starts_with("Binary files ") || l.starts_with("GIT binary patch") {
+                f.binary = true
+            }
+            f.head.push(l)
+        }
+    }
+    if let some(h) = cur {
+        f.hunks.push(h)
+    }
+}
+
+/// Splits the output of `git diff-tree -p` into one section per file, matched in order with the
+/// `names` of `--name-status` (`status`, `path` pairs).
+pub fn parse_diff(text: str, names: List[(str, str)]) -> Result[List[FileDiff]] {
+    let sections: List[List[str]] = []
+    for l in text.split("\n") {
+        if l.starts_with("diff --git ") {
+            sections.push([])
+        } else if sections.is_empty() {
+            continue
+        }
+        let last = sections.len() - 1
+        sections[last].push(l)
+    }
+    if sections.len() != names.len() {
+        return err("unexpected diff output ({sections.len()} sections for {names.len()} files)")
+    }
+    let out: List[FileDiff] = []
+    for i in 0..names.len() {
+        let f = FileDiff { path: names[i].1, status: names[i].0 }
+        let lines = sections[i]
+        // the last section ends with the empty string after the final newline
+        if let some(x) = lines.last() {
+            if x.is_empty() {
+                lines.pop()
+            }
+        }
+        // drop the `diff --git` line itself: `head` starts at `index` / mode lines
+        parse_file_lines(f, lines.filter(fn(l) => !l.starts_with("diff --git ")))
+        // text that was not valid UTF-8 was replaced on the way in: such a file goes whole
+        let lossy = lines.any(fn(l) => l.contains("\u{fffd}"))
+        f.splittable = f.status == "M" && !f.binary && f.hunks.len() >= 2 && !lossy
+        out.push(f)
+    }
+    return ok(out)
+}
+
+fn name_status(z: str) -> List[(str, str)] {
+    let parts = nul_list(z)
+    let out: List[(str, str)] = []
+    let mut i = 0
+    while i + 1 < parts.len() {
+        out.push((parts[i][0..1], parts[i + 1]))
+        i += 2
+    }
+    return out
+}
+
+/// Whether a file name looks like a conventional commit subject: `type: x`, `type(scope): x`,
+/// `type!: x`.
+pub fn is_conventional(subject: str) -> bool {
+    let (head, _) = subject.split_once(": ") or return false
+    let mut t = head
+    if t.ends_with("!") {
+        t = t[0..t.len() - 1]
+    }
+    if let some(p) = t.find("(") {
+        if !t.ends_with(")") {
+            return false
+        }
+        t = t[0..p]
+    }
+    return [
+        "feat",
+        "fix",
+        "docs",
+        "style",
+        "refactor",
+        "perf",
+        "test",
+        "tests",
+        "build",
+        "ci",
+        "chore",
+        "revert",
+    ].contains(t)
+}
+
+/// Whether most of the subjects are conventional.
+pub fn uses_conventional(subjects: List[str]) -> bool {
+    if subjects.is_empty() {
+        return false
+    }
+    let n = subjects.filter(fn(s) => is_conventional(s)).len()
+    return n * 2 >= subjects.len()
+}
+
+/// Reads the changes of the repository containing `cwd`. `all`: take every change, not just the
+/// staged ones. Untracked files that look like secrets (`review.secret_file`) or that `hidden`
+/// (given the absolute path: a Read deny rule) covers are left out; tracked files like that are
+/// part of the plan but their diff is not shown to the model.
+pub fn gather(
+    start: str,
+    all: bool,
+    hidden: fn(str) -> bool = fn(p) => false,
+) -> Result[Snapshot] {
+    let inside = git(start, ["rev-parse", "--is-inside-work-tree"])?
+    if !inside.success() || inside.out.trim() != "true" {
+        return err("`{start}` is not inside a git work tree")
+    }
+    // paths from git are relative to the top of the work tree: work from there
+    let root = git_ok(start, ["rev-parse", "--show-toplevel"])?.trim()
+    if root.is_empty() {
+        return err("cannot find the top of the work tree of `{start}`")
+    }
+    let cwd = root
+    let has_head = git(cwd, ["rev-parse", "--verify", "-q", "HEAD"])?.success()
+    if !git_ok(cwd, ["ls-files", "-u"])?.trim().is_empty() {
+        return err("there are unmerged paths: resolve the conflicts first")
+    }
+    let base = if has_head { "HEAD" } else { EMPTY_TREE }
+    let staged = nul_list(git_ok(cwd, ["diff", "--cached", "--name-only", "-z"])?)
+    let staged_only = !staged.is_empty() && !all
+    let mut tree = ""
+    let skipped: List[str] = []
+    // the index as it is now (it cannot be written while it has conflicts: checked above)
+    let index_tree = match git(cwd, ["write-tree"]) {
+        ok(g)  => if g.success() { g.out.trim() } else { "" }
+        err(_) => ""
+    }
+    let tmp = fs.make_temp_dir("mora-commit-").map_err(fn(e) => error("{e}"))?
+    defer fs.remove_tree(tmp)
+    if staged_only {
+        tree = if index_tree.is_empty() {
+            git_ok(cwd, ["write-tree"])?.trim()
+        } else {
+            index_tree
+        }
+    } else {
+        let paths: List[str] = []
+        for p in staged {
+            paths.push(p)
+        }
+        for p in nul_list(git_ok(cwd, ["diff", "--name-only", "-z"])?) {
+            if !paths.contains(p) {
+                paths.push(p)
+            }
+        }
+        let untracked = nul_list(git_ok(cwd, ["ls-files", "--others", "--exclude-standard", "-z"])?)
+        for u in untracked {
+            if review.secret_file(u) || hidden("{cwd}/{u}") {
+                skipped.push(u)
+            } else if !paths.contains(u) {
+                paths.push(u)
+            }
+        }
+        if paths.is_empty() {
+            return ok(
+                Snapshot {
+                    staged_only: false,
+                    has_head: has_head,
+                    tree: "",
+                    skipped: skipped,
+                    root: root,
+                    index_tree: index_tree,
+                },
+            )
+        }
+        let env = Map[str, str]()
+        env["GIT_INDEX_FILE"] = "{tmp}/index"
+        if has_head {
+            let r = git_with(cwd, ["read-tree", "HEAD"], env)?
+            if !r.success() {
+                return err("git read-tree failed: {r.problem()}")
+            }
+        }
+        let mut i = 0
+        while i < paths.len() {
+            let end = if i + 100 < paths.len() { i + 100 } else { paths.len() }
+            let args = ["add", "-A", "--"]
+            for p in paths[i..end] {
+                args.push(p)
+            }
+            let r = git_with(cwd, args, env)?
+            if !r.success() {
+                return err("git add failed: {r.problem()}")
+            }
+            i = end
+        }
+        let w = git_with(cwd, ["write-tree"], env)?
+        if !w.success() {
+            return err("git write-tree failed: {w.problem()}")
+        }
+        tree = w.out.trim()
+    }
+    let names = name_status(
+        git_ok(cwd, ["diff-tree", "-r", "--no-renames", "--name-status", "-z", base, tree])?,
+    )
+    let mut files: List[FileDiff] = []
+    if !names.is_empty() {
+        let text = git_ok(
+            cwd,
+            [
+                "-c",
+                "core.quotepath=false",
+                "diff-tree",
+                "-r",
+                "-p",
+                "--no-renames",
+                "--no-color",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--src-prefix=a/",
+                "--dst-prefix=b/",
+                base,
+                tree,
+            ],
+        )?
+        files = parse_diff(text, names)?
+    }
+    for f in files {
+        if review.secret_file(f.path) || hidden("{cwd}/{f.path}") {
+            f.shown = false
+            f.note = "content withheld (looks like a secret or a Read rule hides it)"
+            f.splittable = false
+        }
+    }
+    let subjects: List[str] = []
+    if has_head {
+        let g = git(cwd, ["log", "-{STYLE_SUBJECTS}", "--format=%s"])?
+        if g.success() {
+            for l in g.out.lines() {
+                if !l.trim().is_empty() {
+                    subjects.push(l.trim())
+                }
+            }
+        }
+    }
+    return ok(
+        Snapshot {
+            staged_only: staged_only,
+            has_head: has_head,
+            tree: tree,
+            root: root,
+            index_tree: index_tree,
+            files: files,
+            skipped: skipped,
+            subjects: subjects,
+        },
+    )
+}
+
+// ---- the plan -------------------------------------------------------------------------------
+
+/// What one commit takes of one path.
+pub class Piece {
+    pub path: str
+    /// The 1-based hunks taken; empty: the whole file.
+    pub hunks: List[int] = []
+}
+
+pub class PlannedCommit {
+    pub message: str
+    pub pieces: List[Piece] = []
+}
+
+/// The JSON Schema of the plan.
+pub fn plan_schema() -> json.Value {
+    let text = r#"{
+  "type": "object",
+  "properties": {
+    "commits": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "properties": {
+          "message": {"type": "string", "minLength": 1},
+          "files": {"type": "array", "items": {"type": "string", "minLength": 1}},
+          "hunks": {
+            "type": "object",
+            "additionalProperties": {"type": "array", "minItems": 1, "items": {"type": "integer", "minimum": 1}}
+          }
+        },
+        "required": ["message", "files"]
+      }
+    }
+  },
+  "required": ["commits"]
+}"#
+    return json.parse(text).expect("the plan schema is valid JSON")
+}
+
+/// The schema of the single-commit mode.
+pub fn single_schema() -> json.Value {
+    let text = r#"{
+  "type": "object",
+  "properties": {"message": {"type": "string", "minLength": 1}},
+  "required": ["message"]
+}"#
+    return json.parse(text).expect("the schema is valid JSON")
+}
+
+/// Reads a plan that matched `plan_schema`.
+pub fn parse_plan(v: json.Value) -> List[PlannedCommit] {
+    let out: List[PlannedCommit] = []
+    for c in jsonx.get_list(v, "commits") or [] {
+        let pc = PlannedCommit { message: (jsonx.get_str(c, "message") or "").trim() }
+        for f in jsonx.get_list(c, "files") or [] {
+            if let some(p) = f.as_str() {
+                pc.pieces.push(Piece { path: p })
+            }
+        }
+        if let some(h) = c.get("hunks") {
+            if h.kind() == "map" {
+                for k in h.keys() {
+                    let nums: List[int] = []
+                    for n in jsonx.get_list(h, k) or [] {
+                        if let some(i) = n.as_int() {
+                            nums.push(i)
+                        }
+                    }
+                    pc.pieces.push(Piece { path: k, hunks: nums })
+                }
+            }
+        }
+        out.push(pc)
+    }
+    return out
+}
+
+/// Problems of `plan` against the changed `files`; empty when it is sound: every changed path
+/// is in exactly one commit (whole), or in several whose hunks partition the file's hunks.
+pub fn validate_plan(files: List[FileDiff], plan: List[PlannedCommit]) -> List[str] {
+    let errors: List[str] = []
+    if plan.is_empty() {
+        errors.push("the plan has no commits")
+    }
+    let whole = Map[str, int]()
+    let taken = Map[str, List[int]]()
+    let unknown: List[str] = []
+    for i in 0..plan.len() {
+        let c = plan[i]
+        let n = i + 1
+        if c.message.trim().is_empty() {
+            errors.push("commit {n} has an empty message")
+        }
+        if c.pieces.is_empty() {
+            errors.push("commit {n} takes no files")
+        }
+        for p in c.pieces {
+            let f = files.find(fn(x) => x.path == p.path)
+            if f.is_none() {
+                if !unknown.contains(p.path) {
+                    unknown.push(p.path)
+                    errors.push("commit {n}: `{p.path}` is not one of the changed files")
+                }
+                continue
+            }
+            let fd = f or continue
+            if p.hunks.is_empty() {
+                whole[p.path] = (whole.get(p.path) or 0) + 1
+                if whole[p.path] > 1 {
+                    errors.push("`{p.path}` is in more than one commit as a whole file")
+                }
+                continue
+            }
+            if !fd.splittable {
+                errors.push(
+                    "commit {n}: `{p.path}` cannot be split by hunk (list it as a whole file in one commit)",
+                )
+                continue
+            }
+            let list = taken.get(p.path) or []
+            for h in p.hunks {
+                if h < 1 || h > fd.hunks.len() {
+                    errors.push("commit {n}: `{p.path}` has no hunk {h} (it has {fd.hunks.len()})")
+                } else if list.contains(h) {
+                    errors.push("`{p.path}` hunk {h} is in more than one commit")
+                } else {
+                    list.push(h)
+                }
+            }
+            taken[p.path] = list
+        }
+    }
+    for f in files {
+        let w = whole.get(f.path) or 0
+        let t = taken.get(f.path) or []
+        if w > 0 && !t.is_empty() {
+            errors.push("`{f.path}` is both a whole file and split by hunk")
+        } else if w == 0 && t.is_empty() {
+            errors.push("`{f.path}` is not in any commit")
+        } else if w == 0 && t.len() < f.hunks.len() {
+            let missing: List[str] = []
+            for h in 1..f.hunks.len() + 1 {
+                if !t.contains(h) {
+                    missing.push("{h}")
+                }
+            }
+            errors.push("`{f.path}`: hunks {missing.join(", ")} are in no commit")
+        }
+    }
+    return errors
+}
+
+/// `plan` with a path that one commit takes by every hunk turned into a whole file.
+pub fn normalize(files: List[FileDiff], plan: List[PlannedCommit]) -> List[PlannedCommit] {
+    let out: List[PlannedCommit] = []
+    for c in plan {
+        let nc = PlannedCommit { message: c.message }
+        for p in c.pieces {
+            let f = files.find(fn(x) => x.path == p.path)
+            let full = if let some(fd) = f { p.hunks.len() == fd.hunks.len() } else { false }
+            nc.pieces.push(if full { Piece { path: p.path } } else { p })
+        }
+        out.push(nc)
+    }
+    return out
+}
+
+// ---- the prompt -----------------------------------------------------------------------------
+
+fn count_text(f: FileDiff) -> str {
+    return if f.hunks.len() >= 2 && f.splittable { ", {f.hunks.len()} hunks" } else { "" }
+}
+
+/// The diff of `f` as the model sees it: hunks of splittable files are numbered.
+fn render_diff(f: FileDiff) -> str {
+    let sb = StrBuilder()
+    sb.push("--- {f.path}\n")
+    for l in f.head {
+        sb.push("{l}\n")
+    }
+    let mut n = 0
+    for h in f.hunks {
+        n += 1
+        let mark = if f.splittable { "[hunk {n}] " } else { "" }
+        sb.push("{mark}@@ -{h.old_start},{h.old_len} +{h.new_start},{h.new_len} @@{h.tail}\n")
+        for l in h.lines {
+            sb.push("{l}\n")
+        }
+    }
+    return sb.to_str()
+}
+
+/// Decides which files' diffs fit the budget; the others are marked as not shown and cannot be
+/// split. Call once before `task_prompt`.
+pub fn apply_budget(snap: Snapshot) {
+    let mut total = 0
+    for f in snap.files {
+        if !f.shown {
+            continue
+        }
+        let size = render_diff(f).len()
+        if size > MAX_FILE_BYTES || total + size > MAX_DIFF_BYTES {
+            f.shown = false
+            f.splittable = false
+            f.note = if size > MAX_FILE_BYTES {
+                "diff too large to include ({size} bytes)"
+            } else {
+                "diff omitted (the changes are too large to include in full)"
+            }
+            continue
+        }
+        total += size
+    }
+}
+
+/// The user turn: the files, the style examples, the instructions and the diff.
+pub fn task_prompt(snap: Snapshot, extra: str, single: bool) -> str {
+    let sb = StrBuilder()
+    let what = if snap.staged_only {
+        "the staged changes (only what is staged is committed)"
+    } else {
+        "all uncommitted changes"
+    }
+    if single {
+        sb.push("Write one commit message for {what}.\n\n")
+    } else {
+        sb.push("Plan the commits for {what}.\n\n")
+    }
+    if !snap.subjects.is_empty() {
+        sb.push("Recent commit subjects of this repository (style examples):\n")
+        for s in snap.subjects {
+            sb.push("- {s}\n")
+        }
+        if uses_conventional(snap.subjects) {
+            sb.push("\nThis repository uses Conventional Commits: write `type(scope): subject`.\n")
+        }
+        sb.push("\n")
+    } else {
+        sb.push("The repository has no commits yet: use a short imperative subject.\n\n")
+    }
+    if !extra.trim().is_empty() {
+        sb.push("Extra instructions from the user:\n{extra.trim()}\n\n")
+    }
+    sb.push("Changed files:\n")
+    for f in snap.files {
+        let note = if f.note.is_empty() { "" } else { " ({f.note})" }
+        sb.push("- {f.status} {f.path}{count_text(f)}{note}\n")
+    }
+    sb.push("\nDiff:\n```diff\n")
+    for f in snap.files {
+        if f.shown {
+            sb.push(render_diff(f))
+        }
+    }
+    sb.push("```\n")
+    return sb.to_str()
+}
+
+/// The committer agent: no tools at all (the allow-list names none that exists).
+pub fn committer_agent(single: bool) -> agents.AgentDef {
+    return agents.AgentDef {
+        name: if single { AGENT_SINGLE } else { AGENT },
+        description: "Plans and words commits",
+        tools: ["none"],
+        prompt: if single { SINGLE_PROMPT } else { COMMIT_PROMPT },
+        source: "built-in",
+    }
+}
+
+fn ask_model(
+    task: tool.Tool,
+    ctx: tool.ToolContext,
+    prompt: str,
+    schema: json.Value,
+    single: bool,
+    model: str?,
+    redact: fn(str) -> str,
+) -> Result[json.Value] {
+    let o = jsonx.obj()
+    o.str("prompt", redact(prompt))
+    o.str("agent", if single { AGENT_SINGLE } else { AGENT })
+    o.str("description", if single { "commit message" } else { "commit plan" })
+    o.val("output_schema", schema)
+    o.str_opt("model", model)
+    let r = task.run(o.build(), ctx)?
+    if r.is_error {
+        return err(r.content)
+    }
+    return json.parse(r.content).map_err(
+        fn(e) => error("the model's answer is not JSON: {e.message()}"),
+    )
+}
+
+/// Asks the model (`task` must know the `committer` agent) for the plan; one retry when the plan
+/// does not cover the changes. In `single` mode the plan is one commit with every file.
+pub fn make_plan(
+    task: tool.Tool,
+    ctx: tool.ToolContext,
+    snap: Snapshot,
+    extra: str,
+    single: bool,
+    model: str?,
+    redact: fn(str) -> str = fn(t) => t,
+) -> Result[List[PlannedCommit]] {
+    apply_budget(snap)
+    let prompt = task_prompt(snap, extra, single)
+    if single {
+        let v = ask_model(task, ctx, prompt, single_schema(), true, model, redact)?
+        let c = PlannedCommit { message: (jsonx.get_str(v, "message") or "").trim() }
+        if c.message.is_empty() {
+            return err("the model gave an empty commit message")
+        }
+        for f in snap.files {
+            c.pieces.push(Piece { path: f.path })
+        }
+        return ok([c])
+    }
+    let mut p = prompt
+    let mut last: List[str] = []
+    for _ in 0..2 {
+        let v = ask_model(task, ctx, p, plan_schema(), false, model, redact)?
+        let plan = parse_plan(v)
+        last = validate_plan(snap.files, plan)
+        if last.is_empty() {
+            return ok(normalize(snap.files, plan))
+        }
+        p = "{prompt}\nYour previous plan was rejected:\n{last.map(fn(e) => "- {e}").join("\n")}\nReturn a corrected, complete plan."
+    }
+    return err(
+        "the model's plan does not match the changes:\n{last.map(fn(e) => "  - {e}").join("\n")}",
+    )
+}
+
+/// The plan as text for the user.
+pub fn render_plan(snap: Snapshot, plan: List[PlannedCommit]) -> str {
+    let sb = StrBuilder()
+    let n = plan.len()
+    let src = if snap.staged_only { "staged changes" } else { "changes" }
+    sb.push("{n} commit{if n == 1 { "" } else { "s" }} for the {src}:\n")
+    for i in 0..plan.len() {
+        let c = plan[i]
+        let lines = c.message.lines()
+        sb.push("\n{i + 1}. {lines.first() or ""}\n")
+        for l in lines.iter().skip(1) {
+            if !l.trim().is_empty() {
+                sb.push("     {l}\n")
+            }
+        }
+        for p in c.pieces {
+            let h = if p.hunks.is_empty() {
+                ""
+            } else {
+                " (hunk{if p.hunks.len() == 1 { "" } else { "s" }} {p.hunks.map(fn(x) => "{x}").join(", ")})"
+            }
+            sb.push("     {p.path}{h}\n")
+        }
+    }
+    if !snap.skipped.is_empty() {
+        sb.push(
+            "\nSkipped (look like secrets or are hidden by a Read rule): {snap.skipped.join(", ")}\n",
+        )
+    }
+    return sb.to_str()
+}
+
+// ---- patches --------------------------------------------------------------------------------
+
+fn delta_of(h: Hunk) -> int => h.new_len - h.old_len
+
+/// The patch that takes the 1-based hunks `selected` of `f` on top of a file that already has the
+/// hunks `applied` (earlier commits) applied; positions are recomputed for what is left out.
+pub fn build_patch(f: FileDiff, selected: List[int], applied: List[int]) -> str {
+    let sb = StrBuilder()
+    for l in f.head {
+        // the mode change belongs to the first part of the file only
+        if !applied.is_empty() && (l.starts_with("old mode ") || l.starts_with("new mode ")) {
+            continue
+        }
+        sb.push("{l}\n")
+    }
+    let order = selected.clone()
+    order.sort_by(fn(a, b) => a - b)
+    for i in order {
+        let h = f.hunks[i - 1]
+        let mut prior_all = 0
+        let mut prior_applied = 0
+        let mut prior_selected = 0
+        for j in 1..i {
+            let d = delta_of(f.hunks[j - 1])
+            prior_all += d
+            if applied.contains(j) {
+                prior_applied += d
+            }
+            if selected.contains(j) {
+                prior_selected += d
+            }
+        }
+        let old_start = h.old_start + prior_applied
+        let new_start = h.new_start - prior_all + prior_applied + prior_selected
+        sb.push("@@ -{old_start},{h.old_len} +{new_start},{h.new_len} @@{h.tail}\n")
+        for l in h.lines {
+            sb.push("{l}\n")
+        }
+    }
+    return sb.to_str()
+}
+
+// ---- carrying it out ------------------------------------------------------------------------
+
+/// A commit that was made.
+pub struct Made {
+    pub hash: str
+    pub subject: str
+}
+
+/// What carrying out a plan came to.
+pub class Outcome {
+    pub made: List[Made] = []
+    /// Set when a commit failed: which and why. The commits before it stay.
+    pub error: str? = none
+}
+
+fn reset_index(cwd: str) -> Result[bool] {
+    // HEAD is looked up every time: the first commit of a new repository creates it
+    let has_head = git(cwd, ["rev-parse", "--verify", "-q", "HEAD"])?.success()
+    let r = if has_head {
+        git(cwd, ["reset", "-q"])?
+    } else {
+        git(cwd, ["read-tree", "--empty"])?
+    }
+    if !r.success() {
+        return err("cannot reset the index: {r.problem()}")
+    }
+    return ok(true)
+}
+
+/// Puts the index back as it was when the changes were read. Once `made` commits exist in `--all`
+/// mode the saved index would miss what they took (git would show it as staged deletions), so
+/// the index goes to HEAD then; when only the staged changes were committed the saved index
+/// (a superset of HEAD) is always right. With no saved index: as HEAD.
+fn restore_index(cwd: str, snap: Snapshot, made: int) -> Result[bool] {
+    if snap.index_tree.is_empty() || (made > 0 && !snap.staged_only) {
+        return reset_index(cwd)
+    }
+    let r = git(cwd, ["read-tree", snap.index_tree])?
+    if !r.success() {
+        return err("cannot restore the index: {r.problem()}")
+    }
+    return ok(true)
+}
+
+fn run_chunks(cwd: str, head: List[str], paths: List[str]) -> Result[bool] {
+    let mut i = 0
+    while i < paths.len() {
+        let end = if i + 100 < paths.len() { i + 100 } else { paths.len() }
+        let args = head.clone()
+        args.push("--")
+        for p in paths[i..end] {
+            args.push(p)
+        }
+        let r = git(cwd, args)?
+        if !r.success() {
+            return err("git {head.join(" ")} failed: {r.problem()}")
+        }
+        i = end
+    }
+    return ok(true)
+}
+
+/// Stages the pieces of one commit. `applied` holds, per path, the hunks earlier commits took.
+fn stage(
+    cwd: str,
+    snap: Snapshot,
+    c: PlannedCommit,
+    applied: Map[str, List[int]],
+    tmp: str,
+    n: int,
+) -> Result[bool] {
+    let restore: List[str] = []
+    let remove: List[str] = []
+    let mut k = 0
+    for p in c.pieces {
+        let f = snap.find(p.path) or return err("`{p.path}` is not a changed file")
+        if p.hunks.is_empty() {
+            if f.status == "D" {
+                remove.push(p.path)
+            } else {
+                restore.push(p.path)
+            }
+            continue
+        }
+        k += 1
+        let before = applied.get(p.path) or []
+        let patch = build_patch(f, p.hunks, before)
+        let file = "{tmp}/patch-{n}-{k}.diff"
+        fs.write(file, patch).map_err(fn(e) => error("{e}"))?
+        let r = git(cwd, ["apply", "--cached", "--whitespace=nowarn", file])?
+        if !r.success() {
+            return err("cannot stage hunks of `{p.path}`: {r.problem()}")
+        }
+        for h in p.hunks {
+            before.push(h)
+        }
+        applied[p.path] = before
+    }
+    run_chunks(cwd, ["restore", "--source={snap.tree}", "--staged"], restore)?
+    run_chunks(cwd, ["rm", "--cached", "-q", "--ignore-unmatch"], remove)?
+    return ok(true)
+}
+
+/// Makes the commits of `plan` (already validated and normalized) one after the other. The index
+/// is first reset to HEAD (the working tree is never touched). A failing commit (a hook that
+/// refuses, say) stops the run: the index goes back to HEAD, so nothing stays staged, and the
+/// error names the commit.
+pub fn execute(start: str, snap: Snapshot, plan: List[PlannedCommit]) -> Outcome {
+    let out = Outcome {}
+    let cwd = if snap.root.is_empty() { start } else { snap.root }
+    let tmp = match fs.make_temp_dir("mora-commit-") {
+        ok(t)  => t
+        err(e) => return Outcome { error: some("{e}") }
+    }
+    defer fs.remove_tree(tmp)
+    if let err(e) = reset_index(cwd) {
+        let _ = restore_index(cwd, snap, out.made.len())
+        return Outcome { error: some(e.message()) }
+    }
+    let applied = Map[str, List[int]]()
+    for i in 0..plan.len() {
+        let c = plan[i]
+        let n = i + 1
+        let label = "commit {n}/{plan.len()} ({c.message.lines().first() or ""})"
+        if let err(e) = stage(cwd, snap, c, applied, tmp, n) {
+            let _ = restore_index(cwd, snap, out.made.len())
+            out.error = some("{label}: {e.message()}")
+            return out
+        }
+        let quiet = match git(cwd, ["diff", "--cached", "--quiet"]) {
+            ok(g) => g
+            err(e) => {
+                let _ = restore_index(cwd, snap, out.made.len())
+                out.error = some("{label}: {e.message()}")
+                return out
+            }
+        }
+        if quiet.success() {
+            let _ = restore_index(cwd, snap, out.made.len())
+            out.error = some("{label}: nothing to commit (the changes were already committed)")
+            return out
+        }
+        let msg = "{tmp}/message-{n}.txt"
+        if let err(e) = fs.write(msg, "{c.message.trim()}\n") {
+            let _ = restore_index(cwd, snap, out.made.len())
+            out.error = some("{label}: {e}")
+            return out
+        }
+        // `-F` keeps quoting out of it; whitespace cleanup keeps lines that start with `#`
+        let r = match git(cwd, ["commit", "-q", "--cleanup=whitespace", "-F", msg]) {
+            ok(g) => g
+            err(e) => {
+                let _ = restore_index(cwd, snap, out.made.len())
+                out.error = some("{label}: {e.message()}")
+                return out
+            }
+        }
+        if !r.success() {
+            let _ = restore_index(cwd, snap, out.made.len())
+            let why = r.problem()
+            let hook = if r.out.trim().is_empty() || r.out.trim() == why {
+                ""
+            } else {
+                "\n{r.out.trim()}"
+            }
+            out.error = some("{label} failed (a git hook may have refused it):\n{why}{hook}")
+            return out
+        }
+        let h = git(cwd, ["rev-parse", "--short", "HEAD"]) or continue
+        out.made.push(Made { hash: h.out.trim(), subject: c.message.lines().first() or "" })
+    }
+    return out
+}
+
+/// What was made, one line per commit.
+pub fn render_made(o: Outcome) -> str {
+    let sb = StrBuilder()
+    for m in o.made {
+        sb.push("{m.hash} {m.subject}\n")
+    }
+    return sb.to_str()
+}

@@ -2,7 +2,7 @@
 
 A minimal coding-agent harness in pure Colibri, inspired by
 [Pi](https://github.com/badlogic/pi-mono). It streams a model's answer, runs the tools the model
-asks for (read, write, edit, bash, bash_output, bash_kill, grep, find, ls, todo, web_fetch, web_search, plus MCP tools and subagents), feeds the results back, and repeats until the
+asks for (read, write, edit, bash, bash_output, bash_kill, grep, find, ls, todo, web_fetch, web_search, github, plus MCP tools and subagents), feeds the results back, and repeats until the
 model is done.
 
 **Status: early (0.1.0).** Print mode (one prompt in, the assistant's text on stdout) and an
@@ -25,6 +25,8 @@ $ colibri run . -- -p "And now add docs" --continue              # resume the la
 $ colibri run . -- -p "..." --json                               # events as JSON lines
 $ colibri run . -- models opencode-go                            # list a provider's models (--all adds embedding models, -v names)
 $ colibri run . -- models command-code                          # ids differ per provider: check before using one
+$ colibri run . -- -p "..." --model ollama/qwen2.5-coder:14b      # a local server (see Local models)
+$ colibri run . -- login openrouter                              # sign in with the browser (see Login); `logout PROVIDER` removes a key
 $ colibri run . -- usage --since 7d                             # tokens and estimated cost by model and by day (--json for JSON)
 $ colibri build . -o mora && ./mora -p "..."                      # one executable
 ```
@@ -208,10 +210,10 @@ an unknown `/name` is sent unchanged. `mora config` lists everything that was di
 }
 ```
 
-Other sections: `web_search` (see [web_search tool](#web_search-tool)), `web_fetch` (`allow_private`, see [web_fetch tool](#web_fetch-tool)),
+Other sections: `web_search` (see [web_search tool](#web_search-tool)), `web_fetch` (`allow_private`, `sites`, see [web_fetch tool](#web_fetch-tool)),
 `sandbox` (see [Sandbox](#sandbox)), `python` (see [Python kernel](#python-kernel-python-tool)), `env` (see [Secrets in child processes](#secrets-in-child-processes-and-redaction)), `notify`
 and `pricing` (see [Notify and usage](#notify-and-usage)), `lsp`, `models` (see [Model roles](#model-roles)), `advisor`, `review` (`{"model": "p/m"}`, see [Review](#review)), `vision`,
-`orchestrator`, `compaction`, `permissions` (see [Permissions](#permissions)).
+`orchestrator`, `compaction`, `permissions` (see [Permissions](#permissions)). `tui` (`show_thinking`, `diff_preview`: see [Interactive mode](#interactive-mode)).
 
 `/provider` in the interactive UI edits this file for you: pick a provider and a model (saved as
 `default_model`), or add a custom provider with a short form (id, wire, base URL, the *name* of the
@@ -270,7 +272,7 @@ Instead of naming a model for every feature, name a few roles once. The `models`
 | `smol` | the cheap model: `task` subagents that name no model, compaction summaries, and the ACP permission judge when no advisor is set |
 | `slow` | the strong model: the orchestrator's planner |
 | `vision` | the image describer (see [vision model](#models-that-cannot-see-images-vision-model)) |
-| `commit` | reserved for commit messages (mora writes none yet; the role is only stored) |
+| `commit` | the model of `mora commit` and `/commit` (see [Commit](#commit)); falls back to `smol`, then the session's model |
 
 An explicit feature setting wins over the role (`--advisor`/`advisor.model`, `--vision-model`/`vision.model`,
 `--planner`/`orchestrator.planner`, `--model`, an agent file's `model:`, the `model` argument of `task`);
@@ -344,10 +346,25 @@ only the status line above the input box shows it.
 | Tab | complete `/command` or `@file` |
 | Shift+Tab | cycle the permission mode: default, accept edits, plan (shown in the footer) |
 | Up / Down, PageUp / PageDown, Home / End | in a menu or picker: move the selection (Home / End only in pickers, they keep moving the cursor in the `/` and `@` menus); typing filters (fuzzy), Enter picks, Esc closes |
+| Ctrl+P, Alt+P | switch the model: next / previous of the ring (the default role's chain, then the models you used recently in this project; kept in `$MORA_HOME/state/model_mru.json`, five per project, the 50 most recently used projects). A hint line shows the new model. Shift+Ctrl+P is not distinguishable from Ctrl+P on most terminals, so Alt+P goes back (a terminal with Kitty keys also sends Shift+Ctrl+P as "back"). Idle only |
 | Ctrl+T | show/hide thinking (committed in full for later turns) |
 | Ctrl+G, `/editor` | edit the message in `$VISUAL`, else `$EDITOR`, else `vi` (`notepad` on Windows); the text comes back into the input box when the editor exits 0 (refused in panels, questions, while typing an API key and while a run, `!cmd` or /compact is in progress) |
 | Ctrl+Z | suspend mora like a shell job (`fg` continues, and the screen is repainted); not available on Windows |
 | Ctrl+A/E, Alt+B/F, Ctrl+W, Ctrl+U/K, Alt+Backspace | editing |
+
+Edit previews: when `write`, `edit`, `hashline_edit` or `resolve_conflict` finish, the committed line is
+followed by a compact diff of what changed (the file's own diff, not the arguments): `╭─ path  +N −M`, the
+first 8 changed lines on a numbered gutter in leaf and rose, and `… N more`. `tui.diff_preview: false` in
+`config.json` (or the Diff preview row of `/settings`) keeps the line alone. The permission prompt of an
+edit shows the same change before it runs (no diff for a file over 2 MB: the prompt says so), computed from the file as it is now (`write`: against the
+current file, `edit`: the file after the replacement, `hashline_edit`: the file after the patch); the
+first lines are under the question and `e` opens the whole diff (PageUp / PageDown scroll). A file a
+`Read` deny rule covers is not read for this, and the safety reviewer of `smart` mode does not get the diff.
+
+Other commands: `/export [path]` writes the conversation (`.md`, `.html`, `.jsonl`; Markdown without an
+extension, `mora-session-<id>.md` without a path), `/annotate <note>` pins a note the model sees with
+your next message (`/annotate` lists, `/annotate -d N` deletes), `/fresh` starts a new provider session
+id, and `/conflicts` lists the files `git` reports as unmerged.
 
 Large pastes (more than 10 lines or 1000 characters) show as `[paste #1 +42 lines]` and are
 expanded when sent. Images show as `[image #1 name.png]` (see Images).
@@ -360,13 +377,13 @@ arrive, a provider that fails shows a dim error row. Type to filter, or type `pr
 press Enter when nothing matches to use an id by hand. The advisor picker has an `off` row first
 (it removes `advisor.model`).
 
-Commands (type `/` for the menu): `/model` (picker; or `/model provider/id`), `/provider` (picker of
+Commands (type `/` for the menu): `/model` (picker; or `/model provider/id`), `/login` and `/logout` (credentials, see [Login](#login)), `/provider` (picker of
 providers with wire, base URL and key status, then of its models; the choice is saved as `default_model`
 in `config.json`; "+ Add a custom provider…" runs a form, Esc cancels it; `/provider remove ID` for
 providers of `config.json`), `/settings` (interactive panel of the settings saved in `config.json`: Up/Down select,
 Left/Right change, Enter edits or picks, Space toggles, `r` resets, Esc closes), `/new`,
 `/resume [words]` (sessions of this directory, newest first; with words, those that mention them), `/reflect` (review what mora could remember; see [Learning loop](#learning-loop)), `/undo`, `/retry`, `/rewind`, `/fork` (see
-Session tree, undo and checkpoints), `/compact [focus]`, `/review [target] [-- instructions]` (see [Review](#review)), `/permissions` (mode and rules with their source; Enter removes a session rule), `/agents` (the subagents of this session, see below), `/todo`, `/usage` (tokens and estimated cost of this session), `/copy` (last
+Session tree, undo and checkpoints), `/compact [focus]`, `/review [target] [-- instructions]` (see [Review](#review)), `/commit [--all] [--single] [--dry-run] [instructions]` (see [Commit](#commit)), `/permissions` (mode and rules with their source; Enter removes a session rule), `/agents` (the subagents of this session, see below), `/todo`, `/usage` (tokens and estimated cost of this session), `/copy` (last
 answer to the clipboard through OSC 52), `/hotkeys`, `/quit` (`/exit`). Prompt templates appear as
 `/name` and skills as `/skill:name`. `@path` completes files of the project (`.gitignore`
 respected). `!cmd` runs a shell command with the bash tool, shows the output and adds it to the
@@ -741,7 +758,7 @@ input: `session_id`, `transcript_path` (when there is a session file), `cwd`, `p
 (`content`, `is_error`; PostToolUse), `prompt` (UserPromptSubmit), `stop_hook_active` and
 `last_assistant_message` (Stop), `source`, `reason`, `trigger`. `tool_name` is the Claude Code name
 (`bash` is `Bash`, `read` `Read`, `write` `Write`, `edit` and `hashline_edit` `Edit`, `grep` `Grep`,
-`find` `Glob`, `ls` `LS`, `web_fetch` `WebFetch`, `web_search` `WebSearch`, `task` `Task`, `todo`
+`find` `Glob`, `ls` `LS`, `web_fetch` `WebFetch`, `web_search` `WebSearch`, `github` `Github`, `task` `Task`, `todo`
 `TodoWrite`, `mcp__*` unchanged); mora's own name is in `mora_tool_name`, and `tool_input` also gets
 `file_path` next to `path`.
 
@@ -928,7 +945,7 @@ default). Turn it on in `$MORA_HOME/config.json` or per run with `--sandbox` (`-
 **Scrubbing.** `bash` commands (foreground and background jobs) and MCP stdio servers do not
 inherit environment variables that look like secrets: names containing `KEY`, `TOKEN`, `SECRET`,
 `PASSWORD`, `PASSWD`, `CREDENTIAL` or `SESSION`, ending in `_AUTH`, starting with `AWS_`, `OPENAI_`,
-`ANTHROPIC_`, `OPENROUTER_`, `OPENCODE_`, `BRAVE_`, `EXA_`, `AZURE_`, `GEMINI_`, `GROQ_`, `MISTRAL_`,
+`ANTHROPIC_`, `OPENROUTER_`, `OPENCODE_`, `BRAVE_`, `EXA_`, `TAVILY_`, `PERPLEXITY_`, `KAGI_`, `JINA_`, `AZURE_`, `GEMINI_`, `GROQ_`, `MISTRAL_`,
 `DEEPSEEK_`, `COMMAND_CODE_`, or equal to `GITHUB_TOKEN`, `GH_TOKEN`, `NPM_TOKEN`, `DATABASE_URL`
 (case-insensitive). `PATH`, `HOME`, `TERM`, `SSH_AUTH_SOCK`, `XDG_*`, `GIT_CONFIG_*` and `MORA_*` are never
 touched (the sandbox treats sockets separately), and the git settings the bash tool adds stay.
@@ -1039,6 +1056,36 @@ question *without* aborting the run (a second Esc aborts as usual); Ctrl+C skips
 the draft comes back afterwards). The question and the answer are committed to the scrollback as `? question` /
 `› answer`.
 
+### read: more than text files
+
+`read {path, offset?, limit?, pages?, entry?, query?}` also opens, by file name:
+
+- **PDF** (`pages: "1-5"`, default the first 20, at most 100 per call; the output ends with the total page count). Text comes from
+  `pdftotext -layout` (poppler) when it is on `PATH` (and `pdfinfo` for the page count). Without poppler a built-in reader
+  extracts plain text from uncompressed content streams and, when Python is installed, from Flate-compressed ones (Colibri has
+  no zlib, so Python's `zlib` inflates them). It does not handle fonts with custom encodings, object streams, scans or
+  encryption: it then says so and suggests installing poppler (`apt install poppler-utils`, `brew install poppler`,
+  `choco/scoop install poppler`) or using the `python` tool.
+- **Jupyter notebooks** (`.ipynb`): cells in order under `# [cell N] code|markdown|raw`, then their outputs (stream text,
+  `text/plain`, error tracebacks without ANSI colors). `offset`/`limit` count cells (default 100). Small PNG/JPEG outputs
+  (up to 300 KB, three per read) are attached as images, others are noted as `[image output]`.
+- **Archives** (`.zip`, `.jar`, `.whl`, `.war`, `.tar`, `.tar.gz`, `.tgz`): lists entries with sizes (first 500). Read one text entry
+  with `path: "a.zip!inner/file.txt"` or the `entry` argument (`offset`/`limit` as for files). Done in-process (zip and gzip from the
+  Colibri std, a small tar reader); nothing is extracted to disk. Entry names that are absolute, contain `..`, a backslash or a drive
+  letter are refused; an entry over 10 MB or an archive over 200 MB is refused.
+- **SQLite** (`.db`, `.sqlite`, `.sqlite3`): lists tables and views with their schema and row counts; `query: "SELECT ..."` runs one
+  read-only statement (SELECT, WITH, VALUES, EXPLAIN, or a PRAGMA that sets nothing), at most 200 rows. It uses `sqlite3 -safe -readonly` (the query on standard input, no dot-commands, no `readfile`/`writefile`/`load_extension`)
+  when `sqlite3` is installed and is 3.37 or newer, otherwise Python's `sqlite3` module opened with a `mode=ro` URI and an authorizer that allows only reads and denies those functions. Without either, it says so.
+- **http(s) URLs**: `path` may be a URL; it is exactly `web_fetch` (same code, `web_fetch.allow_private`, redirect checks and
+  private-address guard). Permission rules treat it as `WebFetch(domain:...)`, not `Read`.
+- Not supported: `ssh://` and remote paths (they would need credentials and a host-key policy; use `bash` with `ssh`).
+
+Over ACP these are always read by mora, not from the client's text buffers. All of these are reads: the `Read` rules and protected paths apply (for `archive.zip!entry` the rules see `archive.zip` and the virtual path `archive.zip/entry`, so `Read(**/.env)` also hides `a.zip!.env`; listings read at most 10000 entries), `read_hidden` and
+secret redaction apply to the output. Helper programs (`pdftotext`, `pdfinfo`, `sqlite3`, `python`) are found on `PATH` (absolute entries
+only), started with an argument list and never a shell, in their own process group with a 30 s timeout, and with the secrets of mora's
+environment removed (`env` config, like `bash`). A helper's output is cut at 20 MB (the helper is killed); decoded PDF streams at 50 MB. On Windows only `.exe` programs are used (`python` before `python3`), and `git`/`gh` are found the same way (never in the current directory).
+`read` of a URL honours `web_fetch.sites`, the GitHub token is dropped when a redirect changes scheme or host, and command hooks see such a read as `WebFetch` too.
+
 ### web_fetch tool
 
 `web_fetch {url, max_chars?, timeout?}` GETs an http(s) URL (other schemes are refused), follows up
@@ -1061,8 +1108,42 @@ that cannot be parsed is refused (fail closed). `"web_fetch": {"allow_private": 
 the rule (local dev servers). **Limit:** the check is on the text of the URL: Colibri has no DNS
 call that resolves without connecting, so a public name whose record points at a private address
 (and DNS rebinding) is not caught; use the sandbox network switch or a firewall when that matters.
-`web_search` only talks to fixed provider URLs (they are not configurable), so it has no such
-setting.
+`web_search` only talks to fixed provider URLs (except the SearXNG instance you configure yourself), so it
+has no such setting.
+
+**Site-aware reading.** For well-known sites `web_fetch` reads the site's API or a clean endpoint instead of
+scraping HTML (`tools/site_*.colibri`, one module per site with a URL matcher and a fetch-and-format function;
+they live next to the tools because a Colibri package may not import its parent):
+
+| URL | Read from |
+| --- | --- |
+| `github.com/o/r` (also `/tree/..`, `/issues`, `/pulls`) | `api.github.com/repos/o/r` (description, stars, language, license, topics) and its README (raw) |
+| `github.com/o/r/blob/<ref>/<path>[#L10-L20]` | `raw.githubusercontent.com` (the fragment selects lines) |
+| `github.com/o/r/issues/N`, `/pull/N` | `api.github.com`: title, state, labels, body, up to 30 comments; for a PR also branches and change counts |
+| `gist.github.com/.../<id>` | `api.github.com/gists/<id>`: every file |
+| `npmjs.com/package/x[/v/ver]` | `registry.npmjs.org/x`: version, description, license, repository, dependencies, README |
+| `pypi.org/project/x[/ver]` | `pypi.org/pypi/x/json`: summary, requires, project URLs, description |
+| `crates.io/crates/x` | `crates.io/api/v1/crates/x` and its readme |
+| `arxiv.org/abs/ID`, `/pdf/ID` | `export.arxiv.org/api/query`: title, authors, categories, abstract, links (the PDF itself is not read) |
+| `stackoverflow.com/questions/ID/..`, `*.stackexchange.com`, `superuser.com`, `serverfault.com`, `askubuntu.com`, `mathoverflow.net` | `api.stackexchange.com`: the question and the accepted and top answers, bodies as markdown |
+| `reddit.com/r/s/comments/..` | the thread's `.json`: post and top comments, three levels |
+| `news.ycombinator.com/item?id=N` | `hacker-news.firebaseio.com`: the story and top comments (two levels, at most 26 requests) |
+
+GitHub requests send `GITHUB_TOKEN` or `GH_TOKEN` from mora's own environment when set (private repos, higher
+rate limit); the token goes only to the GitHub host asked for, is dropped when a redirect leads to another host,
+and is never printed. Any failure (no match, HTTP error, unparsable answer, a refused request) falls back to the
+generic fetch of the URL. `"web_fetch": {"sites": false}` in `config.json` turns all of this off. pkg.go.dev,
+MDN and docs.rs have no handler: they are server-rendered, so the generic fetch works, and when a page has a
+`<main>` element of at least 500 bytes only its content is converted (navigation, sidebars and footers around it
+are dropped; the title still comes from the whole page).
+
+**Permissions and the private-address rule apply to the API host too.** The permission engine judges the URL the
+model asked for (`WebFetch(domain:github.com)`); every request a site handler then makes goes through the same
+check as a redirect hop: the private-address rule, then the `WebFetch` rules for the host actually contacted
+(`api.github.com`, `raw.githubusercontent.com`, `registry.npmjs.org`, `pypi.org`, `crates.io`,
+`export.arxiv.org`, `api.stackexchange.com`, `www.reddit.com`, `hacker-news.firebaseio.com`). A deny rule on that
+host, or a host that would need a question, stops that request, and `web_fetch` falls back to the page itself. So
+to get API reads, allow the API host too, e.g. `WebFetch(domain:api.github.com)`.
 
 ### web_search tool
 
@@ -1073,12 +1154,93 @@ Read a promising result with `web_fetch`. Backends (`tools/web_search.colibri`):
 | --- | --- | --- |
 | `brave` | `BRAVE_API_KEY` | `GET https://api.search.brave.com/res/v1/web/search?q=..&count=N`, header `X-Subscription-Token` |
 | `exa` | `EXA_API_KEY` | `POST https://api.exa.ai/search` `{query, numResults, contents: {text: {maxCharacters}}}`, header `x-api-key` |
+| `tavily` | `TAVILY_API_KEY` | `POST https://api.tavily.com/search` `{query, max_results}`, header `Authorization: Bearer` |
+| `perplexity` | `PERPLEXITY_API_KEY` | `POST https://api.perplexity.ai/chat/completions` with model `sonar`: the answer (with its `[1]` markers) is shown first, then the sources (`search_results`, else `citations`); 60 s timeout |
+| `kagi` | `KAGI_API_KEY` | `GET https://kagi.com/api/v0/search?q=..&limit=N`, header `Authorization: Bot` (related-search entries dropped) |
+| `jina` | `JINA_API_KEY` | `GET https://s.jina.ai/?q=..`, header `Authorization: Bearer`, JSON answer |
+| `searxng` | `web_search.searxng_url` (or `SEARXNG_URL`), no key | `GET <url>/search?q=..&format=json`; the instance must list `json` under `search.formats` in its `settings.yml`. The URL is your own setting, so it may be a local address |
 | `duckduckgo` | nothing | `GET https://html.duckduckgo.com/html/?q=..`, result links and snippets parsed, the `uddg` redirect decoded (can be rate limited by DuckDuckGo) |
 
-`auto` (default) is Brave when `BRAVE_API_KEY` is set, else Exa when `EXA_API_KEY` is set, else DuckDuckGo.
-`$MORA_HOME/config.json`: `{"web_search": {"provider": "auto", "enabled": true}}`; `"enabled": false`
-removes the tool, an unknown provider is a config error. 20 s timeout, the abort handle cancels the
+`auto` (default) takes the first backend with a key in the order brave, exa, tavily, perplexity, kagi, jina,
+then SearXNG when a URL is set, and DuckDuckGo last. The keys are environment variables, so they are scrubbed
+from `bash` and masked in output like every other secret.
+`$MORA_HOME/config.json`: `{"web_search": {"provider": "auto", "enabled": true, "searxng_url": "http://localhost:8080"}}`; `"enabled": false`
+removes the tool, an unknown provider or a `searxng_url` that is not http(s) is a config error. 20 s timeout, the abort handle cancels the
 request, it runs in parallel with other tools. The planner of orchestrator mode may use it by default.
+
+### github tool
+
+`github {action, repo?, number?, query?, state?, labels?, branch?, status?, run_id?, limit?, max_chars?}` reads
+GitHub through the REST API (`tools/github.colibri`; read-only: there are no write actions). Actions:
+`pr_view` (header, branches, change counts, files, comments, review comments), `pr_diff`, `pr_list`,
+`issue_view` (also works on a PR number), `issue_list` (pull requests left out; `labels`), `search_code`
+(with the matching fragment), `search_issues` (issues and PRs), `repo_view` (facts and README), `run_list`
+(Actions runs, `branch`, `status`) and `run_view` (jobs, failed steps, and the last 80 lines of the log of up to
+two failed jobs, timestamps removed). `repo` is `owner/name`; when left out, it is the repository of
+`git remote get-url origin` in the working directory (https, `git@` and `ssh://` forms); searches get a
+`repo:o/r` qualifier unless the query has its own `repo:`, `org:` or `user:`. `limit` defaults to 20 (max 100);
+output is cut at `max_chars` (default 20000).
+
+The token is `GITHUB_TOKEN`, else `GH_TOKEN`, else the output of `gh auth token` when the GitHub CLI is
+installed (run with an argument vector, no shell); without one only public data is available, at the low
+anonymous rate limit, and a 404 or 401 says so. It is sent only to `api.github.com`, dropped when GitHub
+redirects (the job log download goes to GitHub's storage host without it), and never shown. That redirect is
+checked against the private-address rule, not against `WebFetch` rules.
+
+**Permission:** it asks like `web_fetch` for the host `api.github.com`. These rules cover it: `Github` or
+`Github(domain:api.github.com)` (also `github`), and `WebFetch(domain:api.github.com)`; a deny rule of either
+kind wins. `plan` mode refuses it unless an allow rule exists (like `web_fetch`); `bypass` allows it. Hooks see
+it as `Github`.
+
+**Presets:** `github` is in `full` and left out of `lean` (like `grep`, `find` and `ls`, and only when `bash` is
+there): its schema costs about 700 tokens on every request, `web_fetch` already reads a GitHub URL the model
+has (repos, files, issues, PRs, gists), and with `bash` the model has `gh` for lists, searches and CI logs.
+Turn it on in the default preset with `"tools": {"github": true}` in `config.json` (or off with `false`); the
+setting applies to the CLI and the TUI.
+
+### Merge conflicts
+
+`read` of a file that has conflict markers (`<<<<<<<`, `=======`, `>>>>>>>`, and the `|||||||` base
+section of `merge.conflictStyle=diff3`) ends with a numbered list of the hunks (`hunk 2: lines 40-52,
+ours (HEAD) 3 lines, theirs (topic) 5 lines`). The `resolve_conflict` tool rewrites one hunk:
+`{"path": "src/a.rs", "hunk": 2, "take": "ours" | "theirs" | "base" | "both" | "custom", "text": "..."}`
+(`both` is ours then theirs, `base` needs a diff3 file, `custom` needs `text`). Hunks renumber as they are
+resolved, so the result says how many remain. It is an `Edit` for the permission engine (rules,
+`accept_edits`, plan mode, protected paths), checkpoints the file like `edit`, shows its diff in the
+transcript, gets the LSP diagnostics of an edit, and is in both tool presets and both edit modes. Look for
+the files with `/conflicts` (`git diff --name-only --diff-filter=U`).
+
+### Session export
+
+`/export [path]` (a leading `~/` is your home directory) in the interactive UI and `mora sessions export <id|latest|file> [--format md|html|jsonl]
+[--out FILE|-]` write the active branch of a session: your messages, the answers, every tool call as a
+collapsed block (arguments and the first 40 lines of the result) and the notes you pinned. Secrets are
+masked as everywhere else. `html` is one self-contained page (inline style in the UI's Neon blackberry
+palette, no scripts, no external assets or links); `md` uses `<details>` for the tool calls; `jsonl` is
+the entries in the session file's format. `<id>` is the 8-digit id from the session's file name or a
+prefix of it. There is no upload or share link: the export is a file.
+
+### Annotations and `/fresh`
+
+`/annotate <note>` stores the note in the session (a `custom` entry, so `--continue`, `/fork` and
+`/resume` keep it) and shows it to the model once, in a `<system-reminder>` before your next message;
+it then stays in the conversation like any message. `/annotate` lists the notes, `/annotate -d N`
+deletes one (a note the model has already seen stays in what it was told). Notes appear in exports.
+
+`/fresh` keeps the conversation and gives the provider a new session id: mora sets the session header
+(`x-opencode-session`, see Prompt-cache routing) to a one-off value for the rest of the run, for the main
+agent and its subagents. A provider that keys its cache or sticky stream on that header starts clean: the
+next call does not reuse a stuck stream, and it is a cache miss (the whole prompt is processed and billed
+uncached once, then cached again under the new id). It does nothing for providers without the header.
+
+### Shell completions
+
+`mora completions bash|zsh|fish|powershell` prints a completion script for the subcommands, the flags
+(generated from the CLI's own flag table, so new flags show up) and the fixed values of a few of them
+(`--wire`, `--edit-mode`, `--tools`, `--permission-mode`, `--advisor-every`). Models are not completed.
+Examples: `source <(mora completions bash)`, `mora completions zsh > ~/.zfunc/_mora`,
+`mora completions fish > ~/.config/fish/completions/mora.fish`, and for PowerShell add
+`mora completions powershell | Out-String | Invoke-Expression` to `$PROFILE`.
 
 ### Lean tool preset
 
@@ -1087,7 +1249,7 @@ opencode-go/iceman-contributor-free; lean used 1% fewer turns and ran 6% faster)
 `"tools": {"preset": "full"}` in `config.json`, gives every built-in tool. The preset is a way of giving the
 model fewer, more general tools. `grep`, `find` and `ls` do
 what `bash` already does with an interface the model knows well (`grep -rn`, `find . -name`, `ls -la`), so
-`lean` removes them and also drops the system prompt line "Prefer grep, find and ls over bash for exploring
+`lean` removes them (and the [`github`](#github-tool) tool) and also drops the system prompt line "Prefer grep, find and ls over bash for exploring
 the project" (a fixed process rule that points at tools that are no longer there). They are only removed
 when `bash` is in the tool list; without a shell they stay, since they are then the only way to search. The
 tools that enforce a boundary stay: `read`, `write`, `edit` / `hashline_edit` (permissions, protected paths,
@@ -1287,6 +1449,7 @@ the mode's default. Deny beats ask beats allow.
 | `Bash(git * main)`, `Bash(* --version)` | `*` matches any text, anywhere |
 | `Edit(/src/**/*.rs)` | edit, hashline_edit, write and `lsp` rename of those files; `Write(...)` only the write tool |
 | `Read(~/secrets/**)` | read, grep, find, ls (and the file arguments of read-only commands such as `cat`); also `Grep(...)`, `Glob(...)`, `LS(...)` |
+| `Github`, `Github(domain:api.github.com)` | the [`github`](#github-tool) tool (it is a fetch of `api.github.com`; `WebFetch(domain:api.github.com)` covers it too) |
 | `WebFetch(domain:example.com)` | that host; `domain:*.example.com` any subdomain (not the domain itself); `domain:*` all; `WebFetch` alone: every fetch |
 | `WebSearch`, `Task`, `Task(explore)` | the search tool; subagents (by agent name) |
 | `mcp__github`, `mcp__github__*`, `mcp__github__get_*`, `mcp__github__delete_repo` | a whole server, or tools by glob / name (an allow glob must name its server; `mcp__*` as an allow rule matches nothing) |
@@ -1509,7 +1672,7 @@ with an `output_schema`). Targets: none = uncommitted changes (staged, unstaged 
 HEAD); `--base BRANCH` = the changes since the merge base with that branch; `--commit SHA` (or
 `mora review SHA`). The diff is computed with git and put in the reviewer's task; over about 200 KB it
 gets the file list and `git diff --stat` instead and reads the files itself. The reviewer has `read`,
-`grep`, `find`, `ls` and `bash` under the `plan` permission mode (reads and read-only commands only; no
+`grep`, `find`, `ls` (full preset only; under `lean`, the default, `bash` does the searches) and `bash` under the `plan` permission mode (reads and read-only commands only; no
 `write`/`edit`). It reports findings `{priority P0..P3, title, file, line, body}`, a verdict (`correct` /
 `needs changes`) and a summary. The `/review` transcript shows the findings by priority with
 `file:line`; `mora review` prints readable text, or the JSON (`{findings, verdict, summary}`, sorted)
@@ -1524,6 +1687,48 @@ Model: `--review-model`, else `review.model` in `config.json`, else the advisor 
 configured, else the model chain the session is using now (not the `smol` role). The bundled prompt (focus on correctness, security and broken
 behaviour, evidence required, no style nits) can be replaced by `~/.mora/review.md` or, in a trusted
 project (see [Project trust](#project-trust)), `./.mora/review.md` (the project file wins).
+
+## Commit
+
+`mora commit [--dry-run] [--all] [--single] [--model P/M] [-- extra instructions]` and `/commit [flags]
+[instructions]` in the interactive UI split the working tree's changes into small, atomic,
+dependency-ordered commits with good messages. A model with **no tools** (one structured call) reads
+the diff and answers with a plan: commits with a message, the files each takes, and, for a file whose
+changes belong to different commits, which of its hunks each takes (hunks are numbered `[hunk N]` in
+the prompt). The plan is validated (every changed path in exactly one commit, or its hunks partitioned
+over several; no unknown paths or hunks; one retry that lists the problems) and then carried out: the
+index is reset to HEAD, and each commit stages its pieces (`git restore --source=<snapshot> --staged`
+for whole files, `git apply --cached` with a generated patch for hunks) and runs
+`git commit -F <tempfile>` (no shell quoting; your hooks and git config apply). The working tree is
+never touched.
+
+| Flag | Effect |
+| --- | --- |
+| (none) | if something is staged, only the staged changes are planned and committed; otherwise every change, including untracked files |
+| `--all` | plan every change (staged, unstaged, untracked) even when something is staged |
+| `--single` | one commit with a generated message |
+| `--dry-run` | print the plan, commit nothing |
+| `--model P/M[,..]` | the model for this run (`mora commit --model p/m`; a role name works too) |
+| `-- text` | extra instructions for the model (`/commit text` in the UI) |
+
+Model: `--model`, else the `commit` role (`models.commit` in `config.json`, or `--role commit=p/m`), else
+the `smol` role, else the session's model chain. When the last 20 `git log` subjects mostly follow
+Conventional Commits, the model is told to use that style; the subjects are always given as examples.
+
+`mora commit` prints the plan and then the resulting `hash subject` lines, and exits 1 if anything failed
+(a hook refusing a commit, a plan that does not match the changes; it works from any subdirectory of the repository, and files that are not valid UTF-8 are committed whole, never split by hunk) and 130 if interrupted; a clean tree
+prints `Nothing to commit` and exits 0. If a commit fails (for example a pre-commit hook), the run stops:
+the commits before it stay, the index goes back to what you had staged before the run, the working tree keeps every change
+and the error names the failing commit and shows the hook's output. In the UI, `/commit` shows the plan in
+the transcript and asks `Commit` / `Cancel` first (with `--dry-run` it only shows the plan). There is no
+`--push`.
+
+Safety: the model has no tools and cannot run anything; `mora commit` is an explicit command, so its
+git writes do not go through the tool permission engine. Untracked files that look like secrets (`.env*`,
+`*.pem`, `*.key`, `credentials*`, ssh keys, `auth.json`, `.netrc`, `.npmrc`) or that a `Read` deny rule
+covers are left out of the plan and listed as skipped; a tracked file like that stays in the plan but its
+diff is not shown to the model. Diffs over about 200 KB (30 KB for one file) are left out of the prompt (the
+file is then listed by name and must be committed whole), and the prompt goes through the secret redactor.
 
 ## ACP server (`mora acp`)
 
@@ -1604,6 +1809,7 @@ Providers are data (`ai/providers.colibri`, `ProviderSpec`):
 | `opencode-go` | OpenAI `…/inference/go/openai/v1/chat/completions`, Anthropic `…/inference/go/anthropic/v1/messages` | `OPENCODE_API_KEY` (Bearer), else the OpenCode CLI's `auth.json` (see below) | sends `User-Agent: mora/0.1.0` and a stable `x-opencode-session: <session id>`; model ids containing `claude` use the Anthropic wire |
 | `command-code` | `…/provider/v1/chat/completions`, `…/provider/v1/messages` | `COMMAND_CODE_API_KEY` or `COMMANDCODE_API_KEY`, else `~/.commandcode/auth.json` | wire chosen from `GET /models` `supported_endpoints` (once per run, cached), `claude` models fall back to `/messages` |
 | `openrouter` | OpenAI `https://openrouter.ai/api/v1/chat/completions`, catalog `…/api/v1/models` (`context_length`) | `OPENROUTER_API_KEY`, else the `openrouter` entry of the OpenCode CLI's `auth.json` | model ids are `openrouter/<vendor>/<model>` (e.g. `openrouter/anthropic/claude-sonnet-4.5`); sends the app-attribution headers `HTTP-Referer: https://github.com/jalatodeguerra/mora` and `X-Title: mora`; explicit `cache_control` breakpoints are sent (OpenRouter passes them to Anthropic and Gemini models, others cache on their own); cache reads/writes come from `prompt_tokens_details.cached_tokens` / `cache_write_tokens`, reasoning from `delta.reasoning` |
+| `ollama`, `lmstudio`, `llamacpp`, `vllm`, `litellm` | OpenAI-compatible, local (see [Local models](#local-models)) | none needed; optional `OLLAMA_API_KEY`, `LMSTUDIO_API_KEY`, `LLAMACPP_API_KEY`, `VLLM_API_KEY`, `LITELLM_API_KEY` | model ids are `ollama/qwen2.5-coder:14b`; no cache-routing headers |
 | any (`--base-url`, `config.json`) | OpenAI-compatible or Anthropic-compatible | optional env var | Anthropic-compatible uses `x-api-key` |
 
 **OpenCode CLI credentials.** When `OPENCODE_API_KEY` is unset, `opencode-go` reads the key from the
@@ -1635,6 +1841,78 @@ back-off). State is per process. `-v` prints a line per rotation (`mora: key …
 (HTTP 429), cooling down 30s; rotating to key …wxyz`), showing the last four characters only; in the
 interactive UI the line is shown as a warning. `/provider` shows `· N keys` and offers `Add another key…`
 next to `Set API key…` (typed hidden, saved to `auth.json`; keys are never displayed in full).
+
+### Local models
+
+Five presets talk to servers on your machine or network. None needs a key (an optional one is sent as
+`Authorization: Bearer` when set), and none gets the cache-routing headers of the hosted providers.
+
+| id | default base URL | base URL from the environment | notes |
+| --- | --- | --- | --- |
+| `ollama` | `http://localhost:11434` (OpenAI endpoints under `/v1`) | `OLLAMA_HOST` (`host`, `host:port`, `:port`, `0.0.0.0`, `http://host:port`), else `OLLAMA_BASE_URL` | models from `/api/tags`; window from `/api/show` |
+| `lmstudio` | `http://localhost:1234/v1` | `LMSTUDIO_BASE_URL` | |
+| `llamacpp` | `http://localhost:8080/v1` | `LLAMACPP_BASE_URL` (or `LLAMA_CPP_BASE_URL`) | start `llama-server` with `--jinja` for tool calling |
+| `vllm` | `http://localhost:8000/v1` | `VLLM_BASE_URL` | `max_model_len` is the window; needs `--enable-auto-tool-choice` and a `--tool-call-parser` |
+| `litellm` | `http://localhost:4000/v1` | `LITELLM_BASE_URL` (or `LITELLM_PROXY_API_BASE`) | `LITELLM_API_KEY` / `LITELLM_MASTER_KEY` when the proxy has one |
+
+```
+mora --model ollama/qwen2.5-coder:14b -p "explain this repo"
+OLLAMA_HOST=gpu-box:11434 mora models ollama     # what that server has installed
+```
+
+A URL without a path gets `/v1` (except Ollama's). `config.json` overrides the environment: an entry
+with the preset's `id` and no `wire` changes just the preset (everything else about it stays):
+
+```json
+{"providers": [{"id": "ollama", "base_url": "http://gpu-box:11434", "context_window": 32768}]}
+```
+
+`base_url` may be left out (the environment or the default applies), `api_key_env` names one more variable
+for the optional key, and `context_window` sets the window of every model of that provider. With a `wire`
+the entry is a plain custom provider as before. Provider base URLs are your configuration and always
+allowed; the `web_fetch` guard against `localhost` is separate and unchanged.
+
+**Models.** `/model`, `/provider` and `mora models <id>` list what the server has: Ollama's
+`/api/tags` first, then the OpenAI-style `/models` that every preset serves. The request has a one second
+timeout and the list is cached for the run; nothing waits for it at startup. A local server that is not
+running is left out of the all-models picker (pick it from `/provider` to see the reason), and a
+model id you type is always accepted.
+
+**Context window.** For `ollama` mora asks `POST /api/show` (one second at most, once per model and run): the
+model's `num_ctx` parameter when it has one, else `OLLAMA_CONTEXT_LENGTH` when set in mora's environment, else the
+`<arch>.context_length` of `model_info`. vLLM and LM Studio report theirs in the model list. Otherwise a
+conservative 32768 tokens is assumed (or the global `context_window`). Precedence: `context_windows` entry of
+the model, the provider's `context_window`, what the server said, the global `context_window`, 32768. Note that
+Ollama's OpenAI endpoint cannot set `num_ctx` per request: it runs each model with the server's context length
+(`OLLAMA_CONTEXT_LENGTH`, or a `PARAMETER num_ctx` in the Modelfile), so set that to what you want mora to use.
+
+**Tool calling.** mora needs OpenAI-style tools. Many local models support them, some do not. When a server
+refuses them (`... does not support tools`, `"auto" tool choice requires --enable-auto-tool-choice`, llama.cpp's
+`--jinja` requirement), mora prints a plain message naming the fix instead of the raw error.
+
+### Login
+
+`mora login [PROVIDER]` and `/login [PROVIDER]` (interactive UI) add credentials; `mora logout PROVIDER` and
+`/logout PROVIDER` remove them. Without a provider they list the providers (the UI opens a picker).
+
+- **API keys** (every provider: `opencode-go`, `command-code`, `openrouter`, custom ones, and the optional keys of
+  the local presets): the key is typed hidden (or piped on stdin: `echo $KEY | mora login opencode-go`) and saved
+  in `<MORA_HOME>/auth.json` like `/provider` → `Set API key…`; it is never printed. In the UI `/login ID`
+  starts the same hidden entry.
+- **OpenRouter** signs in with its OAuth PKCE flow for apps
+  ([docs](https://openrouter.ai/docs/use-cases/oauth-pkce)): mora starts a listener on `127.0.0.1` (a free port),
+  opens `https://openrouter.ai/auth?callback_url=http://localhost:PORT/callback&code_challenge=…&code_challenge_method=S256`
+  (printed too, in case no browser starts), waits up to 5 minutes for the redirect, then `POST`s the code and
+  the PKCE verifier to `https://openrouter.ai/api/v1/auth/keys` and saves the key it returns. The verifier is a
+  fresh 256-bit random value from the operating system (with none, the login stops instead of using a weaker source), the state must come back unchanged (a request with another or no state gets a 400 and the listener keeps waiting), and the key comes back over HTTPS only. `--no-browser` only
+  prints the URL; `--manual` (`/login openrouter manual`) skips the listener for machines the browser cannot reach
+  (SSH, containers): OpenRouter's page shows a code, you paste it. The same fallback is used when no listener can
+  start. `--paste-key` (`/login openrouter key`) pastes a key instead. In the UI `/login cancel` ends the wait.
+- **Claude and ChatGPT subscriptions are not supported.** Anthropic and OpenAI do not allow subscription tokens
+  (Claude Pro/Max, ChatGPT Plus/Pro) in third-party tools, so `mora login anthropic` and `mora login openai` only
+  explain that API keys are what works (use an API key with `--base-url`, or OpenRouter for those models).
+- **Logout** removes the keys mora saved for the provider (the UI asks first); keys from environment variables or
+  other tools' auth files stay, and mora says when the provider still has one.
 
 ### Windows
 
@@ -1669,14 +1947,14 @@ ai/                     provider layer (imports only util): types, request, sse,
                         errors, usage (pricing, per-turn usage entries, `mora usage` totals), stream (the entry point: prepare + stream)
 mcp/                    MCP client: jsonrpc (framing, SSE, result flattening), config, client (stdio + HTTP),
                         tools (McpTool, connect_all)
-subagent/               the task tool: agents (types, discovery), registry (kill/steer handles of running children), sessions (linked child sessions), worktree (git isolation), task_tool, review (/review: diff targets, reviewer, report)
+subagent/               the task tool: agents (types, discovery), registry (kill/steer handles of running children), sessions (linked child sessions), worktree (git isolation), task_tool, review (/review: diff targets, reviewer, report), commit (`mora commit`: snapshot, plan validation, hunk patches, commits)
 acp/                    ACP server: proto (wire format and mapping), server (sessions, permissions, client fs); cli/acp_cmd wires it
 agent/                  the loop: tool (Tool interface), hooks, hookcfg/hookrun/cmdhooks (command hooks from hooks.json), permissions/permbash/permpath/permhooks (permission rules), store (SessionStore, MemoryStore),
                         events, provider (ModelBackend interface), loop (Agent), compaction, todo, ask (Asker interface),
                         rules (stream rules), structured (JSON Schema validator and the validate-and-retry driver), reflect (the learning loop: post-run memory and skill proposals), advisor, vision (images for text-only models), checkpoint (file checkpoints), rewind (undo / rewind types)
 memory/                 store.colibri: the memory JSONL files, dedupe, search, injected notes block
 session/                jsonl (session files), search (past-session search)
-tools/                  read write edit hashline bash (jobs, bash_jobs: background commands; sandbox: bwrap/Seatbelt) python (pytool, pykernel, pydriver: the Python session) grep find ls todo ask_user report_problem web_fetch web_search look_at_image session_search memory html, support (schemas, globs), all
+tools/                  read write edit hashline bash (jobs, bash_jobs: background commands; sandbox: bwrap/Seatbelt) python (pytool, pykernel, pydriver: the Python session) grep find ls todo ask_user report_problem web_fetch web_search site (site_*: the web_fetch site handlers) github look_at_image session_search memory html, support (schemas, globs), all
 resources/              frontmatter, skills, context (AGENTS.md/CLAUDE.md), templates (slash commands), trust (project trust store and gate)
 session/                jsonl.colibri: SessionStore on JSONL files (branches, fork); rewind_test.colibri: undo/fork tests
 util/                   abort (cancellation), jsonx (deterministic JSON), envscrub (child environment), redact (secret masking), netguard (private-address check)

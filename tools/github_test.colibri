@@ -1,0 +1,308 @@
+import httpd
+import json
+import agent.tool
+import tools.github
+import tools.site_ghapi
+import util.abort
+import util.envscrub
+
+const TOKEN = "ghp_testtoken1234567890"
+
+const PULL = r#"{"number":6,"title":"Fix crash","state":"open","draft":true,"merged":false,"head":{"label":"bob:fix"},"base":{"label":"octo:main"},"changed_files":2,"additions":10,"deletions":2,"commits":3,"user":{"login":"bob"}}"#
+const PULL_ISSUE = r#"{"number":6,"title":"Fix crash","state":"open","user":{"login":"bob"},"labels":[{"name":"bug"}],"comments":1,"created_at":"2024-04-02T00:00:00Z","body":"Fixes #5","pull_request":{"url":"x"}}"#
+const FILES = r#"[{"filename":"src/a.rs","status":"modified","additions":8,"deletions":1},{"filename":"README.md","status":"added","additions":2,"deletions":1}]"#
+const COMMENTS = r#"[{"user":{"login":"carol"},"created_at":"2024-04-03T00:00:00Z","body":"LGTM overall."}]"#
+const REVIEW = r#"[{"user":{"login":"dave"},"path":"src/a.rs","line":12,"body":"Use a match here."}]"#
+const DIFF = "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1 +1 @@\n-old\n+new\n"
+const PULLS = r#"[{"number":6,"title":"Fix crash","state":"open","user":{"login":"bob"},"head":{"label":"bob:fix"},"updated_at":"2024-04-05T00:00:00Z"}]"#
+const ISSUES = r#"[{"number":5,"title":"Crash on start","state":"open","user":{"login":"alice"},"updated_at":"2024-04-04T00:00:00Z"},{"number":6,"title":"Fix crash","state":"open","user":{"login":"bob"},"pull_request":{"url":"x"},"updated_at":"2024-04-05T00:00:00Z"}]"#
+const CODE = r#"{"total_count":1,"items":[{"path":"src/main.rs","html_url":"https://github.com/octo/hello/blob/main/src/main.rs","repository":{"full_name":"octo/hello"},"text_matches":[{"fragment":"fn main() {\n    run();\n}"}]}]}"#
+const SEARCH_ISSUES = r#"{"total_count":2,"items":[{"number":9,"title":"Panic in parser","state":"closed","user":{"login":"eve"},"updated_at":"2024-03-01T00:00:00Z"}]}"#
+const REPO = r#"{"full_name":"octo/hello","description":"Says hello","stargazers_count":42,"forks_count":3,"open_issues_count":7,"language":"Rust","default_branch":"main","pushed_at":"2024-05-01T10:00:00Z"}"#
+const RUNS = r#"{"total_count":2,"workflow_runs":[{"id":901,"name":"CI","display_title":"Fix crash","status":"completed","conclusion":"failure","head_branch":"fix","event":"pull_request","created_at":"2024-04-06T00:00:00Z"},{"id":900,"name":"CI","display_title":"Older","status":"in_progress","conclusion":null,"head_branch":"main","event":"push","created_at":"2024-04-05T00:00:00Z"}]}"#
+const RUN = r#"{"id":901,"name":"CI","display_title":"Fix crash","status":"completed","conclusion":"failure","head_branch":"fix","head_sha":"abc1234","event":"pull_request","created_at":"2024-04-06T00:00:00Z","html_url":"https://github.com/octo/hello/actions/runs/901"}"#
+const JOBS = r#"{"total_count":2,"jobs":[{"id":71,"name":"lint","status":"completed","conclusion":"success","steps":[]},{"id":72,"name":"test","status":"completed","conclusion":"failure","steps":[{"name":"Set up","conclusion":"success"},{"name":"Run tests","conclusion":"failure"}]}]}"#
+
+fn guard(server: httpd.Server, seconds: float) {
+    wait(seconds)
+    server.stop(0.0)
+}
+
+fn client(server: httpd.Server, body: fn(str)) {
+    defer server.stop(0.0)
+    body("{server.addr()}")
+}
+
+fn json_ok(text: str) -> Result[httpd.Response] => ok(
+    httpd.bytes(200, text.to_bytes(), "application/json"),
+)
+
+fn log_text() -> str {
+    let lines: List[str] = []
+    for i in 0..120 {
+        lines.push("2024-04-06T00:00:{if i < 10 { "0" } else { "" }}{i}.1234567Z line {i}")
+    }
+    lines.push("2024-04-06T00:01:00.0000000Z ##[error]Process completed with exit code 1.")
+    return lines.join("\n")
+}
+
+/// Runs `body(host_port)` against a mock of the API; `seen` gets `path|authorization` of the API
+/// requests and the Authorization header of the log blob (`blob|...`).
+fn with_server(seen: List[str], body: fn(str)) {
+    let router = httpd.Router()
+    let api = fn(req: httpd.Request, text: str) -> Result[httpd.Response] {
+        seen.push("{req.path}|{req.header("authorization") or ""}")
+        if (req.header("authorization") or "") != "Bearer {TOKEN}" {
+            return ok(
+                httpd.bytes(401, r#"{"message":"Bad credentials"}"#.to_bytes(), "application/json"),
+            )
+        }
+        return json_ok(text)
+    }
+    router.get("/repos/:o/:r", fn(req) => api(req, REPO))
+    router.get("/repos/:o/:r/readme", fn(req) => ok(httpd.text(200, "# Hello\n\nA readme.")))
+    router.get("/repos/:o/:r/issues/:n", fn(req) => api(req, PULL_ISSUE))
+    router.get("/repos/:o/:r/issues/:n/comments", fn(req) => api(req, COMMENTS))
+    router.get(
+        "/repos/:o/:r/pulls/:n",
+        fn(req) {
+            if (req.header("accept") or "").contains("diff") {
+                return ok(httpd.text(200, DIFF))
+            }
+            return api(req, PULL)
+        },
+    )
+    router.get("/repos/:o/:r/pulls/:n/files", fn(req) => api(req, FILES))
+    router.get("/repos/:o/:r/pulls/:n/comments", fn(req) => api(req, REVIEW))
+    router.get(
+        "/repos/:o/:r/pulls",
+        fn(req) {
+            if (req.query_value("state") or "") != "closed" {
+                return ok(httpd.text(400, "wanted state=closed"))
+            }
+            return api(req, PULLS)
+        },
+    )
+    router.get("/repos/:o/:r/issues", fn(req) => api(req, ISSUES))
+    router.get(
+        "/search/code",
+        fn(req) {
+            if (req.query_value("q") or "") != "main repo:octo/hello" {
+                return ok(httpd.text(400, "bad q: {req.query_value("q") or ""}"))
+            }
+            return api(req, CODE)
+        },
+    )
+    router.get("/search/issues", fn(req) => api(req, SEARCH_ISSUES))
+    router.get("/repos/:o/:r/actions/runs", fn(req) => api(req, RUNS))
+    router.get("/repos/:o/:r/actions/runs/:id", fn(req) => api(req, RUN))
+    router.get("/repos/:o/:r/actions/runs/:id/jobs", fn(req) => api(req, JOBS))
+    router.get(
+        "/repos/:o/:r/actions/jobs/:id/logs",
+        fn(req) {
+            seen.push("{req.path}|{req.header("authorization") or ""}")
+            let host = req.header("host") or ""
+            let port = host[host.find(":").expect("port") + 1..host.len()]
+            return ok(httpd.redirect(302, "http://localhost:{port}/blob/72"))
+        },
+    )
+    router.get(
+        "/blob/:id",
+        fn(req) {
+            seen.push("blob|{req.header("authorization") or "(none)"}")
+            return ok(httpd.text(200, log_text()))
+        },
+    )
+    let server = httpd.listen("127.0.0.1:0").expect("listen")
+    let group = CoGroup()
+    group.go(guard(server, 60.0))
+    group.go(client(server, body))
+    server.serve(router.handler()).expect("serve")
+    group.cancel()
+}
+
+fn gh(hp: str) -> github.GithubTool {
+    return github.GithubTool { token: some(TOKEN), api: "http://{hp}", allow_private: true }
+}
+
+fn call(t: github.GithubTool, args: str) -> tool.ToolResult {
+    let ctx = tool.ToolContext { cwd: ".", abort: abort.Abort.new() }
+    return t.run(json.parse(args).expect("json"), ctx).expect("runs")
+}
+
+test "remote urls name the repository" {
+    assert_eq(github.parse_remote("https://github.com/octo/hello.git\n"), some(("octo", "hello")))
+    assert_eq(github.parse_remote("https://github.com/octo/hello"), some(("octo", "hello")))
+    assert_eq(github.parse_remote("git@github.com:octo/hello.git"), some(("octo", "hello")))
+    assert_eq(github.parse_remote("ssh://git@github.com/octo/hello.git"), some(("octo", "hello")))
+    assert_eq(
+        github.parse_remote("https://user:tok@github.com/octo/hello.git"),
+        some(("octo", "hello")),
+    )
+    assert_eq(github.parse_remote("https://gitlab.com/octo/hello.git"), none)
+    assert_eq(github.parse_remote("https://github.com/octo"), none)
+    assert_eq(github.split_repo("octo/hello"), some(("octo", "hello")))
+    assert_eq(github.split_repo("https://github.com/octo/hello/"), some(("octo", "hello")))
+    assert_eq(github.split_repo("hello"), none)
+    assert_eq(github.split_repo("../etc"), none)
+    assert_eq(github.split_repo("octo/.."), none)
+    assert_eq(github.split_repo("./x"), none)
+    assert_eq(github.split_repo("octo/he llo"), none)
+    assert_eq(github.split_repo("octo/he%2Fllo"), none)
+    assert_eq(github.split_repo("octo/hel?x=1"), none)
+    assert_eq(github.split_repo("o-c.t_o/h.e-l_lo"), some(("o-c.t_o", "h.e-l_lo")))
+}
+
+test "log lines lose their timestamps and the tail is kept" {
+    assert_eq(github.strip_timestamp("2024-04-06T00:00:01.1234567Z hello"), "hello")
+    assert_eq(github.strip_timestamp("plain line"), "plain line")
+    let tail = github.log_tail(log_text())
+    assert(tail.contains("##[error]Process completed with exit code 1."))
+    assert(tail.contains("line 119"))
+    assert(!tail.contains("line 10\n"))
+    assert(!tail.contains("2024-04-06"))
+    assert_eq(tail.lines().len(), 80)
+}
+
+test "queries are scoped to the repository unless they have their own scope" {
+    assert_eq(github.scoped("main", some(("o", "r"))), "main repo:o/r")
+    assert_eq(github.scoped("main org:x", some(("o", "r"))), "main org:x")
+    assert_eq(github.scoped("main", none), "main")
+}
+
+test "pull requests: view, diff and list" {
+    let seen2: List[str] = []
+    with_server(
+        seen2,
+        fn(hp) {
+            let t = gh(hp)
+            let v = call(t, r#"{"action":"pr_view","repo":"octo/hello","number":6}"#)
+            assert(!v.is_error)
+            assert(v.content.contains("Repository: octo/hello"))
+            assert(v.content.contains("# Pull request #6: Fix crash"))
+            assert(v.content.contains("State: open (draft)"))
+            assert(v.content.contains("bob:fix into octo:main"))
+            assert(v.content.contains("- src/a.rs (modified, +8 -1)"))
+            assert(v.content.contains("### carol on 2024-04-03\n\nLGTM overall."))
+            assert(v.content.contains("### dave on src/a.rs:12\n\nUse a match here."))
+            assert(!v.content.contains(TOKEN))
+            let d = call(t, r#"{"action":"pr_diff","repo":"octo/hello","number":6}"#)
+            assert(d.content.starts_with("diff --git"))
+            let l = call(t, r#"{"action":"pr_list","repo":"octo/hello","state":"closed"}"#)
+            assert(!l.is_error)
+            assert(l.content.contains("- #6 [open] Fix crash (PR by bob, 2024-04-05)"))
+            assert(call(t, r#"{"action":"pr_list","repo":"octo/hello","state":"bogus"}"#).is_error)
+            assert(
+                call(t, r#"{"action":"pr_view","repo":"octo/hello"}"#).content.contains(
+                    "`number` is required",
+                ),
+            )
+        },
+    )
+    assert(seen2.all(fn(s) => s.ends_with("|Bearer {TOKEN}")))
+}
+
+test "issues, searches and repository" {
+    let seen: List[str] = []
+    with_server(
+        seen,
+        fn(hp) {
+            let t = gh(hp)
+            let i = call(t, r#"{"action":"issue_view","repo":"octo/hello","number":6}"#)
+            assert(i.content.contains("# Pull request #6: Fix crash"))
+            assert(i.content.contains("### carol"))
+            let l = call(t, r#"{"action":"issue_list","repo":"octo/hello","labels":"bug"}"#)
+            assert(l.content.contains("- #5 [open] Crash on start (issue by alice"))
+            assert(!l.content.contains("#6"))
+            let c = call(t, r#"{"action":"search_code","repo":"octo/hello","query":"main"}"#)
+            assert(!c.is_error)
+            assert(c.content.contains("octo/hello: src/main.rs"))
+            assert(c.content.contains("    fn main() {{"))
+            let s = call(t, r#"{"action":"search_issues","repo":"octo/hello","query":"panic"}"#)
+            assert(s.content.contains("(2 in all)"))
+            assert(s.content.contains("- #9 [closed] Panic in parser"))
+            let r = call(t, r#"{"action":"repo_view","repo":"octo/hello"}"#)
+            assert(r.content.contains("# octo/hello"))
+            assert(r.content.contains("Stars: 42"))
+            assert(r.content.contains("## README\n\n# Hello"))
+        },
+    )
+}
+
+test "actions: run list and a failed run with the tail of its log; the token stays off the log host" {
+    let seen: List[str] = []
+    with_server(
+        seen,
+        fn(hp) {
+            let t = gh(hp)
+            let l = call(t, r#"{"action":"run_list","repo":"octo/hello","branch":"fix"}"#)
+            assert(
+                l.content.contains(
+                    "- run 901 [failure] CI: Fix crash (fix, pull_request, 2024-04-06)",
+                ),
+            )
+            assert(l.content.contains("- run 900 [in_progress] CI: Older"))
+            let v = call(t, r#"{"action":"run_view","repo":"octo/hello","run_id":901}"#)
+            assert(!v.is_error)
+            assert(v.content.contains("- test: failure"))
+            assert(v.content.contains("- lint: success"))
+            assert(v.content.contains("failed step: Run tests"))
+            assert(v.content.contains("## Log of failed job test"))
+            assert(v.content.contains("##[error]Process completed with exit code 1."))
+            assert(!v.content.contains("line 3\n"))
+            assert(!v.content.contains("2024-04-06T00:00"))
+        },
+    )
+    assert(seen.contains("blob|(none)"))
+    assert(seen.any(fn(s) => s.starts_with("/repos/octo/hello/actions/jobs/72/logs|Bearer")))
+}
+
+test "errors are explained and aborts return at once" {
+    let seen: List[str] = []
+    with_server(
+        seen,
+        fn(hp) {
+            let bad = github.GithubTool {
+                token: some("wrong-token"),
+                api: "http://{hp}",
+                allow_private: true,
+            }
+            let r = call(bad, r#"{"action":"repo_view","repo":"octo/hello"}"#)
+            assert(r.is_error)
+            assert(r.content.contains("HTTP 401: Bad credentials"))
+            assert(call(gh(hp), r#"{"action":"nope"}"#).is_error)
+            assert(call(gh(hp), r#"{"action":"repo_view","repo":"nonsense"}"#).is_error)
+            assert(call(gh(hp), "\{\}").is_error)
+            let cut = call(
+                gh(hp),
+                r#"{"action":"pr_diff","repo":"octo/hello","number":6,"max_chars":100}"#,
+            )
+            assert(!cut.is_error)
+        },
+    )
+    let ab = abort.Abort.new()
+    ab.abort()
+    let ctx = tool.ToolContext { cwd: ".", abort: ab }
+    let r = github.GithubTool {}
+        .run(json.parse(r#"{"action":"repo_view","repo":"o/r"}"#).expect("json"), ctx)
+        .expect("runs")
+    assert_eq(r.content, "[aborted]")
+}
+
+test "configure forces the tool on or off" {
+    let base: List[tool.Tool] = [github.GithubTool {}]
+    assert_eq(github.configure(base, some(false)).len(), 0)
+    assert_eq(github.configure(base, none).len(), 1)
+    let none_there: List[tool.Tool] = []
+    assert_eq(github.configure(none_there, some(true)).len(), 1)
+    assert_eq(github.configure(none_there, none).len(), 0)
+    assert_eq(github.configure(base, some(true)).len(), 1)
+}
+
+test "the token variables are secret names" {
+    assert(envscrub.is_secret_name("GITHUB_TOKEN"))
+    assert(envscrub.is_secret_name("GH_TOKEN"))
+    let h = site_ghapi.headers(some("abc"), "x")
+    assert_eq(h["Authorization"], "Bearer abc")
+    assert(!site_ghapi.headers(none, "x").contains_key("Authorization"))
+}

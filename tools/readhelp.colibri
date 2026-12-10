@@ -1,0 +1,145 @@
+/// Running small external helpers (`pdftotext`, `sqlite3`, `python`) for the `read` tool: found on
+/// `PATH`, started with an argument list (never a shell string), with the secrets of mora's
+/// environment removed, and killed after a timeout.
+import process
+import util.abort
+import tools.pykernel
+import util.envscrub
+import util.proc
+
+/// Most bytes of a helper's standard output that are kept (the helper is killed past it).
+pub const MAX_OUT = 20971520
+
+/// Most bytes of a helper's standard error that are kept.
+const MAX_ERR = 1048576
+
+/// What a helper left behind.
+pub struct Ran {
+    pub status: int
+    pub stdout: Bytes
+    pub stderr: str
+    pub timed_out: bool
+    /// The output went past `MAX_OUT`: the helper was killed and `stdout` is the part before.
+    pub truncated: bool = false
+}
+
+/// The absolute path of the program `name` (found on `PATH`, never in the current directory),
+/// or none.
+pub fn find(name: str) -> str? => pykernel.find_interpreter(name)
+
+/// A Python 3 interpreter (`python` first on Windows, `python3` first elsewhere), or none.
+pub fn find_python() -> str? => pykernel.find_interpreter("")
+
+/// Kills `child` after `secs`, noting it in `expired`.
+fn expire(child: process.Child, secs: float, expired: List[bool]) {
+    wait(secs)
+    expired[0] = true
+    proc.kill_tree(child)
+}
+
+/// Reads `s` into `sink` up to `limit` bytes; past it the helper is killed and `over` is set.
+fn drain(
+    s: process.Stream,
+    limit: int,
+    sink: BytesBuilder,
+    over: List[bool],
+    child: process.Child,
+) {
+    let mut total = 0
+    while true {
+        let chunk = match s.read(65536) {
+            ok(c)  => c
+            err(_) => break
+        }
+        if chunk.is_empty() {
+            break
+        }
+        total += chunk.len()
+        if total > limit {
+            over[0] = true
+            proc.kill_tree(child)
+            break
+        }
+        sink.push_bytes(chunk)
+    }
+}
+
+/// Runs `program` with `args` (no shell) in `cwd`, with `input` on its standard input, and returns
+/// what it wrote (at most `MAX_OUT` bytes); an error text when it cannot start or the run is
+/// aborted.
+pub fn run(
+    program: str,
+    args: List[str],
+    cwd: str,
+    policy: envscrub.Policy,
+    timeout: float,
+    input: str?,
+    ab: abort.Abort,
+) -> Result[Ran, str] {
+    return run_limit(program, args, cwd, policy, timeout, input, MAX_OUT, ab)
+}
+
+/// `run` with a limit of `max_out` bytes of standard output.
+pub fn run_limit(
+    program: str,
+    args: List[str],
+    cwd: str,
+    policy: envscrub.Policy,
+    timeout: float,
+    input: str?,
+    max_out: int,
+    ab: abort.Abort,
+) -> Result[Ran, str] {
+    let mut opts = process.options()
+    opts.cwd = some(cwd)
+    opts.group = true
+    opts.piped = true
+    let (prog, spawn_args) = envscrub.apply(program, args, opts.env, policy)
+    let child = match process.spawn_with(prog, spawn_args, opts) {
+        ok(c)  => c
+        err(e) => return err("cannot start {program}: {e.message()}")
+    }
+    let token = ab.on_abort(fn() {
+        proc.kill_tree(child)
+    })
+    defer ab.remove(token)
+    defer {
+        proc.kill_tree(child)
+    }
+    let expired = [false]
+    let timer = go expire(child, timeout, expired)
+    let over = [false]
+    let out_chunks = BytesBuilder()
+    let err_chunks = BytesBuilder()
+    let stdout = match child.stdout() {
+        ok(s)  => s
+        err(e) => return err("{program} failed: {e.message()}")
+    }
+    let stderr = match child.stderr() {
+        ok(s)  => s
+        err(e) => return err("{program} failed: {e.message()}")
+    }
+    let t1 = go drain(stdout, max_out, out_chunks, over, child)
+    let t2 = go drain(stderr, MAX_ERR, err_chunks, over, child)
+    if let ok(inp) = child.stdin() {
+        if let some(text) = input {
+            let _ = inp.write(text)
+        }
+        inp.close()
+    }
+    let status = child.wait() or -1
+    let _ = t1.join()
+    let _ = t2.join()
+    timer.cancel()
+    let out = out_chunks.to_bytes()
+    let errb = err_chunks.to_bytes()
+    return ok(
+        Ran {
+            status: status,
+            stdout: out,
+            stderr: errb.to_str_lossy(),
+            timed_out: expired[0],
+            truncated: over[0],
+        },
+    )
+}

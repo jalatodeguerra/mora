@@ -1,0 +1,334 @@
+/// `mora completions bash|zsh|fish|powershell`: a completion script for the subcommands, the
+/// flags and the fixed values of a few flags. The flags come from the CLI's own help text (the
+/// parser's table), so a new flag is completed without touching this file. Models are not
+/// completed (they are dynamic).
+import str
+
+/// The shells a script can be made for.
+pub fn shells() -> List[str] => ["bash", "zsh", "fish", "powershell"]
+
+/// A subcommand and what it does.
+pub struct Command {
+    pub name: str
+    pub help: str
+}
+
+/// The subcommands (`mora SUB ...`).
+pub fn subcommands() -> List[Command] {
+    return [
+        Command { name: "models", help: "list the models of a provider" },
+        Command {
+            name: "review",
+            help: "review the changes of the working tree, a branch or a commit",
+        },
+        Command { name: "sessions", help: "search or export stored sessions" },
+        Command { name: "usage", help: "token and cost totals" },
+        Command { name: "bench", help: "run or compare benchmark suites" },
+        Command { name: "trust", help: "trust a project directory" },
+        Command { name: "config", help: "list context files, skills and templates" },
+        Command { name: "acp", help: "serve the Agent Client Protocol on stdio" },
+        Command { name: "completions", help: "print a shell completion script" },
+    ]
+}
+
+/// A flag of the CLI.
+pub struct Flag {
+    pub name: str
+    pub short: str
+    pub takes_value: bool
+    pub help: str
+}
+
+/// The flags of a help text (the `Options:` table printed by `--help`), plus `--help`.
+pub fn parse_flags(help_text: str) -> List[Flag] {
+    let out: List[Flag] = []
+    for raw in help_text.lines() {
+        let line = raw.trim()
+        if !line.starts_with("-") {
+            continue
+        }
+        let (left, right) = match line.split_once("  ") {
+            some(p) => p
+            none    => (line, "")
+        }
+        let mut f = Flag { name: "", short: "", takes_value: false, help: right.trim() }
+        for tok in left.split(" ") {
+            let t = tok.trim_matches(",")
+            if t.starts_with("--") {
+                f.name = t.get(2..t.len()) or ""
+            } else if t.starts_with("-") && t.len() == 2 {
+                f.short = t
+            } else if t.starts_with("<") {
+                f.takes_value = true
+            }
+        }
+        if !f.name.is_empty() {
+            out.push(f)
+        }
+    }
+    if !out.any(fn(f) => f.name == "help") {
+        out.push(Flag { name: "help", short: "-h", takes_value: false, help: "Show the help" })
+    }
+    return out
+}
+
+/// The fixed values of a flag, empty when it is free text.
+pub fn values_of(flag: str) -> List[str] {
+    return match flag {
+        "wire"            => ["openai", "anthropic"]
+        "edit-mode"       => ["hashline", "replace"]
+        "tools"           => ["lean", "full"]
+        "permission-mode" => ["default", "accept_edits", "plan", "bypass", "smart"]
+        "advisor-every"   => ["final", "turn", "tool_batch"]
+        "format"          => ["md", "html", "jsonl"]
+        _                 => []
+    }
+}
+
+/// Flags whose value is a path.
+fn is_path_flag(flag: str) -> bool => ["cwd", "image", "output-schema", "out"].contains(flag)
+
+fn names(flags: List[Flag]) -> List[str] {
+    let out: List[str] = []
+    for f in flags {
+        out.push("--{f.name}")
+        if !f.short.is_empty() {
+            out.push(f.short)
+        }
+    }
+    return out
+}
+
+fn one_line(s: str) -> str {
+    let t = s.replace("\n", " ").replace("'", "").replace("[", "(").replace("]", ")")
+    return t.replace("`", "").replace("\"", "").replace("$", "")
+}
+
+fn bash(flags: List[Flag]) -> str {
+    let value_cases = StrBuilder()
+    for f in flags {
+        if !f.takes_value {
+            continue
+        }
+        let pat = if f.short.is_empty() { "--{f.name}" } else { "--{f.name}|{f.short}" }
+        let vals = values_of(f.name)
+        if !vals.is_empty() {
+            value_cases.push(
+                "    {pat}) COMPREPLY=( $(compgen -W \"{vals.join(" ")}\" -- \"$cur\") ); return ;;\n",
+            )
+        } else if is_path_flag(f.name) {
+            value_cases.push("    {pat}) COMPREPLY=( $(compgen -f -- \"$cur\") ); return ;;\n")
+        } else {
+            value_cases.push("    {pat}) return ;;\n")
+        }
+    }
+    let subs = subcommands().map(fn(s) => s.name).join(" ")
+    return r#"# bash completion for mora: source it, or save it as /etc/bash_completion.d/mora
+_mora() {
+  local cur prev
+  cur="${COMP_WORDS[COMP_CWORD]}"
+  prev="${COMP_WORDS[COMP_CWORD-1]}"
+  COMPREPLY=()
+  case "$prev" in
+@VALUES@  esac
+  if [[ "$cur" == -* ]]; then
+    COMPREPLY=( $(compgen -W "@FLAGS@" -- "$cur") )
+    return
+  fi
+  if [ "$COMP_CWORD" -eq 1 ]; then
+    COMPREPLY=( $(compgen -W "@SUBS@" -- "$cur") )
+    return
+  fi
+  case "${COMP_WORDS[1]}" in
+    completions) COMPREPLY=( $(compgen -W "@SHELLS@" -- "$cur") ) ;;
+    sessions) [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=( $(compgen -W "search export" -- "$cur") ) ;;
+    bench) [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=( $(compgen -W "compare" -- "$cur") ) ;;
+    *) COMPREPLY=( $(compgen -f -- "$cur") ) ;;
+  esac
+}
+complete -o default -F _mora mora
+"#.replace("@VALUES@", value_cases.to_str()).replace("@FLAGS@", names(flags).join(" ")).replace("@SUBS@", subs).replace("@SHELLS@", shells().join(" "))
+}
+
+fn zsh(flags: List[Flag]) -> str {
+    let specs = StrBuilder()
+    for f in flags {
+        let h = one_line(f.help)
+        let vals = values_of(f.name)
+        let action = if f.takes_value {
+            if !vals.is_empty() {
+                ":value:({vals.join(" ")})"
+            } else if is_path_flag(f.name) {
+                ":path:_files"
+            } else {
+                ":value:"
+            }
+        } else {
+            ""
+        }
+        specs.push("    '--{f.name}[{h}]{action}' \\\n")
+        if !f.short.is_empty() {
+            specs.push("    '{f.short}[{h}]{action}' \\\n")
+        }
+    }
+    let subs = StrBuilder()
+    for s in subcommands() {
+        subs.push("    '{s.name}:{one_line(s.help)}'\n")
+    }
+    return r#"#compdef mora
+# zsh completion for mora: save it as _mora in a directory of your $fpath
+_mora() {
+  local -a subcommands
+  subcommands=(
+@SUBS@  )
+  _arguments -s \
+@SPECS@    '1: :->sub' '*:: :->rest'
+  case $state in
+    sub) _describe 'subcommand' subcommands ;;
+    rest)
+      case $words[1] in
+        completions) _values 'shell' @SHELLS@ ;;
+        sessions) _values 'action' search export ;;
+        bench) _values 'action' compare ;;
+        *) _files ;;
+      esac ;;
+  esac
+}
+_mora "$@"
+"#.replace("@SUBS@", subs.to_str()).replace("@SPECS@", specs.to_str()).replace("@SHELLS@", shells().join(" "))
+}
+
+fn fish(flags: List[Flag]) -> str {
+    let sb = StrBuilder()
+    sb.push("# fish completion for mora: save it as ~/.config/fish/completions/mora.fish\n")
+    sb.push("complete -c mora -f\n")
+    for s in subcommands() {
+        sb.push(
+            "complete -c mora -n '__fish_use_subcommand' -a {s.name} -d '{one_line(s.help)}'\n",
+        )
+    }
+    for f in flags {
+        let short = if f.short.is_empty() { "" } else { " -s {f.short.get(1..2) or ""}" }
+        let vals = values_of(f.name)
+        let arg = if !f.takes_value {
+            ""
+        } else if !vals.is_empty() {
+            " -x -a '{vals.join(" ")}'"
+        } else if is_path_flag(f.name) {
+            " -r -F"
+        } else {
+            " -r"
+        }
+        sb.push("complete -c mora -l {f.name}{short}{arg} -d '{one_line(f.help)}'\n")
+    }
+    sb.push(
+        "complete -c mora -n '__fish_seen_subcommand_from completions' -a '{shells().join(" ")}'\n",
+    )
+    sb.push("complete -c mora -n '__fish_seen_subcommand_from sessions' -a 'search export'\n")
+    sb.push("complete -c mora -n '__fish_seen_subcommand_from bench' -a 'compare'\n")
+    return sb.to_str()
+}
+
+fn powershell(flags: List[Flag]) -> str {
+    let flag_items = names(flags).map(fn(n) => "'{n}'").join(", ")
+    let subs = subcommands().map(fn(s) => "'{s.name}'").join(", ")
+    let vals = StrBuilder()
+    for f in flags {
+        let v = values_of(f.name)
+        if !v.is_empty() {
+            vals.push("    '--{f.name}' = @({v.map(fn(x) => "'{x}'").join(", ")})\n")
+        }
+    }
+    return r#"# PowerShell completion for mora: add this to your $PROFILE
+Register-ArgumentCompleter -Native -CommandName mora -ScriptBlock {
+  param($wordToComplete, $commandAst, $cursorPosition)
+  $flags = @(@FLAGS@)
+  $subs = @(@SUBS@)
+  $values = @{
+@VALUES@  }
+  $words = $commandAst.CommandElements | ForEach-Object { $_.ToString() }
+  $prev = if ($words.Count -ge 2 -and $wordToComplete -eq '') { $words[-1] } elseif ($words.Count -ge 3) { $words[-2] } else { '' }
+  if ($values.ContainsKey($prev)) { $pool = $values[$prev] }
+  elseif ($wordToComplete -like '-*') { $pool = $flags }
+  elseif ($words.Count -le 2) { $pool = $subs }
+  elseif ($words[1] -eq 'completions') { $pool = @(@SHELLS@) }
+  elseif ($words[1] -eq 'sessions') { $pool = @('search', 'export') }
+  else { $pool = @() }
+  $pool | Where-Object { $_ -like "$wordToComplete*" } | ForEach-Object {
+    [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_)
+  }
+}
+"#.replace("@FLAGS@", flag_items).replace("@SUBS@", subs).replace("@VALUES@", vals.to_str()).replace("@SHELLS@", shells().map(fn(s) => "'{s}'").join(", "))
+}
+
+/// The script of `shell` for the flags of `help_text`.
+pub fn script(shell: str, help_text: str) -> Result[str] {
+    let flags = parse_flags(help_text)
+    return match shell {
+        "bash"       => ok(bash(flags))
+        "zsh"        => ok(zsh(flags))
+        "fish"       => ok(fish(flags))
+        "powershell" => ok(powershell(flags))
+        _            => err("unknown shell `{shell}` (use {shells().join(", ")})")
+    }
+}
+
+const SAMPLE = "Usage: mora [OPTIONS]\n\nOptions:\n  -p, --prompt <VALUE>   Prompt to run\n      --wire <VALUE>     openai or anthropic\n  -c, --continue         Resume the latest session\n      --cwd <VALUE>      Working directory\n      --max-steps <INT>  Stop after [default: 50]\n"
+
+test "the flags come from the help table: names, short forms, values" {
+    let fs = parse_flags(SAMPLE)
+    assert_eq(fs.len(), 6)
+    assert_eq(fs[0].name, "prompt")
+    assert_eq(fs[0].short, "-p")
+    assert(fs[0].takes_value)
+    assert_eq(fs[2].name, "continue")
+    assert(!fs[2].takes_value)
+    assert_eq(fs[4].name, "max-steps")
+    assert(fs[4].takes_value)
+    assert_eq(fs[5].name, "help")
+}
+
+test "every script lists the subcommands and the flags" {
+    for sh in shells() {
+        let s = script(sh, SAMPLE).expect("script")
+        for sub in ["models", "review", "sessions", "completions", "bench"] {
+            assert(s.contains(sub), "{sh} lacks {sub}")
+        }
+        for fl in ["prompt", "wire", "continue", "max-steps", "cwd"] {
+            assert(s.contains(fl), "{sh} lacks {fl}")
+        }
+        assert(!s.contains("@FLAGS@") && !s.contains("@SUBS@") && !s.contains("@SPECS@"), sh)
+    }
+}
+
+test "the bash script completes values of --wire and paths of --cwd" {
+    let s = script("bash", SAMPLE).expect("script")
+    assert(s.contains("--wire) COMPREPLY=( $(compgen -W \"openai anthropic\""))
+    assert(s.contains("--cwd) COMPREPLY=( $(compgen -f"))
+    assert(s.contains("complete -o default -F _mora mora"))
+}
+
+test "zsh, fish and powershell scripts have their shell's syntax" {
+    assert(script("zsh", SAMPLE).expect("z").starts_with("#compdef mora"))
+    assert(
+        script("zsh", SAMPLE)
+            .expect("z")
+            .contains("'--wire[openai or anthropic]:value:(openai anthropic)'"),
+    )
+    assert(
+        script("fish", SAMPLE)
+            .expect("f")
+            .contains("complete -c mora -l prompt -s p -r -d 'Prompt to run'"),
+    )
+    assert(
+        script("powershell", SAMPLE)
+            .expect("p")
+            .contains("Register-ArgumentCompleter -Native -CommandName mora"),
+    )
+}
+
+test "an unknown shell is an error that names the shells" {
+    let e = script("tcsh", SAMPLE)
+    assert(e.is_err())
+    assert(e.err().expect("error").message().contains("bash, zsh, fish, powershell"))
+}

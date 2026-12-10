@@ -1,0 +1,299 @@
+/// Archives for the `read` tool: `.zip`, `.jar`, `.whl`, `.tar`, `.tar.gz` and `.tgz` are listed,
+/// and one entry can be read as text with `archive.zip!inner/file.txt`. Nothing is ever written
+/// to disk, and names that could climb out of a folder (absolute, `..`, drive letters, backslashes)
+/// are refused.
+import fs
+import gzip
+import str
+import zip
+
+/// Largest entry shown, and largest archive opened (after gunzip, for `.tar.gz`), in bytes.
+pub const MAX_ENTRY = 10000000
+pub const MAX_ARCHIVE = 200000000
+
+/// Most entries listed.
+pub const MAX_LISTED = 500
+
+/// Most entries read from an archive's directory; past it the listing says it is cut.
+pub const MAX_ENTRIES = 10000
+
+pub enum Kind {
+    Zip
+    Tar
+    TarGz
+}
+
+/// One file or folder of an archive.
+pub struct Entry {
+    pub name: str
+    pub size: int
+    pub is_dir: bool
+}
+
+/// The kind of archive a file name says, or none.
+pub fn kind_of(name: str) -> Kind? {
+    let n = name.to_lower()
+    if n.ends_with(".zip") || n.ends_with(".jar") || n.ends_with(".whl") || n.ends_with(".war") {
+        return some(Kind.Zip)
+    }
+    if n.ends_with(".tar.gz") || n.ends_with(".tgz") {
+        return some(Kind.TarGz)
+    }
+    if n.ends_with(".tar") {
+        return some(Kind.Tar)
+    }
+    return none
+}
+
+/// Splits `archive.zip!inner/file` into the archive path and the entry; a path without `!` after
+/// an archive name is all archive.
+pub fn split_path(p: str) -> (str, str?) {
+    let at = p.rfind("!") or return (p, none)
+    let head = p[0..at]
+    if kind_of(head).is_none() {
+        return (p, none)
+    }
+    return (head, some(p[at + 1..p.len()]))
+}
+
+/// Why an entry name must not be read: absolute, has a `..` part, a backslash or a drive letter.
+pub fn unsafe_name(name: str) -> str? {
+    if name.is_empty() {
+        return some("empty name")
+    }
+    if name.starts_with("/") || name.contains("\\") || name.contains("\u{0}") {
+        return some("absolute path or backslash")
+    }
+    if name.len() >= 2 && name[1..2] == ":" {
+        return some("drive letter")
+    }
+    for part in name.split("/") {
+        if part == ".." {
+            return some("`..` part")
+        }
+    }
+    return none
+}
+
+fn c_string(b: Bytes) -> str {
+    let end = b.find(Bytes([0])) or b.len()
+    return b[0..end].to_str_lossy()
+}
+
+fn octal(b: Bytes) -> int {
+    let mut v = 0
+    for x in b.iter() {
+        let d = int(x)
+        if d >= 48 && d <= 55 {
+            v = v * 8 + (d - 48)
+        } else if v > 0 || d == 32 || d == 0 {
+            if v > 0 {
+                break
+            }
+        }
+    }
+    return v
+}
+
+/// A tar size field: octal text, or (a first byte with the high bit set) a big-endian number in
+/// the rest of the field ("base-256", for sizes the octal digits cannot hold). A negative or
+/// absurdly large number is -1.
+pub fn tar_size(b: Bytes) -> int {
+    if b.len() == 0 || (int(b[0]) & 128) == 0 {
+        return octal(b)
+    }
+    if (int(b[0]) & 64) != 0 {
+        return -1
+    }
+    let mut v = int(b[0]) & 63
+    for i in 1..b.len() {
+        if v > 4398046511103 {
+            return -1
+        }
+        v = v * 256 + int(b[i])
+    }
+    return v
+}
+
+/// A pax header's `path=` value.
+fn pax_path(body: Bytes) -> str? {
+    for line in body.to_str_lossy().split("\n") {
+        if let some(at) = line.find(" path=") {
+            return some(line[at + 6..line.len()])
+        }
+    }
+    return none
+}
+
+/// What a tar entry is: its name, size and where its data starts.
+struct Header {
+    entry: Entry
+    data_at: int
+}
+
+/// The entries of the tar stream `data` with where each one's data starts.
+fn tar_headers(data: Bytes) -> Result[List[Header], str] {
+    let out: List[Header] = []
+    let mut o = 0
+    let mut long_name: str? = none
+    while o + 512 <= data.len() {
+        let block = data[o..o + 512]
+        if block[0] == 0 {
+            break
+        }
+        let size = tar_size(block[124..136])
+        if size < 0 {
+            return err("the tar archive has an entry with an invalid size")
+        }
+        let flag = int(block[156])
+        let mut name = c_string(block[0..100])
+        if block[257..262] == "ustar".to_bytes() {
+            let prefix = c_string(block[345..500])
+            if !prefix.is_empty() {
+                name = "{prefix}/{name}"
+            }
+        }
+        let body_at = o + 512
+        if body_at + size > data.len() && flag != 53 {
+            return err("the tar archive is cut short")
+        }
+        if flag == 76 {
+            long_name = some(c_string(data[body_at..body_at + size]))
+        } else if flag == 120 {
+            if let some(p) = pax_path(data[body_at..body_at + size]) {
+                long_name = some(p)
+            }
+        } else if flag == 103 {} else {
+            let shown = long_name or name
+            long_name = none
+            let is_dir = flag == 53 || shown.ends_with("/")
+            out.push(
+                Header {
+                    entry: Entry { name: shown, size: size, is_dir: is_dir },
+                    data_at: body_at,
+                },
+            )
+        }
+        o = body_at + ((size + 511) / 512) * 512
+    }
+    return ok(out)
+}
+
+fn load(full: str, kind: Kind) -> Result[Bytes, str] {
+    let st = fs.stat(full) or |e| {
+        return err("Cannot read `{full}`: {e.message()}")
+    }
+    if st.size > MAX_ARCHIVE {
+        return err("the archive is {st.size} bytes; at most {MAX_ARCHIVE} are opened")
+    }
+    let raw = fs.read_bytes(full) or |e| {
+        return err("Cannot read `{full}`: {e.message()}")
+    }
+    if kind == Kind.TarGz {
+        return gzip.decompress_up_to(raw, MAX_ARCHIVE)
+            .map_err(fn(e) => "cannot gunzip the archive: {e.message()}")
+    }
+    return ok(raw)
+}
+
+/// The entries of the archive at `full`.
+pub fn list(full: str, kind: Kind) -> Result[List[Entry], str] {
+    if kind == Kind.Zip {
+        let st = fs.stat(full) or |e| {
+            return err("Cannot read `{full}`: {e.message()}")
+        }
+        if st.size > MAX_ARCHIVE {
+            return err("the archive is {st.size} bytes; at most {MAX_ARCHIVE} are opened")
+        }
+        let es = zip.list_file(full) or |e| {
+            return err("cannot open the zip archive: {e.message()}")
+        }
+        let kept = if es.len() > MAX_ENTRIES { es[0..MAX_ENTRIES] } else { es }
+        return ok(kept.map(fn(e) => Entry { name: e.name, size: e.size, is_dir: e.is_dir }))
+    }
+    let data = load(full, kind)?
+    let hs = tar_headers(data)?
+    let kept = if hs.len() > MAX_ENTRIES { hs[0..MAX_ENTRIES] } else { hs }
+    return ok(kept.map(fn(h) => h.entry))
+}
+
+/// The listing text for `entries` of the archive shown as `shown`.
+pub fn render_list(shown: str, entries: List[Entry]) -> str {
+    let sb = StrBuilder()
+    let mut total = 0
+    let mut files = 0
+    for e in entries {
+        if !e.is_dir {
+            total += e.size
+            files += 1
+        }
+    }
+    sb.push("{shown}: {files} files, {total} bytes uncompressed\n")
+    let mut n = 0
+    for e in entries {
+        if n >= MAX_LISTED {
+            sb.push("[{entries.len() - n} more entries not shown]\n")
+            break
+        }
+        n += 1
+        let flag = if unsafe_name(e.name).is_some() { "  [unsafe name: not readable]" } else { "" }
+        if e.is_dir {
+            sb.push("{e.name}{if e.name.ends_with("/") { "" } else { "/" }}\n")
+        } else {
+            sb.push("{e.name}  ({e.size} bytes){flag}\n")
+        }
+    }
+    if entries.len() >= MAX_ENTRIES {
+        sb.push("[only the first {MAX_ENTRIES} entries were read; the archive may have more]\n")
+    }
+    sb.push("[read one with path=\"{shown}!<entry>\"]\n")
+    return sb.to_str()
+}
+
+/// The bytes of the entry `name` of the archive at `full`, at most `MAX_ENTRY`.
+pub fn read_entry(full: str, kind: Kind, name: str) -> Result[Bytes, str] {
+    if let some(why) = unsafe_name(name) {
+        return err("refusing the entry name `{name}` ({why})")
+    }
+    if kind == Kind.Zip {
+        let st = fs.stat(full) or |e| {
+            return err("Cannot read `{full}`: {e.message()}")
+        }
+        if st.size > MAX_ARCHIVE {
+            return err("the archive is {st.size} bytes; at most {MAX_ARCHIVE} are opened")
+        }
+        let got = zip.read_file_up_to(full, name, MAX_ENTRY) or |e| {
+            if e.as[zip.Error]() == some(zip.Error.TooLarge) {
+                return err("the entry `{name}` is larger than {MAX_ENTRY} bytes")
+            }
+            if e.as[zip.Error]() == some(zip.Error.NotFound) {
+                return err(
+                    "no entry `{name}` in the archive (list it without `!` to see the names)",
+                )
+            }
+            return err("cannot read the entry `{name}`: {e.message()}")
+        }
+        return ok(got)
+    }
+    let data = load(full, kind)?
+    let hs = tar_headers(data)?
+    let want = name.trim_end_matches("/")
+    for h in hs {
+        if h.entry.name.trim_start_matches("./") == want.trim_start_matches("./")
+            && !h.entry.is_dir {
+            if h.entry.size > MAX_ENTRY {
+                return err(
+                    "the entry `{name}` is {h.entry.size} bytes; at most {MAX_ENTRY} are shown",
+                )
+            }
+            return ok(data[h.data_at..h.data_at + h.entry.size])
+        }
+    }
+    return err("no entry `{name}` in the archive (list it without `!` to see the names)")
+}
+
+/// Whether `data` looks like binary content (a NUL byte early on).
+pub fn is_binary(data: Bytes) -> bool {
+    let head = if data.len() > 8000 { data[0..8000] } else { data }
+    return head.contains(Bytes([0]))
+}

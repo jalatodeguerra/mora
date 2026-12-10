@@ -1,0 +1,362 @@
+/// Merge conflict help: finds the conflict hunks of a file (`<<<<<<<`, optional diff3
+/// `|||||||`, `=======`, `>>>>>>>`), lists them for `read`, and resolves one with
+/// `resolve_conflict`. Everything except the tool itself is pure.
+import fs
+import json
+import process
+import agent.tool
+import tools.support
+import util.abort
+import util.linediff
+import tools.readhelp
+
+/// One conflict hunk. Line numbers are 0-based indexes into the file's lines.
+pub struct Hunk {
+    /// The `<<<<<<<` line.
+    pub start: int
+    /// The `=======` line.
+    pub mid: int
+    /// The `>>>>>>>` line.
+    pub end: int
+    /// Whether the hunk has a diff3 base section (`|||||||`).
+    pub has_base: bool
+    pub ours_label: str = ""
+    pub theirs_label: str = ""
+    pub ours: List[str] = []
+    pub base: List[str] = []
+    pub theirs: List[str] = []
+}
+
+fn bare(l: str) -> str => l.trim_end()
+
+fn is_mark(l: str, c: char) -> bool {
+    let t = bare(l)
+    let m = "{c}".repeat(7)
+    return t == m || t.starts_with("{m} ")
+}
+
+fn label_of(l: str) -> str => bare(l).get(7..bare(l).len()) or ""
+
+/// Whether `text` may contain a conflict (a cheap check before parsing).
+pub fn may_conflict(text: str) -> bool => text.contains("<<<<<<<") && text.contains(">>>>>>>")
+
+/// The hunks of `text`, in order. A start marker without its end, or interrupted by another start
+/// marker, is not a hunk.
+pub fn parse(text: str) -> List[Hunk] {
+    let out: List[Hunk] = []
+    if !may_conflict(text) {
+        return out
+    }
+    let lines = text.split("\n")
+    let mut i = 0
+    while i < lines.len() {
+        if !is_mark(lines[i], '<') {
+            i += 1
+            continue
+        }
+        let mut h = Hunk {
+            start: i,
+            mid: -1,
+            end: -1,
+            has_base: false,
+            ours_label: label_of(lines[i]),
+        }
+        // 0: ours, 1: base, 2: theirs
+        let mut part = 0
+        let mut j = i + 1
+        let mut closed = false
+        while j < lines.len() {
+            let l = lines[j]
+            if is_mark(l, '<') {
+                break
+            }
+            if part == 0 && is_mark(l, '|') {
+                part = 1
+                h.has_base = true
+            } else if part < 2 && is_mark(l, '=') {
+                part = 2
+                h.mid = j
+            } else if part == 2 && is_mark(l, '>') {
+                h.end = j
+                h.theirs_label = label_of(l)
+                closed = true
+                break
+            } else if part == 0 {
+                h.ours.push(l)
+            } else if part == 1 {
+                h.base.push(l)
+            } else {
+                h.theirs.push(l)
+            }
+            j += 1
+        }
+        if closed {
+            out.push(h)
+            i = j + 1
+        } else {
+            i = if j > i { j } else { i + 1 }
+        }
+    }
+    return out
+}
+
+/// The note `read` appends to a file with conflicts: the hunks, numbered. Empty without any.
+pub fn summary(text: str) -> str {
+    let hs = parse(text)
+    if hs.is_empty() {
+        return ""
+    }
+    let sb = StrBuilder()
+    sb.push(
+        "\n[merge conflicts: {hs.len()} hunk(s). Resolve one with resolve_conflict {{path, hunk: N, take: ours|theirs|base|both|custom, text?}}; numbers shift as hunks are resolved]\n",
+    )
+    for (k, h) in hs.iter().enumerate() {
+        let base = if h.has_base { ", base {h.base.len()} lines" } else { "" }
+        sb.push(
+            "hunk {k + 1}: lines {h.start + 1}-{h.end + 1}, ours{label(h.ours_label)} {h.ours.len()} lines, theirs{label(h.theirs_label)} {h.theirs.len()} lines{base}\n",
+        )
+    }
+    return sb.to_str()
+}
+
+fn label(l: str) -> str => if l.trim().is_empty() { "" } else { " ({l.trim()})" }
+
+/// What replaces hunk `h` for `take`.
+fn replacement(h: Hunk, take: str, custom: str?, crlf: bool) -> Result[List[str]] {
+    return match take {
+        "ours"   => ok(h.ours)
+        "theirs" => ok(h.theirs)
+        "both" => {
+            let both = h.ours.clone()
+            for l in h.theirs {
+                both.push(l)
+            }
+            ok(both)
+        }
+        "base" => {
+            if !h.has_base {
+                err(
+                    "this hunk has no base section (the file was not merged with merge.conflictStyle=diff3); take ours, theirs, both or custom",
+                )
+            } else {
+                ok(h.base)
+            }
+        }
+        "custom" => {
+            let t = custom or return err("take \"custom\" needs `text`")
+            let body = if t.ends_with("\n") { t[0..t.len() - 1] } else { t }
+            let ls: List[str] = []
+            if !(body.is_empty() && t.is_empty()) {
+                for l in body.split("\n") {
+                    ls.push(if crlf && !l.ends_with("\r") { "{l}\r" } else { l })
+                }
+            }
+            ok(ls)
+        }
+        other => err("unknown take `{other}` (use ours, theirs, base, both or custom)")
+    }
+}
+
+/// `text` with hunk `n` (1-based) resolved by `take`; also the number of hunks left.
+pub fn resolve(text: str, n: int, take: str, custom: str?) -> Result[(str, int)] {
+    let hs = parse(text)
+    if hs.is_empty() {
+        return err("no conflict markers in this file")
+    }
+    if n < 1 || n > hs.len() {
+        return err("no hunk {n}: the file has {hs.len()} conflict hunk(s)")
+    }
+    let h = hs[n - 1]
+    let lines = text.split("\n")
+    let crlf = lines.len() > 0 && lines[h.start].ends_with("\r")
+    let repl = replacement(h, take, custom, crlf)?
+    let out: List[str] = []
+    for i in 0..h.start {
+        out.push(lines[i])
+    }
+    for l in repl {
+        out.push(l)
+    }
+    for i in (h.end + 1)..lines.len() {
+        out.push(lines[i])
+    }
+    return ok((out.join("\n"), hs.len() - 1))
+}
+
+/// Files with unresolved conflicts, from `git diff --name-only --diff-filter=U` in `cwd`.
+pub fn conflicted_files(cwd: str) -> Result[List[str]] {
+    let mut o = process.options()
+    o.cwd = some(cwd)
+    o.env["GIT_TERMINAL_PROMPT"] = "0"
+    let exe = readhelp.find("git") or return err("git was not found on PATH")
+    let r = match process.run_with(exe, ["diff", "--name-only", "--diff-filter=U"], o) {
+        ok(r)  => r
+        err(e) => return err("cannot run git: {e.message()}")
+    }
+    if r.status != 0 {
+        return err("not a git repository, or git failed: {r.stderr.trim()}")
+    }
+    let out: List[str] = []
+    for l in r.stdout.lines() {
+        if !l.trim().is_empty() {
+            out.push(l.trim())
+        }
+    }
+    return ok(out)
+}
+
+/// `resolve_conflict`: resolves one merge conflict hunk of a file.
+pub class ResolveConflictTool {}
+
+impl tool.Tool for ResolveConflictTool {
+    fn name(self) -> str => "resolve_conflict"
+
+    fn sequential(self) -> bool => true
+
+    fn description(self) -> str {
+        return "Resolve one merge conflict hunk in a file. `read` lists the hunks of a file with conflict markers, numbered. take: ours, theirs, base (diff3 files), both (ours then theirs) or custom (your `text`). Hunks are renumbered after each resolution, so resolve from the last one to the first to keep the numbers."
+    }
+
+    fn schema(self) -> json.Value {
+        return support.object_schema(
+            [
+                support.req("path", "string", "File with conflict markers"),
+                support.req("hunk", "integer", "Hunk number, 1-based, as `read` lists them"),
+                support.req("take", "string", "ours, theirs, base, both or custom"),
+                support.opt("text", "string", "With take=custom: the text that replaces the hunk"),
+            ],
+        )
+    }
+
+    fn run(self, args: json.Value, ctx: tool.ToolContext) -> Result[tool.ToolResult] {
+        let p = support.arg_str(args, "path") or |r| {
+            return ok(r)
+        }
+        let take = support.arg_str(args, "take") or |r| {
+            return ok(r)
+        }
+        let n = support.arg_int(args, "hunk") or {
+            return ok(tool.ToolResult.error("Missing or non-integer argument `hunk`."))
+        }
+        let full = support.resolve(ctx.cwd, p)
+        let text = match fs.read(full) {
+            ok(t)  => t
+            err(e) => return ok(tool.ToolResult.error("Cannot read `{p}`: {e.message()}"))
+        }
+        let (edited, left) = match resolve(text, n, take, jsonx_str(args, "text")) {
+            ok(r)  => r
+            err(e) => return ok(tool.ToolResult.error("Cannot resolve in `{p}`: {e.message()}"))
+        }
+        let updated = match support.restore_masked(text, edited, ctx.redact) {
+            ok(t)    => t
+            err(msg) => return ok(tool.ToolResult.error("Cannot resolve in `{p}`: {msg}"))
+        }
+        ctx.before_write(full)
+        fs.write(full, updated) or |e| {
+            return ok(tool.ToolResult.error("Cannot write `{p}`: {e.message()}"))
+        }
+        let rest = if left == 0 {
+            "No conflict markers remain."
+        } else {
+            "{left} conflict hunk(s) remain."
+        }
+        return ok(
+            tool.ToolResult.with_diff(
+                "Resolved hunk {n} of {p} (took {take}). {rest}",
+                linediff.unified(text, updated, 2),
+            ),
+        )
+    }
+}
+
+fn jsonx_str(args: json.Value, name: str) -> str? => args.get(name)?.as_str()
+
+const PLAIN = "a\n<<<<<<< HEAD\nours1\nours2\n=======\ntheirs1\n>>>>>>> feature\nmid\n<<<<<<< HEAD\nx\n=======\ny\n>>>>>>> feature\nz\n"
+const DIFF3 = "<<<<<<< HEAD\nours\n||||||| base\nbase1\nbase2\n=======\ntheirs\n>>>>>>> topic\n"
+
+test "plain conflicts are found with their sections and labels" {
+    let hs = parse(PLAIN)
+    assert_eq(hs.len(), 2)
+    assert_eq(hs[0].start, 1)
+    assert_eq(hs[0].end, 6)
+    assert_eq(hs[0].ours, ["ours1", "ours2"])
+    assert_eq(hs[0].theirs, ["theirs1"])
+    assert(!hs[0].has_base)
+    assert_eq(hs[0].ours_label, " HEAD")
+    assert_eq(hs[1].theirs, ["y"])
+}
+
+test "diff3 conflicts carry the base" {
+    let hs = parse(DIFF3)
+    assert_eq(hs.len(), 1)
+    assert(hs[0].has_base)
+    assert_eq(hs[0].base, ["base1", "base2"])
+    assert_eq(hs[0].theirs, ["theirs"])
+    assert_eq(resolve(DIFF3, 1, "base", none).expect("base").0, "base1\nbase2\n")
+}
+
+test "no markers, an unterminated start and look-alikes are not conflicts" {
+    assert_eq(parse("plain\ntext\n").len(), 0)
+    assert_eq(parse("<<<<<<< HEAD\nours\n=======\ntheirs\n").len(), 0)
+    assert_eq(parse("title\n=======\nmore\n").len(), 0)
+    assert_eq(parse("<<<<<<<<< not\n=======\n>>>>>>>>\n").len(), 0)
+    // a start marker interrupted by a new one: only the complete hunk counts
+    let hs = parse("<<<<<<< a\nlost\n<<<<<<< b\nok\n=======\nno\n>>>>>>> b\n")
+    assert_eq(hs.len(), 1)
+    assert_eq(hs[0].ours, ["ok"])
+}
+
+test "the summary numbers the hunks for read" {
+    let s = summary(PLAIN)
+    assert(s.contains("2 hunk(s)"))
+    assert(s.contains("hunk 1: lines 2-7, ours (HEAD) 2 lines, theirs (feature) 1 lines"))
+    assert(s.contains("hunk 2: lines 9-13"))
+    assert_eq(summary("nothing\n"), "")
+}
+
+test "resolving takes ours, theirs, both or custom text and counts what is left" {
+    assert_eq(resolve(PLAIN, 1, "ours", none).expect("o").0.split("\n")[1], "ours1")
+    let t = resolve(PLAIN, 1, "theirs", none).expect("t")
+    assert_eq(t.1, 1)
+    assert(t.0.contains("a\ntheirs1\nmid\n<<<<<<< HEAD"))
+    let b = resolve(PLAIN, 2, "both", none).expect("b")
+    assert(b.0.contains("mid\nx\ny\nz\n"))
+    let c = resolve(PLAIN, 1, "custom", some("merged\n")).expect("c")
+    assert(c.0.starts_with("a\nmerged\nmid\n"))
+    let gone = resolve(PLAIN, 1, "custom", some("")).expect("empty")
+    assert(gone.0.starts_with("a\nmid\n"))
+    assert_eq(resolve(DIFF3, 1, "both", none).expect("diff3").1, 0)
+}
+
+test "bad requests are errors that say what is wrong" {
+    assert(resolve(PLAIN, 3, "ours", none).is_err())
+    assert(resolve(PLAIN, 0, "ours", none).is_err())
+    assert(resolve(PLAIN, 1, "base", none).is_err())
+    assert(resolve(PLAIN, 1, "custom", none).is_err())
+    assert(resolve(PLAIN, 1, "mine", none).is_err())
+    assert(resolve("clean\n", 1, "ours", none).is_err())
+}
+
+test "CRLF files keep their line endings, also in custom text" {
+    let crlf = "<<<<<<< HEAD\r\nours\r\n=======\r\ntheirs\r\n>>>>>>> t\r\nend\r\n"
+    assert_eq(parse(crlf).len(), 1)
+    assert_eq(resolve(crlf, 1, "theirs", none).expect("t").0, "theirs\r\nend\r\n")
+    assert_eq(resolve(crlf, 1, "custom", some("a\nb")).expect("c").0, "a\r\nb\r\nend\r\n")
+}
+
+test "the tool rewrites the file and reports the diff and what remains" {
+    let dir = fs.make_temp_dir("mora-conf-").expect("tmp")
+    defer fs.remove_tree(dir)
+    fs.write("{dir}/f.txt", PLAIN).expect("w")
+    let t = ResolveConflictTool {}
+    let o = json.parse(r#"{"path":"f.txt","hunk":2,"take":"theirs"}"#).expect("json")
+    let r = t.run(o, tool.ToolContext { cwd: dir, abort: abort.Abort.new() }).expect("run")
+    assert(!r.is_error)
+    assert(r.content.contains("1 conflict hunk(s) remain"))
+    assert(r.diff.contains("-x") && r.diff.contains("-<<<<<<< HEAD"))
+    assert(fs.read("{dir}/f.txt").expect("r").contains("mid\ny\nz\n"))
+    let bad = json.parse(r#"{"path":"f.txt","hunk":9,"take":"theirs"}"#).expect("json")
+    assert(
+        t.run(bad, tool.ToolContext { cwd: dir, abort: abort.Abort.new() }).expect("run").is_error,
+    )
+}

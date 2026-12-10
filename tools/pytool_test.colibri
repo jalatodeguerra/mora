@@ -525,6 +525,20 @@ test "find_interpreter searches only absolute PATH entries" {
     assert_eq(pykernel.find_interpreter_with("./python3", false, "", has), some("./python3"))
 }
 
+test "on Windows only .exe interpreters are found, python before python3" {
+    let files = ["C:/py/python.cmd", "C:/py/python3.bat", "C:/b/python3.exe", "C:/b/python.exe"]
+    let has = fn(p: str) => files.contains(p)
+    assert_eq(
+        pykernel.find_interpreter_with("", true, "C:\\py;C:\\b", has),
+        some("C:/b/python.exe"),
+    )
+    assert_eq(
+        pykernel.find_interpreter_with("python3", true, "C:\\py;C:\\b", has),
+        some("C:/b/python3.exe"),
+    )
+    assert_eq(pykernel.find_interpreter_with("", true, "C:\\py", has), none)
+}
+
 test "an abort interrupts the running cell" {
     let py = interpreter() or return
     let dir = scratch()

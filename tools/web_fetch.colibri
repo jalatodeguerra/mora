@@ -5,6 +5,8 @@ import time
 import url
 import agent.tool
 import tools.html
+import tools.site_all
+import tools.site
 import tools.support
 import util.netguard
 
@@ -20,16 +22,29 @@ pub const MAX_BODY_BYTES = 5000000
 /// Fetches a web page or text resource. Hosts that are loopback, private, link-local or cloud
 /// metadata addresses are refused (also after each redirect) unless `allow_private` is set
 /// (`web_fetch.allow_private` in config.json); see `util.netguard` for what is and is not caught.
+///
+/// For well-known sites (GitHub, npm, PyPI, crates.io, arXiv, Stack Exchange, Reddit, Hacker News)
+/// the API or a clean endpoint is read instead of the HTML (`tools.sites`); `sites` turns that
+/// off (`web_fetch.sites` in config.json). Any failure falls back to the plain fetch.
 pub class WebFetchTool {
     pub allow_private: bool = false
+    pub sites: bool = true
+    /// Tests: every site API call goes to `{site_base}/{site}/...` instead of the real host.
+    pub site_base: str = ""
+    /// Tests: a GitHub token for the site handlers (`none` reads `GITHUB_TOKEN` / `GH_TOKEN`).
+    pub site_token: str? = none
 }
 
 /// `tools` with `web_fetch` allowed (or not) to reach private addresses.
-pub fn configure(tools: List[tool.Tool], allow_private: bool) -> List[tool.Tool] {
+pub fn configure(
+    tools: List[tool.Tool],
+    allow_private: bool,
+    sites: bool = true,
+) -> List[tool.Tool] {
     let out: List[tool.Tool] = []
     for t in tools {
         if t.name() == "web_fetch" {
-            out.push(WebFetchTool { allow_private: allow_private })
+            out.push(WebFetchTool { allow_private: allow_private, sites: sites })
         } else {
             out.push(t)
         }
@@ -79,6 +94,20 @@ pub fn check_url(u: str) -> Result[str] {
     return ok(u.trim())
 }
 
+fn host_of(u: str) -> str {
+    let p = url.parse(u) or return ""
+    return p.host or ""
+}
+
+/// Whether credentials sent to `from` may go on to `to` (a redirect): same scheme, host and port.
+pub fn same_origin(from: str, to: str) -> bool {
+    let a = url.parse(from) or return false
+    let b = url.parse(to) or return false
+    return a.scheme == b.scheme
+        && (a.host or "").to_lower() == (b.host or "").to_lower()
+        && a.port == b.port
+}
+
 /// The most redirects `fetch` follows.
 const MAX_HOPS = 10
 
@@ -90,6 +119,7 @@ pub fn fetch(
     timeout: float,
     max_bytes: int,
     guard: fn(str) -> str? = fn(x) => none,
+    extra: Map[str, str] = Map[str, str](),
 ) -> Result[Fetched] {
     let client = http.client()
     client.set_timeout(timeout)
@@ -98,6 +128,11 @@ pub fn fetch(
     let opts = http.options()
     opts.headers["User-Agent"] = "mora-web-fetch/0.1"
     opts.headers["Accept"] = "text/html,text/markdown,text/plain,application/json;q=0.9,*/*;q=0.5"
+    // `extra` headers (an API token) are sent to the host asked for, never to another one that a
+    // redirect leads to
+    for (k, v) in extra {
+        opts.headers[k] = v
+    }
     let started = time.now()
     let mut target = u
     let mut hops = 0
@@ -115,6 +150,11 @@ pub fn fetch(
         }
         target = next
         hops += 1
+        if !extra.is_empty() && !same_origin(u, next) {
+            for (k, _) in extra {
+                opts.headers.remove(k)
+            }
+        }
         resp = client.request_stream("GET", target, opts)?
     }
     defer resp.body.close()
@@ -145,6 +185,51 @@ pub fn fetch(
             cut: cut,
         },
     )
+}
+
+/// The page at `u` for `tool`: the text a site handler (`tools.site_all`) read from an API when one
+/// knows the URL and succeeds, else the plain GET of `u`. Every request a handler makes goes
+/// through `guard` (the private-address rule and the WebFetch permission rules), which therefore
+/// judges the API host as well as the URL the model asked for; a request it refuses fails the
+/// handler and the plain fetch runs instead.
+fn fetch_any(
+    tool: WebFetchTool,
+    u: str,
+    timeout: float,
+    guard: fn(str) -> str?,
+) -> Result[Fetched] {
+    if tool.sites {
+        let env = site.Env {
+            get: fn(api, headers) {
+                check_url(api)?
+                if let some(why) = guard(api) {
+                    return err("request to {api} refused: {why}")
+                }
+                let f = fetch(api, timeout, MAX_BODY_BYTES, guard, headers)?
+                return ok(
+                    site.Resp {
+                        status: f.status,
+                        content_type: f.content_type,
+                        body: site.body_text(f.body),
+                    },
+                )
+            },
+            base: tool.site_base,
+            token: tool.site_token,
+        }
+        if let some(read) = site_all.read(env, u) {
+            if let ok(text) = read {
+                return ok(
+                    Fetched {
+                        status: 200,
+                        content_type: "text/markdown",
+                        body: text.to_bytes(),
+                    },
+                )
+            }
+        }
+    }
+    return fetch(u, timeout, MAX_BODY_BYTES, guard)
 }
 
 /// What kind of text a content type is.
@@ -229,7 +314,7 @@ pub fn render(u: str, f: Fetched, max_chars: int) -> tool.ToolResult {
             if let some(t) = html.title(text) {
                 heading = "Title: {t}\n"
             }
-            content = html.to_markdown(text)
+            content = html.to_markdown(html.main_content(text))
         }
         Text => {}
         Unsupported => {
@@ -298,47 +383,68 @@ impl tool.Tool for WebFetchTool {
         let raw = support.arg_str(args, "url") or |r| {
             return ok(r)
         }
-        let u = check_url(raw) or |e| {
-            return ok(tool.ToolResult.error("Cannot fetch `{raw}`: {e.message()}"))
-        }
-        let mut max_chars = support.arg_int(args, "max_chars") or DEFAULT_MAX_CHARS
-        if max_chars < 100 {
-            max_chars = 100
-        }
-        if max_chars > MAX_MAX_CHARS {
-            max_chars = MAX_MAX_CHARS
-        }
-        let mut timeout = support.arg_int(args, "timeout") or DEFAULT_TIMEOUT
-        if timeout < 1 {
-            timeout = 1
-        }
-        if timeout > MAX_TIMEOUT {
-            timeout = MAX_TIMEOUT
-        }
-        if ctx.abort.is_aborted() {
-            return ok(tool.ToolResult.error("[aborted]"))
-        }
-        let guard = guard_with(self.allow_private, ctx.url_blocked)
-        if let some(why) = guard_private(self.allow_private, u) {
-            return ok(tool.ToolResult.error("Cannot fetch {u}: {why}"))
-        }
-        let job = go fetch(u, float(timeout), MAX_BODY_BYTES, guard)
-        let token = ctx.abort.on_abort(fn() { job.cancel() })
-        defer ctx.abort.remove(token)
-        let joined = job.join_result()
-        if ctx.abort.is_aborted() {
-            return ok(tool.ToolResult.error("[aborted]"))
-        }
-        let res = match joined {
-            ok(r)  => r
-            err(e) => return ok(tool.ToolResult.error("Fetch of {u} failed: {e.message()}"))
-        }
-        let fetched = match res {
-            ok(f) => f
-            err(e) => {
-                return ok(tool.ToolResult.error("Fetch of {u} failed: {e.message()}"))
-            }
-        }
-        return ok(render(u, fetched, max_chars))
+        return ok(
+            fetch_result(
+                raw,
+                support.arg_int(args, "max_chars"),
+                support.arg_int(args, "timeout"),
+                self.allow_private,
+                ctx,
+                some(self),
+            ),
+        )
     }
+}
+
+/// The whole of `web_fetch` for one URL: checks, private-address guard, fetch in a coroutine
+/// (cancelled on abort) and rendering. `read` calls this for URLs.
+pub fn fetch_result(
+    raw: str,
+    max_chars_arg: int?,
+    timeout_arg: int?,
+    allow_private: bool,
+    ctx: tool.ToolContext,
+    wf: WebFetchTool? = none,
+) -> tool.ToolResult {
+    let u = check_url(raw) or |e| {
+        return tool.ToolResult.error("Cannot fetch `{raw}`: {e.message()}")
+    }
+    let mut max_chars = max_chars_arg or DEFAULT_MAX_CHARS
+    if max_chars < 100 {
+        max_chars = 100
+    }
+    if max_chars > MAX_MAX_CHARS {
+        max_chars = MAX_MAX_CHARS
+    }
+    let mut timeout = timeout_arg or DEFAULT_TIMEOUT
+    if timeout < 1 {
+        timeout = 1
+    }
+    if timeout > MAX_TIMEOUT {
+        timeout = MAX_TIMEOUT
+    }
+    if ctx.abort.is_aborted() {
+        return tool.ToolResult.error("[aborted]")
+    }
+    let guard = guard_with(allow_private, ctx.url_blocked)
+    if let some(why) = guard_private(allow_private, u) {
+        return tool.ToolResult.error("Cannot fetch {u}: {why}")
+    }
+    let t = wf or WebFetchTool { allow_private: allow_private }
+    let job = go fetch_any(t, u, float(timeout), guard)
+    let token = ctx.abort.on_abort(fn() { job.cancel() })
+    defer ctx.abort.remove(token)
+    let joined = job.join_result()
+    if ctx.abort.is_aborted() {
+        return tool.ToolResult.error("[aborted]")
+    }
+    let res = match joined {
+        ok(r)  => r
+        err(e) => return tool.ToolResult.error("Fetch of {u} failed: {e.message()}")
+    }
+    let fetched = match res {
+        ok(f)  => f
+        err(e) => return tool.ToolResult.error("Fetch of {u} failed: {e.message()}")
+    }
+    return render(u, fetched, max_chars)
 }

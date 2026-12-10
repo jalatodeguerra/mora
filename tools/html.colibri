@@ -149,6 +149,20 @@ pub fn title(html: str) -> str? {
     return if t.is_empty() { none } else { some(t) }
 }
 
+/// The inside of the page's `<main>` element when it holds most of the content (at least 500
+/// bytes), else the whole page: documentation sites (MDN, docs.rs) put navigation, sidebars and
+/// footers around `<main>`. The title is read from the whole page.
+pub fn main_content(page: str) -> str {
+    let open_re = regex.compile(r"(?i)<main[\s>]").expect("main pattern")
+    let m = open_re.find(page) or return page
+    let start_tag = text.find_near(page, ">", m.start) or return page
+    let close = page.rfind("</main") or return page
+    if close <= start_tag + 1 || close - start_tag < 500 {
+        return page
+    }
+    return page[start_tag + 1..close]
+}
+
 /// Converter state. A class so the helpers share it.
 class Conv {
     out: StrBuilder = StrBuilder()

@@ -29,6 +29,7 @@ import agent.permbash
 import agent.permpath
 import ai.types
 import util.jsonx
+import util.linediff
 import util.text as textutil
 
 /// How strict the session is.
@@ -170,6 +171,7 @@ fn canonical_tool(t: str) -> str {
         "edit" | "MultiEdit" => "Edit"
         "web_fetch"          => "WebFetch"
         "web_search"         => "WebSearch"
+        "github"             => "Github"
         "task" | "Agent"     => "Task"
         "python"             => "Python"
         "grep"               => "Grep"
@@ -295,7 +297,13 @@ pub class Engine {
     dirs: List[str]
     mora_home: str
     home: str
+    /// Applies a `hashline_edit` patch (its `edits` argument) to a text and gives the result; set
+    /// by the program (the tool lives in a package this one cannot import). `none`: not known.
+    pub hash_patch: fn(str, json.Value) -> str? = fn(t, e) => none
 }
+
+/// What a prompt shows instead of a diff of a file that is too large to compare.
+pub const NO_DIFF_NOTE = "(no diff shown: the file is larger than 2 MB)"
 
 impl Engine {
     pub fn new(s: Settings, mode: Mode, rules: List[Rule]) -> Engine {
@@ -614,12 +622,26 @@ impl Engine {
 
     fn decide_read(self, call: types.ToolCall, c: Call) -> Verdict {
         let p = self.resolve(c.path or ".")
-        if let some(r) = self.first_rule(Kind.Deny, c, fn(r, s) => self.path_accept(p, r, s)) {
-            return Verdict.Deny(reason: self.deny_text(r))
+        // an entry of an archive is judged as the file `<archive>/<entry>` too (a rule that hides
+        // `**/.env` hides `a.zip!.env`)
+        let places: List[str] = [p]
+        if let some(inner) = c.inner {
+            places.push("{p}/{inner.trim_start_matches("/")}")
+        }
+        for q in places {
+            if let some(r) = self.first_rule(Kind.Deny, c, fn(r, s) => self.path_accept(q, r, s)) {
+                return Verdict.Deny(reason: self.deny_text(r))
+            }
         }
         if self.mode.name() != "bypass" {
-            if let some(r) = self.first_rule(Kind.Ask, c, fn(r, s) => self.path_accept(p, r, s)) {
-                return Verdict.Ask(why: "the rule {r.describe()} asks", suggestion: "")
+            for q in places {
+                if let some(r) = self.first_rule(
+                    Kind.Ask,
+                    c,
+                    fn(r, s) => self.path_accept(q, r, s),
+                ) {
+                    return Verdict.Ask(why: "the rule {r.describe()} asks", suggestion: "")
+                }
             }
             // a symbolic link may lead to a file a deny rule hides
             if !self.tool_rules(Kind.Deny, c).is_empty() {
@@ -1183,6 +1205,54 @@ impl Engine {
         return (text, true)
     }
 
+    /// The diff of the change a file-writing call proposes, as unified text (`util.linediff`), for
+    /// a permission prompt; empty for other calls and when it cannot be known before running:
+    /// `write` is compared with the current file, `edit` with the file after the replacement
+    /// (when `old_string` occurs once; else just old against new) and `hashline_edit` with the
+    /// file after its patch. A file a `Read` rule denies is not read.
+    pub fn proposed_diff(self, call: types.ToolCall) -> str {
+        if call.name != "write" && call.name != "edit" && call.name != "hashline_edit" {
+            return ""
+        }
+        let args = json.parse(
+            if call.arguments.trim().is_empty() { "{{}}" } else { call.arguments },
+        )
+            .ok() or return ""
+        let rel = jsonx.get_str(args, "path") or return ""
+        let full = self.resolve(rel)
+        // a huge file is not read for a diff
+        if let ok(st) = fs.stat(full) {
+            if st.size > linediff.MAX_BYTES {
+                return NO_DIFF_NOTE
+            }
+        }
+        let current = if self.read_denied(full) { none } else { fs.read(full).ok() }
+        if call.name == "write" {
+            let content = jsonx.get_str(args, "content") or return ""
+            if content.len() > linediff.MAX_BYTES {
+                return NO_DIFF_NOTE
+            }
+            if self.read_denied(full) {
+                return ""
+            }
+            return linediff.unified(current or "", content, 2)
+        }
+        if call.name == "edit" {
+            let old = jsonx.get_str(args, "old_string") or return ""
+            let new = jsonx.get_str(args, "new_string") or return ""
+            if let some(text) = current {
+                if !old.is_empty() && text.split(old).len() == 2 {
+                    return linediff.unified(text, text.replace(old, new), 2)
+                }
+            }
+            return linediff.unified(old, new, 0)
+        }
+        let text = current or return ""
+        let raw = args.get("edits") or return ""
+        let after = self.hash_patch(text, raw) or return ""
+        return linediff.unified(text, after, 2)
+    }
+
     /// A one-line description of the call for a prompt: the command, the path with a size note,
     /// the URL, or the MCP tool with its arguments.
     pub fn summary(self, call: types.ToolCall) -> str {
@@ -1213,6 +1283,10 @@ impl Engine {
                     "hashline_edit" => {
                         let n = (jsonx.get_list(args, "edits") or []).len()
                         " ({n} edits)"
+                    }
+                    "resolve_conflict" => {
+                        let h = jsonx.get_int(args, "hunk") or 0
+                        " (hunk {h}: {jsonx.get_str(args, "take") or "?"})"
                     }
                     _ => ""
                 }
@@ -1276,11 +1350,15 @@ struct Call {
     path: str?
     command: str?
     url: str?
+    /// The entry of `archive.zip!entry`: the Read rules see `<archive>/<entry>` as well.
+    inner: str? = none
 }
 
 impl Call {
     fn of(name: str, args: json.Value) -> Call {
-        let path = jsonx.get_str(args, "path") or jsonx.get_str(args, "file_path")
+        let mut path = jsonx.get_str(args, "path") or jsonx.get_str(args, "file_path")
+        let mut url = jsonx.get_str(args, "url")
+        let mut inner: str? = none
         let mut cat = Cat.Other
         let mut names: List[str] = [name, hookcfg.cc_name(name)]
         match name {
@@ -1293,7 +1371,7 @@ impl Call {
                 cat = Cat.Write
                 names = ["write", "Write", "Edit"]
             }
-            "edit" | "hashline_edit" => {
+            "edit" | "hashline_edit" | "resolve_conflict" => {
                 cat = Cat.Write
                 names = [name, "Edit"]
             }
@@ -1309,6 +1387,24 @@ impl Call {
             "read" | "look_at_image" => {
                 cat = Cat.Read
                 names = [name, "Read"]
+                if name == "read" {
+                    let raw = (path or "").trim()
+                    let low = raw.to_lower()
+                    if low.starts_with("http://") || low.starts_with("https://") {
+                        // `read` of a URL is a web fetch: the WebFetch rules decide
+                        cat = Cat.Fetch
+                        names = ["web_fetch", "WebFetch"]
+                        url = some(raw)
+                    } else if let some(at) = raw.rfind("!") {
+                        // `archive.zip!inner` reads the archive file: the Read rules see its path
+                        let head = raw[0..at].to_lower()
+                        let exts = [".zip", ".jar", ".whl", ".war", ".tar", ".tgz", ".tar.gz"]
+                        if exts.any(fn(e) => head.ends_with(e)) {
+                            path = some(raw[0..at])
+                            inner = some(raw[at + 1..raw.len()])
+                        }
+                    }
+                }
             }
             "grep" | "find" | "ls" => {
                 cat = Cat.Read
@@ -1316,6 +1412,12 @@ impl Call {
             }
             "web_fetch"  => cat = Cat.Fetch
             "web_search" => cat = Cat.Search
+            // read-only GitHub API calls: a network fetch of api.github.com, covered by `Github`
+            // and `WebFetch(domain:api.github.com)` rules
+            "github" => {
+                cat = Cat.Fetch
+                names = ["github", "Github", "WebFetch"]
+            }
             "task" => {
                 cat = Cat.Task
                 names = ["task", "Task", "Agent"]
@@ -1335,7 +1437,12 @@ impl Call {
             names: names,
             path: path,
             command: jsonx.get_str(args, "command"),
-            url: jsonx.get_str(args, "url"),
+            inner: inner,
+            url: if name == "github" {
+                some("https://api.github.com")
+            } else {
+                url
+            },
         }
     }
 

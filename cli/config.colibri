@@ -12,14 +12,14 @@
 ///   "advisor": {"model": "opencode-go/glm-5.4", "every": "turn", "prompt": "..."},
 ///   "review": {"model": "opencode-go/glm-5.4"},
 ///   "vision": {"model": "openrouter/google/gemini-2.5-flash", "models": {"opencode-go/glm-5.1": false}},
-///   "tui": {"show_thinking": false},
+///   "tui": {"show_thinking": false, "diff_preview": true},
 ///   "limits": {"time": "15m", "turns": 40},
-///   "tools": {"report_problem": true},
+///   "tools": {"report_problem": true, "github": true},
 ///   "memory": {"reflect": "suggest", "reflect_print": "off", "max_chars": 2000},
 ///   "sandbox": {"enabled": false, "network": false, "allow_write": [], "deny_read": []},
 ///   "env": {"scrub": true, "allow": ["AWS_REGION", "MY_PREFIX_*"]},
 ///   "python": {"enabled": true, "interpreter": "python3", "timeout_s": 60},
-///   "web_fetch": {"allow_private": false},
+///   "web_fetch": {"allow_private": false, "sites": true},
 ///   "notify": ["/usr/local/bin/ping-me", "--flag"],
 ///   "pricing": {"p/model": {"input": 3.0, "output": 15.0, "cache_read": 0.3, "cache_write": 3.75}},
 ///   "orchestrator": {"planner": "p/strong", "executor": "p/cheap,p/fallback", "enabled": true,
@@ -99,6 +99,8 @@ pub struct Config {
     pub routing: str? = none
     /// `tui.show_thinking`: start the interactive UI with the thinking expanded.
     pub show_thinking: bool? = none
+    /// `tui.diff_preview`: follow a finished edit's line with a compact diff (default on).
+    pub diff_preview: bool? = none
     /// The `web_search` section (`enabled`, `provider`), applied by `web_search.configure`.
     pub web_search: json.Value? = none
     /// `{"enabled": false, "network": false, "allow_write": [], "deny_read": [], "required": false}`.
@@ -109,6 +111,8 @@ pub struct Config {
     pub python: json.Value? = none
     /// `web_fetch.allow_private`: let `web_fetch` reach loopback, private and metadata addresses.
     pub web_fetch_allow_private: bool = false
+    /// `web_fetch.sites`: read well-known sites (GitHub, npm, ...) through their APIs.
+    pub web_fetch_sites: bool = true
     /// `notify`: the program and arguments run at the end of every turn (see `cli.notify`).
     pub notify: List[str] = []
     /// `pricing`: `provider/model` -> dollars per million tokens, for the cost estimates.
@@ -129,6 +133,9 @@ pub struct Config {
     pub tools_report_problem: bool? = none
     /// `tools.preset`: `full` (default, every built-in tool) or `lean` (no grep, find, ls).
     pub tools_preset: str? = none
+    /// `tools.github`: force the `github` tool on or off (default: on under `full`, off under
+    /// `lean`).
+    pub tools_github: bool? = none
 }
 
 /// The environment scrubbing policy of the config.
@@ -137,8 +144,16 @@ pub fn env_policy(cfg: Config) -> envscrub.Policy => envscrub.parse(cfg.env) or 
 /// The context window to assume for `model` (`provider/model`): the per-model entry, then the
 /// global one, then the built-in default.
 pub fn context_window_for(cfg: Config, model: str) -> int {
-    return cfg.context_windows.get(model)
-        or (cfg.context_window or compaction.DEFAULT_CONTEXT_WINDOW)
+    if let some(n) = cfg.context_windows.get(model) {
+        return n
+    }
+    let pid = model.split_once("/").map(fn(p) => p.0) or ""
+    for p in cfg.providers {
+        if p.id == pid && p.window > 0 {
+            return p.window
+        }
+    }
+    return cfg.context_window or compaction.DEFAULT_CONTEXT_WINDOW
 }
 
 /// Parses config JSON text.
@@ -147,12 +162,40 @@ pub fn parse(text: str) -> Result[Config] {
     let specs: List[providers.ProviderSpec] = []
     for p in jsonx.get_list(v, "providers") or [] {
         let id = jsonx.get_str(p, "id") or return err("provider entry without an `id`")
-        let base = jsonx.get_str(p, "base_url") or return err("provider `{id}` needs a `base_url`")
+        let preset = providers.LOCAL_IDS.contains(id) && p.get("wire").is_none()
+        let base = match jsonx.get_str(p, "base_url") {
+            some(b) => b
+            none    => if preset { "" } else { return err("provider `{id}` needs a `base_url`") }
+        }
         let wire_name = jsonx.get_str(p, "wire") or "openai"
         let wire = providers.Wire.parse(wire_name) or {
             return err("provider `{id}`: unknown wire `{wire_name}` (use openai or anthropic)")
         }
-        let spec = providers.custom(id, wire, base, jsonx.get_str(p, "api_key_env") or "")
+        // `ollama`, `lmstudio`, ... without a `wire` change the base URL of the built-in preset
+        // (its environment variable still applies when `base_url` is left out)
+        let mut spec = if preset {
+            let from_env = providers.local_preset_in(id, fn(n) => os.env(n)) or return err(
+                "unknown provider `{id}`",
+            )
+            if base.is_empty() {
+                from_env
+            } else {
+                providers.local_with_base(id, base) or return err("unknown provider `{id}`")
+            }
+        } else {
+            providers.custom(id, wire, base, jsonx.get_str(p, "api_key_env") or "")
+        }
+        if preset {
+            if let some(env) = jsonx.get_str(p, "api_key_env") {
+                spec.key_envs.insert(0, env)
+            }
+        }
+        if let some(w) = jsonx.get_int(p, "context_window") {
+            if w < 1 {
+                return err("provider `{id}`: `context_window` must be positive")
+            }
+            spec.window = w
+        }
         if let some(hs) = p.get("headers") {
             for k in hs.keys() {
                 if let some(val) = jsonx.get_str(hs, k) {
@@ -282,6 +325,7 @@ pub fn parse(text: str) -> Result[Config] {
             limits_turns: limits_turns,
             tools_report_problem: jsonx.get_bool(tools_sec, "report_problem"),
             tools_preset: tools_preset,
+            tools_github: jsonx.get_bool(tools_sec, "github"),
             default_model: jsonx.get_str(v, "default_model"),
             edit_mode: jsonx.get_str(v, "edit_mode"),
             shell: jsonx.get_str(v, "shell"),
@@ -309,11 +353,13 @@ pub fn parse(text: str) -> Result[Config] {
             orchestrator_planner_tools: planner_tools,
             routing: routing,
             show_thinking: jsonx.get_bool(tui, "show_thinking"),
+            diff_preview: jsonx.get_bool(tui, "diff_preview"),
             web_search: v.get("web_search"),
             sandbox: v.get("sandbox"),
             env: v.get("env"),
             python: v.get("python"),
             web_fetch_allow_private: jsonx.get_bool(fetch, "allow_private") or false,
+            web_fetch_sites: jsonx.get_bool(fetch, "sites") or true,
             notify: notify,
             pricing: pricing,
             memory_reflect: reflect,
@@ -799,6 +845,10 @@ test "config reads limits and the report_problem switch" {
     assert_eq(d.tools_preset, none)
     assert_eq(parse(r#"{"tools":{"preset":"lean"}}"#).expect("parses").tools_preset, some("lean"))
     assert(parse(r#"{"tools":{"preset":"tiny"}}"#).is_err())
+    assert_eq(d.tools_github, none)
+    assert_eq(parse(r#"{"tools":{"github":true}}"#).expect("parses").tools_github, some(true))
+    assert(d.web_fetch_sites)
+    assert(!parse(r#"{"web_fetch":{"sites":false}}"#).expect("parses").web_fetch_sites)
     assert(parse(r#"{"limits":{"time":"soon"}}"#).is_err())
     assert(parse(r#"{"limits":{"turns":0}}"#).is_err())
 }

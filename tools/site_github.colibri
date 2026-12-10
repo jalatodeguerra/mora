@@ -1,0 +1,183 @@
+/// github.com URLs for `web_fetch`: a repository (README and facts), a file (`blob`, raw content,
+/// `#L10-L20` selects lines), an issue or pull request (description and comments) and a gist.
+/// Everything comes from the REST API (`api.github.com`) and `raw.githubusercontent.com`.
+import json
+import url
+import tools.site_ghapi
+import tools.site
+
+/// Comments shown for an issue or pull request.
+const MAX_COMMENTS = 30
+
+/// First path segments of github.com that are not owners.
+const RESERVED = [
+    "about",
+    "account",
+    "apps",
+    "codespaces",
+    "collections",
+    "contact",
+    "customer-stories",
+    "enterprise",
+    "events",
+    "explore",
+    "features",
+    "issues",
+    "login",
+    "logout",
+    "marketplace",
+    "new",
+    "notifications",
+    "orgs",
+    "pricing",
+    "pulls",
+    "search",
+    "security",
+    "settings",
+    "sponsors",
+    "team",
+    "topics",
+    "trending",
+    "users",
+]
+
+fn authed(env: site.Env) -> str? => env.token or site_ghapi.env_token()
+
+/// The text of a GitHub URL, or `none` when `u` is not one this handler knows.
+pub fn read(env: site.Env, u: url.Url) -> Result[str]? {
+    let host = site.host_of(u)
+    let seg = site.segments(u)
+    if host == "gist.github.com" {
+        if seg.is_empty() {
+            return none
+        }
+        return some(gist(env, seg[seg.len() - 1]))
+    }
+    if host != "github.com" || seg.len() < 2 || RESERVED.contains(seg[0]) {
+        return none
+    }
+    let o = seg[0]
+    let r = seg[1]
+    if seg.len() == 2
+        || (seg.len() == 3 && (seg[2] == "tree" || seg[2] == "issues" || seg[2] == "pulls")) {
+        return some(repo(env, o, r))
+    }
+    if seg.len() >= 5 && seg[2] == "blob" {
+        return some(blob(env, o, r, seg[3..seg.len()].join("/"), u.fragment))
+    }
+    if seg.len() >= 4 && (seg[2] == "issues" || seg[2] == "pull") {
+        let num = site.parse_int(seg[3]) or return none
+        return some(issue(env, o, r, num, seg[2] == "pull"))
+    }
+    return none
+}
+
+fn repo(env: site.Env, o: str, r: str) -> Result[str] {
+    let tok = authed(env)
+    let base = "/repos/{site.enc(o)}/{site.enc(r)}"
+    let info = site.get_json(
+        env,
+        site.endpoint(env, "github", site_ghapi.API, base),
+        site_ghapi.headers(tok, site_ghapi.JSON_ACCEPT),
+    )?
+    let sb = StrBuilder()
+    sb.push(site_ghapi.format_repo(info))
+    if let ok(readme) = site.get_text(
+        env,
+        site.endpoint(env, "github", site_ghapi.API, "{base}/readme"),
+        site_ghapi.headers(tok, site_ghapi.RAW_ACCEPT),
+    ) {
+        sb.push("\n## README\n\n{readme.trim()}\n")
+    }
+    return ok(sb.to_str())
+}
+
+/// The lines selected by a `L10` or `L10-L20` fragment, or `none`.
+pub fn line_range(fragment: str?) -> (int, int)? {
+    let f = fragment or return none
+    if !f.starts_with("L") {
+        return none
+    }
+    let parts = f.split("-")
+    let a = site.parse_int(parts[0].trim_start_matches("L")) or return none
+    let mut b = a
+    if parts.len() > 1 {
+        b = site.parse_int(parts[1].trim_start_matches("L")) or return none
+    }
+    if a < 1 || b < a {
+        return none
+    }
+    return some((a, b))
+}
+
+fn blob(env: site.Env, o: str, r: str, rest: str, fragment: str?) -> Result[str] {
+    let path = "/{site.enc(o)}/{site.enc(r)}/{url.encode_path(rest)}"
+    let text = site.get_text(
+        env,
+        site.endpoint(env, "raw", site_ghapi.RAW, path),
+        site_ghapi.headers(authed(env), "*/*"),
+    )?
+    let mut shown = text
+    let mut head = "# {o}/{r}: {rest}\n\n"
+    if let some((a, b)) = line_range(fragment) {
+        let lines = text.lines()
+        let hi = if b > lines.len() { lines.len() } else { b }
+        if a <= hi {
+            shown = lines[a - 1..hi].join("\n")
+            head = "# {o}/{r}: {rest} (lines {a}-{hi})\n\n"
+        }
+    }
+    return ok("{head}{shown}")
+}
+
+fn issue(env: site.Env, o: str, r: str, num: int, is_pr: bool) -> Result[str] {
+    let tok = authed(env)
+    let base = "/repos/{site.enc(o)}/{site.enc(r)}"
+    let h = site_ghapi.headers(tok, site_ghapi.JSON_ACCEPT)
+    let i = site.get_json(
+        env,
+        site.endpoint(env, "github", site_ghapi.API, "{base}/issues/{num}"),
+        h,
+    )?
+    let mut pr: json.Value? = none
+    if is_pr {
+        if let ok(p) = site.get_json(
+            env,
+            site.endpoint(env, "github", site_ghapi.API, "{base}/pulls/{num}"),
+            h,
+        ) {
+            pr = some(p)
+        }
+    }
+    let sb = StrBuilder()
+    sb.push(site_ghapi.format_issue(i, pr))
+    if site.n(i, "comments") > 0 {
+        let cu = site.endpoint(
+            env,
+            "github",
+            site_ghapi.API,
+            "{base}/issues/{num}/comments?per_page={MAX_COMMENTS}",
+        )
+        if let ok(cs) = site.get_json(env, cu, h) {
+            sb.push(site_ghapi.format_comments(cs.as_list() or [], MAX_COMMENTS))
+        }
+    }
+    return ok(sb.to_str())
+}
+
+fn gist(env: site.Env, id: str) -> Result[str] {
+    let g = site.get_json(
+        env,
+        site.endpoint(env, "github", site_ghapi.API, "/gists/{site.enc(id)}"),
+        site_ghapi.headers(authed(env), site_ghapi.JSON_ACCEPT),
+    )?
+    let sb = StrBuilder()
+    let desc = site.s(g, "description")
+    sb.push("# Gist {id}{if desc.is_empty() { "" } else { ": {desc}" }}\n")
+    let files = site.obj(g, "files")
+    for name in files.keys() {
+        let f = site.obj(files, name)
+        sb.push("\n## {name}\n\n```\n{site.s(f, "content").trim_end()}\n```\n")
+    }
+    return ok(sb.to_str())
+}

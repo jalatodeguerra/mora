@@ -7,8 +7,10 @@ import fs
 import io
 import os
 import process
+import rand
 import term
 import time
+import agent.annotations
 import agent.ask
 import agent.events
 import agent.loop
@@ -30,9 +32,12 @@ import memory.store as memstore
 import resources.skills as skilldirs
 import resources.templates
 import resources.trust
+import subagent.commit
 import subagent.review
+import session.export
 import session.jsonl
 import tools.bash
+import tools.conflicts
 import tui.agents
 import tui.ansi
 import tui.banner
@@ -40,8 +45,10 @@ import tui.commands
 import tui.editor
 import tui.external
 import tui.history
+import tui.modelcycle
 import str
 import tui.picker
+import cli.login
 import tui.provider
 import tui.question
 import tui.route
@@ -81,10 +88,18 @@ pub enum Msg {
     )
     /// The test of the key just saved for provider `id` (request number `seq`) ended.
     KeyChecked(id: str, seq: int, probe: providers.KeyProbe)
+    /// The sign-in URL of `/login openrouter` (to show; the browser was asked to open it).
+    LoginUrl(url: str)
+    /// The sign-in ended: the key, or why there is none (`error` empty: `key` is set).
+    LoginDone(key: str, error: str)
     /// A `/compact` finished (`error` set when it failed).
     CompactDone(error: str?)
     /// A `/review` finished: the markdown report, or the error.
     ReviewDone(report: str?, error: str?)
+    /// `/commit` has a plan to show (the user is asked next).
+    CommitShow(text: str)
+    /// A `/commit` finished: the markdown result, or the error.
+    CommitDone(report: str?, error: str?)
     /// A `!cmd` finished.
     ShellDone(cmd: str, send: bool, output: str, failed: bool)
     /// The `@` file list is ready.
@@ -179,6 +194,8 @@ class Ui {
     model_name: str = ""
     /// Model picked with `/model`; `/new` and `/resume` build their agent with it.
     model_ref: types.ModelRef? = none
+    /// Models recently used in this project (newest first), the tail of the Ctrl+P ring.
+    model_mru: List[str] = []
     branch: str = ""
     home_dir: str = ""
     files: List[str] = []
@@ -207,6 +224,12 @@ class Ui {
     back_queue: str = ""
     /// Provider a pending `/provider remove` confirmation is about.
     confirm_id: str = ""
+    /// Provider a pending `/logout` confirmation is about.
+    logout_id: str = ""
+    /// `/login openrouter manual`: the sign-in waiting for the pasted code.
+    login_pending: login.Manual? = none
+    /// Set to `[true]` to end the browser sign-in's wait.
+    login_cancel: List[bool] = []
     /// The question of the model on screen, where its answer goes, and what the editor held
     /// before it (given back afterwards).
     asking: question.Panel? = none
@@ -377,6 +400,98 @@ fn compact_job(agent: loop.Agent, focus: str, ch: Channel[Msg]) {
     }
 }
 
+/// The `/commit` job: snapshot, plan by the model, the user confirms, the commits are made.
+fn commit_job(b: cli_app.Built, words: List[str], ab: abort.Abort, ch: Channel[Msg]) {
+    let req = match commit.parse_request(words) {
+        ok(r) => r
+        err(e) => {
+            ch.send(Msg.CommitDone(report: none, error: some(e.message())))
+            return
+        }
+    }
+    let snap = match commit.gather(b.cwd, req.all, fn(p) => b.engine.read_denied(p)) {
+        ok(s) => s
+        err(e) => {
+            ch.send(Msg.CommitDone(report: none, error: some(e.message())))
+            return
+        }
+    }
+    if snap.files.is_empty() {
+        let skipped = if snap.skipped.is_empty() {
+            ""
+        } else {
+            " (skipped, they look like secrets: {snap.skipped.join(", ")})"
+        }
+        ch.send(
+            Msg.CommitDone(report: some("Nothing to commit: no changes{skipped}."), error: none),
+        )
+        return
+    }
+    let committer = match b.committer(req.single) {
+        ok(t) => t
+        err(e) => {
+            ch.send(Msg.CommitDone(report: none, error: some(e.message())))
+            return
+        }
+    }
+    let ctx = tool.ToolContext {
+        cwd: b.cwd,
+        abort: ab,
+        session_id: b.session_id,
+        routing_id: b.session_id,
+    }
+    let plan = match commit.make_plan(
+        committer,
+        ctx,
+        snap,
+        req.extra,
+        req.single,
+        b.commit_model(req.model),
+        fn(t) => b.agent_cfg.redactor.apply(t),
+    ) {
+        ok(p) => p
+        err(e) => {
+            ch.send(Msg.CommitDone(report: none, error: some(e.message())))
+            return
+        }
+    }
+    ch.send(Msg.CommitShow(text: "```\n{commit.render_plan(snap, plan)}```"))
+    if req.dry_run {
+        ch.send(Msg.CommitDone(report: some("Dry run: nothing was committed."), error: none))
+        return
+    }
+    let n = plan.len()
+    let q = ask.Question {
+        header: "commit",
+        text: "Make {if n == 1 { "this commit" } else { "these {n} commits" }}?",
+        kind: ask.Kind.Single,
+        options: [
+            ask.Choice {
+                label: "Commit",
+                description: "stage and commit as planned (git hooks run)",
+            },
+            ask.Choice { label: "Cancel", description: "change nothing" },
+        ],
+    }
+    let answer = ChannelAsker { ch: ch.clone() }.ask(q, ab)
+    let go_on = match answer {
+        Picked(labels, other) => labels.contains("Commit")
+        _                     => false
+    }
+    if !go_on || ab.is_aborted() {
+        ch.send(Msg.CommitDone(report: some("Cancelled: nothing was committed."), error: none))
+        return
+    }
+    let outcome = commit.execute(b.cwd, snap, plan)
+    let made = outcome.made.map(fn(m) => "- `{m.hash}` {m.subject}").join("\n")
+    if let some(e) = outcome.error {
+        let done = if made.is_empty() { "" } else { "Made:\n{made}\n\n" }
+        ch.send(Msg.CommitDone(report: some("{done}```\n{e}\n```"), error: some("commit failed")))
+        return
+    }
+    ch.send(Msg.CommitDone(report: some("Committed:\n{made}"), error: none))
+}
+
 /// The `/review` job: diff, reviewer subagent, report.
 fn review_job(b: cli_app.Built, words: List[str], ab: abort.Abort, ch: Channel[Msg]) {
     let req = match review.parse_request(words) {
@@ -464,6 +579,22 @@ fn load_provider_models(reg: providers.Registry, id: str, added: bool, ch: Chann
                 added: added,
             ),
         )
+    }
+}
+
+/// The OpenRouter browser sign-in, off the UI loop.
+fn login_job(env: login.Env, ch: Channel[Msg]) {
+    match login.browser_login(env) {
+        ok(key) => ch.send(Msg.LoginDone(key: key, error: ""))
+        err(e)  => ch.send(Msg.LoginDone(key: "", error: e.message()))
+    }
+}
+
+/// The exchange of a code pasted after a sign-in by hand.
+fn login_code_job(m: login.Manual, code: str, ch: Channel[Msg]) {
+    match login.manual_finish(m, code) {
+        ok(key) => ch.send(Msg.LoginDone(key: key, error: ""))
+        err(e)  => ch.send(Msg.LoginDone(key: "", error: e.message()))
     }
 }
 
@@ -810,6 +941,11 @@ impl Ui {
                 self.on_provider_models(id, items, windows, error, added)
             }
             KeyChecked(id, seq, probe) => self.on_key_checked(id, seq, probe)
+            LoginUrl(u) => self.notice(
+                transcript.Level.Dim,
+                "sign in to OpenRouter in your browser (it was asked to open); if it did not, open: {u}",
+            )
+            LoginDone(key, error) => self.on_login_done(key, error)
             CompactDone(error) => {
                 self.busy = ""
                 if let some(e) = error {
@@ -822,6 +958,10 @@ impl Ui {
             }
             ShellDone(cmd, send, output, failed) => self.on_shell_done(cmd, send, output, failed)
             ReviewDone(report, error)            => self.on_review_done(report, error)
+            CommitShow(text) => self.commit_items(
+                [transcript.Item.Assistant(text: text, skip: 0)],
+            )
+            CommitDone(report, error) => self.on_commit_done(report, error)
         }
     }
 
@@ -1165,6 +1305,31 @@ impl Ui {
                 )
             }
             PullQueue => self.pull_queue()
+            NextModel => self.cycle_model(1)
+            PrevModel => self.cycle_model(-1)
+        }
+    }
+
+    /// Ctrl+P / Alt+P: the next / previous model of the ring (the default role's chain, then the
+    /// models used recently in this project).
+    fn cycle_model(self, dir: int) {
+        if !route.model_switch_allowed(self.review_busy()) {
+            self.set_hint("finish what is going on before switching the model", 2.0)
+            return
+        }
+        let cur = (self.model_ref or self.b.models[0]).to_str()
+        let chain: List[str] = []
+        for m in self.b.models {
+            chain.push(m.to_str())
+        }
+        let items = modelcycle.ring(chain, self.model_mru)
+        let next = modelcycle.step(items, cur, dir) or return
+        if next == cur {
+            self.set_hint("model: {cur} (the only one: use /model or add fallbacks)", 2.5)
+            return
+        }
+        if let some(full) = self.apply_model(next) {
+            self.set_hint("model: {full}", 2.5)
         }
     }
 
@@ -1357,7 +1522,7 @@ impl Ui {
     /// The model asks: the question takes the keys (and, for a text answer, the editor) until
     /// it is answered or skipped.
     fn open_question(self, q: ask.Question, reply: Channel[ask.Answer]) {
-        if !self.running || self.aborting {
+        if (!self.running && self.busy != "commit") || self.aborting {
             reply.send(ask.Answer.Dismissed)
             return
         }
@@ -1456,6 +1621,7 @@ impl Ui {
                 }
                 self.pick = none
                 self.confirm_id = ""
+                self.logout_id = ""
                 self.action_id = ""
                 // back to the panel (when a row of it opened this menu)
                 self.set_key = ""
@@ -1850,7 +2016,19 @@ impl Ui {
                 }
                 self.commit_items(items)
             }
-            "usage" => self.show_usage()
+            "usage"     => self.show_usage()
+            "export"    => self.export_session(args)
+            "conflicts" => self.show_conflicts()
+            "annotate" => {
+                if self.need_idle("/annotate") {
+                    self.annotate_command(args)
+                }
+            }
+            "fresh" => {
+                if self.need_idle("/fresh") {
+                    self.fresh_provider_session()
+                }
+            }
             "todo" => {
                 if self.live.todos.is_empty() {
                     self.notice(transcript.Level.Dim, "no todos")
@@ -1905,6 +2083,11 @@ impl Ui {
                     self.start_review(args)
                 }
             }
+            "commit" => {
+                if self.need_idle("/commit") {
+                    self.start_commit(args)
+                }
+            }
             "compact" => {
                 if self.need_idle("/compact") {
                     self.busy = "compact"
@@ -1928,6 +2111,8 @@ impl Ui {
                 }
             }
             "provider" => self.provider_command(args)
+            "login"    => self.login_command(args)
+            "logout"   => self.logout_command(args)
             "agents"   => self.open_agents()
             "settings" => {
                 if self.need_idle("/settings") {
@@ -1960,6 +2145,18 @@ impl Ui {
         return true
     }
 
+    /// The window of a local-server model: what config.json sets for the model, the provider's
+    /// `context_window`, what Ollama reports, the global `context_window`, else a conservative
+    /// default. `none` for a model of any other provider.
+    fn local_window(self, ref: types.ModelRef) -> int? {
+        return self.b.registry.local_window_for(
+            ref.provider,
+            ref.model,
+            self.b.cfg.context_windows.get(ref.to_str()) or 0,
+            self.b.cfg.context_window or 0,
+        )
+    }
+
     fn switch_model(self, spec: str) {
         let _ = self.apply_model(spec)
     }
@@ -1973,7 +2170,7 @@ impl Ui {
                 self.model_name = ref.model
                 let full = ref.to_str()
                 self.ctx_window = self.windows.get(full)
-                    or config.context_window_for(self.b.cfg, full)
+                    or (self.local_window(ref) or config.context_window_for(self.b.cfg, full))
                 // compaction measures against the window of the model now in use
                 if self.ctx_window > 0 {
                     let mut cs = self.agent.compaction_settings()
@@ -1982,6 +2179,8 @@ impl Ui {
                 }
                 self.refresh_ctx()
                 self.notice(transcript.Level.Dim, "model: {full}")
+                self.model_mru = modelcycle.push_mru(self.model_mru, full)
+                modelcycle.save_mru(self.b.home, self.b.cwd, self.model_mru)
                 return some(full)
             }
             err(e) => {
@@ -2363,6 +2562,10 @@ impl Ui {
             self.live.show_thinking = on
             return
         }
+        if key == "tui.diff_preview" {
+            self.live.diff_preview = if let some(v) = ch.val { v.as_bool() or true } else { true }
+            return
+        }
         if key.starts_with("compaction.") || key == "context_window" {
             match config.load(self.b.home)
                 .and_then(fn(c) => cli_app.with_role_flags(c, args.list())) {
@@ -2412,6 +2615,175 @@ impl Ui {
             return
         }
         self.notice(transcript.Level.Warn, "usage: /provider  |  /provider remove ID")
+    }
+
+    // ---- /login and /logout ----
+
+    /// `/login`: a menu of the providers; `/login ID` adds a key (OpenRouter: signs in with the
+    /// browser; `/login openrouter key` pastes a key, `/login openrouter manual` pastes the code
+    /// its page shows when the browser cannot reach this machine).
+    fn login_command(self, args: str) {
+        let parts = args.trim().split(" ").filter(fn(p) => !p.is_empty())
+        if parts.is_empty() {
+            let rows: List[commands.MenuItem] = []
+            for id in self.b.registry.ids() {
+                let spec = self.b.registry.get(id) or continue
+                rows.push(
+                    commands.MenuItem {
+                        value: "login:{id}",
+                        label: id,
+                        desc: login.describe(spec),
+                    },
+                )
+            }
+            self.ed.clear()
+            self.menu = some(
+                commands.Menu.new(
+                    commands.MenuKind.Choice,
+                    "log in to (Enter picks, Esc cancels)",
+                    rows,
+                ),
+            )
+            return
+        }
+        let id = parts[0]
+        if id == "cancel" {
+            self.login_cancel.push(true)
+            self.notice(transcript.Level.Dim, "login: cancelling the browser sign-in")
+            return
+        }
+        if let some(why) = login.subscription_note(id) {
+            self.notice(transcript.Level.Warn, why)
+            return
+        }
+        if self.b.registry.get(id).is_none() {
+            self.notice(
+                transcript.Level.Error,
+                "unknown provider `{id}` (known: {self.b.registry.ids().join(", ")})",
+            )
+            return
+        }
+        let how = parts.get(1) or ""
+        if login.has_oauth(id) && how != "key" {
+            self.ed.clear()
+            if how == "manual" {
+                self.login_manual_start()
+            } else {
+                self.login_browser()
+            }
+            return
+        }
+        self.start_entry(provider.EntryKind.ApiKey, id)
+    }
+
+    fn login_browser(self) {
+        self.login_cancel = [false]
+        self.notice(
+            transcript.Level.Dim,
+            "starting the OpenRouter sign-in (a local listener waits for the browser for up to 5 minutes; /login openrouter manual if it cannot reach this machine)",
+        )
+        let ch = self.ch
+        let env = login.Env {
+            say: fn(u: str) { ch.send(Msg.LoginUrl(url: u)) },
+            open: fn(u: str) => login.open_browser(u),
+            cancel: self.login_cancel,
+        }
+        let _ = go login_job(env, ch)
+    }
+
+    fn login_manual_start(self) {
+        let m = match login.manual_start() {
+            ok(m) => m
+            err(e) => {
+                self.notice(transcript.Level.Error, e.message())
+                return
+            }
+        }
+        self.login_pending = some(m)
+        self.notice(
+            transcript.Level.Dim,
+            "open {m.url} , sign in to OpenRouter, authorize mora and paste the code it shows",
+        )
+        self.start_entry(provider.EntryKind.OAuthCode, "openrouter")
+    }
+
+    /// The code typed after a sign-in by hand: exchanged in the background.
+    fn login_code(self, text: str) {
+        let m = self.login_pending or {
+            self.end_entry()
+            return
+        }
+        let code = text.trim()
+        if code.is_empty() {
+            self.notice(transcript.Level.Error, "the code is empty (Esc cancels)")
+            return
+        }
+        self.end_entry()
+        self.login_pending = none
+        let _ = go login_code_job(m, code, self.ch)
+    }
+
+    fn on_login_done(self, key: str, error: str) {
+        if !error.is_empty() {
+            if error.starts_with("no listener") {
+                self.notice(transcript.Level.Warn, "{error}; signing in by hand instead")
+                self.login_manual_start()
+                return
+            }
+            self.notice(transcript.Level.Error, "login failed: {error}")
+            return
+        }
+        let id = "openrouter"
+        if let err(e) = login.save_key(self.b.home, id, key) {
+            self.notice(transcript.Level.Error, "key not saved: {e.message()}")
+            return
+        }
+        self.b.agent_cfg.redactor.add(key)
+        self.refresh_provider(id)
+        self.notice(
+            transcript.Level.Dim,
+            "signed in: saved the OpenRouter key ({keystore.mask(key)}); /model lists its models",
+        )
+    }
+
+    /// `/logout ID`: asks, then removes the key mora saved for the provider.
+    fn logout_command(self, args: str) {
+        let id = args.trim()
+        if id.is_empty() {
+            let saved = keystore.ids(keystore.path_in(self.b.home))
+            if saved.is_empty() {
+                self.notice(transcript.Level.Dim, "no key is saved in mora")
+            } else {
+                self.notice(
+                    transcript.Level.Dim,
+                    "usage: /logout PROVIDER (keys saved for: {saved.join(", ")})",
+                )
+            }
+            return
+        }
+        if let some(why) = login.subscription_note(id) {
+            self.notice(transcript.Level.Warn, why)
+            return
+        }
+        if keystore.get(keystore.path_in(self.b.home), id).is_none() {
+            self.notice(transcript.Level.Dim, "no key of {id} is saved in mora")
+            return
+        }
+        self.logout_id = id
+        self.ed.clear()
+        self.menu = some(
+            commands.Menu.new(
+                commands.MenuKind.Choice,
+                "Enter removes the saved key of `{id}`, Esc cancels",
+                [
+                    commands.MenuItem {
+                        value: "logout",
+                        label: "Remove the key of {id}",
+                        desc: "from mora's auth.json",
+                    },
+                ],
+            ),
+        )
     }
 
     /// Opens the model picker of provider `id` (after `/provider` or the add form); `extra` is
@@ -2466,9 +2838,15 @@ impl Ui {
     /// The picker's menu from the catalogs so far; a selection the user moved stays on its row.
     fn rebuild_picker(self, query: str) {
         let spec = self.pick or return
+        // a local server that is not running is left out of the list of all models
+        let ids = self.b.registry.ids().filter(
+            fn(id) => !(
+                spec.scope.is_empty() && self.cat_err.contains_key(id) && self.is_local(id)
+            ),
+        )
         let rows = picker.rows(
             spec,
-            self.b.registry.ids(),
+            ids,
             self.cat_rows,
             self.cat_err,
             self.cat_loading,
@@ -2934,6 +3312,7 @@ impl Ui {
                 self.env_in_use(en.id),
                 true,
             )
+            OAuthCode => "OpenRouter sign-in code  Enter finishes · Esc cancels"
             BaseUrl => {
                 let spec = self.b.registry.get(en.id)
                 let url = if let some(sp) = spec {
@@ -2944,6 +3323,11 @@ impl Ui {
                 provider.url_header(en.id, url)
             }
         }
+    }
+
+    fn is_local(self, id: str) -> bool {
+        let spec = self.b.registry.get(id) or return false
+        return spec.local
     }
 
     fn is_custom(self, id: str) -> bool {
@@ -3015,7 +3399,10 @@ impl Ui {
         self.end_entry()
         self.notice(
             transcript.Level.Dim,
-            if en.kind.is_key() {
+            if en.kind == provider.EntryKind.OAuthCode {
+                self.login_pending = none
+                "login: cancelled"
+            } else if en.kind.is_key() {
                 "set API key: cancelled"
             } else {
                 "edit base URL: cancelled"
@@ -3026,9 +3413,10 @@ impl Ui {
     fn entry_submit(self, text: str) {
         let en = self.entry or return
         match en.kind {
-            ApiKey  => self.save_key(en.id, text)
-            AddKey  => self.add_key(en.id, text)
-            BaseUrl => self.save_url(en.id, text)
+            ApiKey    => self.save_key(en.id, text)
+            AddKey    => self.add_key(en.id, text)
+            BaseUrl   => self.save_url(en.id, text)
+            OAuthCode => self.login_code(text)
         }
     }
 
@@ -3326,6 +3714,28 @@ impl Ui {
                 return
             }
             self.advance_form()
+            return
+        }
+        if value.starts_with("login:") {
+            self.login_command(value.get(6..value.len()) or "")
+            return
+        }
+        if value == "logout" && !self.logout_id.is_empty() {
+            let id = self.logout_id
+            self.logout_id = ""
+            match login.logout(self.b.home, id) {
+                ok(_) => {
+                    self.refresh_provider(id)
+                    self.notice(transcript.Level.Dim, "removed the saved key of {id}")
+                    if self.env_in_use(id).is_some() {
+                        self.notice(
+                            transcript.Level.Dim,
+                            "{id} still has a key from an environment variable",
+                        )
+                    }
+                }
+                err(e) => self.notice(transcript.Level.Error, "key not removed: {e.message()}")
+            }
             return
         }
         if value == "remove" && !self.confirm_id.is_empty() {
@@ -3663,6 +4073,128 @@ impl Ui {
     }
 
     /// `/fork`: copies the branch into a new session file and continues there.
+    /// `/export [path]`: writes the conversation to a file; the extension picks the format
+    /// (`.md`, `.html`, `.jsonl`; Markdown without one). Without a path: `mora-session-<id>.md`
+    /// in the working directory.
+    fn export_session(self, arg: str) {
+        if self.b.no_session || self.session_path.is_empty() {
+            self.notice(transcript.Level.Warn, "no session to export (--no-session)")
+            return
+        }
+        let s = match jsonl.JsonlStore.open_file(self.session_path) {
+            ok(s) => s
+            err(_) => {
+                self.notice(transcript.Level.Warn, "nothing to export yet")
+                return
+            }
+        }
+        let entries = match s.load() {
+            ok(l) => l
+            err(e) => {
+                self.notice(transcript.Level.Error, "cannot read the session: {e}")
+                return
+            }
+        }
+        let (target, fmt) = export.target_for(arg, self.b.cwd, s.id)
+        match export.render(
+            entries,
+            export.meta_of(s),
+            fmt,
+            self.b.agent_cfg.redactor,
+        ) {
+            ok(text) => {
+                match fs.write(target, text) {
+                    ok(_) => self.notice(
+                        transcript.Level.Dim,
+                        "exported {entries.len()} entries to {target}",
+                    )
+                    err(e) => self.notice(
+                        transcript.Level.Error,
+                        "cannot write {target}: {e.message()}",
+                    )
+                }
+            }
+            err(e) => self.notice(transcript.Level.Error, e.message())
+        }
+    }
+
+    /// `/fresh`: the next model call carries a new session (routing) header value, so the
+    /// provider starts from a clean slate (no cached prompt prefix, no stuck sticky stream). The
+    /// conversation is untouched; the first call afterwards re-sends the whole prompt uncached.
+    fn fresh_provider_session(self) {
+        let salt = "{time.now()}-{rand.int(0, 4294967295)}"
+        let id = providers.fresh_routing_id(self.b.cwd, salt)
+        os.set_env(providers.SESSION_OVERRIDE_ENV, id)
+        self.notice(
+            transcript.Level.Dim,
+            "fresh provider session {id[0..8]}: the conversation is kept; the next call is a cache miss",
+        )
+    }
+
+    /// `/annotate <note>` pins a note the model sees before the next prompt; without arguments it
+    /// lists the notes; `/annotate -d N` deletes note N.
+    fn annotate_command(self, args: str) {
+        let a = args.trim()
+        if a.is_empty() {
+            let notes = self.agent.notes()
+            if notes.is_empty() {
+                self.notice(transcript.Level.Dim, "no notes: /annotate <note> pins one")
+                return
+            }
+            for l in annotations.listing(notes) {
+                self.notice(transcript.Level.Dim, l)
+            }
+            return
+        }
+        if a == "-d" || a.starts_with("-d ") {
+            let n = str.parse_int((a.get(2..a.len()) or "").trim()) or 0
+            match self.agent.delete_note(n) {
+                ok(note) => self.notice(
+                    transcript.Level.Dim,
+                    if note.sent {
+                        "deleted note {n} (the model has already seen it)"
+                    } else {
+                        "deleted note {n}"
+                    },
+                )
+                err(e) => self.notice(transcript.Level.Warn, "/annotate -d N: {e.message()}")
+            }
+            return
+        }
+        match self.agent.annotate(a) {
+            ok(n) => self.notice(
+                transcript.Level.Dim,
+                "note {n} pinned: the model sees it with your next message",
+            )
+            err(e) => self.notice(transcript.Level.Error, "cannot save the note: {e.message()}")
+        }
+    }
+
+    /// `/conflicts`: the files `git` lists as unmerged, with how many conflict hunks each has.
+    fn show_conflicts(self) {
+        match conflicts.conflicted_files(self.b.cwd) {
+            ok(files) => {
+                if files.is_empty() {
+                    self.notice(transcript.Level.Dim, "no files with merge conflicts")
+                    return
+                }
+                self.notice(
+                    transcript.Level.Warn,
+                    "{files.len()} file(s) with merge conflicts: ask the model to resolve them",
+                )
+                for f in files {
+                    let text = fs.read("{self.b.cwd}/{f}") or ""
+                    let n = conflicts.parse(text).len()
+                    self.notice(
+                        transcript.Level.Dim,
+                        "  {f}  {if n > 0 { "{n} hunk(s)" } else { "no markers left (git add it)" }}",
+                    )
+                }
+            }
+            err(e) => self.notice(transcript.Level.Warn, "/conflicts: {e.message()}")
+        }
+    }
+
     fn fork_session(self) {
         if self.b.no_session || self.session_path.is_empty() {
             self.notice(transcript.Level.Warn, "no session file to fork (--no-session)")
@@ -3753,6 +4285,33 @@ impl Ui {
         let ab = abort.Abort.new()
         self.shell_abort = some(ab)
         let _ = go review_job(self.b, words, ab, self.ch)
+    }
+
+    fn start_commit(self, args: str) {
+        let words = args.split(" ").filter(fn(w) => !w.is_empty())
+        self.busy = "commit"
+        self.busy_label = "planning commits"
+        self.busy_start = time.now()
+        let ab = abort.Abort.new()
+        self.shell_abort = some(ab)
+        let _ = go commit_job(self.b, words, ab, self.ch)
+    }
+
+    fn on_commit_done(self, report: str?, error: str?) {
+        self.busy = ""
+        self.shell_abort = none
+        self.branch = sources.git_branch(self.b.cwd)
+        if let some(r) = report {
+            self.commit_items([transcript.Item.Assistant(text: r, skip: 0)])
+        }
+        if let some(e) = error {
+            if e.starts_with("[aborted]") {
+                self.notice(transcript.Level.Dim, "commit aborted")
+            } else if !self.aborting {
+                self.notice(transcript.Level.Error, e)
+            }
+        }
+        self.after_idle()
     }
 
     fn on_review_done(self, report: str?, error: str?) {
@@ -3857,6 +4416,7 @@ fn run(b: cli_app.Built, ch: Channel[Msg]) -> int {
         scr: screen.Screen.stdout(w, h),
         ed: editor.Editor.new(),
         hist: history.History.load("{b.home}/history.jsonl"),
+        model_mru: modelcycle.load_mru(b.home, b.cwd),
         live: transcript.Live.new(),
         q: commands.Queue.new(),
         st: viewkit.detect(),
@@ -3883,6 +4443,7 @@ fn run(b: cli_app.Built, ch: Channel[Msg]) -> int {
         ui.scr.clear_live()
     }
     ui.live.show_thinking = b.cfg.show_thinking or false
+    ui.live.diff_preview = b.cfg.diff_preview or true
     ui.refresh_ctx()
     let sig = os.interrupted()
     let _ = go watch_signals(sig, ch)

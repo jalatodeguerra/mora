@@ -1,0 +1,80 @@
+/// pypi.org project pages for `web_fetch`, read from the JSON API (`pypi.org/pypi/<name>/json`).
+import json
+import url
+import tools.site
+
+pub const BASE = "https://pypi.org"
+
+/// The project and optional version of a pypi.org URL, or `none`.
+pub fn parse(u: url.Url) -> (str, str?)? {
+    if site.host_of(u) != "pypi.org" {
+        return none
+    }
+    let seg = site.segments(u)
+    if seg.len() < 2 || seg[0] != "project" {
+        return none
+    }
+    return some((seg[1], if seg.len() >= 3 { some(seg[2]) } else { none }))
+}
+
+/// Markdown for the JSON document of a release.
+pub fn format(doc: json.Value) -> str {
+    let info = site.obj(doc, "info")
+    let sb = StrBuilder()
+    sb.push("# {site.s(info, "name")} {site.s(info, "version")}\n\n")
+    let summary = site.s(info, "summary")
+    if !summary.is_empty() {
+        sb.push("{summary}\n\n")
+    }
+    let lic = site.s(info, "license")
+    if !lic.is_empty() && lic.len() < 100 && !lic.contains("\n") {
+        sb.push("- License: {lic}\n")
+    }
+    let py = site.s(info, "requires_python")
+    if !py.is_empty() {
+        sb.push("- Requires Python: {py}\n")
+    }
+    let author = site.s(info, "author")
+    if !author.is_empty() {
+        sb.push("- Author: {author}\n")
+    }
+    let urls = site.obj(info, "project_urls")
+    for k in urls.keys() {
+        let v = site.s(urls, k)
+        if !v.is_empty() {
+            sb.push("- {k}: {v}\n")
+        }
+    }
+    let requires = site.list(info, "requires_dist").filter_map(fn(r) => r.as_str())
+    if !requires.is_empty() {
+        sb.push("- Requires: {requires.join("; ")}\n")
+    }
+    let files = site.list(doc, "urls")
+    if !files.is_empty() {
+        let up = site.s(files[0], "upload_time")
+        if !up.is_empty() {
+            sb.push("- Released: {site.day(up)}\n")
+        }
+    }
+    let body = site.s(info, "description").trim()
+    if !body.is_empty() {
+        sb.push("\n## Description\n\n{body}\n")
+    }
+    return sb.to_str()
+}
+
+/// The text of a pypi.org project URL, or `none`.
+pub fn read(env: site.Env, u: url.Url) -> Result[str]? {
+    let (name, ver) = parse(u) or return none
+    let path = match ver {
+        some(v) => "/pypi/{site.enc(name)}/{site.enc(v)}/json"
+        none    => "/pypi/{site.enc(name)}/json"
+    }
+    let doc = site.get_json(env, site.endpoint(env, "pypi", BASE, path), site.json_headers())
+    return some(
+        match doc {
+            ok(d)  => ok(format(d))
+            err(e) => err(e.message())
+        },
+    )
+}

@@ -1,0 +1,610 @@
+/// PDF text for the `read` tool: `pdftotext` (poppler) when it is installed, else a small built-in
+/// extractor for plain text in uncompressed and Flate-compressed content streams (Flate is
+/// decoded by Python's `zlib` when a Python is installed, because Colibri's std has no zlib).
+import base64
+import fs
+import json
+import regex
+import str
+import tools.readhelp
+import util.abort
+import util.envscrub
+
+/// Pages shown when `pages` is not given.
+pub const DEFAULT_PAGES = 20
+
+/// Most pages one call shows.
+pub const MAX_PAGES = 100
+
+/// The built-in extractor reads files up to this size.
+pub const MAX_FALLBACK_BYTES = 40000000
+
+/// Seconds a helper may run.
+const TIMEOUT = 30.0
+
+/// Why a PDF could not be read, with what to do about it.
+pub const NO_TOOLS = "Cannot extract text from this PDF: install poppler (`pdftotext`; `apt install poppler-utils`, `brew install poppler`, or on Windows `choco install poppler` / `scoop install poppler`) and try again, or process the file with the `python` tool."
+
+/// A 1-based inclusive range of pages.
+pub struct Span {
+    pub first: int
+    pub last: int
+}
+
+/// Reads a `pages` value: `5`, `1-5` or `3-` (open ends take `DEFAULT_PAGES`), at most
+/// `MAX_PAGES` pages.
+pub fn parse_pages(spec: str?) -> Result[Span, str] {
+    let s = (spec or "").trim()
+    if s.is_empty() {
+        return ok(Span { first: 1, last: DEFAULT_PAGES })
+    }
+    let parts = s.split("-")
+    let a = str.parse_int(parts[0].trim()).ok() or return err(
+        "`pages` must look like 5, 1-5 or 3- (got `{s}`)",
+    )
+    if a < 1 {
+        return err("`pages` start at 1")
+    }
+    if parts.len() == 1 {
+        return ok(Span { first: a, last: a })
+    }
+    if parts.len() != 2 {
+        return err("`pages` must look like 5, 1-5 or 3- (got `{s}`)")
+    }
+    let rest = parts[1].trim()
+    if rest.is_empty() {
+        return ok(Span { first: a, last: a + DEFAULT_PAGES - 1 })
+    }
+    let b = str.parse_int(rest).ok() or return err(
+        "`pages` must look like 5, 1-5 or 3- (got `{s}`)",
+    )
+    if b < a {
+        return err("`pages` end is before its start")
+    }
+    if b - a + 1 > MAX_PAGES {
+        return err("at most {MAX_PAGES} pages per call")
+    }
+    return ok(Span { first: a, last: b })
+}
+
+/// The text of pages `first..=last` as sections headed `--- page N ---`, from the pages in
+/// `texts` (the first is page `first`).
+pub fn render(texts: List[str], first: int, total: int?) -> str {
+    let sb = StrBuilder()
+    let mut shown = 0
+    for i in 0..texts.len() {
+        sb.push("--- page {first + i} ---\n{texts[i].trim_end()}\n\n")
+        shown += 1
+    }
+    let last = first + shown - 1
+    match total {
+        some(t) => {
+            sb.push("[pages {first}-{last} of {t}")
+            if last < t {
+                sb.push("; use pages=\"{last + 1}-{(last + DEFAULT_PAGES).min(t)}\" to continue")
+            }
+            sb.push("]\n")
+        }
+        none => sb.push("[pages {first}-{last}; the total is unknown]\n")
+    }
+    return sb.to_str()
+}
+
+/// `Pages:` of `pdfinfo` output.
+pub fn pages_of_info(info: str) -> int? {
+    for line in info.lines() {
+        if line.starts_with("Pages:") {
+            return str.parse_int(line[6..line.len()].trim()).ok()
+        }
+    }
+    return none
+}
+
+/// Text of the pages of `file` with poppler. `none` when `pdftotext` is not installed.
+fn with_poppler(
+    file: str,
+    sp: Span,
+    cwd: str,
+    policy: envscrub.Policy,
+    ab: abort.Abort,
+) -> Result[str, str]? {
+    let exe = readhelp.find("pdftotext") or return none
+    let args = ["-layout", "-enc", "UTF-8", "-f", "{sp.first}", "-l", "{sp.last}", file, "-"]
+    let ran = match readhelp.run(exe, args, cwd, policy, TIMEOUT, none, ab) {
+        ok(r)  => r
+        err(e) => return some(err(e))
+    }
+    if ran.timed_out {
+        return some(err("pdftotext took longer than {TIMEOUT.to_str()}s"))
+    }
+    if ran.status != 0 {
+        return some(err("pdftotext failed: {ran.stderr.trim()}"))
+    }
+    let mut total: int? = none
+    if let some(info) = readhelp.find("pdfinfo") {
+        if let ok(r) = readhelp.run(info, [file], cwd, policy, TIMEOUT, none, ab) {
+            total = pages_of_info(r.stdout.to_str_lossy())
+        }
+    }
+    let pages = ran.stdout.to_str_lossy().split("\u{c}")
+    // pdftotext ends the last page with a form feed
+    if pages.len() > 0 && pages[pages.len() - 1].trim().is_empty() {
+        pages.pop()
+    }
+    if pages.is_empty() {
+        return some(ok("[no pages{if total.is_some() { " in this range" } else { "" }}]"))
+    }
+    return some(ok(render(pages, sp.first, total)))
+}
+
+/// An object of the file: its number, the text between `obj` and the stream (or `endobj`), and
+/// the stream's bytes.
+struct Obj {
+    num: int
+    dict: str
+    stream: Bytes? = none
+}
+
+fn digits_before(data: Bytes, at: int) -> (int, int)? {
+    // "N G obj": `at` is the index of "obj"
+    let from = (at - 24).max(0)
+    let head = data[from..at].to_str_lossy()
+    let re = regex.compile(r"(\d+)\s+(\d+)\s*$").expect("regex")
+    let m = re.captures(head) or return none
+    return some(
+        (str.parse_int(m.get(1) or "0").ok() or 0, str.parse_int(m.get(2) or "0").ok() or 0),
+    )
+}
+
+/// The objects of a PDF in file order. Objects inside object streams are not found.
+pub fn objects(data: Bytes) -> List[Obj] {
+    let out: List[Obj] = []
+    let obj_kw = "obj".to_bytes()
+    let end_kw = "endobj".to_bytes()
+    let stream_kw = "stream".to_bytes()
+    let endstream_kw = "endstream".to_bytes()
+    let mut pos = 0
+    while pos < data.len() {
+        let i = data.find_from(obj_kw, pos) or break
+        pos = i + 3
+        if i > 0 && data[i - 1] == 100 {
+            continue
+        }
+        let head = digits_before(data, i) or continue
+        let body = i + 3
+        let end = data.find_from(end_kw, body)
+        let st = data.find_from(stream_kw, body)
+        let mut has_stream = false
+        if let some(s) = st {
+            has_stream = match end {
+                some(e) => s < e
+                none    => true
+            }
+        }
+        if !has_stream {
+            let e = end or data.len()
+            out.push(Obj { num: head.0, dict: data[body..e].to_str_lossy() })
+            pos = e
+            continue
+        }
+        let s = st or 0
+        let mut begin = s + 6
+        if begin < data.len() && data[begin] == 13 {
+            begin += 1
+        }
+        if begin < data.len() && data[begin] == 10 {
+            begin += 1
+        }
+        let stop = data.find_from(endstream_kw, begin) or data.len()
+        let mut e2 = stop
+        if e2 > begin && data[e2 - 1] == 10 {
+            e2 -= 1
+        }
+        if e2 > begin && data[e2 - 1] == 13 {
+            e2 -= 1
+        }
+        out.push(
+            Obj { num: head.0, dict: data[body..s].to_str_lossy(), stream: some(data[begin..e2]) },
+        )
+        pos = stop + 9
+    }
+    return out
+}
+
+fn refs_in(text: str) -> List[int] {
+    let re = regex.compile(r"(\d+)\s+\d+\s+R").expect("regex")
+    return re.find_all(text)
+        .map(fn(m) => str.parse_int(text[m.start..m.end].split(" ")[0]).ok() or 0)
+}
+
+fn is_page(dict: str) -> bool {
+    let re = regex.compile(r"/Type\s*/Page([^s]|$)").expect("regex")
+    return re.is_match(dict)
+}
+
+fn is_pages_node(dict: str) -> bool {
+    let re = regex.compile(r"/Type\s*/Pages").expect("regex")
+    return re.is_match(dict)
+}
+
+/// Page objects in document order: the tree under the root `/Pages` node, else file order.
+pub fn page_objects(objs: List[Obj]) -> List[Obj] {
+    let by_num = Map[int, Obj]()
+    for o in objs {
+        by_num[o.num] = o
+    }
+    let ordered: List[Obj] = []
+    let mut root: Obj? = none
+    for o in objs {
+        if is_pages_node(o.dict) && !o.dict.contains("/Parent") {
+            root = some(o)
+            break
+        }
+    }
+    if let some(r) = root {
+        walk(r, by_num, ordered, 0)
+    }
+    if ordered.is_empty() {
+        return objs.filter(fn(o) => is_page(o.dict))
+    }
+    return ordered
+}
+
+fn walk(node: Obj, by_num: Map[int, Obj], out: List[Obj], depth: int) {
+    if depth > 30 || out.len() > 20000 {
+        return
+    }
+    let kids_at = node.dict.find("/Kids") or return
+    let tail = node.dict[kids_at..node.dict.len()]
+    let close = tail.find("]") or tail.len()
+    for n in refs_in(tail[0..close]) {
+        let kid = by_num.get(n) or continue
+        if is_pages_node(kid.dict) {
+            walk(kid, by_num, out, depth + 1)
+        } else if is_page(kid.dict) {
+            out.push(kid)
+        }
+    }
+}
+
+/// The numbers of the content streams of a page object.
+fn content_refs(page: Obj) -> List[int] {
+    let at = page.dict.find("/Contents") or return []
+    let tail = page.dict[at + 9..page.dict.len()].trim_start()
+    if tail.starts_with("[") {
+        let close = tail.find("]") or tail.len()
+        return refs_in(tail[0..close])
+    }
+    let rs = refs_in(tail[0..tail.len().min(40)])
+    if rs.is_empty() {
+        return []
+    }
+    return [rs[0]]
+}
+
+/// Most bytes of decoded content streams taken from one file.
+const MAX_DECODED = 52428800
+
+/// Decodes the Flate streams in `blobs` with Python's zlib; an empty list when there is none.
+fn inflate_all(
+    blobs: List[Bytes],
+    cwd: str,
+    policy: envscrub.Policy,
+    ab: abort.Abort,
+) -> Result[List[Bytes], str] {
+    if blobs.is_empty() {
+        return ok([])
+    }
+    let py = readhelp.find_python() or return err("no Python")
+    let script = "import sys,json,zlib,base64\nout=[]\nleft={MAX_DECODED}\nfor s in json.load(sys.stdin):\n    d=b''\n    if left>0:\n        try:\n            d=zlib.decompressobj().decompress(base64.b64decode(s),min(20000000,left))\n        except Exception:\n            d=b''\n    left-=len(d)\n    out.append(base64.b64encode(d).decode())\nprint(json.dumps(out))"
+    let input = "[{blobs.map(fn(b) => "\"{base64.encode(b)}\"").join(",")}]"
+    let ran = readhelp.run_limit(
+        py,
+        ["-I", "-c", script],
+        cwd,
+        policy,
+        TIMEOUT,
+        some(input),
+        MAX_DECODED * 4 / 3 + 1048576,
+        ab,
+    )?
+    if ran.truncated {
+        return err("the decoded streams are too large")
+    }
+    if ran.status != 0 {
+        return err("python failed: {ran.stderr.trim()}")
+    }
+    let v = json.parse(ran.stdout.to_str_lossy().trim()) or |e| {
+        return err("python gave no result")
+    }
+    let items = v.as_list() or return err("python gave no result")
+    return ok(items.map(fn(x) => base64.decode(x.as_str() or "").ok() or Bytes([])))
+}
+
+/// A byte of a PDF string as a character (Latin-1).
+fn byte_char(b: int) -> str {
+    let c = str.chr(b) or '?'
+    return "{c}"
+}
+
+fn hex_val(b: int) -> int {
+    if b >= 48 && b <= 57 {
+        return b - 48
+    }
+    if b >= 97 && b <= 102 {
+        return b - 87
+    }
+    if b >= 65 && b <= 70 {
+        return b - 55
+    }
+    return -1
+}
+
+fn is_space(b: int) -> bool => b == 32 || b == 10 || b == 13 || b == 9 || b == 12 || b == 0
+
+fn is_delim(b: int) -> bool {
+    return is_space(b)
+        || b == 40
+        || b == 41
+        || b == 60
+        || b == 62
+        || b == 91
+        || b == 93
+        || b == 47
+        || b == 37
+}
+
+/// Plain text shown by the text operators of a content stream. Fonts with custom encodings
+/// (most embedded subsets) come out as glyph codes; that needs `pdftotext`.
+pub fn content_text(d: Bytes) -> str {
+    let lines: List[str] = []
+    let cur = StrBuilder()
+    let mut cur_len = 0
+    let pending = StrBuilder()
+    let nums: List[float] = []
+    let mut i = 0
+    let n = d.len()
+    while i < n {
+        let b = int(d[i])
+        if b == 40 {
+            // literal string
+            let mut depth = 1
+            i += 1
+            while i < n && depth > 0 {
+                let c = int(d[i])
+                if c == 92 && i + 1 < n {
+                    i += 1
+                    let e = int(d[i])
+                    if e == 110 {
+                        pending.push("\n")
+                    } else if e == 114 || e == 102 {
+                        pending.push(" ")
+                    } else if e == 116 {
+                        pending.push("\t")
+                    } else if e >= 48 && e <= 55 {
+                        let mut v = e - 48
+                        let mut k = 0
+                        while k < 2 && i + 1 < n && int(d[i + 1]) >= 48 && int(d[i + 1]) <= 55 {
+                            i += 1
+                            v = v * 8 + (int(d[i]) - 48)
+                            k += 1
+                        }
+                        pending.push(byte_char(v % 256))
+                    } else if e == 13 || e == 10 {} else {
+                        pending.push(byte_char(e))
+                    }
+                } else if c == 40 {
+                    depth += 1
+                    pending.push("(")
+                } else if c == 41 {
+                    depth -= 1
+                    if depth > 0 {
+                        pending.push(")")
+                    }
+                } else {
+                    pending.push(byte_char(c))
+                }
+                i += 1
+            }
+            continue
+        }
+        if b == 60 && i + 1 < n && int(d[i + 1]) != 60 {
+            // hex string
+            i += 1
+            let mut hi = -1
+            while i < n && int(d[i]) != 62 {
+                let v = hex_val(int(d[i]))
+                if v >= 0 {
+                    if hi < 0 {
+                        hi = v
+                    } else {
+                        pending.push(byte_char(hi * 16 + v))
+                        hi = -1
+                    }
+                }
+                i += 1
+            }
+            if hi >= 0 {
+                pending.push(byte_char(hi * 16))
+            }
+            i += 1
+            continue
+        }
+        if is_delim(b) {
+            if b == 37 {
+                while i < n && int(d[i]) != 10 && int(d[i]) != 13 {
+                    i += 1
+                }
+            }
+            i += 1
+            continue
+        }
+        // a name, number or operator token
+        let start = i
+        while i < n && !is_delim(int(d[i])) {
+            i += 1
+        }
+        let tok = d[start..i].to_str_lossy()
+        if start > 0 && int(d[start - 1]) == 47 {
+            continue
+        }
+        let num = str.parse_float(tok).ok()
+        if let some(x) = num {
+            nums.push(x)
+            // a big negative TJ adjustment is a word space
+            if x <= -200.0 && pending.len() > 0 {
+                pending.push(" ")
+            }
+            continue
+        }
+        let ny = if nums.len() > 0 { nums[nums.len() - 1] } else { 0.0 }
+        match tok {
+            "Tj" | "TJ" => {
+                cur.push(pending.to_str())
+                cur_len += pending.len()
+            }
+            "'" | "\"" => {
+                if cur_len > 0 {
+                    lines.push(cur.to_str())
+                }
+                cur.clear()
+                cur.push(pending.to_str())
+                cur_len = pending.len()
+            }
+            "Td" | "TD" | "T*" | "Tm" | "ET" => {
+                if (tok == "Td" || tok == "TD") && ny == 0.0 {
+                    if cur_len > 0 {
+                        cur.push(" ")
+                    }
+                } else {
+                    if cur_len > 0 {
+                        lines.push(cur.to_str())
+                    }
+                    cur.clear()
+                    cur_len = 0
+                }
+            }
+            _ => {}
+        }
+        if tok == "Tj"
+            || tok == "TJ"
+            || tok == "'"
+            || tok == "\""
+            || tok == "Td"
+            || tok == "TD"
+            || tok == "T*"
+            || tok == "Tm"
+            || tok == "ET"
+            || tok == "BT"
+            || tok == "Tf"
+            || tok == "cm"
+            || tok == "re"
+            || tok == "Q"
+            || tok == "q" {
+            pending.clear()
+            nums.clear()
+        }
+    }
+    if cur_len > 0 {
+        lines.push(cur.to_str())
+    }
+    return lines.join("\n")
+}
+
+/// Text of the pages of the PDF `data` with the built-in extractor.
+pub fn with_builtin(
+    data: Bytes,
+    sp: Span,
+    cwd: str,
+    policy: envscrub.Policy,
+    ab: abort.Abort,
+) -> Result[str, str] {
+    if data.len() > MAX_FALLBACK_BYTES {
+        return err("{NO_TOOLS} (the file is too large for the built-in extractor)")
+    }
+    let objs = objects(data)
+    let by_num = Map[int, Obj]()
+    for o in objs {
+        by_num[o.num] = o
+    }
+    let pages = page_objects(objs)
+    if pages.is_empty() {
+        return err(
+            "{NO_TOOLS} (the built-in extractor found no pages: the file may use compressed object streams or be encrypted)",
+        )
+    }
+    let total = pages.len()
+    if sp.first > total {
+        return ok("[page {sp.first} is past the end of the document ({total} pages)]")
+    }
+    let last = sp.last.min(total)
+    // the streams of the wanted pages: raw ones as they are, Flate ones decoded in one batch
+    // (`flate_at` is the index into the batch, -1 for a raw stream)
+    let per_page: List[List[(Bytes, int)]] = []
+    let flate: List[Bytes] = []
+    // a stream used by several pages (or listed twice) is decoded once
+    let flate_idx = Map[int, int]()
+    let mut unsupported = 0
+    for pi in (sp.first - 1)..last {
+        let items: List[(Bytes, int)] = []
+        for n in content_refs(pages[pi]) {
+            let o = by_num.get(n) or continue
+            let st = o.stream or continue
+            if o.dict.contains("/FlateDecode") {
+                let at = if let some(i) = flate_idx.get(n) {
+                    i
+                } else {
+                    flate.push(st)
+                    flate_idx[n] = flate.len() - 1
+                    flate.len() - 1
+                }
+                items.push((st, at))
+            } else if o.dict.contains("/Filter") {
+                unsupported += 1
+            } else {
+                items.push((st, -1))
+            }
+        }
+        per_page.push(items)
+    }
+    let decoded = match inflate_all(flate, cwd, policy, ab) {
+        ok(x) => x
+        err(e) => return err(
+            "{NO_TOOLS} (the pages are compressed and the built-in extractor needs Python's zlib: {e})",
+        )
+    }
+    let texts: List[str] = []
+    for items in per_page {
+        let page_text = StrBuilder()
+        for it in items {
+            let b = if it.1 < 0 { it.0 } else { decoded.get(it.1) or Bytes([]) }
+            page_text.push(content_text(b))
+            page_text.push("\n")
+        }
+        texts.push(page_text.to_str())
+    }
+    let mut body = render(texts, sp.first, some(total))
+    body = "{body}[text extracted with the built-in PDF reader; fonts with custom encodings, scanned pages and layout are not handled. Install poppler (`pdftotext`) for better results]\n"
+    if unsupported > 0 {
+        body = "{body}[{unsupported} content streams use an unsupported filter and were skipped]\n"
+    }
+    return ok(body)
+}
+
+/// The text of the pages `pages` of the PDF at `full`.
+pub fn read(
+    full: str,
+    pages: str?,
+    cwd: str,
+    policy: envscrub.Policy,
+    ab: abort.Abort,
+) -> Result[str, str] {
+    let sp = parse_pages(pages)?
+    if let some(r) = with_poppler(full, sp, cwd, policy, ab) {
+        return r
+    }
+    let data = fs.read_bytes(full) or |e| {
+        return err("Cannot read `{full}`: {e.message()}")
+    }
+    return with_builtin(data, sp, cwd, policy, ab)
+}
