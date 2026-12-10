@@ -622,12 +622,26 @@ impl Engine {
 
     fn decide_read(self, call: types.ToolCall, c: Call) -> Verdict {
         let p = self.resolve(c.path or ".")
-        if let some(r) = self.first_rule(Kind.Deny, c, fn(r, s) => self.path_accept(p, r, s)) {
-            return Verdict.Deny(reason: self.deny_text(r))
+        // an entry of an archive is judged as the file `<archive>/<entry>` too (a rule that hides
+        // `**/.env` hides `a.zip!.env`)
+        let places: List[str] = [p]
+        if let some(inner) = c.inner {
+            places.push("{p}/{inner.trim_start_matches("/")}")
+        }
+        for q in places {
+            if let some(r) = self.first_rule(Kind.Deny, c, fn(r, s) => self.path_accept(q, r, s)) {
+                return Verdict.Deny(reason: self.deny_text(r))
+            }
         }
         if self.mode.name() != "bypass" {
-            if let some(r) = self.first_rule(Kind.Ask, c, fn(r, s) => self.path_accept(p, r, s)) {
-                return Verdict.Ask(why: "the rule {r.describe()} asks", suggestion: "")
+            for q in places {
+                if let some(r) = self.first_rule(
+                    Kind.Ask,
+                    c,
+                    fn(r, s) => self.path_accept(q, r, s),
+                ) {
+                    return Verdict.Ask(why: "the rule {r.describe()} asks", suggestion: "")
+                }
             }
             // a symbolic link may lead to a file a deny rule hides
             if !self.tool_rules(Kind.Deny, c).is_empty() {
@@ -1336,12 +1350,15 @@ struct Call {
     path: str?
     command: str?
     url: str?
+    /// The entry of `archive.zip!entry`: the Read rules see `<archive>/<entry>` as well.
+    inner: str? = none
 }
 
 impl Call {
     fn of(name: str, args: json.Value) -> Call {
         let mut path = jsonx.get_str(args, "path") or jsonx.get_str(args, "file_path")
         let mut url = jsonx.get_str(args, "url")
+        let mut inner: str? = none
         let mut cat = Cat.Other
         let mut names: List[str] = [name, hookcfg.cc_name(name)]
         match name {
@@ -1384,6 +1401,7 @@ impl Call {
                         let exts = [".zip", ".jar", ".whl", ".war", ".tar", ".tgz", ".tar.gz"]
                         if exts.any(fn(e) => head.ends_with(e)) {
                             path = some(raw[0..at])
+                            inner = some(raw[at + 1..raw.len()])
                         }
                     }
                 }
@@ -1419,6 +1437,7 @@ impl Call {
             names: names,
             path: path,
             command: jsonx.get_str(args, "command"),
+            inner: inner,
             url: if name == "github" {
                 some("https://api.github.com")
             } else {

@@ -14,6 +14,9 @@ pub const MAX_ARCHIVE = 200000000
 /// Most entries listed.
 pub const MAX_LISTED = 500
 
+/// Most entries read from an archive's directory; past it the listing says it is cut.
+pub const MAX_ENTRIES = 10000
+
 pub enum Kind {
     Zip
     Tar
@@ -92,6 +95,26 @@ fn octal(b: Bytes) -> int {
     return v
 }
 
+/// A tar size field: octal text, or (a first byte with the high bit set) a big-endian number in
+/// the rest of the field ("base-256", for sizes the octal digits cannot hold). A negative or
+/// absurdly large number is -1.
+pub fn tar_size(b: Bytes) -> int {
+    if b.len() == 0 || (int(b[0]) & 128) == 0 {
+        return octal(b)
+    }
+    if (int(b[0]) & 64) != 0 {
+        return -1
+    }
+    let mut v = int(b[0]) & 63
+    for i in 1..b.len() {
+        if v > 4398046511103 {
+            return -1
+        }
+        v = v * 256 + int(b[i])
+    }
+    return v
+}
+
 /// A pax header's `path=` value.
 fn pax_path(body: Bytes) -> str? {
     for line in body.to_str_lossy().split("\n") {
@@ -118,7 +141,10 @@ fn tar_headers(data: Bytes) -> Result[List[Header], str] {
         if block[0] == 0 {
             break
         }
-        let size = octal(block[124..136])
+        let size = tar_size(block[124..136])
+        if size < 0 {
+            return err("the tar archive has an entry with an invalid size")
+        }
         let flag = int(block[156])
         let mut name = c_string(block[0..100])
         if block[257..262] == "ustar".to_bytes() {
@@ -182,11 +208,13 @@ pub fn list(full: str, kind: Kind) -> Result[List[Entry], str] {
         let es = zip.list_file(full) or |e| {
             return err("cannot open the zip archive: {e.message()}")
         }
-        return ok(es.map(fn(e) => Entry { name: e.name, size: e.size, is_dir: e.is_dir }))
+        let kept = if es.len() > MAX_ENTRIES { es[0..MAX_ENTRIES] } else { es }
+        return ok(kept.map(fn(e) => Entry { name: e.name, size: e.size, is_dir: e.is_dir }))
     }
     let data = load(full, kind)?
     let hs = tar_headers(data)?
-    return ok(hs.map(fn(h) => h.entry))
+    let kept = if hs.len() > MAX_ENTRIES { hs[0..MAX_ENTRIES] } else { hs }
+    return ok(kept.map(fn(h) => h.entry))
 }
 
 /// The listing text for `entries` of the archive shown as `shown`.
@@ -214,6 +242,9 @@ pub fn render_list(shown: str, entries: List[Entry]) -> str {
         } else {
             sb.push("{e.name}  ({e.size} bytes){flag}\n")
         }
+    }
+    if entries.len() >= MAX_ENTRIES {
+        sb.push("[only the first {MAX_ENTRIES} entries were read; the archive may have more]\n")
     }
     sb.push("[read one with path=\"{shown}!<entry>\"]\n")
     return sb.to_str()

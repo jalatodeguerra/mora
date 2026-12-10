@@ -549,6 +549,15 @@ test "read of a URL is a web fetch and read of archive!entry is a read of the ar
     assert_eq(decide(allowed, call("read", r#"{"path": "https://good.org/a"}"#)), "allow")
 }
 
+test "a Read deny rule covers the entries of an archive" {
+    let e = engine(permissions.Mode.Default, [], [], ["Read(**/.env)", "Read(**/private/**)"])
+    assert_eq(decide(e, call("read", r#"{"path": "/w/proj/a.zip!.env"}"#)), "deny")
+    assert_eq(decide(e, call("read", r#"{"path": "/w/proj/a.tar.gz!cfg/.env"}"#)), "deny")
+    assert_eq(decide(e, call("read", r#"{"path": "/w/proj/a.zip!private/x.txt"}"#)), "deny")
+    assert_eq(decide(e, call("read", r#"{"path": "/w/proj/a.zip!ok.txt"}"#)), "allow")
+    assert_eq(decide(e, call("read", r#"{"path": "/w/proj/a.zip"}"#)), "allow")
+}
+
 fn diff_engine(dir: str) -> permissions.Engine {
     let s = permissions.Settings {
         cwd: dir,

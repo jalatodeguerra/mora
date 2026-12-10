@@ -367,6 +367,42 @@ test "tar and tar.gz archives are listed and read" {
     }
 }
 
+test "tar sizes in base-256 are read" {
+    let plain = tar_of([("big.bin", "hello")])
+    let b = BytesBuilder()
+    b.push_bytes(plain[0..124])
+    b.push_bytes(Bytes([128, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5]))
+    b.push_bytes(plain[136..plain.len()])
+    let data = b.to_bytes()
+    assert_eq(read_archive.tar_size(data[124..136]), 5)
+    assert_eq(read_archive.tar_size(plain[124..136]), 5)
+    assert_eq(
+        read_archive.tar_size(Bytes([255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255])),
+        -1,
+    )
+    assert_eq(
+        read_archive.tar_size(Bytes([128, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255])),
+        -1,
+    )
+    let dir = scratch()
+    defer fs.remove_tree(dir)
+    fs.write_bytes("{dir}/b.tar", data).expect("w")
+    let l = run_read(dir, r#"{"path":"b.tar"}"#)
+    assert(l.content.contains("big.bin  (5 bytes)"), l.content)
+    let r = run_read(dir, r#"{"path":"b.tar!big.bin"}"#)
+    assert(r.content.contains("hello"), r.content)
+}
+
+test "a listing cut at the entry limit says so" {
+    let es: List[read_archive.Entry] = []
+    for i in 0..read_archive.MAX_ENTRIES {
+        es.push(read_archive.Entry { name: "f{i}", size: 1, is_dir: false })
+    }
+    let l = read_archive.render_list("big.zip", es)
+    assert(l.contains("only the first 10000 entries"))
+    assert(l.contains("more entries not shown"))
+}
+
 test "entry names that climb out of a folder are refused" {
     assert(read_archive.unsafe_name("../evil").is_some())
     assert(read_archive.unsafe_name("a/../../evil").is_some())
