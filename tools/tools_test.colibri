@@ -334,3 +334,26 @@ test "write and edit put redacted secrets back and refuse ones they cannot resto
     assert(bad2.is_error)
     assert_eq(fs.read("{dir}/c.txt").expect("r"), "name=c\npassword=hunter2hunter2\nz=1\n")
 }
+
+test "write and edit report the diff of their change for the UI, not for the model" {
+    let dir = sandbox()
+    defer fs.remove_tree(dir)
+    let w = write.WriteTool {}
+    let created = w.run(args([("path", s("f.txt")), ("content", s("a\nb\n"))]), ctx(dir))
+        .expect("run")
+    assert_eq(created.diff, "@@ -1,0 +1,2 @@\n+a\n+b\n")
+    assert(!created.content.contains("@@"))
+    let t = edit.EditTool {}
+    let r = t.run(
+        args([("path", s("f.txt")), ("old_string", s("b")), ("new_string", s("c"))]),
+        ctx(dir),
+    )
+        .expect("run")
+    assert_eq(r.diff, "@@ -1,2 +1,2 @@\n a\n-b\n+c\n")
+    let failed = t.run(
+        args([("path", s("f.txt")), ("old_string", s("zzz")), ("new_string", s("c"))]),
+        ctx(dir),
+    )
+        .expect("run")
+    assert_eq(failed.diff, "")
+}

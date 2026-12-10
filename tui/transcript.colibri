@@ -14,6 +14,7 @@ import tui.banner
 import tui.markdown
 import tui.viewkit
 import util.jsonx
+import util.linediff
 
 /// Seriousness of a notice.
 pub enum Level {
@@ -50,6 +51,10 @@ pub class ToolRec {
     pub begun: float = 0.0
     /// Last lines of live output, when the app can supply it (`set_tail`).
     pub tail: str = ""
+    /// The unified diff the tool reported for its change (`ToolResult.diff`).
+    pub diff: str = ""
+    /// Whether the committed line is followed by a preview of `diff` (`tui.diff_preview`).
+    pub preview: bool = false
 }
 
 /// A running subagent.
@@ -101,6 +106,8 @@ pub class Live {
     pub todos: List[todo.Item] = []
     /// Commit thinking in full instead of one collapsed line (Ctrl+T).
     pub show_thinking: bool = false
+    /// Follow the committed line of a finished edit with a compact diff (`tui.diff_preview`).
+    pub diff_preview: bool = true
     pub running: bool = false
     /// Reason of a running compaction, empty otherwise.
     pub compacting: str = ""
@@ -501,6 +508,8 @@ pub fn apply(live: Live, ev: events.Event, now: float) -> List[Item] {
             r.ended = now
             r.summary = summarize(c.name, r.args, res.content, res.is_error)
             r.result = first_n(res.content.lines(), 12)
+            r.diff = res.diff
+            r.preview = live.diff_preview
             r.tail = ""
             // committed as its own line the moment it finishes (the loop reports results in call order, so lines appear in call order
             // when the parallel unit ends)
@@ -837,7 +846,18 @@ fn diff_rows(r: ToolRec) -> (List[DiffRow], int, int) {
     let rows: List[DiffRow] = []
     let mut plus = 0
     let mut minus = 0
-    if r.name == "edit" {
+    if !r.diff.is_empty() {
+        // the tool's own diff: only the changed lines, numbered
+        for l in linediff.parse(r.diff) {
+            if l.kind == linediff.Kind.Add {
+                rows.push(DiffRow { add: true, text: l.text, n: l.n })
+                plus += 1
+            } else if l.kind == linediff.Kind.Del {
+                rows.push(DiffRow { add: false, text: l.text, n: l.n })
+                minus += 1
+            }
+        }
+    } else if r.name == "edit" {
         for l in arg_str(r.args, "old_string").lines() {
             rows.push(DiffRow { add: false, text: l, n: 0 })
             minus += 1
@@ -877,7 +897,7 @@ fn diff_rows(r: ToolRec) -> (List[DiffRow], int, int) {
 
 /// `  ╭─ path  +a −b`, the changed lines behind a `│ NNN ` gutter (removed in the error colour,
 /// added in leaf, both on a faint tint), and `  ╰─`. Nothing for tools that are not edits.
-fn diff_lines(st: viewkit.Style, r: ToolRec, w: int) -> List[str] {
+fn diff_lines(st: viewkit.Style, r: ToolRec, w: int, cap: int) -> List[str] {
     let (rows, plus, minus) = diff_rows(r)
     let out: List[str] = []
     if rows.is_empty() {
@@ -887,7 +907,6 @@ fn diff_lines(st: viewkit.Style, r: ToolRec, w: int) -> List[str] {
     let counts = "{viewkit.paint(st, viewkit.Tone.Ok, "+{plus}")} {viewkit.paint(st, viewkit.Tone.Err, "−{minus}")}"
     let head = "  {dim("╭─ ")}{viewkit.fit(r.target, (w - 14).max(4))}  {counts}"
     out.push(viewkit.fit(head, w))
-    let cap = 12
     let mut i = 0
     let mut gw = 3
     for d in rows {
@@ -923,9 +942,17 @@ fn tool_lines(tools: List[ToolRec], w: int, st: viewkit.Style) -> List[str] {
     for r in tools {
         let (plain, styled) = tool_right(st, r, (w / 2).max(10))
         out.push(lr(st, lead, r.name, r.target, plain, styled, w))
+        if r.preview && r.status == Status.Ok && !r.diff.is_empty() {
+            for l in diff_lines(st, r, w, PREVIEW_ROWS) {
+                out.push(l)
+            }
+        }
     }
     return out
 }
+
+/// Changed lines shown under a finished edit before `… N more`.
+pub const PREVIEW_ROWS = 8
 
 /// A batch expanded (header, one line per tool, diffs, errors): what Ctrl+O prints.
 pub fn render_group(tools: List[ToolRec], w: int, st: viewkit.Style) -> List[str] {
@@ -945,7 +972,7 @@ pub fn render_group(tools: List[ToolRec], w: int, st: viewkit.Style) -> List[str
                 }
             }
         } else {
-            for l in diff_lines(st, r, w) {
+            for l in diff_lines(st, r, w, 12) {
                 out.push(l)
             }
         }

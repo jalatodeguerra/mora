@@ -39,15 +39,39 @@ pub class Panel {
     pub detail: str = ""
     /// First line of the detail shown.
     pub qtop: int = 0
+    /// `detail` is a unified diff.
+    pub diff: bool = false
 }
 
+/// Lines of a diff shown under a permission question before `e`.
+pub const DIFF_INLINE_ROWS = 6
+
 impl Panel {
+    /// One line of the detail behind a `│`; a diff gets its added and removed lines coloured.
+    fn detail_row(self, st: viewkit.Style, line: str, w: int) -> str {
+        if self.diff {
+            let tone = if line.starts_with("+") {
+                viewkit.Tone.Ok
+            } else if line.starts_with("-") {
+                viewkit.Tone.Err
+            } else {
+                viewkit.Tone.Dim
+            }
+            return viewkit.fit("  │ {viewkit.paint(st, tone, line)}", w)
+        }
+        return viewkit.fit("  │ {line}", w)
+    }
+
     pub fn new(q: ask.Question) -> Panel {
         let p = Panel { q: q }
         for _ in 0..p.row_count() {
             p.checked.push(false)
         }
         p.typing = q.kind == ask.Kind.Text
+        if !q.detail.is_empty() {
+            p.detail = q.detail
+            p.diff = q.detail_diff
+        }
         return p
     }
 
@@ -275,20 +299,26 @@ impl Panel {
                             ),
                         )
                     } else {
-                        out.push(viewkit.fit("  │ {dl[i]}", w))
+                        out.push(self.detail_row(st, dl[i], w))
                     }
                 }
             } else {
-                out.push(
-                    viewkit.fit(
-                        viewkit.paint(
-                            st,
-                            viewkit.Tone.Dim,
-                            "  e reads the text ({dl.len()} lines)",
-                        ),
-                        w,
-                    ),
-                )
+                // what the options leave room for: a few lines of a diff, then the hint
+                let spare = max - out.len() - self.row_count() - 1
+                let shown = if self.diff { spare.min(DIFF_INLINE_ROWS).max(0) } else { 0 }
+                for i in 0..shown.min(dl.len()) {
+                    out.push(self.detail_row(st, dl[i], w))
+                }
+                let what = if self.diff {
+                    if shown < dl.len() {
+                        "e shows the whole diff ({dl.len() - shown} more lines)"
+                    } else {
+                        "e shows the diff full screen"
+                    }
+                } else {
+                    "e reads the text ({dl.len()} lines)"
+                }
+                out.push(viewkit.fit(viewkit.paint(st, viewkit.Tone.Dim, "  {what}"), w))
             }
         }
         let mut label_w = 0

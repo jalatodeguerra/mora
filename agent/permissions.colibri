@@ -29,6 +29,7 @@ import agent.permbash
 import agent.permpath
 import ai.types
 import util.jsonx
+import util.linediff
 import util.text as textutil
 
 /// How strict the session is.
@@ -295,6 +296,9 @@ pub class Engine {
     dirs: List[str]
     mora_home: str
     home: str
+    /// Applies a `hashline_edit` patch (its `edits` argument) to a text and gives the result; set
+    /// by the program (the tool lives in a package this one cannot import). `none`: not known.
+    pub hash_patch: fn(str, json.Value) -> str? = fn(t, e) => none
 }
 
 impl Engine {
@@ -1181,6 +1185,45 @@ impl Engine {
             return (text[0..textutil.floor_boundary(text, DETAIL_CAP)], false)
         }
         return (text, true)
+    }
+
+    /// The diff of the change a file-writing call proposes, as unified text (`util.linediff`), for
+    /// a permission prompt; empty for other calls and when it cannot be known before running:
+    /// `write` is compared with the current file, `edit` with the file after the replacement
+    /// (when `old_string` occurs once; else just old against new) and `hashline_edit` with the
+    /// file after its patch. A file a `Read` rule denies is not read.
+    pub fn proposed_diff(self, call: types.ToolCall) -> str {
+        if call.name != "write" && call.name != "edit" && call.name != "hashline_edit" {
+            return ""
+        }
+        let args = json.parse(
+            if call.arguments.trim().is_empty() { "{{}}" } else { call.arguments },
+        )
+            .ok() or return ""
+        let rel = jsonx.get_str(args, "path") or return ""
+        let full = self.resolve(rel)
+        let current = if self.read_denied(full) { none } else { fs.read(full).ok() }
+        if call.name == "write" {
+            let content = jsonx.get_str(args, "content") or return ""
+            if self.read_denied(full) {
+                return ""
+            }
+            return linediff.unified(current or "", content, 2)
+        }
+        if call.name == "edit" {
+            let old = jsonx.get_str(args, "old_string") or return ""
+            let new = jsonx.get_str(args, "new_string") or return ""
+            if let some(text) = current {
+                if !old.is_empty() && text.split(old).len() == 2 {
+                    return linediff.unified(text, text.replace(old, new), 2)
+                }
+            }
+            return linediff.unified(old, new, 0)
+        }
+        let text = current or return ""
+        let raw = args.get("edits") or return ""
+        let after = self.hash_patch(text, raw) or return ""
+        return linediff.unified(text, after, 2)
     }
 
     /// A one-line description of the call for a prompt: the command, the path with a size note,
