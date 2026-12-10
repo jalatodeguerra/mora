@@ -531,3 +531,108 @@ test "a huge diff is left out of the prompt but the file stays in the plan as a 
     assert(!p.contains("number 3999"))
     assert(p.contains("+tiny"))
 }
+
+fn failing_hook(dir: str) {
+    fs.create_dir("{dir}/.git/hooks").expect("hooks dir")
+    let hook = "{dir}/.git/hooks/pre-commit"
+    fs.write(hook, "#!/bin/sh\necho 'refused' >&2\nexit 1\n").expect("hook")
+    let _ = process.run("chmod", ["+x", hook])
+}
+
+test "a failing commit puts the staged files back as the user had them (staged only)" {
+    if !have_git() {
+        return
+    }
+    let dir = make_repo()
+    defer fs.remove_tree(dir)
+    fs.write("{dir}/a.txt", "a\n").expect("write")
+    fs.write("{dir}/b.txt", "b\n").expect("write")
+    git(dir, ["add", "a.txt", "b.txt"])
+    failing_hook(dir)
+    let snap = commit.gather(dir, false).expect("gather")
+    assert(snap.staged_only)
+    let plan = plan_of(commit_json(["add a", "add b"], [["a.txt"], ["b.txt"]]))
+    let o = commit.execute(dir, snap, plan)
+    assert(o.error.is_some())
+    assert_eq(git(dir, ["diff", "--cached", "--name-only"]), "a.txt\nb.txt")
+}
+
+test "a failing commit restores the pre-run index with --all too" {
+    if !have_git() {
+        return
+    }
+    let dir = make_repo()
+    defer fs.remove_tree(dir)
+    fs.write("{dir}/a.txt", "a\n").expect("write")
+    git(dir, ["add", "a.txt"])
+    fs.write("{dir}/b.txt", "b\n").expect("write")
+    failing_hook(dir)
+    let snap = commit.gather(dir, true).expect("gather")
+    assert(!snap.staged_only)
+    let plan = plan_of(commit_json(["add a", "add b"], [["a.txt"], ["b.txt"]]))
+    let o = commit.execute(dir, snap, plan)
+    assert(o.error.is_some())
+    assert_eq(git(dir, ["diff", "--cached", "--name-only"]), "a.txt")
+    assert_eq(git(dir, ["status", "--porcelain"]), "M  a.txt\n?? b.txt")
+}
+
+test "commit works from a subdirectory and checks Read rules against the real paths" {
+    if !have_git() {
+        return
+    }
+    let dir = make_repo()
+    defer fs.remove_tree(dir)
+    fs.create_dir("{dir}/sub").expect("sub")
+    fs.write("{dir}/sub/x.txt", "x\n").expect("write")
+    fs.write("{dir}/sub/secret.txt", "classified-value\n").expect("write")
+    fs.write("{dir}/top.txt", "t\n").expect("write")
+    let seen: List[str] = []
+    let snap = commit.gather(
+        "{dir}/sub",
+        false,
+        fn(p) {
+            seen.push(p)
+            return p.ends_with("/sub/secret.txt")
+        },
+    )
+        .expect("gather")
+    assert_eq(snap.skipped, ["sub/secret.txt"])
+    assert_eq(snap.files.map(fn(f) => f.path), ["sub/x.txt", "top.txt"])
+    assert(seen.all(fn(p) => !p.contains("/sub/sub/")))
+    assert(seen.any(fn(p) => p.ends_with("/top.txt") && !p.ends_with("/sub/top.txt")))
+    // a tracked file hidden by a rule has its diff withheld, from a subdirectory too
+    git(dir, ["add", "-A"])
+    git(dir, ["commit", "-q", "-m", "base"])
+    fs.write("{dir}/sub/secret.txt", "classified-value\nmore classified\n").expect("write")
+    let snap2 = commit.gather("{dir}/sub", false, fn(p) => p.ends_with("/sub/secret.txt"))
+        .expect("gather")
+    assert(!commit.task_prompt(snap2, "", false).contains("classified"))
+    // and execute runs from the top
+    fs.write("{dir}/sub/x.txt", "x2\n").expect("write")
+    let snap3 = commit.gather("{dir}/sub", true).expect("gather")
+    let plan = plan_of(
+        commit_json(["all of it"], [snap3.files.map(fn(f) => f.path)]),
+    )
+    let o = commit.execute("{dir}/sub", snap3, plan)
+    assert_eq(o.error, none)
+    assert_eq(git(dir, ["status", "--porcelain"]), "")
+}
+
+test "a mode change goes with the first part of a split file only" {
+    let text = "diff --git a/s.sh b/s.sh\nold mode 100644\nnew mode 100755\nindex 111..222\n--- a/s.sh\n+++ b/s.sh\n@@ -1,2 +1,2 @@\n-a\n+b\n c\n@@ -20,2 +20,2 @@\n x\n-y\n+z\n"
+    let files = commit.parse_diff(text, [("M", "s.sh")]).expect("parse")
+    let f = files[0]
+    assert(f.splittable)
+    assert(commit.build_patch(f, [1], []).contains("old mode 100644"))
+    let later = commit.build_patch(f, [2], [1])
+    assert(!later.contains("old mode"))
+    assert(!later.contains("new mode"))
+    assert(later.contains("index 111..222"))
+}
+
+test "a file with bytes that are not UTF-8 is committed whole, not split" {
+    let text = "diff --git a/l.txt b/l.txt\nindex 1..2\n--- a/l.txt\n+++ b/l.txt\n@@ -1,1 +1,1 @@\n-caf\u{fffd}\n+caf\u{fffd}!\n@@ -20,1 +20,1 @@\n-q\n+r\n"
+    let files = commit.parse_diff(text, [("M", "l.txt")]).expect("parse")
+    assert_eq(files[0].hunks.len(), 2)
+    assert(!files[0].splittable)
+}

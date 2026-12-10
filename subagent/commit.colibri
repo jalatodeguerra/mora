@@ -17,6 +17,7 @@ import process
 import agent.tool
 import subagent.agents
 import subagent.review
+import tools.readhelp
 import util.jsonx
 
 /// Name of the agent type that writes the plan.
@@ -133,7 +134,11 @@ fn git_with(cwd: str, args: List[str], env: Map[str, str]) -> Result[Out] {
     for k in env.keys() {
         o.env[k] = env.get(k) or ""
     }
-    let r = process.run_with("git", args, o).map_err(
+    // found on the PATH like any program mora starts, never in the current directory
+    let exe = readhelp.find("git") or return err(
+        error("git was not found on PATH; commit needs git"),
+    )
+    let r = process.run_with(exe, args, o).map_err(
         fn(e) => error("cannot run git ({e.message()}); commit needs git"),
     )?
     return ok(Out { status: r.status, out: r.stdout, err: r.stderr })
@@ -190,6 +195,10 @@ pub class Snapshot {
     pub has_head: bool
     /// The tree the commits build up to.
     pub tree: str
+    /// The top of the work tree: git paths are relative to it, and every command runs there.
+    pub root: str = ""
+    /// The index as it was before mora touched it (a tree), put back when a commit fails.
+    pub index_tree: str = ""
     pub files: List[FileDiff] = []
     /// Untracked files left out because they look like secrets or a Read rule hides them.
     pub skipped: List[str] = []
@@ -285,7 +294,9 @@ pub fn parse_diff(text: str, names: List[(str, str)]) -> Result[List[FileDiff]] 
         }
         // drop the `diff --git` line itself: `head` starts at `index` / mode lines
         parse_file_lines(f, lines.filter(fn(l) => !l.starts_with("diff --git ")))
-        f.splittable = f.status == "M" && !f.binary && f.hunks.len() >= 2
+        // text that was not valid UTF-8 was replaced on the way in: such a file goes whole
+        let lossy = lines.any(fn(l) => l.contains("\u{fffd}"))
+        f.splittable = f.status == "M" && !f.binary && f.hunks.len() >= 2 && !lossy
         out.push(f)
     }
     return ok(out)
@@ -346,14 +357,20 @@ pub fn uses_conventional(subjects: List[str]) -> bool {
 /// (given the absolute path: a Read deny rule) covers are left out; tracked files like that are
 /// part of the plan but their diff is not shown to the model.
 pub fn gather(
-    cwd: str,
+    start: str,
     all: bool,
     hidden: fn(str) -> bool = fn(p) => false,
 ) -> Result[Snapshot] {
-    let inside = git(cwd, ["rev-parse", "--is-inside-work-tree"])?
-    if !inside.success() {
-        return err("`{cwd}` is not inside a git repository")
+    let inside = git(start, ["rev-parse", "--is-inside-work-tree"])?
+    if !inside.success() || inside.out.trim() != "true" {
+        return err("`{start}` is not inside a git work tree")
     }
+    // paths from git are relative to the top of the work tree: work from there
+    let root = git_ok(start, ["rev-parse", "--show-toplevel"])?.trim()
+    if root.is_empty() {
+        return err("cannot find the top of the work tree of `{start}`")
+    }
+    let cwd = root
     let has_head = git(cwd, ["rev-parse", "--verify", "-q", "HEAD"])?.success()
     if !git_ok(cwd, ["ls-files", "-u"])?.trim().is_empty() {
         return err("there are unmerged paths: resolve the conflicts first")
@@ -363,10 +380,19 @@ pub fn gather(
     let staged_only = !staged.is_empty() && !all
     let mut tree = ""
     let skipped: List[str] = []
+    // the index as it is now (it cannot be written while it has conflicts: checked above)
+    let index_tree = match git(cwd, ["write-tree"]) {
+        ok(g)  => if g.success() { g.out.trim() } else { "" }
+        err(_) => ""
+    }
     let tmp = fs.make_temp_dir("mora-commit-").map_err(fn(e) => error("{e}"))?
     defer fs.remove_tree(tmp)
     if staged_only {
-        tree = git_ok(cwd, ["write-tree"])?.trim()
+        tree = if index_tree.is_empty() {
+            git_ok(cwd, ["write-tree"])?.trim()
+        } else {
+            index_tree
+        }
     } else {
         let paths: List[str] = []
         for p in staged {
@@ -387,7 +413,14 @@ pub fn gather(
         }
         if paths.is_empty() {
             return ok(
-                Snapshot { staged_only: false, has_head: has_head, tree: "", skipped: skipped },
+                Snapshot {
+                    staged_only: false,
+                    has_head: has_head,
+                    tree: "",
+                    skipped: skipped,
+                    root: root,
+                    index_tree: index_tree,
+                },
             )
         }
         let env = Map[str, str]()
@@ -465,6 +498,8 @@ pub fn gather(
             staged_only: staged_only,
             has_head: has_head,
             tree: tree,
+            root: root,
+            index_tree: index_tree,
             files: files,
             skipped: skipped,
             subjects: subjects,
@@ -848,6 +883,10 @@ fn delta_of(h: Hunk) -> int => h.new_len - h.old_len
 pub fn build_patch(f: FileDiff, selected: List[int], applied: List[int]) -> str {
     let sb = StrBuilder()
     for l in f.head {
+        // the mode change belongs to the first part of the file only
+        if !applied.is_empty() && (l.starts_with("old mode ") || l.starts_with("new mode ")) {
+            continue
+        }
         sb.push("{l}\n")
     }
     let order = selected.clone()
@@ -902,6 +941,21 @@ fn reset_index(cwd: str) -> Result[bool] {
     }
     if !r.success() {
         return err("cannot reset the index: {r.problem()}")
+    }
+    return ok(true)
+}
+
+/// Puts the index back as it was when the changes were read. Once `made` commits exist in `--all`
+/// mode the saved index would miss what they took (git would show it as staged deletions), so
+/// the index goes to HEAD then; when only the staged changes were committed the saved index
+/// (a superset of HEAD) is always right. With no saved index: as HEAD.
+fn restore_index(cwd: str, snap: Snapshot, made: int) -> Result[bool] {
+    if snap.index_tree.is_empty() || (made > 0 && !snap.staged_only) {
+        return reset_index(cwd)
+    }
+    let r = git(cwd, ["read-tree", snap.index_tree])?
+    if !r.success() {
+        return err("cannot restore the index: {r.problem()}")
     }
     return ok(true)
 }
@@ -969,14 +1023,16 @@ fn stage(
 /// is first reset to HEAD (the working tree is never touched). A failing commit (a hook that
 /// refuses, say) stops the run: the index goes back to HEAD, so nothing stays staged, and the
 /// error names the commit.
-pub fn execute(cwd: str, snap: Snapshot, plan: List[PlannedCommit]) -> Outcome {
+pub fn execute(start: str, snap: Snapshot, plan: List[PlannedCommit]) -> Outcome {
     let out = Outcome {}
+    let cwd = if snap.root.is_empty() { start } else { snap.root }
     let tmp = match fs.make_temp_dir("mora-commit-") {
         ok(t)  => t
         err(e) => return Outcome { error: some("{e}") }
     }
     defer fs.remove_tree(tmp)
     if let err(e) = reset_index(cwd) {
+        let _ = restore_index(cwd, snap, out.made.len())
         return Outcome { error: some(e.message()) }
     }
     let applied = Map[str, List[int]]()
@@ -985,24 +1041,26 @@ pub fn execute(cwd: str, snap: Snapshot, plan: List[PlannedCommit]) -> Outcome {
         let n = i + 1
         let label = "commit {n}/{plan.len()} ({c.message.lines().first() or ""})"
         if let err(e) = stage(cwd, snap, c, applied, tmp, n) {
-            let _ = reset_index(cwd)
+            let _ = restore_index(cwd, snap, out.made.len())
             out.error = some("{label}: {e.message()}")
             return out
         }
         let quiet = match git(cwd, ["diff", "--cached", "--quiet"]) {
             ok(g) => g
             err(e) => {
+                let _ = restore_index(cwd, snap, out.made.len())
                 out.error = some("{label}: {e.message()}")
                 return out
             }
         }
         if quiet.success() {
-            let _ = reset_index(cwd)
+            let _ = restore_index(cwd, snap, out.made.len())
             out.error = some("{label}: nothing to commit (the changes were already committed)")
             return out
         }
         let msg = "{tmp}/message-{n}.txt"
         if let err(e) = fs.write(msg, "{c.message.trim()}\n") {
+            let _ = restore_index(cwd, snap, out.made.len())
             out.error = some("{label}: {e}")
             return out
         }
@@ -1010,12 +1068,13 @@ pub fn execute(cwd: str, snap: Snapshot, plan: List[PlannedCommit]) -> Outcome {
         let r = match git(cwd, ["commit", "-q", "--cleanup=whitespace", "-F", msg]) {
             ok(g) => g
             err(e) => {
+                let _ = restore_index(cwd, snap, out.made.len())
                 out.error = some("{label}: {e.message()}")
                 return out
             }
         }
         if !r.success() {
-            let _ = reset_index(cwd)
+            let _ = restore_index(cwd, snap, out.made.len())
             let why = r.problem()
             let hook = if r.out.trim().is_empty() || r.out.trim() == why {
                 ""
