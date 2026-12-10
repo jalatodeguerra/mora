@@ -3,6 +3,7 @@
 /// (`<details>`) and cut after `MAX_RESULT_LINES`, and the HTML page loads nothing from the
 /// network: the style is inline, in the Neon blackberry palette of the UI.
 import fs
+import os
 import json
 import str
 import agent.annotations
@@ -10,6 +11,7 @@ import agent.store
 import ai.types
 import session.jsonl
 import util.jsonx
+import util.platform
 import util.redact
 
 /// Lines of a tool result kept in an export.
@@ -210,14 +212,19 @@ pre { margin: 0; padding: .6rem .8rem; border-top: 1px solid #3a3450; color: #c9
 .note.error { border-color: #ff8fa3; color: #ff8fa3; }
 "#
 
-fn html(entries: List[store.Entry], meta: Meta) -> str {
+/// The page; every text is masked first and escaped after (a secret that escaping would split
+/// could not be found any more).
+fn html(entries: List[store.Entry], meta: Meta, redactor: redact.Redactor) -> str {
+    let safe = fn(t: str) => esc(redactor.apply(t))
     let sb = StrBuilder()
     sb.push("<!DOCTYPE html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">\n")
     sb.push("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n")
-    sb.push("<title>mora session {esc(meta.id)}</title>\n<style>{CSS}</style></head><body><main>\n")
-    sb.push("<h1>mora session {esc(meta.id)}</h1>\n<div class=\"meta\">{esc(meta.cwd)}")
+    sb.push(
+        "<title>mora session {safe(meta.id)}</title>\n<style>{CSS}</style></head><body><main>\n",
+    )
+    sb.push("<h1>mora session {safe(meta.id)}</h1>\n<div class=\"meta\">{safe(meta.cwd)}")
     if !meta.created.is_empty() {
-        sb.push(" · {esc(meta.created)}")
+        sb.push(" · {safe(meta.created)}")
     }
     sb.push("</div>\n")
     for b in blocks_of(entries) {
@@ -225,7 +232,7 @@ fn html(entries: List[store.Entry], meta: Meta) -> str {
             Turn(who, text) => {
                 let cls = if who == "You" { "turn you" } else { "turn" }
                 sb.push(
-                    "<div class=\"{cls}\"><div class=\"who\">{esc(who)}</div><div class=\"body\">{esc(text)}</div></div>\n",
+                    "<div class=\"{cls}\"><div class=\"who\">{safe(who)}</div><div class=\"body\">{safe(text)}</div></div>\n",
                 )
             }
             Tool(title, args, result, failed) => {
@@ -234,15 +241,15 @@ fn html(entries: List[store.Entry], meta: Meta) -> str {
                 } else {
                     "<span class=\"ok\">ok</span>"
                 }
-                sb.push("<details><summary>{esc(title)} · {mark}</summary>")
+                sb.push("<details><summary>{safe(title)} · {mark}</summary>")
                 if !args.trim().is_empty() {
-                    sb.push("<pre>{esc(args.trim())}</pre>")
+                    sb.push("<pre>{safe(args.trim())}</pre>")
                 }
-                sb.push("<pre>{esc(result)}</pre></details>\n")
+                sb.push("<pre>{safe(result)}</pre></details>\n")
             }
             Note(kind, text) => {
                 let cls = if kind == "error" { "note error" } else { "note" }
-                sb.push("<div class=\"{cls}\"><b>{esc(kind)}</b>: {esc(text)}</div>\n")
+                sb.push("<div class=\"{cls}\"><b>{safe(kind)}</b>: {safe(text)}</div>\n")
             }
         }
     }
@@ -280,8 +287,10 @@ pub fn render(
     if f == "jsonl" {
         return ok(jsonl_text(entries, redactor))
     }
-    let text = if f == "html" { html(entries, meta) } else { markdown(entries, meta) }
-    return ok(redactor.apply(text))
+    if f == "html" {
+        return ok(html(entries, meta, redactor))
+    }
+    return ok(redactor.apply(markdown(entries, meta)))
 }
 
 /// The session `id` (the 8-hex id, a prefix of it, `latest`, or the path of a session file):
@@ -333,12 +342,21 @@ pub fn locate(home: str, cwd: str, id: str) -> Result[jsonl.JsonlStore] {
 /// a directory-less or absolute file name whose extension picks the format (`.html`, `.jsonl`,
 /// else Markdown), or an existing directory.
 pub fn target_for(arg: str, cwd: str, id: str) -> (str, str) {
-    let a = arg.trim()
+    return target_for_home(arg, cwd, id, platform.home_with(fn(n) => os.env(n)))
+}
+
+/// `target_for` with the home directory given (`~` and `~/x` stand for it; `~user` is a name in
+/// `cwd`, as a shell without the user database would not expand it either).
+pub fn target_for_home(arg: str, cwd: str, id: str, home: str) -> (str, str) {
+    let mut a = arg.trim()
+    if !home.is_empty() && (a == "~" || a.starts_with("~/") || a.starts_with("~\\")) {
+        a = "{home.replace("\\", "/").trim_end_matches("/")}{a[1..a.len()].replace("\\", "/")}"
+    }
     let name = "mora-session-{id}"
     if a.is_empty() {
         return ("{cwd}/{name}.md", "md")
     }
-    let full = if a.starts_with("/") || a.contains(":") || a.starts_with("~") {
+    let full = if a.starts_with("/") || a.contains(":") {
         a
     } else {
         "{cwd}/{a}"
@@ -441,6 +459,21 @@ test "html is one self-contained page: escaped, collapsed, redacted, no external
     }
 }
 
+test "html masks a secret that escaping would have changed" {
+    let r = redact.Redactor.new()
+    r.add("pa<ss&wo\"rd-1234567")
+    let entries = [
+        store.Entry {
+            id: "u",
+            message: types.Message.user("my key is pa<ss&wo\"rd-1234567 ok"),
+        },
+    ]
+    let h = render(entries, Meta { id: "abc", cwd: "/p" }, "html", r).expect("html")
+    assert(!h.contains("pa<ss"))
+    assert(!h.contains("pa&lt;ss"))
+    assert(!h.contains("rd-1234567"))
+}
+
 test "jsonl keeps the active branch as one JSON object per line, redacted" {
     let out = render(sample(), Meta {}, "jsonl", masking()).expect("jsonl")
     let ls = out.lines()
@@ -492,4 +525,7 @@ test "/export picks the format from the extension and the folder from the argume
     assert_eq(target_for("out.html", "/w", "ab"), ("/w/out.html", "html"))
     assert_eq(target_for("/t/x.jsonl", "/w", "ab"), ("/t/x.jsonl", "jsonl"))
     assert_eq(target_for("notes.txt", "/w", "ab"), ("/w/notes.txt", "md"))
+    assert_eq(target_for_home("~/x.html", "/w", "ab", "/home/me"), ("/home/me/x.html", "html"))
+    assert_eq(target_for_home("~/x.md", "/w", "ab", "/home/me/"), ("/home/me/x.md", "md"))
+    assert_eq(target_for_home("~bob/x.md", "/w", "ab", "/home/me"), ("/w/~bob/x.md", "md"))
 }

@@ -90,14 +90,21 @@ fn os_entropy() -> str {
 
 /// A fresh random verifier: the operating system's randomness (`/dev/urandom`, the Windows
 /// cryptographic generator) mixed with the clock, the process id and the program's own generator.
-pub fn new_verifier() -> str {
+/// With no randomness from the operating system there is no weak fallback: it is an error.
+pub fn new_verifier() -> Result[str] {
+    let strong = os_entropy()
+    if strong.len() < 64 {
+        return err(
+            "cannot sign in: the operating system gave no secure random numbers (needed for the PKCE verifier)",
+        )
+    }
     let mix = StrBuilder()
-    mix.push(os_entropy())
+    mix.push(strong)
     mix.push("|{time.now()}|{os.pid()}")
     for _ in 0..4 {
         mix.push("|{rand.int(0, 4294967295)}")
     }
-    return verifier_from(mix.to_str())
+    return ok(verifier_from(mix.to_str()))
 }
 
 /// The URL the user opens. `callback` is where OpenRouter redirects to (`http://localhost:PORT/callback`);
@@ -117,23 +124,30 @@ pub fn auth_url(base: str, callback: str, challenge: str, state: str) -> str {
     return "{base}?{url.format_query(pairs)}"
 }
 
+/// Whether a request to the callback carries the `state` of this run (always true when none was
+/// sent). Anything else is not OpenRouter's answer and is ignored.
+pub fn state_matches(query: Map[str, List[str]], state: str) -> bool {
+    if state.is_empty() {
+        return true
+    }
+    let l = query.get("state") or return false
+    return l.first() == some(state)
+}
+
 /// The code of a redirect to the callback listener: `query` is the parsed query string. A
-/// refusal on OpenRouter's page (`error`), a missing code or a `state` that is not ours is an
-/// error; a redirect without `state` is accepted (the PKCE verifier is what binds the code to
-/// this run).
+/// refusal on OpenRouter's page (`error`), a missing code or a `state` that is missing or not
+/// ours is an error (the state was sent, so it must come back).
 pub fn parse_callback(query: Map[str, List[str]], state: str) -> Result[str] {
     let first = fn(k: str) -> str? {
         let l = query.get(k)?
         return l.first()
     }
+    if !state_matches(query, state) {
+        return err("the sign-in answer does not belong to this run (state mismatch); try again")
+    }
     if let some(e) = first("error") {
         let d = first("error_description") or ""
         return err("OpenRouter refused the sign-in: {e}{if d.is_empty() { "" } else { " ({d})" }}")
-    }
-    if let some(s) = first("state") {
-        if !state.is_empty() && s != state {
-            return err("the sign-in answer does not belong to this run (state mismatch); try again")
-        }
     }
     let code = first("code") or return err("the sign-in answer has no code")
     if code.trim().is_empty() {
@@ -202,12 +216,22 @@ pub fn exchange_online(code: str, verifier: str) -> Result[str] {
 
 // ---- the browser and the listener ----
 
+/// `s` as HTML text (the error text comes from the address of the request).
+fn html_escape(s: str) -> str {
+    return s
+        .replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace("\"", "&quot;")
+        .replace("'", "&#39;")
+}
+
 /// The page the browser shows once the redirect arrived.
-fn done_page(ok_text: bool, detail: str) -> str {
+pub fn done_page(ok_text: bool, detail: str) -> str {
     let msg = if ok_text {
         "You are signed in. You can close this tab and go back to mora."
     } else {
-        "Sign-in failed: {detail}"
+        "Sign-in failed: {html_escape(detail)}"
     }
     return "<!doctype html><html><head><meta charset=\"utf-8\"><title>mora</title></head><body style=\"font-family:sans-serif;margin:3em\"><h2>mora</h2><p>{msg}</p></body></html>"
 }
@@ -272,7 +296,13 @@ pub fn browser_login(env: Env) -> Result[str] {
     let server = httpd.listen("127.0.0.1:0") or |e| {
         return err("no listener: {e}")
     }
-    let verifier = new_verifier()
+    let verifier = match new_verifier() {
+        ok(v) => v
+        err(e) => {
+            server.stop(0.0)
+            return err(e.message())
+        }
+    }
     let state = verifier_from("state|{verifier}|{time.now()}").get(0..24) or "state"
     let callback = "http://localhost:{port_of(server.addr())}{CALLBACK_PATH}"
     let target = auth_url(env.auth_base, callback, pkce_challenge(verifier), state)
@@ -283,6 +313,14 @@ pub fn browser_login(env: Env) -> Result[str] {
         CALLBACK_PATH,
         fn(r) {
             let q = r.query_values()
+            // not our answer (wrong or missing state, no code and no error): refuse it and keep
+            // waiting for the real redirect
+            let answers = q.contains_key("code") || q.contains_key("error")
+            if !state_matches(q, state) || !answers {
+                return ok(
+                    httpd.html(400, done_page(false, "this is not the answer to mora's sign-in")),
+                )
+            }
             match parse_callback(q, state) {
                 ok(c) => {
                     codes.push(c)
@@ -333,9 +371,9 @@ pub struct Manual {
 }
 
 /// Starts a manual sign-in (`callback_url` is left out, so OpenRouter shows the code).
-pub fn manual_start(base: str = AUTH_URL) -> Manual {
-    let v = new_verifier()
-    return Manual { url: auth_url(base, "", pkce_challenge(v), ""), verifier: v }
+pub fn manual_start(base: str = AUTH_URL) -> Result[Manual] {
+    let v = new_verifier()?
+    return ok(Manual { url: auth_url(base, "", pkce_challenge(v), ""), verifier: v })
 }
 
 /// Finishes a manual sign-in with the pasted `code`.
@@ -495,7 +533,13 @@ fn login_oauth(home: str, spec: providers.ProviderSpec, o: LoginOptions) -> int 
         }
     }
     let by_hand = fn() -> int {
-        let m = manual_start()
+        let m = match manual_start() {
+            ok(m) => m
+            err(e) => {
+                say("mora: {e.message()}")
+                return 1
+            }
+        }
         say("Open this address, sign in to OpenRouter, authorize mora and copy the code it shows:")
         say(m.url)
         if !o.no_browser {

@@ -28,8 +28,8 @@ test "the S256 challenge of the RFC 7636 verifier" {
 }
 
 test "verifiers are 43 URL-safe characters and never repeat" {
-    let a = login.new_verifier()
-    let b = login.new_verifier()
+    let a = login.new_verifier().expect("verifier")
+    let b = login.new_verifier().expect("verifier")
     assert_eq(a.len(), 43)
     assert(a != b)
     for c in a.graphemes() {
@@ -65,7 +65,7 @@ test "the headless sign-in URL has no callback and no state" {
     assert(!q.contains_key("callback_url"))
     assert(!q.contains_key("state"))
     assert_eq(q["code_challenge_method"], "S256")
-    let m = login.manual_start()
+    let m = login.manual_start().expect("start")
     assert_eq(query_of(m.url)["code_challenge"], login.pkce_challenge(m.verifier))
 }
 
@@ -78,7 +78,9 @@ test "the redirect: a code, a refusal, a foreign state" {
         return m
     }
     assert_eq(login.parse_callback(q([("code", " abc "), ("state", "s")]), "s").expect("ok"), "abc")
-    assert_eq(login.parse_callback(q([("code", "abc")]), "s").expect("ok"), "abc")
+    // we sent a state, so it must come back
+    assert(login.parse_callback(q([("code", "abc")]), "s").is_err())
+    assert_eq(login.parse_callback(q([("code", "abc")]), "").expect("ok"), "abc")
     assert(login.parse_callback(q([("code", "abc"), ("state", "other")]), "s").is_err())
     assert(login.parse_callback(q([("state", "s")]), "s").is_err())
     assert(login.parse_callback(q([("code", "  ")]), "s").is_err())
@@ -137,7 +139,7 @@ test "the code is exchanged for a key against a local mock server" {
         (
             fn() {
                 let keys_url = "{base}/api/v1/auth/keys"
-                let m = login.manual_start()
+                let m = login.manual_start().expect("start")
                 results.push(login.manual_finish(m, " good-code ", keys_url).expect("key"))
                 match login.manual_finish(m, "bad", keys_url) {
                     ok(_)  => results.push("unexpected")
@@ -221,22 +223,49 @@ test "browser sign-in: the redirect to the local listener ends in a saved-ready 
     assert(q["callback_url"].ends_with("/callback"))
 }
 
-test "browser sign-in: a redirect with another state is refused and nothing is exchanged" {
+test "browser sign-in: a request with another or no state, or no answer, gets 400 and the wait goes on" {
     let seen: List[str] = []
     let said: List[str] = []
     let statuses: List[int] = []
     let r = run_login(
         fn(cb: str, state: str) {
             statuses.push(visit("{cb}?code=good-code&state=forged"))
+            statuses.push(visit("{cb}?code=good-code"))
+            statuses.push(visit("{cb}?state={state}"))
+            statuses.push(visit("{cb}?code=good-code&state={state}"))
         },
         20.0,
         seen,
         said,
     )
-    assert(r.is_err())
-    assert(r.is_err() && "{r}".contains("state"))
-    assert_eq(statuses, [400])
+    assert_eq(r.expect("key"), "sk-or-test")
+    assert_eq(statuses, [400, 400, 400, 200])
+    assert_eq(seen.len(), 1)
+}
+
+test "browser sign-in: only forged requests end in a timeout, nothing exchanged" {
+    let seen: List[str] = []
+    let said: List[str] = []
+    let r = run_login(
+        fn(cb: str, state: str) {
+            let _ = visit("{cb}?code=good-code&state=forged")
+        },
+        1.5,
+        seen,
+        said,
+    )
+    match r {
+        ok(_)  => assert(false)
+        err(e) => assert(e.message().contains("timed out"))
+    }
     assert_eq(seen.len(), 0)
+}
+
+test "the failure page escapes what it shows" {
+    let page = login.done_page(false, "<script>alert(1)</script> & \"x\"")
+    assert(!page.contains("<script>"))
+    assert(page.contains("&lt;script&gt;"))
+    assert(page.contains("&amp;"))
 }
 
 test "browser sign-in: a refusal on OpenRouter's page ends the wait" {
@@ -244,7 +273,7 @@ test "browser sign-in: a refusal on OpenRouter's page ends the wait" {
     let said: List[str] = []
     let r = run_login(
         fn(cb: str, state: str) {
-            let _ = visit("{cb}?error=access_denied")
+            let _ = visit("{cb}?error=access_denied&state={state}")
         },
         20.0,
         seen,
