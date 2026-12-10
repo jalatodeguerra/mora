@@ -59,7 +59,7 @@ $ colibri build . -o mora && ./mora -p "..."                      # one executab
 | `--permission-mode MODE` | `default`, `accept_edits`, `plan`, `bypass` or `smart` (see [Permissions](#permissions); also `permissions.mode` in `config.json`) |
 | `--allow RULE`, `--deny RULE` | add a permission rule, e.g. `--allow 'Bash(npm test *)'`; repeatable |
 | `--no-memory` | no memory tools, no Memories hint, no saved notes, no reflection (see [Learning loop](#learning-loop)) |
-| `--advisor P/M`, `--advisor-every turn\|tool_batch` | second model that reviews turns and injects guidance (also `advisor` in `config.json`) |
+| `--advisor P/M`, `--advisor-every final\|turn\|tool_batch` | second model that reviews turns and injects guidance (also `advisor` in `config.json`) |
 | `--vision-model P/M` | model that describes images for models that cannot see them (also `vision.model` in `config.json`; see Images) |
 | `--orchestrator`, `--planner P/M[,..]`, `--executor P/M[,..]`, `--no-orchestrator` | planner/executor mode: a strong model plans and reviews, a cheap one edits (also `orchestrator` in `config.json`; `--planner`/`--executor` imply `--orchestrator`; a missing one is `--model`) |
 | `--output-schema FILE` | print mode: the final answer must be one JSON value matching this JSON Schema file (see [Structured results](#structured-results)) |
@@ -523,11 +523,12 @@ holds always-on instructions, not triggers.
 ### Advisor
 
 `--advisor provider/model` (or `"advisor": {"model", "every", "prompt"}` in `config.json`) adds a second
-model that reviews the agent's work. After a turn (`every: "turn"`, default) or after each batch of tool
-calls (`"tool_batch"`) it is shown the task, the assistant's last message and its tool calls with clipped
+model that reviews the agent's work. By default (`every: "final"`) it checks only the final answer
+against the task; `"turn"` reviews after every model turn and `"tool_batch"` after each batch of tool
+calls. A single final check is much cheaper than reviewing every turn, which rarely adds accuracy. It is shown the task, the assistant's last message and its tool calls with clipped
 results, and answers `OK` or brief guidance. Guidance becomes a user message
 `<system-reminder>Advisor: ...</system-reminder>` before the next model call (event `Advice(text)`); with
-`turn`, guidance on a *final* answer makes the agent take another turn (at most 2 per run). The advisor
+`final` and `turn`, guidance on a *final* answer makes the agent take another turn (at most 2 per run). The advisor
 uses its own system prompt (replaceable with `prompt`), no tools and at most 400 output tokens, runs on the
 same backend (so its provider must be known to mora), and never blocks the run: a failure becomes an
 `AdvisorError(error)` event and the run goes on. Its tokens are part of `Outcome.usage` and also reported

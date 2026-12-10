@@ -174,7 +174,7 @@ pub fn make_parser() -> args.Parser {
     )
     p.option(
         "advisor",
-        help: "provider/model of an advisor that reviews each turn and injects guidance (config.json: advisor.model)",
+        help: "provider/model of an advisor that checks the final answer (see --advisor-every) and injects guidance (config.json: advisor.model)",
     )
     p.option(
         "vision-model",
@@ -189,7 +189,7 @@ pub fn make_parser() -> args.Parser {
         help: "Shorthand for --role smol=...: the cheap model (subagents, compaction summaries)",
     )
     p.option("slow", help: "Shorthand for --role slow=...: the strong model (orchestrator planner)")
-    p.option("advisor-every", help: "When the advisor looks: turn (default) or tool_batch")
+    p.option("advisor-every", help: "When the advisor looks: final (default), turn or tool_batch")
     p.flag(
         "orchestrator",
         help: "Orchestrator mode: a planner model explores and reviews, an executor model edits (config.json: orchestrator)",
@@ -1290,9 +1290,9 @@ pub fn advisor_settings(parsed: args.Parsed, cfg: config.Config) -> Result[advis
     // the advisor is one model: the first of a role's chain
     let spec = roles.expand(cfg.roles, raw)?
     let model = parse_models(spec).map_err(fn(e) => error("--advisor: {e.message()}"))?[0]
-    let every_name = parsed.option("advisor-every") or (cfg.advisor_every or "turn")
+    let every_name = parsed.option("advisor-every") or (cfg.advisor_every or "final")
     let every = advisor.Every.parse(every_name) or {
-        return err("unknown advisor schedule `{every_name}` (use turn or tool_batch)")
+        return err("unknown advisor schedule `{every_name}` (use final, turn or tool_batch)")
     }
     return ok(
         some(advisor.Settings { model: model, every: every, prompt: cfg.advisor_prompt or "" }),
@@ -1630,6 +1630,11 @@ test "advisor settings: flag beats config, schedule is checked" {
     let cfg = config.parse(r#"{"advisor":{"model":"a/b","every":"tool_batch"}}"#).expect("parses")
     let p = make_parser()
     let none_given = p.parse(["mora"]).expect("parses")
+    let dflt = advisor_settings(
+        p.parse(["mora", "--advisor", "a/b"]).expect("parses"),
+        config.Config {},
+    ).expect("ok").expect("some")
+    assert_eq(dflt.every, advisor.Every.Final)
     let from_cfg = advisor_settings(none_given, cfg).expect("ok").expect("some")
     assert_eq(from_cfg.model.model, "b")
     assert_eq(from_cfg.every, advisor.Every.ToolBatch)
