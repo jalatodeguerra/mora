@@ -38,6 +38,7 @@ import util.jsonx
 import tools.sandbox
 import util.platform
 import util.proc
+import util.text
 
 /// Seconds a run may overrun its own time limit before the child is killed.
 const KILL_GRACE = 45.0
@@ -131,6 +132,9 @@ pub struct Row {
     pub check_tail: str? = none
     /// The task folder changed while the agent ran: the run cannot be trusted.
     pub tampered: bool = false
+    /// For a run that did not pass or stopped for a limit: the last event the agent printed, and
+    /// the tool call that was still running (name and the start of its arguments), if any.
+    pub last_event: str? = none
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -714,6 +718,75 @@ fn tail(text: str, n: int) -> str {
     return ls[from..ls.len()].join(" | ")
 }
 
+/// Bytes of a tool call's arguments kept in `last_event`.
+const LAST_EVENT_ARGS = 300
+
+/// Where the last event of a run sat: its type, and when a tool call started and has not ended,
+/// `TYPE; tool NAME started, no end: ARGS` (arguments cut to 300 characters). `none` without any event.
+pub fn last_event(out: str) -> str? {
+    let mut kind: str? = none
+    // started tool calls without an end, in start order: (id, name, arguments)
+    let open: List[(str, str, str)] = []
+    for line in out.lines() {
+        let l = line.trim()
+        if !l.starts_with("{{") {
+            continue
+        }
+        let v = match json.parse(l) {
+            ok(x)  => x
+            err(_) => continue
+        }
+        let k = jsonx.get_str(v, "type") or continue
+        kind = some(k)
+        let id = jsonx.get_str(v, "id") or ""
+        if k == "tool_start" {
+            open.push((id, jsonx.get_str(v, "name") or "", jsonx.get_str(v, "arguments") or ""))
+        } else if k == "tool_end" {
+            let mut i = 0
+            while i < open.len() {
+                if open[i].0 == id {
+                    open.remove(i)
+                    break
+                }
+                i += 1
+            }
+        }
+    }
+    let k = kind or return none
+    if open.is_empty() {
+        return some(k)
+    }
+    let (_, name, args) = open[open.len() - 1]
+    let cut = text.truncate_bytes(args, LAST_EVENT_ARGS)
+    let more = if cut.len() < args.len() { "..." } else { "" }
+    return some("{k}; tool {name} started, no end: {cut}{more}")
+}
+
+/// The folder for the logs of a result file: `ab.json` -> `ab.logs`.
+pub fn logs_folder(out: str) -> str {
+    return "{out.strip_suffix(".json") or out}.logs"
+}
+
+/// The folder of one run inside the logs folder: `TASK__VARIANT__RUN`.
+pub fn log_run_name(task: str, variant: str, run: int) -> str {
+    let clean = fn(x: str) => x.replace("/", "_").replace("\\", "_").replace(":", "_")
+    return "{clean(task)}__{clean(variant)}__{run}"
+}
+
+/// Writes the child's output (`events.jsonl`, `stderr.txt`) and, given, the check's, into `dir`.
+/// Best effort: a failure to write a log never changes a row.
+fn write_logs(dir: str, ran: Ran, chk: Ran?) {
+    if let err(_) = fs.create_dir(dir) {
+        return
+    }
+    let _ = fs.write(path.join(dir, "events.jsonl"), ran.stdout)
+    let _ = fs.write(path.join(dir, "stderr.txt"), ran.stderr)
+    if let some(c) = chk {
+        let _ = fs.write(path.join(dir, "check-stdout.txt"), c.stdout)
+        let _ = fs.write(path.join(dir, "check-stderr.txt"), c.stderr)
+    }
+}
+
 /// What one run needs besides the task and the variant.
 pub struct Setup {
     pub agent: Agent
@@ -725,6 +798,8 @@ pub struct Setup {
     /// Give the agent `--sandbox`.
     pub sandbox: bool = false
     pub keep: bool = false
+    /// Folder for the logs of runs that did not pass or hit a limit (`logs_folder` of `--out`).
+    pub logs: str? = none
     /// Seconds a run may overrun its time limit before the child is killed.
     pub grace: float = KILL_GRACE
 }
@@ -783,6 +858,7 @@ pub fn run_one(s: Setup, task: BenchTask, variant: Variant, run: int) -> Row {
         limit,
     )
     let wall = time.now() - started
+    let run_name = log_run_name(task.name, variant.name, run)
     if let some(e) = ran.start_error {
         return Row { error: some(e), wall: wall, ..row }
     }
@@ -805,6 +881,16 @@ pub fn run_one(s: Setup, task: BenchTask, variant: Variant, run: int) -> Row {
     defer cleanup(checkdir)
     let chk = run_shell(task.check, ws, shell_env(checkdir, ws), SHELL_LIMIT)
     let passed = chk.status == 0 && chk.start_error.is_none()
+    let troubled = !passed || stop != "stop"
+    if troubled {
+        if let some(l) = s.logs {
+            write_logs(path.join(l, run_name), ran, some(chk))
+        }
+    }
+    // after the check: files in the workspace could change what it sees
+    if s.keep {
+        write_logs(ws, ran, none)
+    }
     return Row {
         pass: passed,
         wall: wall,
@@ -821,6 +907,7 @@ pub fn run_one(s: Setup, task: BenchTask, variant: Variant, run: int) -> Row {
         error: chk.start_error,
         check_tail: if passed { none } else { some(tail_bytes("{chk.stdout}\n{chk.stderr}")) },
         tampered: tampered,
+        last_event: if troubled { last_event(ran.stdout) } else { none },
         ..row,
     }
 }
@@ -943,6 +1030,7 @@ pub fn row_to_json(r: Row) -> json.Value {
     if r.tampered {
         o.bool("tampered", true)
     }
+    o.str_opt("last_event", r.last_event)
     return o.build()
 }
 
@@ -967,6 +1055,7 @@ pub fn row_from_json(v: json.Value) -> Result[Row] {
             error: jsonx.get_str(v, "error"),
             check_tail: jsonx.get_str(v, "check_tail"),
             tampered: jsonx.get_bool(v, "tampered") or false,
+            last_event: jsonx.get_str(v, "last_event"),
         },
     )
 }
@@ -1442,6 +1531,10 @@ pub fn run_command(o: Options, pricing: Map[str, usage.Price]) -> int {
         home: o.home,
         sandbox: boxed,
         keep: o.keep,
+        logs: match o.out {
+            some(f) => some(logs_folder(f))
+            none    => none
+        },
     }
     let rows = run_all(s, tasks, variants, o.runs, o.jobs, o.quiet)
     io.write("\n{render(rows)}")

@@ -810,3 +810,84 @@ test "config filtering keeps model access settings and drops the rest" {
 }
 
 fn json_of(text: str) -> json.Value => json.parse(text).expect("json")
+
+const TOOL_START = r#"{"type":"tool_start","id":"c1","name":"bash","arguments":"{\"command\":\"cat\"}"}"#
+const TOOL_END = r#"{"type":"tool_end","id":"c1","name":"bash","is_error":false,"content":"x"}"#
+
+test "last_event: the last event type, and the tool call that never ended" {
+    assert_eq(bench.last_event(""), none)
+    assert_eq(bench.last_event("noise\n{TURN}\n"), some("turn_end"))
+    assert_eq(bench.last_event("{TOOL_START}\n{TOOL_END}\n"), some("tool_end"))
+    let stuck = bench.last_event("{TURN}\n{TOOL_START}\n") or ""
+    assert(stuck.starts_with("tool_start; tool bash started, no end: "), stuck)
+    assert(stuck.contains("cat"))
+    let long = "x".repeat(1000)
+    let big = "{{\"type\":\"tool_start\",\"id\":\"c2\",\"name\":\"write\",\"arguments\":\"{long}\"}}"
+    let cut = bench.last_event(big) or ""
+    assert(cut.len() < 400, "{cut.len()}")
+    assert(cut.ends_with("..."))
+}
+
+test "logs: folder names for the result file and the run" {
+    assert_eq(bench.logs_folder("out/ab.json"), "out/ab.logs")
+    assert_eq(bench.logs_folder("ab"), "ab.logs")
+    assert_eq(bench.log_run_name("fix", "lean", 2), "fix__lean__2")
+    assert_eq(bench.log_run_name("a/b", "x:y", 1), "a_b__x_y__1")
+}
+
+test "logs: a failing run is saved under the logs folder with last_event; a passing one is not" {
+    if !unix() {
+        return
+    }
+    let root = temp()
+    defer fs.remove_tree(root)
+    make_task(root, "bad", r#"{"prompt":"p","check":"echo chk-out; echo chk-err >&2; false"}"#, [])
+    make_task(root, "good", r#"{"prompt":"p","check":"true"}"#, [])
+    let tasks = bench.load_tasks(root, none).expect("tasks")
+    let logs = path.join(root, "res.logs")
+    let s = bench.Setup { logs: some(logs), ..setup_of(fake_agent(root, 0, [TURN, TOOL_START])) }
+    let v = bench.Variant { name: "v", args: [] }
+    let bad = bench.run_one(s, tasks[0], v, 2)
+    assert(!bad.pass)
+    let dir = path.join(logs, "bad__v__2")
+    assert(fs.read(path.join(dir, "events.jsonl")).expect("events").contains("tool_start"))
+    assert(fs.exists(path.join(dir, "stderr.txt")))
+    assert(fs.read(path.join(dir, "check-stdout.txt")).expect("chk").contains("chk-out"))
+    assert(fs.exists(path.join(dir, "check-stderr.txt")))
+    assert((bad.last_event or "").contains("tool bash started"), "{bad.last_event}")
+    let good = bench.run_one(
+        bench.Setup { logs: some(logs), ..setup_of(fake_agent(root, 0, [TURN, END])) },
+        tasks[1],
+        v,
+        1,
+    )
+    assert(good.pass)
+    assert_eq(good.last_event, none)
+    assert(!fs.exists(path.join(logs, "good__v__1")))
+    // the field survives the result file
+    let back = bench.row_from_json(bench.row_to_json(bad)).expect("row")
+    assert_eq(back.last_event, bad.last_event)
+}
+
+test "keep: the child's output is saved in the kept workspace, after the check ran" {
+    if !unix() {
+        return
+    }
+    let root = temp()
+    defer fs.remove_tree(root)
+    let wsfile = path.join(root, "ws.txt")
+    make_task(
+        root,
+        "t",
+        "{{\"prompt\":\"p\",\"check\":\"test ! -e events.jsonl && echo $WORKSPACE > {wsfile}\"}}",
+        [],
+    )
+    let task = bench.load_tasks(root, none).expect("tasks")[0]
+    let s = bench.Setup { keep: true, ..setup_of(fake_agent(root, 0, [TURN, END])) }
+    let r = bench.run_one(s, task, bench.Variant { name: "v", args: [] }, 1)
+    assert(r.pass, "the check saw the logs: {r.check_status}")
+    let ws = fs.read(wsfile).expect("ws").trim()
+    defer fs.remove_tree(ws)
+    assert(fs.read(path.join(ws, "events.jsonl")).expect("events").contains("agent_end"))
+    assert(fs.exists(path.join(ws, "stderr.txt")))
+}

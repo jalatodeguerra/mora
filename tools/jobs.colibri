@@ -123,6 +123,11 @@ impl Job {
                 return err("Cannot start the shell: {e.message()}")
             }
         }
+        // nothing writes to a command's input: close it, so one that reads stdin (`cat`, a bare
+        // `python`, a pager) sees end of input instead of waiting until the tool times out
+        if let ok(inp) = child.stdin() {
+            inp.close()
+        }
         let out = match child.stdout() {
             ok(s) => s
             err(e) => {
