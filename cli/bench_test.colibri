@@ -1,0 +1,539 @@
+/// Tests of `mora bench`: task parsing, the workspace / setup / check plumbing against a fake
+/// agent (a shell script that prints the `--json` events a real run would), and the arithmetic
+/// of the table and of `compare`. No model, no network.
+import fs
+import path
+import process
+import ai.usage
+import cli.bench
+import util.platform
+
+fn temp() -> str => fs.make_temp_dir("mora-bench-test-").expect("tmp")
+
+fn pricing() -> Map[str, usage.Price] {
+    let m = Map[str, usage.Price]()
+    m["p/m"] = usage.Price { input: 1.0, output: 2.0 }
+    return m
+}
+
+const TURN = r#"{"type":"turn_end","model":"p/m","stop":"stop","usage":{"input":1000000,"output":500000,"cache_read":0,"cache_write":0}}"#
+const END = r#"{"type":"agent_end","text":"done","stop":"stop","steps":3,"usage":{"input":1000000,"output":500000,"cache_read":10,"cache_write":5}}"#
+
+/// A task folder under `suite` with the given `task.json` text and optional repo files.
+fn make_task(suite: str, name: str, task_json: str, repo: List[(str, str)]) -> str {
+    let dir = path.join(suite, name)
+    fs.create_dir(dir).expect("task dir")
+    fs.write(path.join(dir, "task.json"), task_json).expect("task.json")
+    for (f, text) in repo {
+        let p = path.join(path.join(dir, "repo"), f)
+        fs.create_dir(path.parent(p) or dir).expect("repo dir")
+        fs.write(p, text).expect("repo file")
+    }
+    return dir
+}
+
+/// A fake agent: writes `done.txt` into the `--cwd` workspace, records its arguments in
+/// `args.txt` there, prints events, and sleeps first when `sleep` is not 0.
+fn fake_agent(root: str, sleep: int, events: List[str]) -> bench.Agent {
+    let script = path.join(root, "agent.sh")
+    let body = StrBuilder()
+    body.push(
+        "ws=\"\"\nall=\"$*\"\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"--cwd\" ]; then ws=\"$2\"; fi\n  shift\ndone\n",
+    )
+    body.push("[ {sleep} -gt 0 ] && sleep {sleep}\n")
+    body.push("echo \"$all\" > \"$ws/args.txt\"\necho yes > \"$ws/done.txt\"\n")
+    for e in events {
+        body.push("printf '%s\\n' '{e}'\n")
+    }
+    fs.write(script, body.to_str()).expect("script")
+    return bench.Agent { program: "sh", prefix: [script] }
+}
+
+fn setup_of(agent: bench.Agent) -> bench.Setup {
+    return bench.Setup { agent: agent, model: none, pricing: pricing(), grace: 0.5 }
+}
+
+fn task_of(dir: str, text: str) -> bench.BenchTask {
+    return bench.parse_task(path.file_name(dir) or "t", dir, text).expect("task")
+}
+
+fn unix() -> bool => !platform.is_windows()
+
+test "flags of a variant are split like a command line" {
+    assert_eq(
+        bench.split_words("--tools lean  --max-turns 5").expect("ok"),
+        ["--tools", "lean", "--max-turns", "5"],
+    )
+    assert_eq(
+        bench.split_words(r#"--allow 'Bash(npm test *)' --x "a b""#).expect("ok"),
+        ["--allow", "Bash(npm test *)", "--x", "a b"],
+    )
+    assert_eq(bench.split_words("").expect("ok"), [])
+    assert_eq(bench.split_words("--a ''").expect("ok"), ["--a", ""])
+    assert(bench.split_words("--a 'b").is_err())
+}
+
+test "variants parse, may be empty, and must be named and unique" {
+    let v = bench.parse_variant(r#"lean=--tools lean"#).expect("ok")
+    assert_eq(v.name, "lean")
+    assert_eq(v.args, ["--tools", "lean"])
+    assert_eq(bench.parse_variant("base=").expect("ok").args, [])
+    assert(bench.parse_variant("novalue").is_err())
+    assert(bench.parse_variant("=--x").is_err())
+    assert_eq(bench.parse_variants([]).expect("default").map(fn(x) => x.name), ["base"])
+    assert(bench.parse_variants(["a=", "a=--x"]).is_err())
+    let argv = [
+        "mora",
+        "bench",
+        "--variant",
+        "a=",
+        "--runs",
+        "3",
+        "--variant=b=--tools lean",
+        "--",
+        "--variant",
+        "z=",
+    ]
+    assert_eq(bench.variant_values(argv), ["a=", "b=--tools lean"])
+}
+
+test "task.json: required and optional fields" {
+    let t = task_of(
+        "/x/fix",
+        r#"{"prompt":"fix it","setup":"echo hi","check":"true","time_limit":"5m","max_turns":12}"#,
+    )
+    assert_eq(t.prompt, "fix it")
+    assert_eq(t.setup, some("echo hi"))
+    assert_eq(t.time_limit, some("5m"))
+    assert_eq(t.time_secs, some(300.0))
+    assert_eq(t.max_turns, some(12))
+    let n = task_of("/x/n", r#"{"prompt":"p","check":"true","time_limit":90}"#)
+    assert_eq(n.time_secs, some(90.0))
+    assert_eq(n.setup, none)
+    assert(bench.parse_task("a", "/a", r#"{"check":"true"}"#).is_err())
+    assert(bench.parse_task("a", "/a", r#"{"prompt":"p"}"#).is_err())
+    assert(bench.parse_task("a", "/a", r#"{"prompt":"p","check":"c","max_turns":0}"#).is_err())
+    assert(
+        bench.parse_task("a", "/a", r#"{"prompt":"p","check":"c","time_limit":"soon"}"#).is_err(),
+    )
+    assert(bench.parse_task("a", "/a", "[1]").is_err())
+    assert(bench.parse_task("a", "/a", "nope").is_err())
+}
+
+test "a suite lists its task folders sorted and filters by name" {
+    let root = temp()
+    defer fs.remove_tree(root)
+    let ok_json = r#"{"prompt":"p","check":"true"}"#
+    make_task(root, "b-two", ok_json, [])
+    make_task(root, "a-one", ok_json, [])
+    fs.create_dir(path.join(root, "not-a-task")).expect("dir")
+    fs.write(path.join(root, "README.md"), "x").expect("file")
+    assert_eq(bench.load_tasks(root, none).expect("tasks").map(fn(t) => t.name), ["a-one", "b-two"])
+    assert_eq(bench.load_tasks(root, some("two")).expect("tasks").map(fn(t) => t.name), ["b-two"])
+    assert(bench.load_tasks(root, some("zzz")).is_err())
+    assert(bench.load_tasks(path.join(root, "missing"), none).is_err())
+}
+
+test "the shipped starter suite parses" {
+    let tasks = bench.load_tasks("bench/tasks", none).expect("starter suite")
+    assert(tasks.len() >= 8)
+    for t in tasks {
+        assert(t.time_secs.is_some(), t.name)
+        assert(t.max_turns.is_some(), t.name)
+    }
+}
+
+test "events give turns, tokens, stop and a cost priced per model, subagents included" {
+    let sub = r#"{"type":"subagent","task_id":"t1","agent":"general","event":{"type":"turn_end","model":"p/m","stop":"stop","usage":{"input":1000000,"output":0,"cache_read":0,"cache_write":0}}}"#
+    let out = "not json\n{TURN}\n{sub}\n{END}\n"
+    let o = bench.observe(out, pricing())
+    assert(o.ended)
+    assert_eq(o.stop, "stop")
+    assert_eq(o.turns, 3)
+    assert_eq(o.usage.input, 1000000)
+    assert_eq(o.usage.cache_read, 10)
+    // (1M in + 0.5M out) + (1M in) = 1.0 + 1.0 + 1.0 dollars
+    assert_eq(bench.fixed(o.cost or -1.0, 4), "3.0000")
+    // a model without a price: the cost is unknown
+    let unk = bench.observe(out, Map[str, usage.Price]())
+    assert_eq(unk.cost, none)
+    // no agent_end: not ended; the turns are counted
+    let cut = bench.observe(TURN, pricing())
+    assert(!cut.ended)
+    assert_eq(cut.turns, 1)
+    assert_eq(cut.usage.output, 500000)
+}
+
+test "agent_end carries the stop reason and the problems" {
+    let end = r#"{"type":"agent_end","text":"","stop":"length","reason":"time_limit (15m) reached","steps":7,"usage":{"input":1,"output":2,"cache_read":0,"cache_write":0},"problems":[{"kind":"tool_failure"},{"kind":"other"}]}"#
+    let o = bench.observe(end, pricing())
+    assert_eq(o.stop, "length")
+    assert_eq(o.reason, some("time_limit (15m) reached"))
+    assert_eq(o.turns, 7)
+    assert_eq(o.problems, 2)
+}
+
+test "fixed-point text rounds and signs" {
+    assert_eq(bench.fixed(1.23456, 4), "1.2346")
+    assert_eq(bench.fixed(0.5, 0), "1")
+    assert_eq(bench.fixed(0.05, 2), "0.05")
+    assert_eq(bench.fixed(-1.5, 1), "-1.5")
+    assert_eq(bench.fixed(-0.001, 2), "0.00")
+}
+
+fn row(task: str, variant: str, pass: bool, cost: float?, turns: int, wall: float) -> bench.Row {
+    return bench.Row {
+        task: task,
+        variant: variant,
+        run: 1,
+        pass: pass,
+        cost: cost,
+        turns: turns,
+        wall: wall,
+        stop: "stop",
+    }
+}
+
+test "aggregation: pass rate and means; cost only over priced runs" {
+    let a = bench.aggregate(
+        [
+            row("t", "v", true, some(0.10), 4, 10.0),
+            row("t", "v", false, some(0.30), 8, 30.0),
+            row("t", "v", true, none, 6, 20.0),
+        ],
+    )
+    assert_eq(a.n, 3)
+    assert_eq(a.passed, 2)
+    assert_eq(bench.fixed(a.pass_rate(), 4), "0.6667")
+    assert_eq(bench.fixed(a.mean_cost() or 0.0, 2), "0.20")
+    assert_eq(bench.fixed(a.mean_turns(), 1), "6.0")
+    assert_eq(bench.fixed(a.mean_time(), 1), "20.0")
+    assert_eq(bench.aggregate([row("t", "v", true, none, 1, 1.0)]).mean_cost(), none)
+}
+
+test "the table has a line per task and variant and totals per variant" {
+    let rows = [
+        row("alpha", "base", true, some(0.10), 4, 10.0),
+        row("alpha", "lean", true, some(0.05), 3, 8.0),
+        row("beta", "base", false, some(0.20), 6, 20.0),
+        row("beta", "lean", true, some(0.10), 5, 12.0),
+    ]
+    let t = bench.render(rows)
+    assert(t.contains("alpha"))
+    assert(t.contains("beta"))
+    assert(t.contains("TOTAL"))
+    let totals = t.lines().filter(fn(l) => l.starts_with("TOTAL"))
+    assert_eq(totals.len(), 2)
+    assert(totals[0].contains("base"))
+    assert(totals[0].contains("1/2"))
+    assert(totals[0].contains("50%"))
+    assert(totals[0].contains("$0.1500"))
+    assert(totals[1].contains("lean"))
+    assert(totals[1].contains("2/2"))
+    assert(totals[1].contains("100%"))
+    assert(totals[1].contains("$0.0750"))
+    assert(!t.contains("n/a"))
+    assert(bench.render([row("a", "b", true, none, 1, 1.0)]).contains("n/a"))
+}
+
+test "results round-trip through JSON" {
+    let r = bench.Row {
+        task: "t",
+        variant: "v",
+        run: 2,
+        pass: true,
+        wall: 1.5,
+        turns: 3,
+        input: 10,
+        output: 20,
+        cache_read: 5,
+        cache_write: 1,
+        cost: some(0.25),
+        stop: "stop",
+        problems: 1,
+        check_status: 0,
+    }
+    let text = bench.results_json(
+        "bench/tasks",
+        some("p/m"),
+        2,
+        [bench.Variant { name: "v", args: ["--tools", "lean"] }],
+        [r],
+    )
+    let back = bench.parse_results(text).expect("parses")
+    assert_eq(back.len(), 1)
+    assert_eq(back[0].task, "t")
+    assert_eq(back[0].run, 2)
+    assert(back[0].pass)
+    assert_eq(back[0].cost, some(0.25))
+    assert_eq(back[0].cache_read, 5)
+    assert_eq(back[0].turns, 3)
+    let none_cost = bench.parse_results(
+        bench.results_json("s", none, 1, [], [row("t", "v", false, none, 1, 1.0)]),
+    )
+        .expect("parses")
+    assert_eq(none_cost[0].cost, none)
+    assert(bench.parse_results("{{}}").is_err())
+    assert(bench.parse_results("nope").is_err())
+}
+
+test "compare: deltas of pass rate, cost, turns and time, paired by variant or alone" {
+    let a = [
+        row("t1", "base", true, some(0.10), 10, 100.0),
+        row("t2", "base", false, some(0.10), 10, 100.0),
+    ]
+    let b = [
+        row("t1", "base", true, some(0.05), 5, 50.0),
+        row("t2", "base", true, some(0.05), 5, 50.0),
+    ]
+    let text = bench.compare(a, b).expect("compare")
+    assert(text.contains("variant base"))
+    assert(text.contains("50%"))
+    assert(text.contains("100%"))
+    assert(text.contains("+50 pts"))
+    assert(text.contains("-0.0500 (-50%)"))
+    assert(text.contains("-5.0 (-50%)"))
+    assert(text.contains("-50.0s (-50%)"))
+    assert(text.contains("t2: 0% -> 100%"))
+    assert(!text.contains("t1:"))
+    // one variant on each side: compared whatever the names
+    let c = [row("t1", "lean", true, some(0.10), 10, 100.0)]
+    let solo = bench.compare(a, c).expect("compare")
+    assert(solo.contains("variant base -> lean"))
+    // several variants and none in common
+    let two = [row("t1", "x", true, none, 1, 1.0), row("t1", "y", true, none, 1, 1.0)]
+    assert(bench.compare(two, a).is_err())
+    let paired = bench.compare(
+        two,
+        [row("t1", "y", true, none, 1, 1.0), row("t1", "x", false, none, 1, 1.0)],
+    )
+        .expect("paired")
+    assert(paired.contains("variant x"))
+    assert(paired.contains("variant y"))
+    assert(
+        bench.compare(two, [row("t1", "z", true, none, 1, 1.0), row("t1", "w", true, none, 1, 1.0)])
+            .is_err(),
+    )
+}
+
+test "the agent gets the prompt, the base flags, the task limits and then the variant flags" {
+    let t = task_of("/x/t", r#"{"prompt":"do it","check":"true","time_limit":"5m","max_turns":9}"#)
+    let v = bench.Variant { name: "lean", args: ["--tools", "lean", "--permission-mode", "plan"] }
+    let a = bench.agent_args(
+        bench.Agent { program: "mora", prefix: ["run", "."] },
+        t,
+        v,
+        some("p/m"),
+        "/w",
+    )
+    assert_eq(a[0..2], ["run", "."])
+    assert_eq(a[2..4], ["-p", "do it"])
+    assert(a.contains("--json"))
+    let at = fn(flag: str) -> str => a[(a.index_of(flag) or 0) + 1]
+    assert_eq(at("--cwd"), "/w")
+    assert_eq(at("--model"), "p/m")
+    assert_eq(at("--time-limit"), "5m")
+    assert_eq(at("--max-turns"), "9")
+    assert(a.contains("--no-session"))
+    // a variant's flag comes after the base one, so it wins
+    assert_eq(a[a.len() - 4..a.len()], ["--tools", "lean", "--permission-mode", "plan"])
+}
+
+test "a run copies repo/ into a git repository, runs setup, the agent and the check" {
+    if !unix() {
+        return
+    }
+    let root = temp()
+    defer fs.remove_tree(root)
+    let dir = make_task(
+        root,
+        "t",
+        r#"{"prompt":"p","setup":"echo prepared > prepared.txt","check":"test -f done.txt && test -f prepared.txt && grep -q seed seed.txt"}"#,
+        [("seed.txt", "seed\n"), ("sub/x.txt", "x\n")],
+    )
+    let task = bench.load_tasks(root, none).expect("tasks")[0]
+    let s = bench.Setup { keep: true, ..setup_of(fake_agent(root, 0, [TURN, END])) }
+    let r = bench.run_one(s, task, bench.Variant { name: "v", args: ["--tools", "lean"] }, 1)
+    assert_eq(r.error, none)
+    assert(r.pass, "check did not pass: {r.check_status}")
+    assert_eq(r.check_status, 0)
+    assert_eq(r.stop, "stop")
+    assert_eq(r.turns, 3)
+    assert_eq(r.input, 1000000)
+    assert_eq(bench.fixed(r.cost or -1.0, 2), "2.00")
+    assert(r.wall >= 0.0)
+    assert_eq(dir, task.dir)
+}
+
+test "the workspace is a git repository with one commit holding the repo files" {
+    if !unix() {
+        return
+    }
+    let root = temp()
+    defer fs.remove_tree(root)
+    make_task(root, "t", r#"{"prompt":"p","check":"true"}"#, [("a.txt", "a\n"), ("d/b.txt", "b\n")])
+    let task = bench.load_tasks(root, none).expect("tasks")[0]
+    let ws = bench.make_workspace(task).expect("workspace")
+    defer fs.remove_tree(ws)
+    let mut opts = process.options()
+    opts.cwd = some(ws)
+    let l = process.run_with("git", ["log", "--oneline"], opts).expect("git log")
+    assert_eq(l.stdout.lines().len(), 1)
+    let tracked = process.run_with("git", ["ls-files"], opts).expect("ls-files")
+    assert_eq(tracked.stdout.lines(), ["a.txt", "d/b.txt"])
+    let st = process.run_with("git", ["status", "--porcelain"], opts).expect("status")
+    assert_eq(st.stdout.trim(), "")
+}
+
+test "a failing check is a failed run, and a task without repo gets an empty workspace" {
+    if !unix() {
+        return
+    }
+    let root = temp()
+    defer fs.remove_tree(root)
+    make_task(
+        root,
+        "t",
+        r#"{"prompt":"p","check":"test ! -f done.txt; test -z \"$(ls | grep -v args.txt)\" && exit 3"}"#,
+        [],
+    )
+    let task = bench.load_tasks(root, none).expect("tasks")[0]
+    let r = bench.run_one(
+        setup_of(fake_agent(root, 0, [TURN, END])),
+        task,
+        bench.Variant { name: "v", args: [] },
+        1,
+    )
+    assert(!r.pass)
+    assert(r.check_status != 0)
+    assert_eq(r.error, none)
+    assert_eq(r.stop, "stop")
+}
+
+test "the check sees TASK_DIR, so a hidden test can stay out of the workspace" {
+    if !unix() {
+        return
+    }
+    let root = temp()
+    defer fs.remove_tree(root)
+    let dir = make_task(root, "t", r#"{"prompt":"p","check":"sh \"$TASK_DIR/hidden.sh\""}"#, [])
+    fs.write(path.join(dir, "hidden.sh"), "test -f done.txt && test -d \"$WORKSPACE\"\n")
+        .expect("hidden")
+    let task = bench.load_tasks(root, none).expect("tasks")[0]
+    let r = bench.run_one(
+        setup_of(fake_agent(root, 0, [TURN, END])),
+        task,
+        bench.Variant { name: "v", args: [] },
+        1,
+    )
+    assert(r.pass)
+}
+
+test "a failing setup is reported as an error of the run" {
+    if !unix() {
+        return
+    }
+    let root = temp()
+    defer fs.remove_tree(root)
+    make_task(root, "t", r#"{"prompt":"p","setup":"exit 7","check":"true"}"#, [])
+    let task = bench.load_tasks(root, none).expect("tasks")[0]
+    let r = bench.run_one(
+        setup_of(fake_agent(root, 0, [TURN, END])),
+        task,
+        bench.Variant { name: "v", args: [] },
+        1,
+    )
+    assert(!r.pass)
+    assert(r.error.expect("error").contains("setup exited 7"))
+}
+
+test "an agent that overruns its time limit is killed and the run is a timeout" {
+    if !unix() {
+        return
+    }
+    let root = temp()
+    defer fs.remove_tree(root)
+    make_task(root, "t", r#"{"prompt":"p","check":"true","time_limit":1}"#, [])
+    let task = bench.load_tasks(root, none).expect("tasks")[0]
+    let r = bench.run_one(
+        setup_of(fake_agent(root, 30, [TURN, END])),
+        task,
+        bench.Variant { name: "v", args: [] },
+        1,
+    )
+    assert_eq(r.stop, "timeout")
+    assert(r.wall < 20.0, "took {r.wall}")
+}
+
+test "an agent that prints no agent_end is a crash with its stderr in the reason" {
+    if !unix() {
+        return
+    }
+    let root = temp()
+    defer fs.remove_tree(root)
+    make_task(root, "t", r#"{"prompt":"p","check":"true"}"#, [])
+    let task = bench.load_tasks(root, none).expect("tasks")[0]
+    let r = bench.run_one(
+        setup_of(fake_agent(root, 0, [])),
+        task,
+        bench.Variant { name: "v", args: [] },
+        1,
+    )
+    assert_eq(r.stop, "crashed")
+    assert(r.pass)
+    let missing = bench.run_one(
+        setup_of(bench.Agent { program: "no-such-program-xyz", prefix: [] }),
+        task,
+        bench.Variant { name: "v", args: [] },
+        1,
+    )
+    assert(!missing.pass)
+    assert(missing.error.is_some())
+}
+
+test "run_all makes every task x variant x run, in order, with several workers" {
+    if !unix() {
+        return
+    }
+    let root = temp()
+    defer fs.remove_tree(root)
+    let j = r#"{"prompt":"p","check":"test -f done.txt"}"#
+    make_task(root, "a", j, [])
+    make_task(root, "b", j, [])
+    let tasks = bench.load_tasks(root, none).expect("tasks")
+    let variants = [
+        bench.Variant { name: "base", args: [] },
+        bench.Variant { name: "lean", args: ["--tools", "lean"] },
+    ]
+    let rows = bench.run_all(
+        setup_of(fake_agent(root, 0, [TURN, END])),
+        tasks,
+        variants,
+        2,
+        3,
+        true,
+    )
+    assert_eq(rows.len(), 8)
+    assert_eq(
+        rows.map(fn(r) => "{r.task}/{r.variant}/{r.run}"),
+        [
+            "a/base/1", "a/base/2", "a/lean/1", "a/lean/2", "b/base/1", "b/base/2", "b/lean/1",
+            "b/lean/2",
+        ],
+    )
+    assert(rows.all(fn(r) => r.pass))
+    assert_eq(bench.aggregate(rows).passed, 8)
+}
+
+test "compare within one file sets each variant against the first" {
+    let rows = [
+        row("t1", "base", true, some(0.10), 10, 100.0),
+        row("t1", "lean", true, some(0.05), 5, 50.0),
+        row("t1", "x", false, some(0.20), 20, 200.0),
+    ]
+    let text = bench.compare_within(rows).expect("within")
+    assert(text.contains("variant base -> lean"))
+    assert(text.contains("variant base -> x"))
+    assert(text.contains("-50%"))
+    assert(bench.compare_within([row("t1", "base", true, none, 1, 1.0)]).is_err())
+}
