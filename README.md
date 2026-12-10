@@ -1167,6 +1167,14 @@ turns and time and the tasks whose pass rate moved (a file with one variant is c
 of the other whatever the names); `mora bench compare A.json` compares the first variant of a file with each
 of the others. Models are not deterministic: use `--runs 3` or more before trusting a difference.
 
+**Logs for diagnosis.** A run's child output is not thrown away. With `--out FILE`, every run that did not pass
+or that stopped for a limit or a timeout gets a folder `FILE.logs/TASK__VARIANT__RUN/` (`FILE` without `.json`)
+holding `events.jsonl` (the child's `--json` event stream), `stderr.txt` and the check's `check-stdout.txt` and
+`check-stderr.txt`; the same runs carry a `last_event` field in the JSON row: the type of the last event, and,
+when a tool call had started and not ended, its name and the first 300 characters of its arguments, so a stall
+shows where it sat. With `--keep`, `events.jsonl` and `stderr.txt` of every run are also written into its kept
+workspace (after the check has run). Nothing is redacted beyond what mora redacts in its own output.
+
 On Windows, from a Git Bash or PowerShell prompt in the checkout (needs `git`, `python`, Git for Windows):
 
 ```console

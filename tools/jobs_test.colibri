@@ -231,6 +231,20 @@ test "foreground: a program left holding the pipes does not hold the call up" {
     assert(time.now() - started < 10.0)
 }
 
+test "foreground: a command that reads stdin sees end of input at once" {
+    let dir = scratch()
+    defer fs.remove_tree(dir)
+    let b = bash.BashTool {}
+    let started = time.now()
+    let r = run_fg(b, dir, "cat; echo done")
+    assert(r.content.contains("done"))
+    let r2 = run_fg(b, dir, "read x; echo \"got:$x\"")
+    assert(r2.content.contains("got:"))
+    assert(!r2.content.contains("got:a"))
+    // far below the 120 s tool timeout
+    assert(time.now() - started < 20.0)
+}
+
 test "the loop turns tool progress into events between ToolStart and ToolEnd" {
     let dir = scratch()
     defer fs.remove_tree(dir)
