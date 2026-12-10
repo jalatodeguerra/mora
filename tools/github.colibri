@@ -1,0 +1,606 @@
+/// `github`: read-only access to GitHub through the REST API: pull requests, issues, code and
+/// issue search, repositories and Actions runs (with the tail of the log of a failed job).
+///
+/// The token comes from `GITHUB_TOKEN` or `GH_TOKEN`, else from `gh auth token` when the GitHub CLI
+/// is installed (run with an argument vector, no shell); without one only public data is
+/// available, at a low rate limit. The token is only sent to `api.github.com` (never to a host a
+/// redirect leads to) and never shown. The repository is `repo` (`owner/name`) or, when omitted,
+/// the one `git remote get-url origin` names.
+///
+/// Permission: the tool is a network fetch of `api.github.com`, so it is asked about like
+/// `web_fetch`: a `Github` rule (`Github`, or `Github(domain:api.github.com)`) or a
+/// `WebFetch(domain:api.github.com)` rule allows or denies it. It has no write actions.
+import json
+import process
+import url
+import agent.tool
+import tools.site
+import tools.site_ghapi
+import tools.support
+import tools.web_fetch
+
+/// Default and largest output, in characters.
+pub const DEFAULT_MAX_CHARS = 20000
+/// Items a list or search shows when the model gives no `limit`, and the most it may ask for.
+pub const DEFAULT_LIMIT = 20
+pub const MAX_LIMIT = 100
+/// Lines of a failed job's log that are shown, and the cap on their size.
+const LOG_LINES = 80
+const LOG_CHARS = 8000
+/// Failed jobs whose logs are shown.
+const LOG_JOBS = 2
+/// Seconds one request may take.
+const TIMEOUT = 30.0
+/// The body of one response is read up to this many bytes.
+const MAX_BYTES = 8000000
+
+/// The actions, as the model spells them.
+pub const ACTIONS = [
+    "pr_view",
+    "pr_diff",
+    "pr_list",
+    "issue_view",
+    "issue_list",
+    "search_code",
+    "search_issues",
+    "repo_view",
+    "run_list",
+    "run_view",
+]
+
+/// Reads GitHub.
+pub class GithubTool {
+    /// A token; `none` reads `GITHUB_TOKEN` / `GH_TOKEN`, then `gh auth token`.
+    pub token: str? = none
+    /// The API root (replaced by a local server in tests).
+    pub api: str = site_ghapi.API
+    /// Tests: reach loopback addresses.
+    pub allow_private: bool = false
+}
+
+/// `tools` with the `github` tool forced on (`some(true)`: added when the preset left it out) or
+/// off (`some(false)`); `none` keeps what the preset decided.
+pub fn configure(tools: List[tool.Tool], enabled: bool?) -> List[tool.Tool] {
+    let have = tools.any(fn(t) => t.name() == "github")
+    if enabled == some(true) && !have {
+        let out = tools.clone()
+        out.push(GithubTool {})
+        return out
+    }
+    if enabled == some(false) {
+        return tools.filter(fn(t) => t.name() != "github")
+    }
+    return tools
+}
+
+/// `(owner, name)` of a GitHub remote URL: `https://github.com/o/r(.git)`,
+/// `git@github.com:o/r.git`, `ssh://git@github.com/o/r.git`; `none` for any other host.
+pub fn parse_remote(remote: str) -> (str, str)? {
+    let r = remote.trim()
+    let mut path = ""
+    for prefix in [
+        "https://github.com/",
+        "http://github.com/",
+        "git@github.com:",
+        "ssh://git@github.com/",
+        "git://github.com/",
+    ] {
+        if r.starts_with(prefix) {
+            path = r[prefix.len()..r.len()]
+        }
+    }
+    if path.is_empty() {
+        // `https://user@github.com/o/r`
+        if let some(i) = r.find("@github.com/") {
+            if r.starts_with("https://") {
+                path = r[i + 12..r.len()]
+            }
+        }
+    }
+    path = path.trim_end_matches("/")
+    if path.ends_with(".git") {
+        path = path[0..path.len() - 4]
+    }
+    let parts = path.split("/")
+    if parts.len() != 2 || parts[0].is_empty() || parts[1].is_empty() {
+        return none
+    }
+    return some((parts[0], parts[1]))
+}
+
+/// `owner/name` split into its two parts, or `none`.
+pub fn split_repo(repo: str) -> (str, str)? {
+    let given = repo.trim()
+    let r = (given.strip_prefix("https://github.com/") or given).trim_end_matches("/")
+    let parts = r.split("/")
+    if parts.len() != 2 || parts[0].is_empty() || parts[1].is_empty() {
+        return none
+    }
+    return some((parts[0], parts[1]))
+}
+
+/// The repository of the `origin` remote of the git checkout at `cwd`.
+fn origin_repo(cwd: str) -> (str, str)? {
+    let o = process.run("git", ["-C", cwd, "remote", "get-url", "origin"]) or return none
+    if o.status != 0 {
+        return none
+    }
+    return parse_remote(o.stdout)
+}
+
+/// Removes the timestamp GitHub puts in front of every log line.
+pub fn strip_timestamp(line: str) -> str {
+    if line.len() > 28 && line[4..5] == "-" && line[10..11] == "T" {
+        if let some(i) = line.find("Z ") {
+            if i < 32 {
+                return line[i + 2..line.len()]
+            }
+        }
+    }
+    return line
+}
+
+/// The last `LOG_LINES` lines of a job log, timestamps removed, at most `LOG_CHARS` characters.
+pub fn log_tail(log: str) -> str {
+    let lines = log.lines().map(fn(l) => strip_timestamp(l))
+    let from = if lines.len() > LOG_LINES { lines.len() - LOG_LINES } else { 0 }
+    let text = lines[from..lines.len()].join("\n")
+    return support.keep_tail(text, LOG_CHARS)
+}
+
+/// Markdown for a list of issues or pull requests (`/issues`, `/pulls` or a search).
+pub fn format_items(items: List[json.Value], empty: str) -> str {
+    if items.is_empty() {
+        return empty
+    }
+    let sb = StrBuilder()
+    for i in items {
+        let user = site.s(site.obj(i, "user"), "login")
+        let kind = if i.get("pull_request").is_some() || i.get("head").is_some() {
+            "PR"
+        } else {
+            "issue"
+        }
+        sb.push(
+            "- #{site.n(i, "number")} [{site.s(i, "state")}] {site.s(i, "title")} ({kind} by {user}, {site.day(site.s(i, "updated_at"))})\n",
+        )
+    }
+    return sb.to_str()
+}
+
+fn clamp_limit(n: int?) -> int {
+    let v = n or DEFAULT_LIMIT
+    if v < 1 {
+        return 1
+    }
+    return if v > MAX_LIMIT { MAX_LIMIT } else { v }
+}
+
+/// A request in progress.
+class Session {
+    tool: GithubTool
+    token: str?
+    guard: fn(str) -> str?
+    cwd: str
+    repo: (str, str)?
+}
+
+impl Session {
+    fn url_of(self, path: str) -> str => "{self.tool.api}{path}"
+
+    /// GETs `path` and gives the status and the body text.
+    fn raw(self, path: str, accept: str) -> Result[(int, str)] {
+        let u = self.url_of(path)
+        let f = web_fetch.fetch(
+            u,
+            TIMEOUT,
+            MAX_BYTES,
+            self.guard,
+            site_ghapi.headers(self.token, accept),
+        )?
+        return ok((f.status, site.body_text(f.body)))
+    }
+
+    /// GETs `path`; a status of 400 or more is an error that says what GitHub answered.
+    fn text(self, path: str, accept: str) -> Result[str] {
+        let (status, body) = self.raw(path, accept)?
+        if status >= 400 {
+            return err(failure(status, body, self.token.is_some()))
+        }
+        return ok(body)
+    }
+
+    fn json(self, path: str) -> Result[json.Value] {
+        return json.parse(self.text(path, site_ghapi.JSON_ACCEPT)?)
+    }
+
+    /// `(owner/name, api path prefix)`.
+    fn repo_path(self) -> Result[(str, str)] {
+        let (o, r) = self.repo or return err(
+            "no repository: give `repo` as owner/name, or run inside a git checkout whose `origin` is on github.com",
+        )
+        return ok(("{o}/{r}", "/repos/{site.enc(o)}/{site.enc(r)}"))
+    }
+}
+
+fn failure(status: int, body: str, has_token: bool) -> str {
+    let msg = match json.parse(body) {
+        ok(v)  => site.s(v, "message")
+        err(_) => ""
+    }
+    let mut out = "GitHub API HTTP {status}{if msg.is_empty() { "" } else { ": {msg}" }}"
+    if (status == 404 || status == 401) && !has_token {
+        out = "{out} (no token: set GITHUB_TOKEN or GH_TOKEN, or log in with `gh auth login`, for private repositories)"
+    }
+    if status == 403 && msg.contains("rate limit") && !has_token {
+        out = "{out} (set GITHUB_TOKEN or GH_TOKEN for a higher limit)"
+    }
+    return out
+}
+
+fn need_number(args: json.Value) -> Result[int] {
+    return ok(support.arg_int(args, "number") or return err("`number` is required for this action"))
+}
+
+fn pr_view(s: Session, args: json.Value) -> Result[str] {
+    let n = need_number(args)?
+    let (full, base) = s.repo_path()?
+    let issue = s.json("{base}/issues/{n}")?
+    let pr = s.json("{base}/pulls/{n}")?
+    let sb = StrBuilder()
+    sb.push("Repository: {full}\n\n")
+    sb.push(site_ghapi.format_issue(issue, some(pr)))
+    if let ok(files) = s.json("{base}/pulls/{n}/files?per_page=100") {
+        let fs = files.as_list() or []
+        if !fs.is_empty() {
+            sb.push("\n## Files\n\n")
+            for f in fs {
+                sb.push(
+                    "- {site.s(f, "filename")} ({site.s(f, "status")}, +{site.n(f, "additions")} -{site.n(f, "deletions")})\n",
+                )
+            }
+        }
+    }
+    if site.n(issue, "comments") > 0 {
+        if let ok(cs) = s.json("{base}/issues/{n}/comments?per_page=50") {
+            sb.push(site_ghapi.format_comments(cs.as_list() or [], 50))
+        }
+    }
+    if let ok(rc) = s.json("{base}/pulls/{n}/comments?per_page=50") {
+        let cs = rc.as_list() or []
+        if !cs.is_empty() {
+            sb.push("\n## Review comments\n")
+            for c in cs {
+                let line = site.n(c, "line")
+                sb.push(
+                    "\n### {site.s(site.obj(c, "user"), "login")} on {site.s(c, "path")}{if line > 0 { ":{line}" } else { "" }}\n\n{site.s(c, "body").trim()}\n",
+                )
+            }
+        }
+    }
+    return ok(sb.to_str())
+}
+
+fn pr_diff(s: Session, args: json.Value) -> Result[str] {
+    let n = need_number(args)?
+    let (_, base) = s.repo_path()?
+    return s.text("{base}/pulls/{n}", site_ghapi.DIFF_ACCEPT)
+}
+
+fn state_of(args: json.Value) -> Result[str] {
+    let st = (support.arg_str(args, "state") or "open").to_lower()
+    if st != "open" && st != "closed" && st != "all" {
+        return err("`state` must be open, closed or all")
+    }
+    return ok(st)
+}
+
+fn pr_list(s: Session, args: json.Value) -> Result[str] {
+    let (full, base) = s.repo_path()?
+    let q = url.format_query(
+        [("state", state_of(args)?), ("per_page", "{clamp_limit(support.arg_int(args, "limit"))}")],
+    )
+    let items = s.json("{base}/pulls?{q}")?.as_list() or []
+    return ok("Pull requests of {full}:\n{format_items(items, "(none)")}")
+}
+
+fn issue_view(s: Session, args: json.Value) -> Result[str] {
+    let n = need_number(args)?
+    let (full, base) = s.repo_path()?
+    let issue = s.json("{base}/issues/{n}")?
+    let sb = StrBuilder()
+    sb.push("Repository: {full}\n\n")
+    let is_pr = issue.get("pull_request").is_some()
+    let mut pr: json.Value? = none
+    if is_pr {
+        if let ok(p) = s.json("{base}/pulls/{n}") {
+            pr = some(p)
+        }
+    }
+    sb.push(site_ghapi.format_issue(issue, pr))
+    if site.n(issue, "comments") > 0 {
+        let cs = s.json("{base}/issues/{n}/comments?per_page=50")?
+        sb.push(site_ghapi.format_comments(cs.as_list() or [], 50))
+    }
+    return ok(sb.to_str())
+}
+
+fn issue_list(s: Session, args: json.Value) -> Result[str] {
+    let (full, base) = s.repo_path()?
+    let limit = clamp_limit(support.arg_int(args, "limit"))
+    let pairs = [("state", state_of(args)?), ("per_page", "{limit}")]
+    if let ok(labels) = support.arg_str(args, "labels") {
+        pairs.push(("labels", labels))
+    }
+    let items = (s.json("{base}/issues?{url.format_query(pairs)}")?.as_list() or []).filter(
+        fn(i) => i.get("pull_request").is_none(),
+    )
+    return ok("Issues of {full}:\n{format_items(items, "(none)")}")
+}
+
+/// `query` with a `repo:` qualifier added when it has no scope of its own and a repository is known.
+pub fn scoped(query: str, repo: (str, str)?) -> str {
+    let has_scope = query.contains("repo:") || query.contains("org:") || query.contains("user:")
+    if has_scope {
+        return query
+    }
+    if let some((o, r)) = repo {
+        return "{query} repo:{o}/{r}"
+    }
+    return query
+}
+
+fn search_code(s: Session, args: json.Value) -> Result[str] {
+    let query = support.arg_str(args, "query") or |_| {
+        return err("`query` is required for search_code")
+    }
+    let q = url.format_query(
+        [
+            ("q", scoped(query, s.repo)),
+            ("per_page", "{clamp_limit(support.arg_int(args, "limit"))}"),
+        ],
+    )
+    let text = s.text("/search/code?{q}", "application/vnd.github.text-match+json")?
+    let v = json.parse(text)?
+    let items = site.list(v, "items")
+    if items.is_empty() {
+        return ok("No code matches for `{query}`.")
+    }
+    let sb = StrBuilder()
+    sb.push("Code matches ({site.n(v, "total_count")} in all):\n")
+    for i in items {
+        sb.push(
+            "\n- {site.s(site.obj(i, "repository"), "full_name")}: {site.s(i, "path")}\n  {site.s(i, "html_url")}\n",
+        )
+        let ms = site.list(i, "text_matches")
+        if !ms.is_empty() {
+            let frag = site.clip(site.s(ms[0], "fragment").trim(), 300)
+            sb.push("{frag.lines().map(fn(l) => "    {l}").join("\n")}\n")
+        }
+    }
+    return ok(sb.to_str())
+}
+
+fn search_issues(s: Session, args: json.Value) -> Result[str] {
+    let query = support.arg_str(args, "query") or |_| {
+        return err("`query` is required for search_issues")
+    }
+    let q = url.format_query(
+        [
+            ("q", scoped(query, s.repo)),
+            ("per_page", "{clamp_limit(support.arg_int(args, "limit"))}"),
+        ],
+    )
+    let v = s.json("/search/issues?{q}")?
+    let items = site.list(v, "items")
+    return ok(
+        "Issues and pull requests ({site.n(v, "total_count")} in all):\n{format_items(items, "(none)")}",
+    )
+}
+
+fn repo_view(s: Session, args: json.Value) -> Result[str] {
+    let (_, base) = s.repo_path()?
+    let info = s.json(base)?
+    let sb = StrBuilder()
+    sb.push(site_ghapi.format_repo(info))
+    if let ok(readme) = s.text("{base}/readme", site_ghapi.RAW_ACCEPT) {
+        sb.push("\n## README\n\n{site.clip(readme.trim(), 6000)}\n")
+    }
+    return ok(sb.to_str())
+}
+
+fn run_line(r: json.Value) -> str {
+    let result = if site.s(r, "conclusion").is_empty() {
+        site.s(r, "status")
+    } else {
+        site.s(r, "conclusion")
+    }
+    return "- run {site.n(r, "id")} [{result}] {site.s(r, "name")}: {site.s(r, "display_title")} ({site.s(r, "head_branch")}, {site.s(r, "event")}, {site.day(site.s(r, "created_at"))})"
+}
+
+fn run_list(s: Session, args: json.Value) -> Result[str] {
+    let (full, base) = s.repo_path()?
+    let pairs = [("per_page", "{clamp_limit(support.arg_int(args, "limit"))}")]
+    if let ok(b) = support.arg_str(args, "branch") {
+        pairs.push(("branch", b))
+    }
+    if let ok(st) = support.arg_str(args, "status") {
+        pairs.push(("status", st))
+    }
+    let v = s.json("{base}/actions/runs?{url.format_query(pairs)}")?
+    let runs = site.list(v, "workflow_runs")
+    if runs.is_empty() {
+        return ok("No workflow runs in {full}.")
+    }
+    return ok("Workflow runs of {full}:\n{runs.map(fn(r) => run_line(r)).join("\n")}\n")
+}
+
+fn run_view(s: Session, args: json.Value) -> Result[str] {
+    let id = support.arg_int(args, "run_id") or return err("`run_id` is required for run_view")
+    let (full, base) = s.repo_path()?
+    let run = s.json("{base}/actions/runs/{id}")?
+    let sb = StrBuilder()
+    sb.push("Repository: {full}\n\n{run_line(run)}\n")
+    sb.push("- Commit: {site.s(run, "head_sha")}\n- URL: {site.s(run, "html_url")}\n")
+    let jobs = site.list(s.json("{base}/actions/runs/{id}/jobs?per_page=100")?, "jobs")
+    sb.push("\n## Jobs\n\n")
+    let failed: List[json.Value] = []
+    for j in jobs {
+        let c = site.s(j, "conclusion")
+        sb.push("- {site.s(j, "name")}: {if c.is_empty() { site.s(j, "status") } else { c }}\n")
+        if c == "failure" || c == "timed_out" {
+            failed.push(j)
+            for st in site.list(j, "steps") {
+                if site.s(st, "conclusion") == "failure" {
+                    sb.push("  - failed step: {site.s(st, "name")}\n")
+                }
+            }
+        }
+    }
+    let mut shown = 0
+    for j in failed {
+        if shown >= LOG_JOBS {
+            sb.push("\n[logs of {failed.len() - LOG_JOBS} more failed jobs not shown]\n")
+            break
+        }
+        let jid = site.n(j, "id")
+        sb.push("\n## Log of failed job {site.s(j, "name")} (last {LOG_LINES} lines)\n\n")
+        match s.text("{base}/actions/jobs/{jid}/logs", "*/*") {
+            ok(log) => sb.push("```\n{log_tail(log)}\n```\n")
+            err(e)  => sb.push("(log not available: {e.message()})\n")
+        }
+        shown += 1
+    }
+    return ok(sb.to_str())
+}
+
+fn dispatch(s: Session, action: str, args: json.Value) -> Result[str] {
+    return match action {
+        "pr_view"       => pr_view(s, args)
+        "pr_diff"       => pr_diff(s, args)
+        "pr_list"       => pr_list(s, args)
+        "issue_view"    => issue_view(s, args)
+        "issue_list"    => issue_list(s, args)
+        "search_code"   => search_code(s, args)
+        "search_issues" => search_issues(s, args)
+        "repo_view"     => repo_view(s, args)
+        "run_list"      => run_list(s, args)
+        "run_view"      => run_view(s, args)
+        _               => err("unknown action `{action}` (use {ACTIONS.join(", ")})")
+    }
+}
+
+impl tool.Tool for GithubTool {
+    fn name(self) -> str => "github"
+
+    fn description(self) -> str {
+        return "Read GitHub through its API (read-only): pull requests (`pr_view`, `pr_diff`, `pr_list`), issues (`issue_view`, `issue_list`), `search_code`, `search_issues`, `repo_view`, and Actions runs (`run_list`, `run_view`, which shows the tail of the log of failed jobs). `repo` is owner/name; leave it out to use the repository of the current directory's git `origin`. Uses GITHUB_TOKEN or GH_TOKEN (or `gh auth token`) when set. Output is cut to max_chars (default {DEFAULT_MAX_CHARS})."
+    }
+
+    fn schema(self) -> json.Value {
+        return support.object_schema(
+            [
+                support.req("action", "string", "One of: {ACTIONS.join(", ")}"),
+                support.opt(
+                    "repo",
+                    "string",
+                    "owner/name (default: the git origin of the current directory)",
+                ),
+                support.opt(
+                    "number",
+                    "integer",
+                    "Pull request or issue number (pr_view, pr_diff, issue_view)",
+                ),
+                support.opt(
+                    "query",
+                    "string",
+                    "GitHub search query (search_code, search_issues); scoped to `repo` unless it has repo:/org:/user:",
+                ),
+                support.opt(
+                    "state",
+                    "string",
+                    "open, closed or all (pr_list, issue_list; default open)",
+                ),
+                support.opt("labels", "string", "Comma-separated labels (issue_list)"),
+                support.opt("branch", "string", "Only runs of this branch (run_list)"),
+                support.opt(
+                    "status",
+                    "string",
+                    "Only runs with this status or conclusion, e.g. failure (run_list)",
+                ),
+                support.opt("run_id", "integer", "Workflow run id (run_view)"),
+                support.opt(
+                    "limit",
+                    "integer",
+                    "Most items for lists and searches (default {DEFAULT_LIMIT}, at most {MAX_LIMIT})",
+                ),
+                support.opt(
+                    "max_chars",
+                    "integer",
+                    "Most characters to return (default {DEFAULT_MAX_CHARS})",
+                ),
+            ],
+        )
+    }
+
+    fn run(self, args: json.Value, ctx: tool.ToolContext) -> Result[tool.ToolResult] {
+        let action = support.arg_str(args, "action") or |r| {
+            return ok(r)
+        }
+        if !ACTIONS.contains(action) {
+            return ok(
+                tool.ToolResult.error("unknown action `{action}` (use {ACTIONS.join(", ")})"),
+            )
+        }
+        let mut max_chars = support.arg_int(args, "max_chars") or DEFAULT_MAX_CHARS
+        if max_chars < 100 {
+            max_chars = 100
+        }
+        if max_chars > web_fetch.MAX_MAX_CHARS {
+            max_chars = web_fetch.MAX_MAX_CHARS
+        }
+        if ctx.abort.is_aborted() {
+            return ok(tool.ToolResult.error("[aborted]"))
+        }
+        let mut repo: (str, str)? = none
+        if let ok(given) = support.arg_str(args, "repo") {
+            repo = split_repo(given)
+            if repo.is_none() {
+                return ok(tool.ToolResult.error("`repo` must be owner/name, not `{given}`"))
+            }
+        } else {
+            repo = origin_repo(ctx.cwd)
+        }
+        let token = self.token or (site_ghapi.env_token() or site_ghapi.cli_token())
+        let s = Session {
+            tool: self,
+            token: token,
+            guard: web_fetch.guard_with(self.allow_private, fn(u) => none),
+            cwd: ctx.cwd,
+            repo: repo,
+        }
+        let job = go dispatch(s, action, args)
+        let tk = ctx.abort.on_abort(fn() { job.cancel() })
+        defer ctx.abort.remove(tk)
+        let joined = job.join_result()
+        if ctx.abort.is_aborted() {
+            return ok(tool.ToolResult.error("[aborted]"))
+        }
+        let res = match joined {
+            ok(r)  => r
+            err(e) => return ok(tool.ToolResult.error("github {action} failed: {e.message()}"))
+        }
+        return match res {
+            ok(text) => {
+                let (shown, dropped) = web_fetch.truncate(text, max_chars)
+                let tail = if dropped > 0 {
+                    "\n\n[truncated: {dropped} more characters; call again with a larger max_chars to see more]"
+                } else {
+                    ""
+                }
+                ok(tool.ToolResult.text("{shown}{tail}"))
+            }
+            err(e) => ok(tool.ToolResult.error("github {action} failed: {e.message()}"))
+        }
+    }
+}

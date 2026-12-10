@@ -1,15 +1,18 @@
 /// `web_search`: search the web and return a numbered list of title, URL and snippet. Backends:
-/// the Brave Search API (`BRAVE_API_KEY`), Exa (`EXA_API_KEY`) and keyless DuckDuckGo HTML.
-/// Complements `web_fetch`, which reads a result page.
+/// Brave (`BRAVE_API_KEY`), Exa (`EXA_API_KEY`), Tavily (`TAVILY_API_KEY`), Perplexity
+/// (`PERPLEXITY_API_KEY`, an answer with citations), Kagi (`KAGI_API_KEY`), Jina
+/// (`JINA_API_KEY`), a SearXNG instance (`web_search.searxng_url`, no key) and keyless DuckDuckGo
+/// HTML. Complements `web_fetch`, which reads a result page. The keys are environment variables,
+/// so the redactor masks them like any other secret (`util.envscrub`).
 ///
 /// Configured in `$MORA_HOME/config.json`:
 ///
 /// ```json
-/// {"web_search": {"enabled": true, "provider": "auto"}}
+/// {"web_search": {"enabled": true, "provider": "auto", "searxng_url": "http://localhost:8080"}}
 /// ```
 ///
-/// `provider` is `auto` (Brave with a key, else Exa with a key, else DuckDuckGo), `brave`, `exa`
-/// or `duckduckgo`.
+/// `provider` is `auto` (the first of brave, exa, tavily, perplexity, kagi, jina with a key, then
+/// searxng when a URL is set, else DuckDuckGo), or one backend by name.
 import http
 import json
 import os
@@ -23,8 +26,9 @@ import util.jsonx
 /// Results returned when the model gives no `limit`, and the most it may ask for.
 pub const DEFAULT_LIMIT = 8
 pub const MAX_LIMIT = 20
-/// Seconds one search may take.
+/// Seconds one search may take (Perplexity writes an answer, which takes longer).
 pub const TIMEOUT = 20.0
+pub const PERPLEXITY_TIMEOUT = 60.0
 /// Snippets are cut to this many characters.
 pub const MAX_SNIPPET = 400
 
@@ -32,11 +36,31 @@ pub const MAX_SNIPPET = 400
 pub const BRAVE_URL = "https://api.search.brave.com/res/v1/web/search"
 /// Exa search endpoint.
 pub const EXA_URL = "https://api.exa.ai/search"
+/// Tavily search endpoint.
+pub const TAVILY_URL = "https://api.tavily.com/search"
+/// Perplexity chat completions (the `sonar` model answers with citations).
+pub const PERPLEXITY_URL = "https://api.perplexity.ai/chat/completions"
+/// Kagi Search API.
+pub const KAGI_URL = "https://kagi.com/api/v0/search"
+/// Jina Search (`s.jina.ai`).
+pub const JINA_URL = "https://s.jina.ai/"
 /// DuckDuckGo's HTML (no JavaScript) search page.
 pub const DDG_URL = "https://html.duckduckgo.com/html/"
 
+/// The backends that need a key, in the order `auto` tries them, with the variable of each key.
+pub const KEYED = [
+    ("brave", "BRAVE_API_KEY"),
+    ("exa", "EXA_API_KEY"),
+    ("tavily", "TAVILY_API_KEY"),
+    ("perplexity", "PERPLEXITY_API_KEY"),
+    ("kagi", "KAGI_API_KEY"),
+    ("jina", "JINA_API_KEY"),
+]
+
 /// Values `web_search.provider` may take.
-pub const PROVIDERS = ["auto", "brave", "exa", "duckduckgo"]
+pub const PROVIDERS = [
+    "auto", "brave", "exa", "tavily", "perplexity", "kagi", "jina", "searxng", "duckduckgo",
+]
 
 /// Searches the web.
 pub class WebSearchTool {
@@ -45,10 +69,26 @@ pub class WebSearchTool {
     /// API keys; `none` reads `BRAVE_API_KEY` / `EXA_API_KEY` when a search runs.
     pub brave_key: str? = none
     pub exa_key: str? = none
+    pub tavily_key: str? = none
+    pub perplexity_key: str? = none
+    pub kagi_key: str? = none
+    pub jina_key: str? = none
+    /// Base URL of a SearXNG instance (`web_search.searxng_url`, else `SEARXNG_URL`).
+    pub searxng_url: str? = none
     /// Endpoints (replaced by a local server in tests).
     pub brave_url: str = BRAVE_URL
     pub exa_url: str = EXA_URL
+    pub tavily_url: str = TAVILY_URL
+    pub perplexity_url: str = PERPLEXITY_URL
+    pub kagi_url: str = KAGI_URL
+    pub jina_url: str = JINA_URL
     pub ddg_url: str = DDG_URL
+}
+
+/// What a backend found: the results, and an answer when the backend writes one (Perplexity).
+pub struct Found {
+    pub hits: List[Hit]
+    pub answer: str = ""
 }
 
 /// One search result.
@@ -116,6 +156,97 @@ pub fn parse_exa(text: str) -> Result[List[Hit]] {
     return ok(out)
 }
 
+/// Parses a Tavily response: `{"results": [{title, url, content}]}`.
+pub fn parse_tavily(text: str) -> Result[List[Hit]] {
+    let v = json.parse(text)?
+    let out: List[Hit] = []
+    for r in jsonx.get_list(v, "results") or [] {
+        let u = jsonx.get_str(r, "url") or continue
+        out.push(
+            Hit {
+                title: plain(jsonx.get_str(r, "title") or u),
+                url: u,
+                snippet: clip(jsonx.get_str(r, "content") or ""),
+            },
+        )
+    }
+    return ok(out)
+}
+
+/// Parses a SearXNG JSON response: `{"results": [{title, url, content}]}`.
+pub fn parse_searxng(text: str) -> Result[List[Hit]] => parse_tavily(text)
+
+/// Parses a Perplexity chat completion from the `sonar` model: the answer is
+/// `choices[0].message.content`; the sources are `search_results` (`title`, `url`, `snippet`),
+/// else the bare `citations` URLs.
+pub fn parse_perplexity(text: str) -> Result[Found] {
+    let v = json.parse(text)?
+    let choices = jsonx.get_list(v, "choices") or []
+    let mut answer = ""
+    if !choices.is_empty() {
+        let msg = choices[0].get("message") or jsonx.empty_obj()
+        answer = (jsonx.get_str(msg, "content") or "").trim()
+    }
+    let hits: List[Hit] = []
+    for r in jsonx.get_list(v, "search_results") or [] {
+        let u = jsonx.get_str(r, "url") or continue
+        hits.push(
+            Hit {
+                title: plain(jsonx.get_str(r, "title") or u),
+                url: u,
+                snippet: clip(jsonx.get_str(r, "snippet") or ""),
+            },
+        )
+    }
+    if hits.is_empty() {
+        for c in jsonx.get_list(v, "citations") or [] {
+            if let some(u) = c.as_str() {
+                hits.push(Hit { title: u, url: u })
+            }
+        }
+    }
+    return ok(Found { hits: hits, answer: answer })
+}
+
+/// Parses a Kagi response: `{"data": [{t, url, title, snippet}]}`; `t` 0 is a result, anything
+/// else (related searches) is dropped.
+pub fn parse_kagi(text: str) -> Result[List[Hit]] {
+    let v = json.parse(text)?
+    let out: List[Hit] = []
+    for r in jsonx.get_list(v, "data") or [] {
+        if (jsonx.get_int(r, "t") or 0) != 0 {
+            continue
+        }
+        let u = jsonx.get_str(r, "url") or continue
+        out.push(
+            Hit {
+                title: plain(jsonx.get_str(r, "title") or u),
+                url: u,
+                snippet: clip(jsonx.get_str(r, "snippet") or ""),
+            },
+        )
+    }
+    return ok(out)
+}
+
+/// Parses a Jina Search response: `{"data": [{title, url, description, content}]}`.
+pub fn parse_jina(text: str) -> Result[List[Hit]] {
+    let v = json.parse(text)?
+    let out: List[Hit] = []
+    for r in jsonx.get_list(v, "data") or [] {
+        let u = jsonx.get_str(r, "url") or continue
+        let desc = jsonx.get_str(r, "description") or (jsonx.get_str(r, "content") or "")
+        out.push(
+            Hit {
+                title: plain(jsonx.get_str(r, "title") or u),
+                url: u,
+                snippet: clip(desc),
+            },
+        )
+    }
+    return ok(out)
+}
+
 /// The real target of a DuckDuckGo result link: `//duckduckgo.com/l/?uddg=<encoded>&rut=...`
 /// gives the decoded `uddg`; a plain `http(s)` link is kept; anything else (relative links, ads
 /// going through `y.js`) is `none`.
@@ -177,13 +308,19 @@ pub fn parse_ddg(page: str) -> List[Hit] {
     return out
 }
 
-/// The numbered list the model sees.
-pub fn format_hits(query: str, backend: str, hits: List[Hit]) -> str {
-    if hits.is_empty() {
+/// The numbered list the model sees, with the backend's own answer first when it wrote one.
+pub fn format_hits(query: str, backend: str, hits: List[Hit], answer: str = "") -> str {
+    if hits.is_empty() && answer.is_empty() {
         return "No results for `{query}` ({backend})."
     }
     let sb = StrBuilder()
     sb.push("Search results for `{query}` ({backend}):\n")
+    if !answer.is_empty() {
+        sb.push("\nAnswer:\n{answer}\n")
+        if !hits.is_empty() {
+            sb.push("\nSources:\n")
+        }
+    }
     for (i, h) in hits.iter().enumerate() {
         sb.push("\n{i + 1}. {h.title}\n   {h.url}\n")
         if !h.snippet.is_empty() {
@@ -193,28 +330,35 @@ pub fn format_hits(query: str, backend: str, hits: List[Hit]) -> str {
     return sb.to_str()
 }
 
-/// Which backend a search uses: `auto` is Brave with a key, else Exa with a key, else
-/// DuckDuckGo; a named provider that needs a key and has none is an error.
-pub fn pick_backend(provider: str, brave_key: str?, exa_key: str?) -> Result[str] {
-    let has_brave = !(brave_key or "").trim().is_empty()
-    let has_exa = !(exa_key or "").trim().is_empty()
-    return match provider {
-        "auto" => ok(if has_brave { "brave" } else if has_exa { "exa" } else { "duckduckgo" })
-        "brave" => if has_brave {
-            ok("brave")
-        } else {
-            err("web_search provider `brave` needs BRAVE_API_KEY")
+/// Which backend a search uses. `configured` lists the backends that have credentials : `auto` is the first of them in the order of `KEYED`, then `searxng`, else
+/// DuckDuckGo; a named provider that needs a key or URL and has none is an error.
+pub fn pick_backend(provider: str, configured: List[str]) -> Result[str] {
+    if provider == "auto" {
+        for (name, _) in KEYED {
+            if configured.contains(name) {
+                return ok(name)
+            }
         }
-        "exa" => if has_exa {
-            ok("exa")
-        } else {
-            err("web_search provider `exa` needs EXA_API_KEY")
-        }
-        "duckduckgo" => ok("duckduckgo")
-        _ => err(
-            "unknown web_search provider `{provider}` (use auto, brave, exa or duckduckgo)",
-        )
+        return ok(if configured.contains("searxng") { "searxng" } else { "duckduckgo" })
     }
+    if provider == "duckduckgo" {
+        return ok("duckduckgo")
+    }
+    if !PROVIDERS.contains(provider) {
+        return err("unknown web_search provider `{provider}` (use {PROVIDERS.join(", ")})")
+    }
+    if configured.contains(provider) {
+        return ok(provider)
+    }
+    if provider == "searxng" {
+        return err("web_search provider `searxng` needs web_search.searxng_url (or SEARXNG_URL)")
+    }
+    for (name, env_name) in KEYED {
+        if name == provider {
+            return err("web_search provider `{provider}` needs {env_name}")
+        }
+    }
+    return err("unknown web_search provider `{provider}`")
 }
 
 /// Clamps the model's `limit` to 1..`MAX_LIMIT`.
@@ -239,7 +383,21 @@ pub fn parse_settings(v: json.Value?) -> Result[(bool, str)] {
             "`web_search.provider` must be one of {PROVIDERS.join(", ")}, not \"{provider}\"",
         )
     }
+    if let some(raw) = section.get("searxng_url") {
+        let u = raw.as_str() or return err("`web_search.searxng_url` must be a string")
+        let tu = u.trim()
+        if !tu.is_empty() && !tu.starts_with("http://") && !tu.starts_with("https://") {
+            return err("`web_search.searxng_url` must be an http(s) URL, not \"{u}\"")
+        }
+    }
     return ok((jsonx.get_bool(section, "enabled") or true, provider))
+}
+
+/// `web_search.searxng_url` (the base URL of a SearXNG instance), or none. It is the user's own
+/// setting, so it may be a local address.
+pub fn searxng_setting(v: json.Value?) -> str? {
+    let u = jsonx.get_str(v or jsonx.empty_obj(), "searxng_url") or return none
+    return if u.trim().is_empty() { none } else { some(u.trim()) }
 }
 
 /// `tools` with `web_search` removed (`enabled: false`) or set to the configured provider.
@@ -252,7 +410,7 @@ pub fn configure(tools: List[tool.Tool], section: json.Value?) -> List[tool.Tool
         if t.name() != "web_search" {
             out.push(t)
         } else if enabled {
-            out.push(WebSearchTool { provider: provider })
+            out.push(WebSearchTool { provider: provider, searxng_url: searxng_setting(section) })
         }
     }
     return out
@@ -287,28 +445,54 @@ impl WebSearchTool {
         return if k.is_empty() { none } else { some(k) }
     }
 
+    fn key_of(self, backend: str) -> str? {
+        return match backend {
+            "brave"      => self.key(self.brave_key, "BRAVE_API_KEY")
+            "exa"        => self.key(self.exa_key, "EXA_API_KEY")
+            "tavily"     => self.key(self.tavily_key, "TAVILY_API_KEY")
+            "perplexity" => self.key(self.perplexity_key, "PERPLEXITY_API_KEY")
+            "kagi"       => self.key(self.kagi_key, "KAGI_API_KEY")
+            "jina"       => self.key(self.jina_key, "JINA_API_KEY")
+            _            => none
+        }
+    }
+
+    fn searxng(self) -> str? => self.key(self.searxng_url, "SEARXNG_URL")
+
+    /// The backends that have what they need to run.
+    fn configured(self) -> List[str] {
+        let out: List[str] = []
+        for (name, _) in KEYED {
+            if self.key_of(name).is_some() {
+                out.push(name)
+            }
+        }
+        if self.searxng().is_some() {
+            out.push("searxng")
+        }
+        return out
+    }
+
     /// Runs one search against `backend`; the error text is for the model.
-    fn search(self, backend: str, query: str, limit: int) -> Result[List[Hit]] {
+    fn search(self, backend: str, query: str, limit: int) -> Result[Found] {
         let ua = "Mozilla/5.0 (compatible; mora-web-search/0.1)"
+        let h = Map[str, str]()
+        h["User-Agent"] = ua
+        h["Accept"] = "application/json"
         if backend == "brave" {
-            let key = self.key(self.brave_key, "BRAVE_API_KEY") or return err("no Brave key")
-            let h = Map[str, str]()
+            let key = self.key_of("brave") or return err("no Brave key")
             h["X-Subscription-Token"] = key
-            h["Accept"] = "application/json"
-            h["User-Agent"] = ua
             let q = url.format_query([("q", query), ("count", "{limit}")])
             let r = call("GET", "{self.brave_url}?{q}", h, "", TIMEOUT)?
             if r.status < 200 || r.status >= 300 {
                 return err(failure("Brave", r))
             }
-            return parse_brave(r.body)
+            return ok(Found { hits: parse_brave(r.body)? })
         }
         if backend == "exa" {
-            let key = self.key(self.exa_key, "EXA_API_KEY") or return err("no Exa key")
-            let h = Map[str, str]()
+            let key = self.key_of("exa") or return err("no Exa key")
             h["x-api-key"] = key
             h["Content-Type"] = "application/json"
-            h["Accept"] = "application/json"
             let text_opts = jsonx.obj()
             text_opts.int("maxCharacters", MAX_SNIPPET)
             let contents = jsonx.obj()
@@ -321,29 +505,99 @@ impl WebSearchTool {
             if r.status < 200 || r.status >= 300 {
                 return err(failure("Exa", r))
             }
-            return parse_exa(r.body)
+            return ok(Found { hits: parse_exa(r.body)? })
         }
-        let h = Map[str, str]()
-        h["User-Agent"] = ua
+        if backend == "tavily" {
+            let key = self.key_of("tavily") or return err("no Tavily key")
+            h["Authorization"] = "Bearer {key}"
+            h["Content-Type"] = "application/json"
+            let body = jsonx.obj()
+            body.str("query", query)
+            body.int("max_results", limit)
+            let r = call("POST", self.tavily_url, h, body.to_json(), TIMEOUT)?
+            if r.status < 200 || r.status >= 300 {
+                return err(failure("Tavily", r))
+            }
+            return ok(Found { hits: parse_tavily(r.body)? })
+        }
+        if backend == "perplexity" {
+            let key = self.key_of("perplexity") or return err("no Perplexity key")
+            h["Authorization"] = "Bearer {key}"
+            h["Content-Type"] = "application/json"
+            let msg = jsonx.obj()
+            msg.str("role", "user")
+            msg.str("content", query)
+            let body = jsonx.obj()
+            body.str("model", "sonar")
+            body.val("messages", json.Value.list([msg.build()]))
+            let r = call("POST", self.perplexity_url, h, body.to_json(), PERPLEXITY_TIMEOUT)?
+            if r.status < 200 || r.status >= 300 {
+                return err(failure("Perplexity", r))
+            }
+            let f = parse_perplexity(r.body)?
+            return ok(Found { hits: first_n(f.hits, limit), answer: f.answer })
+        }
+        if backend == "kagi" {
+            let key = self.key_of("kagi") or return err("no Kagi key")
+            h["Authorization"] = "Bot {key}"
+            let q = url.format_query([("q", query), ("limit", "{limit}")])
+            let r = call("GET", "{self.kagi_url}?{q}", h, "", TIMEOUT)?
+            if r.status < 200 || r.status >= 300 {
+                return err(failure("Kagi", r))
+            }
+            return ok(Found { hits: first_n(parse_kagi(r.body)?, limit) })
+        }
+        if backend == "jina" {
+            let key = self.key_of("jina") or return err("no Jina key")
+            h["Authorization"] = "Bearer {key}"
+            let r = call(
+                "GET",
+                "{self.jina_url}?{url.format_query([("q", query)])}",
+                h,
+                "",
+                TIMEOUT,
+            )?
+            if r.status < 200 || r.status >= 300 {
+                return err(failure("Jina", r))
+            }
+            return ok(Found { hits: first_n(parse_jina(r.body)?, limit) })
+        }
+        if backend == "searxng" {
+            let base = self.searxng() or return err("no SearXNG URL")
+            let q = url.format_query([("q", query), ("format", "json")])
+            let r = call("GET", "{base.trim_end_matches("/")}/search?{q}", h, "", TIMEOUT)?
+            if r.status == 403 {
+                return err(
+                    "SearXNG refused the request (HTTP 403): enable the json format under `search.formats` in its settings.yml",
+                )
+            }
+            if r.status < 200 || r.status >= 300 {
+                return err(failure("SearXNG", r))
+            }
+            return ok(Found { hits: first_n(parse_searxng(r.body)?, limit) })
+        }
         h["Accept"] = "text/html"
         let r = call("GET", "{self.ddg_url}?{url.format_query([("q", query)])}", h, "", TIMEOUT)?
         if r.status == 202 || r.status == 429 {
             return err(
-                "DuckDuckGo is rate limiting or asking for a captcha (HTTP {r.status}); set BRAVE_API_KEY or EXA_API_KEY for a reliable backend",
+                "DuckDuckGo is rate limiting or asking for a captcha (HTTP {r.status}); set a search API key (BRAVE_API_KEY, EXA_API_KEY, TAVILY_API_KEY, ...) or web_search.searxng_url for a reliable backend",
             )
         }
         if r.status < 200 || r.status >= 300 {
             return err(failure("DuckDuckGo", r))
         }
-        let hits = parse_ddg(r.body)
-        let cut: List[Hit] = []
-        for h2 in hits {
-            if cut.len() < limit {
-                cut.push(h2)
-            }
-        }
-        return ok(cut)
+        return ok(Found { hits: first_n(parse_ddg(r.body), limit) })
     }
+}
+
+fn first_n(hits: List[Hit], limit: int) -> List[Hit] {
+    let cut: List[Hit] = []
+    for h in hits {
+        if cut.len() < limit {
+            cut.push(h)
+        }
+    }
+    return cut
 }
 
 impl tool.Tool for WebSearchTool {
@@ -374,11 +628,7 @@ impl tool.Tool for WebSearchTool {
             return ok(tool.ToolResult.error("`query` is empty."))
         }
         let limit = clamp_limit(support.arg_int(args, "limit"))
-        let backend = pick_backend(
-            self.provider,
-            self.key(self.brave_key, "BRAVE_API_KEY"),
-            self.key(self.exa_key, "EXA_API_KEY"),
-        ) or |e| {
+        let backend = pick_backend(self.provider, self.configured()) or |e| {
             return ok(tool.ToolResult.error(e.message()))
         }
         if ctx.abort.is_aborted() {
@@ -396,8 +646,8 @@ impl tool.Tool for WebSearchTool {
             err(e) => return ok(tool.ToolResult.error("Search failed: {e.message()}"))
         }
         return match res {
-            ok(hits) => ok(tool.ToolResult.text(format_hits(query.trim(), backend, hits)))
-            err(e)   => ok(tool.ToolResult.error("Search failed: {e.message()}"))
+            ok(f)  => ok(tool.ToolResult.text(format_hits(query.trim(), backend, f.hits, f.answer)))
+            err(e) => ok(tool.ToolResult.error("Search failed: {e.message()}"))
         }
     }
 }

@@ -1,0 +1,136 @@
+/// What the site handlers (`tools/sites/*`) share: the request closure `web_fetch` hands them,
+/// the test base-URL override, and small helpers to read JSON and write markdown.
+///
+/// A handler is a module with `pub fn read(env: site.Env, u: url.Url) -> Result[str]?`: `none`
+/// means the URL is not one of its sites, `err` means it was but the API failed (`web_fetch` then
+/// falls back to the generic fetch), `ok` is the markdown to show.
+import gzip
+import json
+import str
+import url
+import tools.html
+import util.jsonx
+
+/// One answer from an API.
+pub struct Resp {
+    pub status: int
+    pub content_type: str
+    pub body: str
+}
+
+/// The environment of a handler.
+pub class Env {
+    /// Makes one checked GET request: the arguments are the URL and extra headers. It applies the
+    /// same private-address guard and WebFetch permission rules as `web_fetch` itself, to the API
+    /// host that is actually contacted (and to every redirect hop), and adds the User-Agent.
+    pub get: fn(str, Map[str, str]) -> Result[Resp]
+    /// Tests: when set, every API call goes to `{base}/{site}{path}` instead of the real host.
+    pub base: str = ""
+    /// A GitHub token (`GITHUB_TOKEN` / `GH_TOKEN`); `none` reads the environment when needed.
+    pub token: str? = none
+}
+
+/// The URL of `path` (starting with `/`) at `host_base` (`https://api.github.com`) for the site
+/// named `key`; with the test override it is `{base}/{key}{path}`.
+pub fn endpoint(env: Env, key: str, host_base: str, path: str) -> str {
+    if env.base.is_empty() {
+        return "{host_base}{path}"
+    }
+    return "{env.base}/{key}{path}"
+}
+
+/// A request with no extra headers.
+pub fn no_headers() -> Map[str, str] => Map[str, str]()
+
+/// GETs `u` and returns the body text; a status of 400 or more is an error.
+pub fn get_text(env: Env, u: str, headers: Map[str, str]) -> Result[str] {
+    let r = (env.get)(u, headers)?
+    if r.status >= 400 {
+        return err("HTTP {r.status} from {u}")
+    }
+    return ok(r.body)
+}
+
+/// GETs `u` and parses the body as JSON.
+pub fn get_json(env: Env, u: str, headers: Map[str, str]) -> Result[json.Value] {
+    let text = get_text(env, u, headers)?
+    return json.parse(text)
+}
+
+/// Request headers asking for JSON.
+pub fn json_headers() -> Map[str, str] {
+    let h = Map[str, str]()
+    h["Accept"] = "application/json"
+    return h
+}
+
+/// The body of a response as text: gzip data (some APIs always compress) is unpacked first.
+pub fn body_text(b: Bytes) -> str {
+    if b.len() > 2 && b[0] == 31 && b[1] == 139 {
+        if let ok(raw) = gzip.decompress_up_to(b, 20000000) {
+            return raw.to_str_lossy()
+        }
+    }
+    return b.to_str_lossy()
+}
+
+/// The path segments of `u` without empty ones: `/a//b/` is `["a", "b"]`.
+pub fn segments(u: url.Url) -> List[str] {
+    return u.path.split("/").filter(fn(s) => !s.is_empty())
+}
+
+/// The host of `u`, lower case without a leading `www.`.
+pub fn host_of(u: url.Url) -> str {
+    let h = u.host or ""
+    return if h.starts_with("www.") { h[4..h.len()] } else { h }
+}
+
+/// The string at `key`, or `""`.
+pub fn s(v: json.Value, key: str) -> str => jsonx.get_str(v, key) or ""
+
+/// The integer at `key`, or 0.
+pub fn n(v: json.Value, key: str) -> int => jsonx.get_int(v, key) or 0
+
+/// The list at `key`, or an empty one.
+pub fn list(v: json.Value, key: str) -> List[json.Value] => jsonx.get_list(v, key) or []
+
+/// The object at `key`, or an empty object.
+pub fn obj(v: json.Value, key: str) -> json.Value => v.get(key) or jsonx.empty_obj()
+
+/// `s` without a time of day: `2024-05-01T10:00:00Z` is `2024-05-01`.
+pub fn day(stamp: str) -> str {
+    return if stamp.len() >= 10 { stamp[0..10] } else { stamp }
+}
+
+/// Every line of `text` prefixed with `> `.
+pub fn quote(text: str) -> str {
+    return text.lines().map(fn(l) => "> {l}").join("\n")
+}
+
+/// Markdown of an HTML fragment (API bodies of Stack Exchange and the crates.io readme).
+pub fn md(fragment: str) -> str => html.to_markdown(fragment).trim()
+
+/// The first `max` characters of `text`, with a note when something was cut.
+pub fn clip(text: str, max: int) -> str {
+    if text.char_count() <= max {
+        return text
+    }
+    let mut idx = 0
+    let mut count = 0
+    for c in text.chars() {
+        if count == max {
+            break
+        }
+        idx += c.to_str().len()
+        count += 1
+    }
+    return "{text[0..idx]}\n[... {text.char_count() - max} more characters cut]"
+}
+
+/// Percent-encodes one path segment or query value.
+pub fn enc(part: str) -> str => url.encode(part)
+
+/// The integer `text` spells, or `none`.
+pub fn parse_int(text: str) -> int? {
+    return str.parse_int(text.trim()).ok()
+}

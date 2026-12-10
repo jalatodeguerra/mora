@@ -1,0 +1,90 @@
+/// crates.io pages for `web_fetch`, read from the crates.io API (which requires a User-Agent;
+/// `web_fetch` always sends one).
+import json
+import url
+import tools.site
+
+pub const BASE = "https://crates.io"
+
+/// The crate and optional version of a crates.io URL, or `none`.
+pub fn parse(u: url.Url) -> (str, str?)? {
+    if site.host_of(u) != "crates.io" {
+        return none
+    }
+    let seg = site.segments(u)
+    if seg.len() < 2 || seg[0] != "crates" {
+        return none
+    }
+    return some((seg[1], if seg.len() >= 3 && seg[2] != "versions" { some(seg[2]) } else { none }))
+}
+
+/// Markdown for `GET /api/v1/crates/<name>`; `readme` is the plain readme text, if any.
+pub fn format(doc: json.Value, readme: str) -> str {
+    let c = site.obj(doc, "crate")
+    let sb = StrBuilder()
+    sb.push("# {site.s(c, "name")} {site.s(c, "max_stable_version")}\n\n")
+    let desc = site.s(c, "description")
+    if !desc.is_empty() {
+        sb.push("{desc}\n\n")
+    }
+    let newest = if site.s(c, "max_stable_version").is_empty() {
+        site.s(c, "max_version")
+    } else {
+        site.s(c, "max_stable_version")
+    }
+    sb.push("- Newest version: {newest}\n")
+    sb.push("- Downloads: {site.n(c, "downloads")} ({site.n(c, "recent_downloads")} recent)\n")
+    for (label, key) in [
+        ("Repository", "repository"),
+        ("Documentation", "documentation"),
+        ("Homepage", "homepage"),
+    ] {
+        let v = site.s(c, key)
+        if !v.is_empty() {
+            sb.push("- {label}: {v}\n")
+        }
+    }
+    let vs = site.list(doc, "versions")
+    if !vs.is_empty() {
+        let lic = site.s(vs[0], "license")
+        if !lic.is_empty() {
+            sb.push("- License: {lic}\n")
+        }
+        let first = vs.iter().take(5).map(fn(v) => site.s(v, "num"))
+        sb.push("- Recent versions: {first.join(", ")}\n")
+    }
+    if !readme.trim().is_empty() {
+        sb.push("\n## README\n\n{readme.trim()}\n")
+    }
+    return sb.to_str()
+}
+
+/// The text of a crates.io URL, or `none`.
+pub fn read(env: site.Env, u: url.Url) -> Result[str]? {
+    let (name, ver) = parse(u) or return none
+    let doc = site.get_json(
+        env,
+        site.endpoint(env, "crates", BASE, "/api/v1/crates/{site.enc(name)}"),
+        site.json_headers(),
+    ) or |e| {
+        return some(err(e.message()))
+    }
+    let want = ver or (site.s(site.obj(doc, "crate"), "max_version"))
+    let mut readme = ""
+    if !want.is_empty() {
+        let page = site.get_text(
+            env,
+            site.endpoint(
+                env,
+                "crates",
+                BASE,
+                "/api/v1/crates/{site.enc(name)}/{site.enc(want)}/readme",
+            ),
+            site.no_headers(),
+        )
+        if let ok(h) = page {
+            readme = site.md(h)
+        }
+    }
+    return some(ok(format(doc, readme)))
+}

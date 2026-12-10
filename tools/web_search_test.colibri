@@ -3,6 +3,7 @@ import json
 import agent.tool
 import tools.web_search
 import util.abort
+import util.envscrub
 
 const BRAVE = r#"{"type":"search","web":{"results":[
  {"title":"Colibri <strong>lang</strong>","url":"https://colibri.dev/","description":"A <strong>small</strong> language &amp; runtime."},
@@ -63,15 +64,102 @@ test "ddg_target" {
     assert_eq(web_search.ddg_target("https://duckduckgo.com/y.js?ad=1"), none)
 }
 
-test "auto picks brave, then exa, then duckduckgo; named providers need their key" {
-    assert_eq(web_search.pick_backend("auto", some("b"), some("e")).expect("p"), "brave")
-    assert_eq(web_search.pick_backend("auto", none, some("e")).expect("p"), "exa")
-    assert_eq(web_search.pick_backend("auto", some(" "), none).expect("p"), "duckduckgo")
-    assert_eq(web_search.pick_backend("duckduckgo", some("b"), none).expect("p"), "duckduckgo")
-    assert_eq(web_search.pick_backend("exa", some("b"), some("e")).expect("p"), "exa")
-    assert(web_search.pick_backend("brave", none, some("e")).is_err())
-    assert(web_search.pick_backend("exa", some("b"), none).is_err())
-    assert(web_search.pick_backend("bing", none, none).is_err())
+test "auto picks the first keyed backend, then searxng, then duckduckgo; named providers need their key" {
+    assert_eq(web_search.pick_backend("auto", ["exa", "brave"]).expect("p"), "brave")
+    assert_eq(web_search.pick_backend("auto", ["exa"]).expect("p"), "exa")
+    assert_eq(web_search.pick_backend("auto", ["kagi", "tavily"]).expect("p"), "tavily")
+    assert_eq(web_search.pick_backend("auto", ["jina", "perplexity"]).expect("p"), "perplexity")
+    assert_eq(web_search.pick_backend("auto", ["searxng", "jina"]).expect("p"), "jina")
+    assert_eq(web_search.pick_backend("auto", ["searxng"]).expect("p"), "searxng")
+    assert_eq(web_search.pick_backend("auto", []).expect("p"), "duckduckgo")
+    assert_eq(web_search.pick_backend("duckduckgo", ["brave"]).expect("p"), "duckduckgo")
+    assert_eq(web_search.pick_backend("exa", ["brave", "exa"]).expect("p"), "exa")
+    assert(web_search.pick_backend("brave", ["exa"]).is_err())
+    assert(web_search.pick_backend("exa", ["brave"]).is_err())
+    assert(web_search.pick_backend("bing", []).is_err())
+    let needs = web_search.pick_backend("tavily", []).err().expect("err").message()
+    assert(needs.contains("TAVILY_API_KEY"))
+    assert(
+        web_search
+            .pick_backend("searxng", [])
+            .err()
+            .expect("err")
+            .message()
+            .contains("searxng_url"),
+    )
+}
+
+const TAVILY = r#"{"query":"q","results":[{"title":"T <b>one</b>","url":"https://t.one/","content":"Tavily &amp; content","score":0.9},{"title":"no url"}]}"#
+const SEARX = r#"{"query":"q","results":[{"title":"S one","url":"https://s.one/","content":"Searx content","engine":"duckduckgo"}]}"#
+const PERPLEXITY = r#"{"id":"x","model":"sonar","choices":[{"message":{"role":"assistant","content":"Colibri is a small language [1]."}}],"citations":["https://colibri.dev/","https://other.test/"],"search_results":[{"title":"Colibri","url":"https://colibri.dev/","snippet":"A small language"},{"title":"Other","url":"https://other.test/"}]}"#
+const PERPLEXITY_BARE = r#"{"choices":[{"message":{"content":"Answer."}}],"citations":["https://a.test/","https://b.test/"]}"#
+const KAGI = r#"{"meta":{"id":"1"},"data":[{"t":0,"rank":1,"url":"https://k.one/","title":"Kagi <b>one</b>","snippet":"Kagi snippet"},{"t":1,"list":["related query"]},{"t":0,"url":"https://k.two/","title":"Kagi two"}]}"#
+const JINA = r#"{"code":200,"data":[{"title":"Jina one","url":"https://j.one/","description":"Jina desc","content":"long"},{"title":"Jina two","url":"https://j.two/","content":"only content"}]}"#
+
+test "tavily, searxng, perplexity, kagi and jina responses" {
+    let t = web_search.parse_tavily(TAVILY).expect("parses")
+    assert_eq(t.len(), 1)
+    assert_eq(t[0].title, "T one")
+    assert_eq(t[0].snippet, "Tavily & content")
+    let s = web_search.parse_searxng(SEARX).expect("parses")
+    assert_eq(s[0].url, "https://s.one/")
+    assert_eq(s[0].snippet, "Searx content")
+    let p = web_search.parse_perplexity(PERPLEXITY).expect("parses")
+    assert_eq(p.answer, "Colibri is a small language [1].")
+    assert_eq(p.hits.len(), 2)
+    assert_eq(p.hits[0].snippet, "A small language")
+    let bare = web_search.parse_perplexity(PERPLEXITY_BARE).expect("parses")
+    assert_eq(bare.hits.len(), 2)
+    assert_eq(bare.hits[1].title, "https://b.test/")
+    let k = web_search.parse_kagi(KAGI).expect("parses")
+    assert_eq(k.len(), 2)
+    assert_eq(k[0].title, "Kagi one")
+    assert_eq(k[0].snippet, "Kagi snippet")
+    let j = web_search.parse_jina(JINA).expect("parses")
+    assert_eq(j[0].snippet, "Jina desc")
+    assert_eq(j[1].snippet, "only content")
+    for bad in [
+        web_search.parse_tavily("\{ no"),
+        web_search.parse_kagi("\{ no"),
+        web_search.parse_jina("\{ no"),
+    ] {
+        assert(bad.is_err())
+    }
+}
+
+test "an answer is shown before its sources" {
+    let out = web_search.format_hits(
+        "q",
+        "perplexity",
+        [web_search.Hit { title: "A", url: "https://a/" }],
+        "The answer.",
+    )
+    assert(out.contains("Answer:\nThe answer.\n\nSources:\n\n1. A\n   https://a/\n"))
+    assert(
+        web_search.format_hits("q", "perplexity", [], "Only an answer.")
+            .contains("Only an answer."),
+    )
+}
+
+test "the keys of the new backends are secret names for the redactor" {
+    for n in ["TAVILY_API_KEY", "PERPLEXITY_API_KEY", "KAGI_API_KEY", "JINA_API_KEY"] {
+        assert(envscrub.is_secret_name(n), n)
+    }
+    for (_, n) in web_search.KEYED {
+        assert(envscrub.is_secret_name(n), n)
+    }
+}
+
+test "searxng_url is validated and read from the section" {
+    let padded = json.parse(r#"{"searxng_url":" http://localhost:8080 "}"#).expect("json")
+    assert(web_search.parse_settings(some(padded)).is_ok())
+    let good = json.parse(r#"{"searxng_url":"http://localhost:8080","provider":"searxng"}"#)
+        .expect("json")
+    assert(web_search.parse_settings(some(good)).is_ok())
+    assert_eq(web_search.searxng_setting(some(good)), some("http://localhost:8080"))
+    assert_eq(web_search.searxng_setting(none), none)
+    let bad = json.parse(r#"{"searxng_url":"localhost:8080"}"#).expect("json")
+    assert(web_search.parse_settings(some(bad)).is_err())
 }
 
 test "limit defaults to 8 and is clamped to 1..20" {
@@ -150,6 +238,61 @@ fn with_server(body: fn(str)) {
             return ok(httpd.bytes(200, EXA.to_bytes(), "application/json"))
         },
     )
+    router.post(
+        "/tavily",
+        fn(req) {
+            if (req.header("authorization") or "") != "Bearer tk" {
+                return ok(httpd.text(401, "bad key"))
+            }
+            let b = json.parse(req.text()?).expect("body")
+            if (b.get("query") or json.Value.str("")).as_str() != some("rust")
+                || b.get("max_results").is_none() {
+                return ok(httpd.text(400, "bad body"))
+            }
+            return ok(httpd.bytes(200, TAVILY.to_bytes(), "application/json"))
+        },
+    )
+    router.post(
+        "/perplexity",
+        fn(req) {
+            if (req.header("authorization") or "") != "Bearer pk" {
+                return ok(httpd.text(401, "bad key"))
+            }
+            let b = json.parse(req.text()?).expect("body")
+            if (b.get("model") or json.Value.str("")).as_str() != some("sonar") {
+                return ok(httpd.text(400, "bad body"))
+            }
+            return ok(httpd.bytes(200, PERPLEXITY.to_bytes(), "application/json"))
+        },
+    )
+    router.get(
+        "/kagi",
+        fn(req) {
+            if (req.header("authorization") or "") != "Bot kk" {
+                return ok(httpd.text(401, "bad key"))
+            }
+            return ok(httpd.bytes(200, KAGI.to_bytes(), "application/json"))
+        },
+    )
+    router.get(
+        "/jina",
+        fn(req) {
+            if (req.header("authorization") or "") != "Bearer jk" {
+                return ok(httpd.text(401, "bad key"))
+            }
+            return ok(httpd.bytes(200, JINA.to_bytes(), "application/json"))
+        },
+    )
+    router.get(
+        "/searx/search",
+        fn(req) {
+            if (req.query_value("format") or "") != "json"
+                || (req.query_value("q") or "") != "x y" {
+                return ok(httpd.text(400, "bad query"))
+            }
+            return ok(httpd.bytes(200, SEARX.to_bytes(), "application/json"))
+        },
+    )
     router.get("/ddg", fn(req) => ok(httpd.html(200, DDG)))
     router.get("/busy", fn(req) => ok(httpd.text(202, "captcha")))
     router.get(
@@ -196,6 +339,50 @@ test "the tool searches each backend against a local mock" {
             assert(!d.is_error)
             assert(d.content.contains("https://example.com/a?x=1&y=2"))
             assert(!d.content.contains("c.test"))
+        },
+    )
+}
+
+test "the tool searches tavily, perplexity, kagi, jina and searxng against a local mock" {
+    with_server(
+        fn(base) {
+            let tv = web_search.WebSearchTool {
+                tavily_key: some("tk"),
+                tavily_url: "{base}/tavily",
+            }
+            let r = call_tool(tv, r#"{"query":"rust"}"#, abort.Abort.new())
+            assert(!r.is_error)
+            assert(r.content.contains("(tavily)"))
+            assert(r.content.contains("1. T one\n   https://t.one/"))
+            let px = web_search.WebSearchTool {
+                provider: "perplexity",
+                perplexity_key: some("pk"),
+                perplexity_url: "{base}/perplexity",
+            }
+            let p = call_tool(px, r#"{"query":"q"}"#, abort.Abort.new())
+            assert(!p.is_error)
+            assert(p.content.contains("Answer:\nColibri is a small language [1]."))
+            assert(p.content.contains("1. Colibri\n   https://colibri.dev/"))
+            let kg = web_search.WebSearchTool { kagi_key: some("kk"), kagi_url: "{base}/kagi" }
+            let k = call_tool(kg, r#"{"query":"q"}"#, abort.Abort.new())
+            assert(k.content.contains("(kagi)"))
+            assert(k.content.contains("2. Kagi two"))
+            let jn = web_search.WebSearchTool { jina_key: some("jk"), jina_url: "{base}/jina" }
+            let j = call_tool(jn, r#"{"query":"q","limit":1}"#, abort.Abort.new())
+            assert(j.content.contains("(jina)"))
+            assert(j.content.contains("1. Jina one"))
+            assert(!j.content.contains("Jina two"))
+            let sx = web_search.WebSearchTool { searxng_url: some("{base}/searx/") }
+            let s = call_tool(sx, r#"{"query":"x y"}"#, abort.Abort.new())
+            assert(!s.is_error)
+            assert(s.content.contains("(searxng)"))
+            assert(s.content.contains("1. S one\n   https://s.one/"))
+            let bad = web_search.WebSearchTool { kagi_key: some("nope"), kagi_url: "{base}/kagi" }
+            assert(
+                call_tool(bad, r#"{"query":"q"}"#, abort.Abort.new()).content.contains("HTTP 401"),
+            )
+            let missing = web_search.WebSearchTool { provider: "tavily" }
+            assert(call_tool(missing, r#"{"query":"q"}"#, abort.Abort.new()).is_error)
         },
     )
 }

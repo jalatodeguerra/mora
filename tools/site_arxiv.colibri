@@ -1,0 +1,119 @@
+/// arxiv.org abstract and PDF URLs for `web_fetch`: title, authors, abstract and links from the
+/// arXiv API (`export.arxiv.org/api/query`, Atom). The PDF itself is not read.
+import regex
+import url
+import tools.html
+import tools.site
+
+pub const BASE = "http://export.arxiv.org"
+
+/// The paper id of an arxiv.org `abs` or `pdf` URL (`2301.12345v2`, `hep-th/9901001`), or `none`.
+pub fn parse(u: url.Url) -> str? {
+    if site.host_of(u) != "arxiv.org" {
+        return none
+    }
+    let seg = site.segments(u)
+    if seg.len() < 2 || (seg[0] != "abs" && seg[0] != "pdf") {
+        return none
+    }
+    let mut id = seg[1..seg.len()].join("/")
+    if id.ends_with(".pdf") {
+        id = id[0..id.len() - 4]
+    }
+    let ok_id = regex.compile(r"^(\d{4}\.\d{4,5}(v\d+)?|[a-z\-]+(\.[A-Z]{2})?/\d{7}(v\d+)?)$")
+        .expect("id pattern")
+    return if ok_id.is_match(id) { some(id) } else { none }
+}
+
+fn first(re: regex.Regex, text: str) -> str {
+    let caps = re.captures(text) or return ""
+    return html
+        .decode_entities(caps.get(1) or "")
+        .replace("\n", " ")
+        .split(" ")
+        .filter(fn(w) => !w.is_empty())
+        .join(" ")
+}
+
+/// Markdown for the Atom feed of `id_list=<id>`, or an error when the id is not a paper.
+pub fn format(feed: str, id: str) -> Result[str] {
+    let entry_re = regex.compile(r"(?s)<entry>(.*?)</entry>").expect("entry pattern")
+    let caps = entry_re.captures(feed) or return err("no entry in the arXiv feed")
+    let entry = caps.get(1) or ""
+    let title = first(regex.compile(r"(?s)<title[^>]*>(.*?)</title>").expect("t"), entry)
+    if title == "Error" || title.is_empty() {
+        return err("arXiv has no paper {id}")
+    }
+    let authors = groups(
+        regex.compile(r"(?s)<author>\s*<name>(.*?)</name>").expect("a"),
+        entry,
+    ).map(fn(a) => html.decode_entities(a).trim())
+    let cats = groups(regex.compile(r#"<category[^>]*term="([^"]+)""#).expect("c"), entry)
+    let abstract = html.decode_entities(
+        first_raw(regex.compile(r"(?s)<summary[^>]*>(.*?)</summary>").expect("s"), entry),
+    )
+        .trim()
+    let sb = StrBuilder()
+    sb.push("# {title}\n\n")
+    sb.push("- arXiv: {id}\n")
+    if !authors.is_empty() {
+        sb.push("- Authors: {authors.join(", ")}\n")
+    }
+    let published = first(regex.compile(r"<published>(.*?)</published>").expect("p"), entry)
+    if !published.is_empty() {
+        sb.push("- Submitted: {site.day(published)}\n")
+    }
+    let updated = first(regex.compile(r"<updated>(.*?)</updated>").expect("u"), entry)
+    if !updated.is_empty() && updated != published {
+        sb.push("- Updated: {site.day(updated)}\n")
+    }
+    if !cats.is_empty() {
+        sb.push("- Categories: {cats.join(", ")}\n")
+    }
+    let journal = first(
+        regex.compile(r"(?s)<arxiv:journal_ref[^>]*>(.*?)</arxiv:journal_ref>").expect("j"),
+        entry,
+    )
+    if !journal.is_empty() {
+        sb.push("- Journal: {journal}\n")
+    }
+    let doi = first(regex.compile(r"(?s)<arxiv:doi[^>]*>(.*?)</arxiv:doi>").expect("d"), entry)
+    if !doi.is_empty() {
+        sb.push("- DOI: {doi}\n")
+    }
+    let bare = id
+    sb.push("- Abstract page: https://arxiv.org/abs/{bare}\n")
+    sb.push("- PDF: https://arxiv.org/pdf/{bare}\n")
+    sb.push("\n## Abstract\n\n{abstract.split("\n").map(fn(l) => l.trim()).join(" ")}\n")
+    return ok(sb.to_str())
+}
+
+/// Group 1 of every match of `re` in `text`.
+fn groups(re: regex.Regex, text: str) -> List[str] {
+    let out: List[str] = []
+    for m in re.find_all(text) {
+        if let some(c) = re.captures(m.text) {
+            out.push(c.get(1) or "")
+        }
+    }
+    return out
+}
+
+fn first_raw(re: regex.Regex, text: str) -> str {
+    let caps = re.captures(text) or return ""
+    return caps.get(1) or ""
+}
+
+/// The text of an arXiv URL, or `none`.
+pub fn read(env: site.Env, u: url.Url) -> Result[str]? {
+    let id = parse(u) or return none
+    let q = url.format_query([("id_list", id)])
+    let feed = site.get_text(
+        env,
+        site.endpoint(env, "arxiv", BASE, "/api/query?{q}"),
+        site.no_headers(),
+    ) or |e| {
+        return some(err(e.message()))
+    }
+    return some(format(feed, id))
+}

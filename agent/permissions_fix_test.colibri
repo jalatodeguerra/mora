@@ -598,3 +598,40 @@ test "Windows: a temp-dir root with backslashes, mixed-separator paths, rules an
     e.add_rule(rule(permissions.Kind.Allow, suggestion_of(v)))
     assert_eq(decide(e, pcall("write", "{dir}/other/2.txt")), "allow")
 }
+
+test "the github tool is asked about like a fetch of api.github.com" {
+    let call = types.ToolCall {
+        id: "c",
+        name: "github",
+        arguments: r#"{"action":"pr_view","number":3}"#,
+    }
+    assert_eq(decide(eng(permissions.Mode.Default, [], []), call), "ask")
+    assert_eq(decide(eng(permissions.Mode.Default, ["Github"], []), call), "allow")
+    assert_eq(decide(eng(permissions.Mode.Default, ["github"], []), call), "allow")
+    assert_eq(
+        decide(eng(permissions.Mode.Default, ["Github(domain:api.github.com)"], []), call),
+        "allow",
+    )
+    assert_eq(
+        decide(eng(permissions.Mode.Default, ["WebFetch(domain:api.github.com)"], []), call),
+        "allow",
+    )
+    assert_eq(
+        decide(eng(permissions.Mode.Default, ["WebFetch(domain:example.com)"], []), call),
+        "ask",
+    )
+    assert_eq(
+        decide(
+            eng(permissions.Mode.Default, ["Github"], ["WebFetch(domain:api.github.com)"]),
+            call,
+        ),
+        "deny",
+    )
+    assert_eq(decide(eng(permissions.Mode.Default, [], ["Github"]), call), "deny")
+    assert_eq(decide(eng(permissions.Mode.Plan, [], []), call), "deny")
+    assert_eq(decide(eng(permissions.Mode.Bypass, [], []), call), "allow")
+    assert_eq(
+        suggestion_of(eng(permissions.Mode.Default, [], []).decide(call)),
+        "WebFetch(domain:api.github.com)",
+    )
+}

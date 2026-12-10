@@ -2,7 +2,7 @@
 
 A minimal coding-agent harness in pure Colibri, inspired by
 [Pi](https://github.com/badlogic/pi-mono). It streams a model's answer, runs the tools the model
-asks for (read, write, edit, bash, bash_output, bash_kill, grep, find, ls, todo, web_fetch, web_search, plus MCP tools and subagents), feeds the results back, and repeats until the
+asks for (read, write, edit, bash, bash_output, bash_kill, grep, find, ls, todo, web_fetch, web_search, github, plus MCP tools and subagents), feeds the results back, and repeats until the
 model is done.
 
 **Status: early (0.1.0).** Print mode (one prompt in, the assistant's text on stdout) and an
@@ -210,7 +210,7 @@ an unknown `/name` is sent unchanged. `mora config` lists everything that was di
 }
 ```
 
-Other sections: `web_search` (see [web_search tool](#web_search-tool)), `web_fetch` (`allow_private`, see [web_fetch tool](#web_fetch-tool)),
+Other sections: `web_search` (see [web_search tool](#web_search-tool)), `web_fetch` (`allow_private`, `sites`, see [web_fetch tool](#web_fetch-tool)),
 `sandbox` (see [Sandbox](#sandbox)), `python` (see [Python kernel](#python-kernel-python-tool)), `env` (see [Secrets in child processes](#secrets-in-child-processes-and-redaction)), `notify`
 and `pricing` (see [Notify and usage](#notify-and-usage)), `lsp`, `models` (see [Model roles](#model-roles)), `advisor`, `review` (`{"model": "p/m"}`, see [Review](#review)), `vision`,
 `orchestrator`, `compaction`, `permissions` (see [Permissions](#permissions)).
@@ -743,7 +743,7 @@ input: `session_id`, `transcript_path` (when there is a session file), `cwd`, `p
 (`content`, `is_error`; PostToolUse), `prompt` (UserPromptSubmit), `stop_hook_active` and
 `last_assistant_message` (Stop), `source`, `reason`, `trigger`. `tool_name` is the Claude Code name
 (`bash` is `Bash`, `read` `Read`, `write` `Write`, `edit` and `hashline_edit` `Edit`, `grep` `Grep`,
-`find` `Glob`, `ls` `LS`, `web_fetch` `WebFetch`, `web_search` `WebSearch`, `task` `Task`, `todo`
+`find` `Glob`, `ls` `LS`, `web_fetch` `WebFetch`, `web_search` `WebSearch`, `github` `Github`, `task` `Task`, `todo`
 `TodoWrite`, `mcp__*` unchanged); mora's own name is in `mora_tool_name`, and `tool_input` also gets
 `file_path` next to `path`.
 
@@ -930,7 +930,7 @@ default). Turn it on in `$MORA_HOME/config.json` or per run with `--sandbox` (`-
 **Scrubbing.** `bash` commands (foreground and background jobs) and MCP stdio servers do not
 inherit environment variables that look like secrets: names containing `KEY`, `TOKEN`, `SECRET`,
 `PASSWORD`, `PASSWD`, `CREDENTIAL` or `SESSION`, ending in `_AUTH`, starting with `AWS_`, `OPENAI_`,
-`ANTHROPIC_`, `OPENROUTER_`, `OPENCODE_`, `BRAVE_`, `EXA_`, `AZURE_`, `GEMINI_`, `GROQ_`, `MISTRAL_`,
+`ANTHROPIC_`, `OPENROUTER_`, `OPENCODE_`, `BRAVE_`, `EXA_`, `TAVILY_`, `PERPLEXITY_`, `KAGI_`, `JINA_`, `AZURE_`, `GEMINI_`, `GROQ_`, `MISTRAL_`,
 `DEEPSEEK_`, `COMMAND_CODE_`, or equal to `GITHUB_TOKEN`, `GH_TOKEN`, `NPM_TOKEN`, `DATABASE_URL`
 (case-insensitive). `PATH`, `HOME`, `TERM`, `SSH_AUTH_SOCK`, `XDG_*`, `GIT_CONFIG_*` and `MORA_*` are never
 touched (the sandbox treats sockets separately), and the git settings the bash tool adds stay.
@@ -1092,8 +1092,42 @@ that cannot be parsed is refused (fail closed). `"web_fetch": {"allow_private": 
 the rule (local dev servers). **Limit:** the check is on the text of the URL: Colibri has no DNS
 call that resolves without connecting, so a public name whose record points at a private address
 (and DNS rebinding) is not caught; use the sandbox network switch or a firewall when that matters.
-`web_search` only talks to fixed provider URLs (they are not configurable), so it has no such
-setting.
+`web_search` only talks to fixed provider URLs (except the SearXNG instance you configure yourself), so it
+has no such setting.
+
+**Site-aware reading.** For well-known sites `web_fetch` reads the site's API or a clean endpoint instead of
+scraping HTML (`tools/site_*.colibri`, one module per site with a URL matcher and a fetch-and-format function;
+they live next to the tools because a Colibri package may not import its parent):
+
+| URL | Read from |
+| --- | --- |
+| `github.com/o/r` (also `/tree/..`, `/issues`, `/pulls`) | `api.github.com/repos/o/r` (description, stars, language, license, topics) and its README (raw) |
+| `github.com/o/r/blob/<ref>/<path>[#L10-L20]` | `raw.githubusercontent.com` (the fragment selects lines) |
+| `github.com/o/r/issues/N`, `/pull/N` | `api.github.com`: title, state, labels, body, up to 30 comments; for a PR also branches and change counts |
+| `gist.github.com/.../<id>` | `api.github.com/gists/<id>`: every file |
+| `npmjs.com/package/x[/v/ver]` | `registry.npmjs.org/x`: version, description, license, repository, dependencies, README |
+| `pypi.org/project/x[/ver]` | `pypi.org/pypi/x/json`: summary, requires, project URLs, description |
+| `crates.io/crates/x` | `crates.io/api/v1/crates/x` and its readme |
+| `arxiv.org/abs/ID`, `/pdf/ID` | `export.arxiv.org/api/query`: title, authors, categories, abstract, links (the PDF itself is not read) |
+| `stackoverflow.com/questions/ID/..`, `*.stackexchange.com`, `superuser.com`, `serverfault.com`, `askubuntu.com`, `mathoverflow.net` | `api.stackexchange.com`: the question and the accepted and top answers, bodies as markdown |
+| `reddit.com/r/s/comments/..` | the thread's `.json`: post and top comments, three levels |
+| `news.ycombinator.com/item?id=N` | `hacker-news.firebaseio.com`: the story and top comments (two levels, at most 26 requests) |
+
+GitHub requests send `GITHUB_TOKEN` or `GH_TOKEN` from mora's own environment when set (private repos, higher
+rate limit); the token goes only to the GitHub host asked for, is dropped when a redirect leads to another host,
+and is never printed. Any failure (no match, HTTP error, unparsable answer, a refused request) falls back to the
+generic fetch of the URL. `"web_fetch": {"sites": false}` in `config.json` turns all of this off. pkg.go.dev,
+MDN and docs.rs have no handler: they are server-rendered, so the generic fetch works, and when a page has a
+`<main>` element of at least 500 bytes only its content is converted (navigation, sidebars and footers around it
+are dropped; the title still comes from the whole page).
+
+**Permissions and the private-address rule apply to the API host too.** The permission engine judges the URL the
+model asked for (`WebFetch(domain:github.com)`); every request a site handler then makes goes through the same
+check as a redirect hop: the private-address rule, then the `WebFetch` rules for the host actually contacted
+(`api.github.com`, `raw.githubusercontent.com`, `registry.npmjs.org`, `pypi.org`, `crates.io`,
+`export.arxiv.org`, `api.stackexchange.com`, `www.reddit.com`, `hacker-news.firebaseio.com`). A deny rule on that
+host, or a host that would need a question, stops that request, and `web_fetch` falls back to the page itself. So
+to get API reads, allow the API host too, e.g. `WebFetch(domain:api.github.com)`.
 
 ### web_search tool
 
@@ -1104,12 +1138,49 @@ Read a promising result with `web_fetch`. Backends (`tools/web_search.colibri`):
 | --- | --- | --- |
 | `brave` | `BRAVE_API_KEY` | `GET https://api.search.brave.com/res/v1/web/search?q=..&count=N`, header `X-Subscription-Token` |
 | `exa` | `EXA_API_KEY` | `POST https://api.exa.ai/search` `{query, numResults, contents: {text: {maxCharacters}}}`, header `x-api-key` |
+| `tavily` | `TAVILY_API_KEY` | `POST https://api.tavily.com/search` `{query, max_results}`, header `Authorization: Bearer` |
+| `perplexity` | `PERPLEXITY_API_KEY` | `POST https://api.perplexity.ai/chat/completions` with model `sonar`: the answer (with its `[1]` markers) is shown first, then the sources (`search_results`, else `citations`); 60 s timeout |
+| `kagi` | `KAGI_API_KEY` | `GET https://kagi.com/api/v0/search?q=..&limit=N`, header `Authorization: Bot` (related-search entries dropped) |
+| `jina` | `JINA_API_KEY` | `GET https://s.jina.ai/?q=..`, header `Authorization: Bearer`, JSON answer |
+| `searxng` | `web_search.searxng_url` (or `SEARXNG_URL`), no key | `GET <url>/search?q=..&format=json`; the instance must list `json` under `search.formats` in its `settings.yml`. The URL is your own setting, so it may be a local address |
 | `duckduckgo` | nothing | `GET https://html.duckduckgo.com/html/?q=..`, result links and snippets parsed, the `uddg` redirect decoded (can be rate limited by DuckDuckGo) |
 
-`auto` (default) is Brave when `BRAVE_API_KEY` is set, else Exa when `EXA_API_KEY` is set, else DuckDuckGo.
-`$MORA_HOME/config.json`: `{"web_search": {"provider": "auto", "enabled": true}}`; `"enabled": false`
-removes the tool, an unknown provider is a config error. 20 s timeout, the abort handle cancels the
+`auto` (default) takes the first backend with a key in the order brave, exa, tavily, perplexity, kagi, jina,
+then SearXNG when a URL is set, and DuckDuckGo last. The keys are environment variables, so they are scrubbed
+from `bash` and masked in output like every other secret.
+`$MORA_HOME/config.json`: `{"web_search": {"provider": "auto", "enabled": true, "searxng_url": "http://localhost:8080"}}`; `"enabled": false`
+removes the tool, an unknown provider or a `searxng_url` that is not http(s) is a config error. 20 s timeout, the abort handle cancels the
 request, it runs in parallel with other tools. The planner of orchestrator mode may use it by default.
+
+### github tool
+
+`github {action, repo?, number?, query?, state?, labels?, branch?, status?, run_id?, limit?, max_chars?}` reads
+GitHub through the REST API (`tools/github.colibri`; read-only: there are no write actions). Actions:
+`pr_view` (header, branches, change counts, files, comments, review comments), `pr_diff`, `pr_list`,
+`issue_view` (also works on a PR number), `issue_list` (pull requests left out; `labels`), `search_code`
+(with the matching fragment), `search_issues` (issues and PRs), `repo_view` (facts and README), `run_list`
+(Actions runs, `branch`, `status`) and `run_view` (jobs, failed steps, and the last 80 lines of the log of up to
+two failed jobs, timestamps removed). `repo` is `owner/name`; when left out, it is the repository of
+`git remote get-url origin` in the working directory (https, `git@` and `ssh://` forms); searches get a
+`repo:o/r` qualifier unless the query has its own `repo:`, `org:` or `user:`. `limit` defaults to 20 (max 100);
+output is cut at `max_chars` (default 20000).
+
+The token is `GITHUB_TOKEN`, else `GH_TOKEN`, else the output of `gh auth token` when the GitHub CLI is
+installed (run with an argument vector, no shell); without one only public data is available, at the low
+anonymous rate limit, and a 404 or 401 says so. It is sent only to `api.github.com`, dropped when GitHub
+redirects (the job log download goes to GitHub's storage host without it), and never shown. That redirect is
+checked against the private-address rule, not against `WebFetch` rules.
+
+**Permission:** it asks like `web_fetch` for the host `api.github.com`. These rules cover it: `Github` or
+`Github(domain:api.github.com)` (also `github`), and `WebFetch(domain:api.github.com)`; a deny rule of either
+kind wins. `plan` mode refuses it unless an allow rule exists (like `web_fetch`); `bypass` allows it. Hooks see
+it as `Github`.
+
+**Presets:** `github` is in `full` and left out of `lean` (like `grep`, `find` and `ls`, and only when `bash` is
+there): its schema costs about 700 tokens on every request, `web_fetch` already reads a GitHub URL the model
+has (repos, files, issues, PRs, gists), and with `bash` the model has `gh` for lists, searches and CI logs.
+Turn it on in the default preset with `"tools": {"github": true}` in `config.json` (or off with `false`); the
+setting applies to the CLI and the TUI.
 
 ### Lean tool preset
 
@@ -1118,7 +1189,7 @@ opencode-go/iceman-contributor-free; lean used 1% fewer turns and ran 6% faster)
 `"tools": {"preset": "full"}` in `config.json`, gives every built-in tool. The preset is a way of giving the
 model fewer, more general tools. `grep`, `find` and `ls` do
 what `bash` already does with an interface the model knows well (`grep -rn`, `find . -name`, `ls -la`), so
-`lean` removes them and also drops the system prompt line "Prefer grep, find and ls over bash for exploring
+`lean` removes them (and the [`github`](#github-tool) tool) and also drops the system prompt line "Prefer grep, find and ls over bash for exploring
 the project" (a fixed process rule that points at tools that are no longer there). They are only removed
 when `bash` is in the tool list; without a shell they stay, since they are then the only way to search. The
 tools that enforce a boundary stay: `read`, `write`, `edit` / `hashline_edit` (permissions, protected paths,
@@ -1318,6 +1389,7 @@ the mode's default. Deny beats ask beats allow.
 | `Bash(git * main)`, `Bash(* --version)` | `*` matches any text, anywhere |
 | `Edit(/src/**/*.rs)` | edit, hashline_edit, write and `lsp` rename of those files; `Write(...)` only the write tool |
 | `Read(~/secrets/**)` | read, grep, find, ls (and the file arguments of read-only commands such as `cat`); also `Grep(...)`, `Glob(...)`, `LS(...)` |
+| `Github`, `Github(domain:api.github.com)` | the [`github`](#github-tool) tool (it is a fetch of `api.github.com`; `WebFetch(domain:api.github.com)` covers it too) |
 | `WebFetch(domain:example.com)` | that host; `domain:*.example.com` any subdomain (not the domain itself); `domain:*` all; `WebFetch` alone: every fetch |
 | `WebSearch`, `Task`, `Task(explore)` | the search tool; subagents (by agent name) |
 | `mcp__github`, `mcp__github__*`, `mcp__github__get_*`, `mcp__github__delete_repo` | a whole server, or tools by glob / name (an allow glob must name its server; `mcp__*` as an allow rule matches nothing) |
@@ -1822,7 +1894,7 @@ agent/                  the loop: tool (Tool interface), hooks, hookcfg/hookrun/
                         rules (stream rules), structured (JSON Schema validator and the validate-and-retry driver), reflect (the learning loop: post-run memory and skill proposals), advisor, vision (images for text-only models), checkpoint (file checkpoints), rewind (undo / rewind types)
 memory/                 store.colibri: the memory JSONL files, dedupe, search, injected notes block
 session/                jsonl (session files), search (past-session search)
-tools/                  read write edit hashline bash (jobs, bash_jobs: background commands; sandbox: bwrap/Seatbelt) python (pytool, pykernel, pydriver: the Python session) grep find ls todo ask_user report_problem web_fetch web_search look_at_image session_search memory html, support (schemas, globs), all
+tools/                  read write edit hashline bash (jobs, bash_jobs: background commands; sandbox: bwrap/Seatbelt) python (pytool, pykernel, pydriver: the Python session) grep find ls todo ask_user report_problem web_fetch web_search site (site_*: the web_fetch site handlers) github look_at_image session_search memory html, support (schemas, globs), all
 resources/              frontmatter, skills, context (AGENTS.md/CLAUDE.md), templates (slash commands), trust (project trust store and gate)
 session/                jsonl.colibri: SessionStore on JSONL files (branches, fork); rewind_test.colibri: undo/fork tests
 util/                   abort (cancellation), jsonx (deterministic JSON), envscrub (child environment), redact (secret masking), netguard (private-address check)

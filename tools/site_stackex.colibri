@@ -1,0 +1,142 @@
+/// Stack Overflow and Stack Exchange question URLs for `web_fetch`: the question and its accepted
+/// and top answers from the Stack Exchange API (`api.stackexchange.com`), bodies as markdown.
+import json
+import url
+import tools.site
+
+pub const BASE = "https://api.stackexchange.com"
+/// Answers shown.
+const MAX_ANSWERS = 5
+
+/// The API site name for a host (`stackoverflow.com` is `stackoverflow`, `math.stackexchange.com`
+/// is `math`), or `none` for a host that is not a Stack Exchange site.
+pub fn site_name(host: str) -> str? {
+    for own_sites in ["stackoverflow", "superuser", "serverfault", "askubuntu", "stackapps"] {
+        if host == "{own_sites}.com" {
+            return some(own_sites)
+        }
+    }
+    if host == "mathoverflow.net" {
+        return some("mathoverflow.net")
+    }
+    if host.ends_with(".stackexchange.com") {
+        let name = host[0..host.len() - 18]
+        return if name.is_empty() || name.contains(".") { none } else { some(name) }
+    }
+    return none
+}
+
+/// The site and question id of a question URL (`/questions/ID/slug` or the `/q/ID` short form).
+pub fn parse(u: url.Url) -> (str, int)? {
+    let name = site_name(site.host_of(u)) or return none
+    let seg = site.segments(u)
+    if seg.len() < 2 || (seg[0] != "questions" && seg[0] != "q") {
+        return none
+    }
+    let id = site.parse_int(seg[1]) or return none
+    return some((name, id))
+}
+
+fn entry(label: str, a: json.Value) -> str {
+    let owner = site.s(site.obj(a, "owner"), "display_name")
+    return "{label} (score {site.n(a, "score")}, {if owner.is_empty() { "unknown" } else { site.md(owner) }})"
+}
+
+/// Markdown for a question item and its answer items.
+pub fn format(q: json.Value, answers: List[json.Value]) -> str {
+    let sb = StrBuilder()
+    sb.push("# {site.md(site.s(q, "title"))}\n\n")
+    sb.push("- {entry("Question", q)}, asked {site.day(date_of(q))}\n")
+    let tags = site.list(q, "tags").filter_map(fn(t) => t.as_str())
+    if !tags.is_empty() {
+        sb.push("- Tags: {tags.join(", ")}\n")
+    }
+    sb.push("- Answers: {site.n(q, "answer_count")}\n")
+    sb.push("\n{site.md(site.s(q, "body"))}\n")
+    let accepted = site.n(q, "accepted_answer_id")
+    let mut shown = 0
+    for a in answers {
+        if shown >= MAX_ANSWERS {
+            break
+        }
+        let is_acc = accepted != 0 && site.n(a, "answer_id") == accepted
+        sb.push("\n## {entry(if is_acc { "Accepted answer" } else { "Answer" }, a)}\n\n")
+        sb.push("{site.md(site.s(a, "body"))}\n")
+        shown += 1
+    }
+    return sb.to_str()
+}
+
+fn date_of(q: json.Value) -> str {
+    let t = site.n(q, "creation_date")
+    if t == 0 {
+        return ""
+    }
+    return day_from_epoch(t)
+}
+
+/// `YYYY-MM-DD` of a Unix time (civil-from-days).
+pub fn day_from_epoch(t: int) -> str {
+    let z = t / 86400 + 719468
+    let era = z / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let yy = if m <= 2 { y + 1 } else { y }
+    return "{yy}-{if m < 10 { "0" } else { "" }}{m}-{if d < 10 { "0" } else { "" }}{d}"
+}
+
+/// The text of a Stack Exchange question URL, or `none`.
+pub fn read(env: site.Env, u: url.Url) -> Result[str]? {
+    let (name, id) = parse(u) or return none
+    let qs = url.format_query([("site", name), ("filter", "withbody")])
+    let qdoc = site.get_json(
+        env,
+        site.endpoint(env, "stackex", BASE, "/2.3/questions/{id}?{qs}"),
+        site.json_headers(),
+    ) or |e| {
+        return some(err(e.message()))
+    }
+    let items = site.list(qdoc, "items")
+    if items.is_empty() {
+        return some(err("no such question"))
+    }
+    let q = items[0]
+    let accepted = site.n(q, "accepted_answer_id")
+    let mut answers: List[json.Value] = []
+    if site.n(q, "answer_count") > 0 {
+        let as_q = url.format_query(
+            [
+                ("site", name),
+                ("filter", "withbody"),
+                ("order", "desc"),
+                ("sort", "votes"),
+                ("pagesize", "{MAX_ANSWERS + 1}"),
+            ],
+        )
+        if let ok(adoc) = site.get_json(
+            env,
+            site.endpoint(env, "stackex", BASE, "/2.3/questions/{id}/answers?{as_q}"),
+            site.json_headers(),
+        ) {
+            answers = site.list(adoc, "items")
+        }
+    }
+    // the accepted answer first, then by votes as the API gave them
+    let ordered: List[json.Value] = []
+    for a in answers {
+        if accepted != 0 && site.n(a, "answer_id") == accepted {
+            ordered.push(a)
+        }
+    }
+    for a in answers {
+        if !(accepted != 0 && site.n(a, "answer_id") == accepted) {
+            ordered.push(a)
+        }
+    }
+    return some(ok(format(q, ordered)))
+}
