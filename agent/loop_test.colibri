@@ -443,6 +443,50 @@ test "non-retryable errors end the run without fallback" {
     assert_eq(b.requests.len(), 1)
 }
 
+test "fallback_on_error moves to the next model after a non-retryable error" {
+    let fatal = errors.ApiError {
+        status: 401,
+        message: "bad key",
+        retryable: false,
+        context_overflow: false,
+    }
+    let b = Scripted { steps: [Step.Fail(error: fatal), Step.Reply(msg: reply("from b"))] }
+    let evs: List[events.Event] = []
+    let a = loop.Agent.new(
+        loop.AgentConfig {
+            system: "sys",
+            models: [model("p/a"), model("p/b")],
+            backend: b,
+            store: store.MemoryStore.new(),
+            on_event: fn(e) { evs.push(e) },
+            fallback_on_error: true,
+        },
+    )
+    let out = a.run("hi")
+    assert_eq(out.text, "from b")
+    assert_eq(b.requests.map(fn(r) => r.model.model), ["a", "b"])
+    let retries = evs.filter(
+        fn(e) => match e {
+            Retry(_, _, _, _) => true
+            _                 => false
+        },
+    )
+    assert_eq(retries.len(), 1)
+    // the last model of the chain still ends the run
+    let b2 = Scripted { steps: [Step.Fail(error: fatal), Step.Fail(error: fatal)] }
+    let a2 = loop.Agent.new(
+        loop.AgentConfig {
+            system: "sys",
+            models: [model("p/a"), model("p/b")],
+            backend: b2,
+            store: store.MemoryStore.new(),
+            fallback_on_error: true,
+        },
+    )
+    assert_eq(a2.run("hi").stop, types.StopReason.Error)
+    assert_eq(b2.requests.len(), 2)
+}
+
 class Pruner {}
 
 impl hooks.Hooks for Pruner {
