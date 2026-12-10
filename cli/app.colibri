@@ -38,6 +38,7 @@ import lsp.setup
 import cli.acp_cmd
 import cli.attach
 import cli.bench
+import cli.completions
 import cli.config
 import cli.listing
 import cli.notify
@@ -417,6 +418,17 @@ pub fn run(front: fn(Wiring) -> int) -> int {
     if parsed.flag("version") {
         io.write("mora {providers.VERSION}\n")
         return 0
+    }
+    let early = parsed.positionals()
+    if is_subcommand(early, parsed.option("prompt"), "completions", 2) {
+        let shell = early.get(1) or return fail("usage: mora completions bash|zsh|fish|powershell")
+        return match completions.script(shell, parser.help_text()) {
+            ok(s) => {
+                io.write(s)
+                0
+            }
+            err(e) => fail("{e.message()}")
+        }
     }
     let home = jsonl.mora_home()
     let cfg = match config.load(home).and_then(fn(c) => with_role_flags(c, args.list())) {

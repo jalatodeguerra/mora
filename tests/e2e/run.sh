@@ -104,6 +104,14 @@ assert end["steps"]==2 and end["stop"]=="stop", end
 assert end["usage"]["input"]==60+150 and end["usage"]["cache_read"]==40, end["usage"]
 ' && ok "JSONL events and usage totals" || bad "JSONL events and usage totals"
 
+echo "== shell completions"
+for SH in bash zsh fish powershell; do
+  COMP="$(mora completions "$SH" 2>&1)"
+  contains "$COMP" "sessions" && contains "$COMP" "permission-mode" && ok "completions $SH lists subcommands and flags" || bad "completions $SH"
+done
+mora completions bash > "$WORK/mora.bash" 2>&1 && bash -n "$WORK/mora.bash" && ok "the bash completion script parses" || bad "bash completion syntax"
+mora completions tcsh >/dev/null 2>&1 && bad "an unknown shell is refused" || ok "an unknown shell is refused"
+
 echo "== sessions and --continue"
 mora -p "Read hello.txt" --model mock/default >/dev/null 2>&1
 SESSION="$(ls "$MORA_HOME"/sessions/*/*.jsonl | head -1)"
