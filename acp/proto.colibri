@@ -223,7 +223,15 @@ pub fn tool_locations_for(call: types.ToolCall, cwd: str, windows: bool) -> List
         || call.name == "edit"
         || call.name == "hashline_edit"
         || call.name == "resolve_conflict" {
+        let given = jsonx.get_str(a, "path") or ""
+        let low = given.trim().to_lower()
+        // a URL is not a place in the project
+        let is_url = call.name == "read"
+            && (low.starts_with("http://") || low.starts_with("https://"))
         if let some(p) = jsonx.get_str(a, "path") {
+            if is_url {
+                return out
+            }
             let o = jsonx.obj()
             o.str("path", native_path_for(support.resolve_for(cwd, p, windows), windows))
             if call.name == "read" {

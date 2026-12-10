@@ -118,6 +118,23 @@ pub fn tool_names(name: str) -> List[str] {
     return if alias == name { [name] } else { [name, alias] }
 }
 
+/// The names a call matches under: `tool_names`, and for a `read` of an http(s) URL (a web fetch,
+/// as the permission rules see it) the `web_fetch` names too.
+pub fn call_names(name: str, arguments: str) -> List[str] {
+    let names = tool_names(name)
+    if name != "read" {
+        return names
+    }
+    let v = json.parse(arguments) or return names
+    let low = (jsonx.get_str(v, "path") or "").trim().to_lower()
+    if low.starts_with("http://") || low.starts_with("https://") {
+        for n in tool_names("web_fetch") {
+            names.push(n)
+        }
+    }
+    return names
+}
+
 const PLAIN = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-, |"
 
 /// Whether `matcher` accepts one of `names`. Empty and `*` accept everything; a matcher of only
@@ -274,6 +291,17 @@ test "matcher: lists, regexes and wildcards" {
     assert(matches("^Notebook", ["NotebookEdit"]))
     assert(!matches("^Notebook", ["x_NotebookEdit"]))
     assert(!matches("(", ["x"]))
+}
+
+test "a read of a URL matches WebFetch hooks too" {
+    assert_eq(call_names("read", "{{\"path\":\"src/a.rs\"}}"), ["read", "Read"])
+    assert_eq(
+        call_names("read", "{{\"path\":\"https://example.com/x\"}}"),
+        ["read", "Read", "web_fetch", "WebFetch"],
+    )
+    assert(matches("WebFetch", call_names("read", "{{\"path\":\"HTTP://example.com\"}}")))
+    assert(!matches("WebFetch", call_names("read", "{{\"path\":\"a.txt\"}}")))
+    assert_eq(call_names("bash", "not json"), ["bash", "Bash"])
 }
 
 test "aliases: mora names map to Claude Code names" {

@@ -99,6 +99,15 @@ fn host_of(u: str) -> str {
     return p.host or ""
 }
 
+/// Whether credentials sent to `from` may go on to `to` (a redirect): same scheme, host and port.
+pub fn same_origin(from: str, to: str) -> bool {
+    let a = url.parse(from) or return false
+    let b = url.parse(to) or return false
+    return a.scheme == b.scheme
+        && (a.host or "").to_lower() == (b.host or "").to_lower()
+        && a.port == b.port
+}
+
 /// The most redirects `fetch` follows.
 const MAX_HOPS = 10
 
@@ -121,7 +130,6 @@ pub fn fetch(
     opts.headers["Accept"] = "text/html,text/markdown,text/plain,application/json;q=0.9,*/*;q=0.5"
     // `extra` headers (an API token) are sent to the host asked for, never to another one that a
     // redirect leads to
-    let home = host_of(u)
     for (k, v) in extra {
         opts.headers[k] = v
     }
@@ -142,7 +150,7 @@ pub fn fetch(
         }
         target = next
         hops += 1
-        if !extra.is_empty() && host_of(next) != home {
+        if !extra.is_empty() && !same_origin(u, next) {
             for (k, _) in extra {
                 opts.headers.remove(k)
             }

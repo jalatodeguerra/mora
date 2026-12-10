@@ -103,10 +103,26 @@ pub fn parse_remote(remote: str) -> (str, str)? {
         path = path[0..path.len() - 4]
     }
     let parts = path.split("/")
-    if parts.len() != 2 || parts[0].is_empty() || parts[1].is_empty() {
+    if parts.len() != 2 || !valid_name(parts[0]) || !valid_name(parts[1]) {
         return none
     }
     return some((parts[0], parts[1]))
+}
+
+const NAME_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-"
+
+/// An owner or repository name: letters, digits, `.`, `_` and `-`, and not `.` or `..` (the
+/// parts go into API paths).
+fn valid_name(n: str) -> bool {
+    if n.is_empty() || n == "." || n == ".." {
+        return false
+    }
+    for c in n.chars() {
+        if !NAME_CHARS.contains(c.to_str()) {
+            return false
+        }
+    }
+    return true
 }
 
 /// `owner/name` split into its two parts, or `none`.
@@ -114,7 +130,7 @@ pub fn split_repo(repo: str) -> (str, str)? {
     let given = repo.trim()
     let r = (given.strip_prefix("https://github.com/") or given).trim_end_matches("/")
     let parts = r.split("/")
-    if parts.len() != 2 || parts[0].is_empty() || parts[1].is_empty() {
+    if parts.len() != 2 || !valid_name(parts[0]) || !valid_name(parts[1]) {
         return none
     }
     return some((parts[0], parts[1]))
@@ -577,7 +593,7 @@ impl tool.Tool for GithubTool {
         let s = Session {
             tool: self,
             token: token,
-            guard: web_fetch.guard_with(self.allow_private, fn(u) => none),
+            guard: web_fetch.guard_with(self.allow_private, ctx.url_blocked),
             cwd: ctx.cwd,
             repo: repo,
         }

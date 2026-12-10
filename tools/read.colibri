@@ -28,6 +28,8 @@ pub class ReadTool {
     pub hashline: bool = false
     /// URLs may name private addresses (`web_fetch.allow_private`).
     pub allow_private: bool = false
+    /// Well-known sites are read through their APIs (`web_fetch.sites`).
+    pub sites: bool = true
     /// Environment policy for the helper programs (`pdftotext`, `sqlite3`, `python`).
     pub env: envscrub.Policy = envscrub.Policy {}
 }
@@ -38,12 +40,20 @@ pub fn configure(
     tools: List[tool.Tool],
     allow_private: bool,
     env: envscrub.Policy,
+    sites: bool = true,
 ) -> List[tool.Tool] {
     let hashline = tools.any(fn(t) => t.name() == "hashline_edit")
     let out: List[tool.Tool] = []
     for t in tools {
         if t.name() == "read" {
-            out.push(ReadTool { hashline: hashline, allow_private: allow_private, env: env })
+            out.push(
+                ReadTool {
+                    hashline: hashline,
+                    allow_private: allow_private,
+                    sites: sites,
+                    env: env,
+                },
+            )
         } else {
             out.push(t)
         }
@@ -129,7 +139,21 @@ impl tool.Tool for ReadTool {
             return ok(r)
         }
         if is_url(p) {
-            return ok(web_fetch.fetch_result(p, none, none, self.allow_private, ctx))
+            return ok(
+                web_fetch.fetch_result(
+                    p,
+                    none,
+                    none,
+                    self.allow_private,
+                    ctx,
+                    some(
+                        web_fetch.WebFetchTool {
+                            allow_private: self.allow_private,
+                            sites: self.sites,
+                        },
+                    ),
+                ),
+            )
         }
         let (file, inner) = read_archive.split_path(p)
         let full = support.resolve(ctx.cwd, file)
