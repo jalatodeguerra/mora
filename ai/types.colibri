@@ -37,6 +37,8 @@ pub struct Usage {
     pub output: int = 0
     pub cache_read: int = 0
     pub cache_write: int = 0
+    /// USD billed for the call as reported by the provider (`usage.cost`); 0 when not reported.
+    pub cost: float = 0.0
 }
 
 impl Add for Usage {
@@ -46,6 +48,7 @@ impl Add for Usage {
             output: self.output + o.output,
             cache_read: self.cache_read + o.cache_read,
             cache_write: self.cache_write + o.cache_write,
+            cost: self.cost + o.cost,
         }
     }
 }
@@ -86,6 +89,9 @@ impl Usage {
         o.int("output", self.output)
         o.int("cache_read", self.cache_read)
         o.int("cache_write", self.cache_write)
+        if self.cost > 0.0 {
+            o.val("cost", json.Value.float(self.cost))
+        }
         return o.build()
     }
 
@@ -96,6 +102,7 @@ impl Usage {
             output: jsonx.get_int(v, "output") or 0,
             cache_read: jsonx.get_int(v, "cache_read") or 0,
             cache_write: jsonx.get_int(v, "cache_write") or 0,
+            cost: jsonx.get_float(v, "cost") or 0.0,
         }
     }
 }
@@ -422,4 +429,12 @@ test "usage: hit rate is cache_read over the whole prompt, input being uncached"
     // rounds down: 99.7% is 99, a true 100% stays 100
     assert_eq(Usage { input: 3, cache_read: 997 }.hit_percent(), 99)
     assert_eq(Usage { cache_read: 500 }.hit_percent(), 100)
+}
+
+test "usage: provider cost sums and round-trips, absent when zero" {
+    let u = Usage { input: 1, cost: 0.0123 }
+    assert_eq((u + u).cost, 0.0246)
+    assert_eq(Usage.from_value(u.to_value()).cost, 0.0123)
+    assert(Usage { input: 1 }.to_value().get("cost").is_none())
+    assert_eq(Usage.from_value(Usage { input: 1 }.to_value()).cost, 0.0)
 }
