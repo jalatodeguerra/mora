@@ -611,8 +611,7 @@ pub fn run(front: fn(Wiring) -> int) -> int {
             parsed.option("out"),
         )
     }
-    let edit_mode = parsed.option("edit-mode")
-        or (os.env("MORA_EDIT_MODE") or (cfg.edit_mode or "hashline"))
+    let edit_mode = edit_mode_of(parsed, cfg)
     let sandbox_settings = match sandbox.parse_settings(
         cfg.sandbox,
         parsed.flag("sandbox"),
@@ -632,19 +631,7 @@ pub fn run(front: fn(Wiring) -> int) -> int {
     // the orchestrator's planner has no bash: it keeps grep, find and ls under `lean`
     let keep_search = orchestrator_requested(parsed, cfg)
     let tool_list = match all.tools_with_preset(edit_mode, sb, tools_preset, keep_search) {
-        ok(t) => read.configure(
-            github.configure(
-                web_fetch.configure(
-                    web_search.configure(t, cfg.web_search),
-                    cfg.web_fetch_allow_private,
-                    cfg.web_fetch_sites,
-                ),
-                cfg.tools_github,
-            ),
-            cfg.web_fetch_allow_private,
-            config.env_policy(cfg),
-            cfg.web_fetch_sites,
-        )
+        ok(t)  => configure_builtin(t, cfg)
         err(e) => return fail("{e}")
     }
     let py_settings = pytool.parse_settings(cfg.python) or pytool.Settings {}
@@ -1206,6 +1193,171 @@ fn watch_abort(ch: Channel[str], ab: abort.Abort) {
     }
 }
 
+/// The edit mode: `--edit-mode`, `$MORA_EDIT_MODE`, `edit_mode` of the config, else `hashline`.
+pub fn edit_mode_of(parsed: args.Parsed, cfg: config.Config) -> str {
+    return parsed.option("edit-mode") or (os.env("MORA_EDIT_MODE") or (cfg.edit_mode or "hashline"))
+}
+
+/// The built-in tools as the configuration shapes them (web search and fetch, GitHub, `read`).
+fn configure_builtin(t: List[tool.Tool], cfg: config.Config) -> List[tool.Tool] {
+    return read.configure(
+        github.configure(
+            web_fetch.configure(
+                web_search.configure(t, cfg.web_search),
+                cfg.web_fetch_allow_private,
+                cfg.web_fetch_sites,
+            ),
+            cfg.tools_github,
+        ),
+        cfg.web_fetch_allow_private,
+        config.env_policy(cfg),
+        cfg.web_fetch_sites,
+    )
+}
+
+/// What changes the tool list besides the built-ins: the `look_at_image` tool, the orchestrator's
+/// two tools. They are rebuilt from the settings, never kept.
+const SETTING_TOOLS = ["look_at_image", "handoff", "ask_planner"]
+
+/// `cur` with the built-in tools of `fresh` swapped in for what the settings decide (the file
+/// tools of the edit mode, the searches a preset keeps or drops), the vision tool and the
+/// orchestrator's tools made from `vision_cfg` and `orch`. The shell tools, the extras (MCP, LSP,
+/// memory, `task`, `ask_user`) are the ones of `cur`, so their state stays.
+pub fn merged_tools(
+    cur: List[tool.Tool],
+    fresh: List[tool.Tool],
+    vision_cfg: vision.Settings,
+    reg: providers.Registry,
+    orch: orchestrator.Settings?,
+) -> List[tool.Tool] {
+    let out: List[tool.Tool] = []
+    let fresh_names = fresh.map(fn(t) => t.name())
+    let cur_names = cur.map(fn(t) => t.name())
+    let new_read = fresh.find(fn(t) => t.name() == "read")
+    let new_edit = fresh.find(fn(t) => t.name() == "edit" || t.name() == "hashline_edit")
+    let new_vision: tool.Tool? = if vision_cfg.model.is_some() {
+        some(
+            look_at_image.LookAtImageTool {
+                backend: provider.RegistryBackend { registry: reg },
+                settings: vision_cfg,
+            },
+        )
+    } else {
+        none
+    }
+    let mut vision_placed = false
+    // searches the preset now keeps (orchestrator on) come back where they sat at the start
+    let returning = all.LEAN_DROPPED.filter(
+        fn(n) => fresh_names.contains(n) && !cur_names.contains(n),
+    )
+    let mut returned = false
+    for t in cur {
+        let n = t.name()
+        if n == "read" {
+            out.push(new_read or t)
+        } else if n == "edit" || n == "hashline_edit" {
+            out.push(new_edit or t)
+        } else if all.LEAN_DROPPED.contains(n) && !fresh_names.contains(n) {
+            // dropped by the preset now (orchestrator off)
+        } else if n == "look_at_image" {
+            if let some(v) = new_vision {
+                out.push(v)
+                vision_placed = true
+            }
+        } else if SETTING_TOOLS.contains(n) {
+        } else {
+            if n == "todo" && !returned {
+                for r in returning {
+                    out.push(fresh.find(fn(x) => x.name() == r) or t)
+                }
+                returned = true
+            }
+            if n == "task" && !vision_placed {
+                if let some(v) = new_vision {
+                    out.push(v)
+                    vision_placed = true
+                }
+            }
+            out.push(t)
+        }
+    }
+    if !returned {
+        for r in returning {
+            if let some(x) = fresh.find(fn(x) => x.name() == r) {
+                out.push(x)
+            }
+        }
+    }
+    if !vision_placed {
+        if let some(v) = new_vision {
+            out.push(v)
+        }
+    }
+    if let some(o) = orch {
+        for t in o.tools() {
+            out.push(t)
+        }
+    }
+    return out
+}
+
+/// What `Built.reload_live` did.
+pub struct Reloaded {
+    /// The agent keeps its orchestrator on or off until its next run (a run was going).
+    pub deferred: bool = false
+    /// Config keys the command line or the environment overrides, and what overrides them: the
+    /// saved value counts at the next start only.
+    pub overridden: Map[str, str] = Map[str, str]()
+}
+
+/// The config file as `Built.reload_live` reads it: the role flags laid over it, the context
+/// windows found from local servers kept.
+fn reload_config(home: str, old: config.Config) -> Result[config.Config] {
+    let c = config.load(home).and_then(fn(x) => with_role_flags(x, args.list()))?
+    for (k, v) in old.context_windows {
+        if !c.context_windows.contains_key(k) {
+            c.context_windows[k] = v
+        }
+    }
+    return ok(c)
+}
+
+/// What on the command line or in the environment overrides a config key the settings panel
+/// changes live.
+fn overrides_of(parsed: args.Parsed) -> Map[str, str] {
+    let out = Map[str, str]()
+    let flags = [
+        ("edit_mode", "edit-mode"),
+        ("advisor.model", "advisor"),
+        ("advisor.every", "advisor-every"),
+        ("vision.model", "vision-model"),
+        ("orchestrator.planner", "planner"),
+        ("orchestrator.executor", "executor"),
+    ]
+    for (key, flag) in flags {
+        if parsed.option(flag).is_some() {
+            out[key] = "--{flag}"
+        }
+    }
+    if !out.contains_key("edit_mode") && os.env("MORA_EDIT_MODE").is_some() {
+        out["edit_mode"] = "$MORA_EDIT_MODE"
+    }
+    if parsed.flag("orchestrator") || parsed.flag("no-orchestrator") {
+        out["orchestrator.enabled"] = if parsed.flag("orchestrator") {
+            "--orchestrator"
+        } else {
+            "--no-orchestrator"
+        }
+    } else if parsed.option("planner").is_some() || parsed.option("executor").is_some() {
+        out["orchestrator.enabled"] = "--planner / --executor"
+    }
+    for f in roles.flag_values(args.list()) {
+        let name = f.split("=")[0].trim()
+        out["models.{name}"] = "--role {name}"
+    }
+    return out
+}
+
 /// An agent with everything wired (config, tools, skills, rules, memory, LSP, MCP, session
 /// store, compaction), shared by print mode and the interactive UI.
 pub class Built {
@@ -1229,6 +1381,14 @@ pub class Built {
     /// The permission rules and mode of the session (the UI changes the mode and the rules).
     pub engine: permissions.Engine
     mcp_clients: List[mcp_client.Client]
+    /// The context files and the memory hint of the system prompt, to make it again when the
+    /// tool list changes.
+    context_files: List[context.ContextFile]
+    memory_section: str
+    /// The tool preset in use (`lean` or `full`).
+    preset: str
+    /// The advisor of the permission judge (`smart` mode), shared with it.
+    judge: List[advisor.Settings?]
     /// The `task` tool (none with `--subagent-depth 0`): `/review` derives its reviewer from it.
     task: task_tool.TaskTool?
     /// MCP servers started for this session, and project servers the trust gate kept out.
@@ -1343,6 +1503,71 @@ impl Built {
         self.settings = s
         self.agent_cfg.compaction = s
         self.agent.set_compaction(s)
+        if let some(tt) = self.task {
+            tt.set_compaction(s)
+        }
+    }
+
+    /// Applies the settings the panel changed (edit mode, shell, routing, advisor, vision, the
+    /// orchestrator, the roles) to `live`, the agent of the session, from its next model call, and
+    /// to the configuration that `/new` and `/resume` build their agents from. The MCP servers,
+    /// language servers, hooks and the session are not touched. Nothing changes when it fails.
+    pub fn reload_live(self, live: loop.Agent) -> Result[Reloaded] {
+        let old = self.cfg
+        let c = reload_config(self.home, old)?
+        let models = live.models()
+        let advisor_cfg = advisor_settings(self.parsed, c)?
+        let vision_cfg = vision_settings(self.parsed, c, self.registry)?
+        let mut orch = orchestrator_settings(self.parsed, c, models)?
+        if let some(n) = orch {
+            // the same phase and plan, the tools of the agent keep working
+            if let some(o) = self.agent_cfg.orchestrator {
+                orch = some(orchestrator.Settings { state: o.state, ..n })
+            }
+        }
+        let fresh = match all.tools_with_preset(
+            edit_mode_of(self.parsed, c),
+            sandbox.disabled(),
+            self.preset,
+            orch.is_some(),
+        ) {
+            ok(t)  => configure_builtin(t, c)
+            err(e) => return err(e)
+        }
+        let tools = merged_tools(self.agent_cfg.tools, fresh, vision_cfg, self.registry, orch)
+        let system = "{prompt.build_with(tools, self.cwd, self.context_files, self.skills)}{self.memory_section}"
+        let mut out = Reloaded { overridden: overrides_of(self.parsed) }
+        sync_shell(old.shell, c.shell, out.overridden)
+        sync_routing(c.routing, self.cwd)
+        self.cfg = c
+        self.agent_cfg.tools = tools
+        self.agent_cfg.system = system
+        self.agent_cfg.vision = vision_cfg
+        self.agent_cfg.orchestrator = orch
+        self.agent_cfg.advisor = advisor_cfg
+        self.judge[0] = advisor_cfg
+        live.set_advisor(advisor_cfg)
+        let applied = live.reconfigure(
+            loop.Reconfig {
+                tools: tools,
+                system: system,
+                vision: vision_cfg,
+                orchestrator: orch,
+            },
+        )
+        if let some(tt) = self.task {
+            // a child gets what the parent has, but `task` itself, the questions to the user and
+            // the orchestrator's tools
+            tt.set_tools(
+                tools.filter(
+                    fn(t) => !["task", "ask_user", "handoff", "ask_planner"].contains(t.name()),
+                ),
+            )
+            tt.set_roles(c.roles)
+            tt.set_vision(vision_cfg)
+        }
+        out.deferred = !applied
+        return ok(out)
     }
 
     /// A new agent with the same tools and settings on `store` (`/new`, `/resume`). Subagents
@@ -1520,16 +1745,15 @@ pub fn build(
         some(a) => some(permhooks.AskerPrompter { asker: a })
         none    => none
     }
-    let perm_judge: permhooks.Judge? = match advisor_cfg {
-        some(a) => some(
-            permhooks.AdvisorJudge {
-                backend: provider.RegistryBackend { registry: reg },
-                settings: a,
-                session_id: session_id,
-            },
-        )
-        none => none
-    }
+    // asks the advisor model that is in force when the call comes (`/settings` may change it)
+    let judge_cell: List[advisor.Settings?] = [advisor_cfg]
+    let perm_judge: permhooks.Judge? = some(
+        permhooks.LiveJudge {
+            backend: provider.RegistryBackend { registry: reg },
+            cell: judge_cell,
+            session_id: session_id,
+        },
+    )
     let perms = permcfg.install(
         home,
         cwd,
@@ -1626,6 +1850,10 @@ pub fn build(
         agent_cfg: agent_cfg,
         engine: perms.engine,
         mcp_clients: mcp_clients,
+        context_files: files,
+        memory_section: memory_section,
+        preset: tools_preset_of(parsed, cfg),
+        judge: judge_cell,
         task: task_found,
         mcp_started: mcp_clients.len(),
         mcp_blocked: mcp_blocked,
@@ -1644,6 +1872,46 @@ pub fn build(
         }
     }
     return ok(built)
+}
+
+/// Makes `$MORA_SHELL` follow the `shell` of the config (`old` before, `new` now), unless the
+/// environment of the process set it: `overridden` then gets a note.
+fn sync_shell(old: str?, new: str?, overridden: Map[str, str]) {
+    let cur = os.env("MORA_SHELL")
+    if cur.is_some() && cur != old {
+        overridden["shell"] = "$MORA_SHELL in the environment"
+        return
+    }
+    match new {
+        some(sh) => {
+            if sh.is_empty() {
+                if cur.is_some() {
+                    os.unset_env("MORA_SHELL")
+                }
+            } else {
+                os.set_env("MORA_SHELL", sh)
+            }
+        }
+        none => {
+            if cur.is_some() {
+                os.unset_env("MORA_SHELL")
+            }
+        }
+    }
+}
+
+/// Switches the prompt-cache routing key of the project on or off with `routing` of the config
+/// (a key somebody else set, or `/fresh` did, stays).
+fn sync_routing(routing: str?, cwd: str) {
+    let proj = providers.project_routing_id(cwd)
+    let cur = os.env(providers.SESSION_OVERRIDE_ENV)
+    if routing == some("session") {
+        if cur == some(proj) {
+            os.unset_env(providers.SESSION_OVERRIDE_ENV)
+        }
+    } else if cur.is_none() {
+        os.set_env(providers.SESSION_OVERRIDE_ENV, proj)
+    }
 }
 
 /// The limits of a run from `--time-limit` / `--max-turns`, then `limits` of the config.
@@ -2196,4 +2464,68 @@ test "roles: smol writes the compaction summaries, --role flags beat the config"
     assert(with_role_flags(cfg, ["mora", "--role", "tiny=a/b"]).is_err())
     let s2 = compaction_settings(parsed, merged, primary).expect("ok")
     assert_eq(s2.models.map(fn(m) => m.to_str()), ["f/flag"])
+}
+
+fn names_of(ts: List[tool.Tool]) -> List[str] => ts.map(fn(t) => t.name())
+
+fn builtin_for(mode: str, preset: str, keep: bool) -> List[tool.Tool] {
+    let t = all.tools_with_preset(mode, sandbox.disabled(), preset, keep).expect("tools")
+    return configure_builtin(t, cfg_with_roles("{{}}"))
+}
+
+test "merged tools: the edit mode swaps the file tools and keeps the rest in place" {
+    let cur = builtin_for("hashline", "lean", false)
+    let reg = providers.Registry.new()
+    let out = merged_tools(
+        cur,
+        builtin_for("replace", "lean", false),
+        vision.Settings {},
+        reg,
+        none,
+    )
+    let n = names_of(out)
+    assert(n.contains("edit"))
+    assert(!n.contains("hashline_edit"))
+    assert_eq(n.len(), names_of(cur).len())
+    let back = names_of(
+        merged_tools(out, builtin_for("hashline", "lean", false), vision.Settings {}, reg, none),
+    )
+    assert_eq(back, names_of(cur))
+}
+
+test "merged tools: the orchestrator brings the searches and its two tools, and takes them away" {
+    let reg = providers.Registry.new()
+    let cur = builtin_for("hashline", "lean", false)
+    assert(!names_of(cur).contains("grep"))
+    let o = orchestrator.Settings {
+        planner: [types.ModelRef { provider: "p", model: "plan" }],
+        executor: [types.ModelRef { provider: "p", model: "exec" }],
+    }
+    let on = names_of(
+        merged_tools(cur, builtin_for("hashline", "lean", true), vision.Settings {}, reg, some(o)),
+    )
+    for n in ["grep", "find", "ls", "handoff", "ask_planner"] {
+        assert(on.contains(n), n)
+    }
+    let off = merged_tools(
+        merged_tools(cur, builtin_for("hashline", "lean", true), vision.Settings {}, reg, some(o)),
+        builtin_for("hashline", "lean", false),
+        vision.Settings {},
+        reg,
+        none,
+    )
+    assert_eq(names_of(off), names_of(cur))
+}
+
+test "merged tools: the vision tool follows vision.model" {
+    let reg = providers.Registry.new()
+    let cur = builtin_for("hashline", "lean", false)
+    let v = vision.Settings {
+        model: some(types.ModelRef { provider: "p", model: "eyes" }),
+        catalog: fn(m) => none,
+    }
+    let on = merged_tools(cur, cur, v, reg, none)
+    assert(names_of(on).contains("look_at_image"))
+    let off = merged_tools(on, cur, vision.Settings {}, reg, none)
+    assert_eq(names_of(off), names_of(cur))
 }

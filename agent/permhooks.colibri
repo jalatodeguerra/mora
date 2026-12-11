@@ -119,6 +119,23 @@ impl Judge for AdvisorJudge {
     }
 }
 
+/// The judge whose advisor model can change while the session runs (`/settings`): `cell[0]` is the
+/// settings in force, none while no advisor model is set (then it is unsure about every call, so
+/// the person is asked, as without a judge).
+pub class LiveJudge {
+    pub backend: provider.ModelBackend
+    pub cell: List[advisor.Settings?]
+    pub session_id: str
+}
+
+impl Judge for LiveJudge {
+    fn judge(self, req: Request, cancel: abort.Abort) -> Result[advisor.Judgement] {
+        let s = self.cell[0] or return ok(advisor.Judgement.Unsure)
+        let j = AdvisorJudge { backend: self.backend, settings: s, session_id: self.session_id }
+        return j.judge(req, cancel)
+    }
+}
+
 /// The text a refused call tells the model in print mode, and where to go to allow it.
 pub fn print_denial(req: Request) -> str {
     let how = if req.suggestion.is_empty() {

@@ -5,10 +5,12 @@ import ai.types
 import agent.events
 import agent.hooks
 import agent.loop
+import agent.orchestrator
 import agent.provider
 import agent.rewind
 import agent.store
 import agent.tool
+import agent.vision
 import util.abort
 import util.jsonx
 
@@ -901,4 +903,101 @@ test "a note added between turns is shown before the next prompt only" {
     assert_eq(t.len(), 3)
     assert(t[1].contains("late note"))
     assert_eq(t[2], "second")
+}
+
+/// Tool names and the system prompt a request carried.
+fn tool_names_of(r: request.Request) -> List[str] => r.tools.map(fn(d) => d.name)
+
+test "reconfigure swaps tools, system and vision for the next model call" {
+    let b = Scripted {
+        steps: [
+            Step.Reply(msg: call_msg([types.ToolCall { id: "c1", name: "swap", arguments: "{{}}" }])),
+            Step.Reply(msg: reply("one")),
+            Step.Reply(msg: reply("two")),
+        ],
+    }
+    let holder: List[loop.Agent] = []
+    let a = make_agent(b, store.MemoryStore.new(), [EchoTool {}, Swapper { holder: holder }])
+    holder.push(a)
+    let _ = a.run("go")
+    // the swap came from a tool of the first run: the call after it already saw the new tools
+    assert_eq(tool_names_of(b.requests[0]), ["echo", "swap"])
+    assert_eq(tool_names_of(b.requests[1]), ["swap"])
+    assert_eq(b.requests[1].system, "new system")
+    assert_eq(a.tools().len(), 1)
+    let _ = a.run("again")
+    assert_eq(tool_names_of(b.requests[2]), ["swap"])
+}
+
+/// A tool that swaps the agent's tools for just itself, with a new system prompt.
+class Swapper {
+    holder: List[loop.Agent]
+}
+
+impl tool.Tool for Swapper {
+    fn name(self) -> str => "swap"
+
+    fn description(self) -> str => "swaps"
+
+    fn schema(self) -> json.Value => jsonx.empty_obj()
+
+    fn run(self, args: json.Value, ctx: tool.ToolContext) -> Result[tool.ToolResult] {
+        let a = self.holder[0]
+        let applied = a.reconfigure(
+            loop.Reconfig {
+                tools: [Swapper { holder: self.holder }],
+                system: "new system",
+                vision: vision.Settings {},
+            },
+        )
+        return ok(tool.ToolResult.text("applied {applied}"))
+    }
+}
+
+/// A tool that turns the orchestrator on (during a run).
+class OrchOn {
+    holder: List[loop.Agent]
+    answers: List[bool] = []
+}
+
+impl tool.Tool for OrchOn {
+    fn name(self) -> str => "orch_on"
+
+    fn description(self) -> str => "turns the orchestrator on"
+
+    fn schema(self) -> json.Value => jsonx.empty_obj()
+
+    fn run(self, args: json.Value, ctx: tool.ToolContext) -> Result[tool.ToolResult] {
+        let o = orchestrator.Settings { planner: [model("p/m")], executor: [model("p/m")] }
+        let applied = self.holder[0].reconfigure(
+            loop.Reconfig {
+                tools: [self],
+                system: "orch system",
+                vision: vision.Settings {},
+                orchestrator: some(o),
+            },
+        )
+        self.answers.push(applied)
+        return ok(tool.ToolResult.text("done"))
+    }
+}
+
+test "turning the orchestrator on during a run waits for the next run" {
+    let b = Scripted {
+        steps: [
+            Step.Reply(msg: call_msg([types.ToolCall { id: "c1", name: "orch_on", arguments: "{{}}" }])),
+            Step.Reply(msg: reply("one")),
+            Step.Reply(msg: reply("two")),
+        ],
+    }
+    let holder: List[loop.Agent] = []
+    let t = OrchOn { holder: holder }
+    let a = make_agent(b, store.MemoryStore.new(), [t])
+    holder.push(a)
+    let _ = a.run("go")
+    assert_eq(t.answers, [false])
+    assert(a.orchestrator().is_none())
+    assert_eq(b.requests[1].system, "sys")
+    let _ = a.run("next")
+    assert(a.orchestrator().is_some())
 }

@@ -24,14 +24,14 @@ def check(name, cond, extra=""):
     print(("  ok   " if cond else "  FAIL ") + name + ("" if cond else " " + extra))
 
 
-def start(extra_args, env_extra=None, memory=False):
+def start(extra_args, env_extra=None, memory=False, edit_mode="replace"):
     pid, fd = pty.fork()
     if pid == 0:
         env = dict(os.environ, MOCK_KEY="secret-key", TERM="xterm-256color")
         env.update(env_extra or {})
         argv = [colibri, "run", root, "--", "--cwd", proj, "--base-url", base,
-                "--api-key-env", "MOCK_KEY", "--edit-mode", "replace", "--no-lsp",
-                ] + ([] if memory else ["--no-memory"]) + extra_args
+                "--api-key-env", "MOCK_KEY", "--no-lsp",
+                ] + (["--edit-mode", edit_mode] if edit_mode else []) + ([] if memory else ["--no-memory"]) + extra_args
         os.execvpe(colibri, argv, env)
     fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
     return pid, fd
@@ -641,7 +641,7 @@ info = screen_txt(t)
 check("the panel lists the info rows (scrolled to the end)", "MORA_HOME" in info and shome in info, info)
 t.send("\x1b[B")
 t.pump(0.3)
-check("rows that need a restart are marked, the stored value shown", "(next start)" in txt and "‹ session ›" in txt, txt)
+check("no row waits for a restart, the stored value is shown", "(next start)" not in txt and "‹ session ›" in txt, txt)
 check("the selected row is not described twice", "program of the bash tool" not in txt, txt)
 for _ in range(2):
     t.send("\x1b[B")
@@ -1438,5 +1438,85 @@ os.path.exists(exp) and os.remove(exp)
 t.send("\x04")
 t.finish()
 
+
+# --- scenario: a setting changed in /settings applies to the very next model call -----------
+lhome = tempfile.mkdtemp(prefix="mora-live-")
+lcfg = os.path.join(lhome, "config.json")
+lreqlog = os.path.join(os.path.dirname(proj), "requests.jsonl")
+
+
+def log_size():
+    return os.path.getsize(lreqlog) if os.path.exists(lreqlog) else 0
+
+
+def posts_since(offset):
+    out = []
+    with open(lreqlog) as f:
+        f.seek(offset)
+        for line in f:
+            e = json.loads(line)
+            if e.get("method") == "POST" and "body" in e:
+                out.append(e)
+    return out
+
+
+def tool_names(post):
+    return [x["function"]["name"] for x in post["body"].get("tools", [])]
+
+
+pid, fd = start(["--model", "mock/default", "--no-session"], {"MORA_HOME": lhome}, edit_mode=None)
+t = Term(pid, fd)
+t.wait_for("coding agent")
+before = log_size()
+t.send("go\r")
+check("the first run answers", wait_plain(t, "The file says", 20), tail(t))
+first = posts_since(before)
+check("by default the edit tool is hashline_edit", first and "hashline_edit" in tool_names(first[0]) and "edit" not in tool_names(first[0]), json.dumps([tool_names(p) for p in first]))
+t.send("/settings")
+time.sleep(0.2)
+t.send("\r")
+check("the panel opens", t.wait_for("Reserve tokens"), tail(t))
+t.pump(0.6)
+for _ in range(2):
+    t.send("\x1b[B")
+time.sleep(0.2)
+t.send("\x1b[C")
+t.pump(0.8)
+c = wait_cfg(lcfg, lambda c: c.get("edit_mode") == "replace")
+check("Right on Edit mode saves replace", c.get("edit_mode") == "replace", repr(c))
+txt = screen_txt(t)
+check("the row is not marked for the next start", "(next start)" not in txt and "‹ replace ›" in txt, txt)
+t.send("\x1b")
+t.pump(0.8)
+check("Esc closes the panel", "Reserve tokens" not in screen_txt(t, 0.3), tail(t))
+before = log_size()
+t.send("again\r")
+end = time.time() + 20
+while time.time() < end and len(posts_since(before)) < 2:
+    t.pump(0.2)
+t.pump(0.5)
+second = posts_since(before)
+check("the second run of the same session made its two model calls", len(second) >= 2, tail(t))
+check("the next model call carries the replace-mode tools", second and "edit" in tool_names(second[0]) and "hashline_edit" not in tool_names(second[0]), json.dumps([tool_names(p) for p in second]))
+check("and the system prompt is made for them", second and "hashline_edit" not in second[0]["body"]["messages"][0].get("content", ""), json.dumps(second[0]["body"]["messages"][0])[:300])
+t.send("\x04")
+t.finish()
+
+# /settings opens during a run, and Ctrl+P switches the model of the next call
+pid, fd = start(["--model", "mock/hang,mock/plain", "--no-session"], {"MORA_HOME": lhome}, edit_mode=None)
+t = Term(pid, fd)
+t.wait_for("coding agent")
+t.send("stall\r")
+check("the run is going", wait_plain(t, "partial", 15), tail(t))
+t.send("/settings\r")
+check("/settings opens while a run is going", t.wait_for("Reserve tokens"), tail(t))
+t.send("\x1b")
+t.pump(0.6)
+t.send("\x10")
+check("Ctrl+P switches the model during a run", wait_plain(t, "model: mock/plain", 10), tail(t))
+t.send("\x03")
+t.pump(0.5)
+t.send("\x04")
+t.finish()
 
 sys.exit(0 if all(RESULTS) else 1)

@@ -90,6 +90,15 @@ pub struct AgentConfig {
     pub pricing: Map[str, usage.Price] = Map[str, usage.Price]()
 }
 
+/// What `Agent.reconfigure` swaps for the model calls that follow: the tool list and the system
+/// prompt made from it, the vision settings and the orchestrator.
+pub struct Reconfig {
+    pub tools: List[tool.Tool]
+    pub system: str
+    pub vision: vision.Settings
+    pub orchestrator: orchestrator.Settings? = none
+}
+
 /// Mutable bookkeeping of one `run`.
 class RunState {
     usage: types.Usage = types.Usage {}
@@ -228,6 +237,10 @@ pub class Agent {
     problems: List[events.ProblemReport] = []
     /// The user's pinned notes (`/annotate`).
     notes: List[annotations.Note] = []
+    /// A run is in progress (`run` is between its first line and its return).
+    in_run: bool = false
+    /// A `reconfigure` that turns the orchestrator on or off waits here for the next run.
+    pending: Reconfig? = none
 }
 
 impl Agent {
@@ -499,6 +512,34 @@ impl Agent {
         }
     }
 
+    /// The tool list in use.
+    pub fn tools(self) -> List[tool.Tool] => self.cfg.tools
+
+    /// The orchestrator settings in use (none when it is off).
+    pub fn orchestrator(self) -> orchestrator.Settings? => self.cfg.orchestrator
+
+    /// Swaps the tools, the system prompt, the vision settings and the orchestrator for the model
+    /// calls that follow (a call in flight keeps what it was sent with). Turning the orchestrator
+    /// on or off while a run is going would leave its phases half set up, so then nothing changes
+    /// until the next run starts: `false` says so, `true` that the swap is in effect.
+    pub fn reconfigure(self, r: Reconfig) -> bool {
+        if self.in_run && self.cfg.orchestrator.is_some() != r.orchestrator.is_some() {
+            self.pending = some(r)
+            return false
+        }
+        self.pending = none
+        self.apply_reconfig(r)
+        return true
+    }
+
+    fn apply_reconfig(self, r: Reconfig) {
+        self.cfg.tools = r.tools
+        self.cfg.system = r.system
+        self.cfg.vision = r.vision
+        self.describer.settings = r.vision
+        self.cfg.orchestrator = r.orchestrator
+    }
+
     /// Turns the advisor on (`some`) or off (`none`) for the calls that follow.
     pub fn set_advisor(self, a: advisor.Settings?) {
         self.cfg.advisor = a
@@ -610,6 +651,14 @@ impl Agent {
     /// Runs the agent on `prompt` until the model stops, a limit is hit, a hook stops it, or
     /// `abort()` is called. Store failures end the run with `Error`.
     pub fn run(self, prompt: str) -> events.Outcome {
+        if let some(r) = self.pending {
+            self.pending = none
+            self.apply_reconfig(r)
+        }
+        self.in_run = true
+        defer {
+            self.in_run = false
+        }
         self.current = abort.Abort.new()
         self.steer_closed = false
         self.child_usage = types.Usage {}
