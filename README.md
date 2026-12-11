@@ -233,9 +233,14 @@ row on the number rows and Shell (empty unsets). `r`, Delete or Backspace reset 
 (the key is removed from `config.json`). Each change is saved at once, only that key (nested ones as
 nested objects), and the row shows a `saved` mark for a moment; held-down number steps are written
 once, 0.4 s after the last one. Unset rows show the default dimmed with `default`; the selected row's
-description is shown under the rows. The model, show thinking, compaction and the token numbers apply
-at once; edit mode, routing, shell, the advisor and the vision model say `(next start)`. LSP servers and the advisor prompt
-are edited in `config.json` directly. The panel scrolls with the selection on short terminals.
+description is shown under the rows. The panel also opens while a run is going, and every change applies at once: the model,
+show thinking, compaction and the token numbers; and, from the agent's next model call (also within the run in progress),
+edit mode (the `read` and edit tools and the system prompt), routing, shell, the advisor and its schedule, the vision model,
+the orchestrator with its planner and executor, and the roles (subagents, compaction summaries, the permission judge). The
+tool servers (MCP, LSP) and hooks are not restarted. Two exceptions say so in a notice: turning the orchestrator on or off
+while a run is going waits for the next run, and a setting that a command-line flag (`--edit-mode`, `--advisor`,
+`--vision-model`, `--planner`, `--role`, ...) or `$MORA_SHELL` / `$MORA_EDIT_MODE` overrides is saved and counts at the next
+start. LSP servers and the advisor prompt are edited in `config.json` directly. The panel scrolls with the selection on short terminals.
 
 Prompt-cache routing: providers such as OpenCode Go key their prompt cache on a session header
 (`x-opencode-session`). By default mora sends a stable id for the project, the first 32 hex digits of
@@ -282,7 +287,7 @@ taken, a role name stands for its chain (`"executor": "smol,p/backup"`). Agent f
 `model: smol` or `model: slow`; on a machine where that role is unset the agent inherits the parent's
 model. `--role NAME=provider/model[,fallback]` (repeatable) overrides the file for one run, and `--smol X` /
 `--slow X` are shorthands for `--role smol=X` / `--role slow=X`. `/settings` lists the roles under Roles
-(`smol`, `slow`, `vision`, `commit`; each applies at the next start); the Model row is the default role.
+(`smol`, `slow`, `vision`, `commit`; each applies at once); the Model row is the default role.
 The advisor, the judge and the vision model are single models: a chain gives its first entry.
 
 ### Session tree, undo and checkpoints
@@ -346,7 +351,7 @@ only the status line above the input box shows it.
 | Tab | complete `/command` or `@file` |
 | Shift+Tab | cycle the permission mode: default, accept edits, plan (shown in the footer) |
 | Up / Down, PageUp / PageDown, Home / End | in a menu or picker: move the selection (Home / End only in pickers, they keep moving the cursor in the `/` and `@` menus); typing filters (fuzzy), Enter picks, Esc closes |
-| Ctrl+P, Alt+P | switch the model: next / previous of the ring (the default role's chain, then the models you used recently in this project; kept in `$MORA_HOME/state/model_mru.json`, five per project, the 50 most recently used projects). A hint line shows the new model. Shift+Ctrl+P is not distinguishable from Ctrl+P on most terminals, so Alt+P goes back (a terminal with Kitty keys also sends Shift+Ctrl+P as "back"). Idle only |
+| Ctrl+P, Alt+P | switch the model: next / previous of the ring (the default role's chain, then the models you used recently in this project; kept in `$MORA_HOME/state/model_mru.json`, five per project, the 50 most recently used projects). A hint line shows the new model. Shift+Ctrl+P is not distinguishable from Ctrl+P on most terminals, so Alt+P goes back (a terminal with Kitty keys also sends Shift+Ctrl+P as "back"). Also during a run: the next model call uses it |
 | Ctrl+T | show/hide thinking (committed in full for later turns) |
 | Ctrl+G, `/editor` | edit the message in `$VISUAL`, else `$EDITOR`, else `vi` (`notepad` on Windows); the text comes back into the input box when the editor exits 0 (refused in panels, questions, while typing an API key and while a run, `!cmd` or /compact is in progress) |
 | Ctrl+Z | suspend mora like a shell job (`fg` continues, and the screen is repainted); not available on Windows |
@@ -381,7 +386,7 @@ Commands (type `/` for the menu): `/model` (picker; or `/model provider/id`), `/
 providers with wire, base URL and key status, then of its models; the choice is saved as `default_model`
 in `config.json`; "+ Add a custom provider…" runs a form, Esc cancels it; `/provider remove ID` for
 providers of `config.json`), `/settings` (interactive panel of the settings saved in `config.json`: Up/Down select,
-Left/Right change, Enter edits or picks, Space toggles, `r` resets, Esc closes), `/new`,
+Left/Right change, Enter edits or picks, Space toggles, `r` resets, Esc closes; it opens during a run too, and a change applies at once), `/new`,
 `/resume [words]` (sessions of this directory, newest first; with words, those that mention them), `/reflect` (review what mora could remember; see [Learning loop](#learning-loop)), `/undo`, `/retry`, `/rewind`, `/fork` (see
 Session tree, undo and checkpoints), `/compact [focus]`, `/review [target] [-- instructions]` (see [Review](#review)), `/commit [--all] [--single] [--dry-run] [instructions]` (see [Commit](#commit)), `/permissions` (mode and rules with their source; Enter removes a session rule), `/agents` (the subagents of this session, see below), `/todo`, `/usage` (tokens and estimated cost of this session), `/copy` (last
 answer to the clipboard through OSC 52), `/hotkeys`, `/quit` (`/exit`). Prompt templates appear as

@@ -1314,7 +1314,7 @@ impl Ui {
     /// models used recently in this project).
     fn cycle_model(self, dir: int) {
         if !route.model_switch_allowed(self.review_busy()) {
-            self.set_hint("finish what is going on before switching the model", 2.0)
+            self.set_hint("close the open panel before switching the model", 2.0)
             return
         }
         let cur = (self.model_ref or self.b.models[0]).to_str()
@@ -2114,11 +2114,9 @@ impl Ui {
             "login"    => self.login_command(args)
             "logout"   => self.logout_command(args)
             "agents"   => self.open_agents()
-            "settings" => {
-                if self.need_idle("/settings") {
-                    self.open_settings()
-                }
-            }
+            // also while a run is going: a change applies at once (a new model from the next
+            // model call of the run)
+            "settings" => self.open_settings()
             _ => {
                 if name.starts_with("skill:") {
                     let sk = name.get(6..name.len()) or ""
@@ -2571,26 +2569,65 @@ impl Ui {
                 .and_then(fn(c) => cli_app.with_role_flags(c, args.list())) {
                 ok(c) => {
                     self.b.cfg = c
-                    let primary = self.model_ref or self.b.models[0]
-                    match cli_app.compaction_settings(self.b.parsed, c, primary) {
-                        ok(computed) => {
-                            // like `apply_model`: the catalog window of the model in use stands,
-                            // unless the window itself was just set or a flag gives one
-                            let mut s = computed
-                            if key != "context_window"
-                                && self.b.parsed.option("context-window").is_none() {
-                                s.context_window = self.windows.get(primary.to_str())
-                                    or computed.context_window
-                            }
-                            self.b.set_compaction(s)
-                            self.ctx_window = s.context_window
-                            self.refresh_ctx()
-                        }
-                        err(e) => self.notice(transcript.Level.Warn, "not applied now: {e}")
-                    }
+                    // the catalog window of the model in use stands, unless the window itself
+                    // was just set
+                    self.refresh_compaction(key != "context_window")
                 }
                 err(e) => self.notice(transcript.Level.Warn, "not applied now: {e}")
             }
+            return
+        }
+        if settings.live_agent_key(key) {
+            self.apply_agent_setting(key)
+        }
+    }
+
+    /// Compaction settings from `self.b.cfg` (and the flags) for the model in use, given to the
+    /// agent, the subagents and the agents of `/new` and `/resume`. `catalog_window`: the window
+    /// of the model in the catalog stands over the configured one (like `apply_model`).
+    fn refresh_compaction(self, catalog_window: bool) {
+        let c = self.b.cfg
+        let orch = self.agent.orchestrator()
+        let primary = if orch.is_some() {
+            cli_app.window_model(c, self.agent.models(), orch)
+        } else {
+            self.model_ref or self.b.models[0]
+        }
+        match cli_app.compaction_settings(self.b.parsed, c, primary) {
+            ok(computed) => {
+                let mut s = computed
+                if catalog_window && self.b.parsed.option("context-window").is_none() {
+                    s.context_window = self.windows.get(primary.to_str()) or computed.context_window
+                }
+                self.b.set_compaction(s)
+                self.agent.set_compaction(s)
+                self.ctx_window = s.context_window
+                self.refresh_ctx()
+            }
+            err(e) => self.notice(transcript.Level.Warn, "not applied now: {e}")
+        }
+    }
+
+    /// Applies an edit mode, shell, routing, advisor, vision, orchestrator or role setting to the
+    /// agent from its next model call (see `Built.reload_live`), also while a run is going.
+    fn apply_agent_setting(self, key: str) {
+        match self.b.reload_live(self.agent) {
+            ok(r) => {
+                if let some(src) = r.overridden.get(key) {
+                    self.notice(
+                        transcript.Level.Warn,
+                        "{src} is set and wins over {key}; the saved value counts at the next start",
+                    )
+                } else if r.deferred && key.starts_with("orchestrator.") {
+                    self.notice(
+                        transcript.Level.Dim,
+                        "the orchestrator switches at the start of the next run (a run is going)",
+                    )
+                }
+                // the `smol` role writes the summaries, the orchestrator bounds the window
+                self.refresh_compaction(true)
+            }
+            err(e) => self.notice(transcript.Level.Warn, "not applied now: {e}")
         }
     }
 

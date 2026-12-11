@@ -41,7 +41,7 @@ pub struct Row {
     /// `value` is the default because config.json says nothing.
     pub unset: bool = false
     pub desc: str = ""
-    /// A change only applies to the next start.
+    /// A change only applies to the next start (every setting of the panel applies at once now).
     pub next: bool = false
     pub kind: Kind
     pub options: List[str] = []
@@ -98,7 +98,7 @@ fn role_row(raw: json.Value, name: str, desc: str) -> Row {
         value: v or ROLE_UNSET,
         unset: v.is_none(),
         desc: desc,
-        next: true,
+        next: false,
         kind: Kind.Advisor,
         stored: v or "",
     }
@@ -123,7 +123,6 @@ fn pick_row(
     default: str,
     options: List[str],
     desc: str,
-    next: bool,
 ) -> Row {
     return Row {
         key: key,
@@ -131,7 +130,6 @@ fn pick_row(
         value: stored or default,
         unset: stored.is_none(),
         desc: desc,
-        next: next,
         kind: Kind.Pick,
         options: options,
         stored: stored or "",
@@ -186,14 +184,13 @@ pub fn build_rows(raw: json.Value, env: Env) -> List[Row] {
     let planner = nested_str(raw, "orchestrator", "planner")
     let executor = nested_str(raw, "orchestrator", "executor")
     let vis = nested_str(raw, "vision", "model")
-    let mut orch_on = toggle_row(
+    let orch_on = toggle_row(
         "orchestrator.enabled",
         "Orchestrator",
         nested_bool(raw, "orchestrator", "enabled"),
         false,
         "a strong model plans and reviews, a cheaper one edits",
     )
-    orch_on.next = true
     let shell = jsonx.get_str(raw, "shell")
     let rows: List[Row] = [
         Row {
@@ -221,7 +218,6 @@ pub fn build_rows(raw: json.Value, env: Env) -> List[Row] {
             DEFAULT_EDIT_MODE,
             ["hashline", "replace"],
             "hashline anchors or string replace",
-            true,
         ),
         pick_row(
             "routing",
@@ -230,7 +226,6 @@ pub fn build_rows(raw: json.Value, env: Env) -> List[Row] {
             DEFAULT_ROUTING,
             ["project", "session"],
             "prompt-cache header per project or session",
-            true,
         ),
         Row {
             key: "shell",
@@ -238,7 +233,7 @@ pub fn build_rows(raw: json.Value, env: Env) -> List[Row] {
             value: shell or "auto",
             unset: shell.is_none(),
             desc: "program of the bash tool",
-            next: true,
+            next: false,
             kind: Kind.Text,
             stored: shell or "",
         },
@@ -276,7 +271,7 @@ pub fn build_rows(raw: json.Value, env: Env) -> List[Row] {
             value: adv or "off",
             unset: adv.is_none(),
             desc: "provider/model that reviews each turn, or off",
-            next: true,
+            next: false,
             kind: Kind.Advisor,
             stored: adv or "",
         },
@@ -287,7 +282,6 @@ pub fn build_rows(raw: json.Value, env: Env) -> List[Row] {
             DEFAULT_EVERY,
             ["final", "turn", "tool_batch"],
             "when the advisor looks",
-            true,
         ),
         orch_on,
         Row {
@@ -296,7 +290,7 @@ pub fn build_rows(raw: json.Value, env: Env) -> List[Row] {
             value: planner or SAME_AS_MODEL,
             unset: planner.is_none(),
             desc: "plans, answers questions and reviews; off uses Model",
-            next: true,
+            next: false,
             kind: Kind.Advisor,
             stored: planner or "",
         },
@@ -306,7 +300,7 @@ pub fn build_rows(raw: json.Value, env: Env) -> List[Row] {
             value: executor or SAME_AS_MODEL,
             unset: executor.is_none(),
             desc: "edits, builds and tests (and runs task subagents); off uses Model",
-            next: true,
+            next: false,
             kind: Kind.Advisor,
             stored: executor or "",
         },
@@ -316,7 +310,7 @@ pub fn build_rows(raw: json.Value, env: Env) -> List[Row] {
             value: vis or "off",
             unset: vis.is_none(),
             desc: "describes images for models that cannot see them, or off",
-            next: true,
+            next: false,
             kind: Kind.Advisor,
             stored: vis or "",
         },
@@ -564,7 +558,7 @@ pub fn limits_of(rows: List[Row], fallback: int) -> Limits {
 
 /// The change that removes the key of `r` (back to its default).
 pub fn reset_change(r: Row) -> Change {
-    return Change { path: r.key.split("."), val: none, shown: "default", next: r.next }
+    return Change { path: r.key.split("."), val: none, shown: "default" }
 }
 
 // ---- rendering --------------------------------------------------------------------------------
@@ -889,8 +883,19 @@ fn one_of(text: str, options: List[str]) -> Result[str] {
     return err("use one of: {options.join(", ")}")
 }
 
-fn set_str(path: List[str], v: str, next: bool) -> Change {
-    return Change { path: path, val: some(json.Value.str(v)), shown: v, next: next }
+fn set_str(path: List[str], v: str) -> Change {
+    return Change { path: path, val: some(json.Value.str(v)), shown: v }
+}
+
+/// Whether `key` is one the agent takes over from its next model call by being rebuilt in part
+/// (`Built.reload_live`): the edit mode, the shell, the routing, the advisor, vision and
+/// orchestrator settings and the model roles. The others apply on their own (model, compaction,
+/// the display).
+pub fn live_agent_key(key: str) -> bool {
+    return ["edit_mode", "routing", "shell", "vision.model"].contains(key)
+        || key.starts_with("advisor.")
+        || key.starts_with("orchestrator.")
+        || key.starts_with("models.")
 }
 
 /// Validates `text` for the setting `key` and says what to write. `window` is the context window
@@ -906,11 +911,11 @@ pub fn change_for(
 ) -> Result[Change] {
     let t = text.trim()
     match key {
-        "edit_mode" => return ok(set_str(["edit_mode"], one_of(t, ["hashline", "replace"])?, true))
-        "routing"   => return ok(set_str(["routing"], one_of(t, ["project", "session"])?, true))
+        "edit_mode" => return ok(set_str(["edit_mode"], one_of(t, ["hashline", "replace"])?))
+        "routing"   => return ok(set_str(["routing"], one_of(t, ["project", "session"])?))
         "advisor.every" => {
             return ok(
-                set_str(["advisor", "every"], one_of(t, ["final", "turn", "tool_batch"])?, true),
+                set_str(["advisor", "every"], one_of(t, ["final", "turn", "tool_batch"])?),
             )
         }
         "compaction.enabled" | "tui.show_thinking" | "tui.diff_preview" | "orchestrator.enabled" => {
@@ -920,7 +925,6 @@ pub fn change_for(
                     path: key.split("."),
                     val: some(json.Value.bool(v == "on")),
                     shown: v,
-                    next: key.starts_with("orchestrator."),
                 },
             )
         }
@@ -944,27 +948,27 @@ pub fn change_for(
                     path: ["shell"],
                     val: if t.is_empty() { none } else { some(json.Value.str(t)) },
                     shown: if t.is_empty() { "default" } else { t },
-                    next: true,
+                    next: false,
                 },
             )
         }
         "vision.model" => {
             if t.is_empty() || t == "off" {
                 return ok(
-                    Change { path: ["vision", "model"], val: none, shown: "off", next: true },
+                    Change { path: ["vision", "model"], val: none, shown: "off" },
                 )
             }
             let ref = check_model_ref(t, ids)?
-            return ok(set_str(["vision", "model"], ref.to_str(), true))
+            return ok(set_str(["vision", "model"], ref.to_str()))
         }
         "advisor.model" => {
             if t.is_empty() || t == "off" {
                 return ok(
-                    Change { path: ["advisor", "model"], val: none, shown: "off", next: true },
+                    Change { path: ["advisor", "model"], val: none, shown: "off" },
                 )
             }
             let ref = check_model_ref(t, ids)?
-            return ok(set_str(["advisor", "model"], ref.to_str(), true))
+            return ok(set_str(["advisor", "model"], ref.to_str()))
         }
         "orchestrator.planner" | "orchestrator.executor" | "models.smol" | "models.slow" => {
             return chain_change(key, t, ids)
@@ -979,14 +983,14 @@ fn chain_change(key: str, t: str, ids: List[str]) -> Result[Change] {
     let path = key.split(".")
     if t.is_empty() || t == "off" {
         let shown = if key.starts_with("models.") { ROLE_UNSET } else { SAME_AS_MODEL }
-        return ok(Change { path: path, val: none, shown: shown, next: true })
+        return ok(Change { path: path, val: none, shown: shown })
     }
     // a fallback chain: provider/model[,provider/model...]
     let refs: List[str] = []
     for part in t.split(",") {
         refs.push(check_model_ref(part.trim(), ids)?.to_str())
     }
-    return ok(set_str(path, refs.join(","), true))
+    return ok(set_str(path, refs.join(",")))
 }
 
 /// The question above the editor for a text or number row.
@@ -1010,7 +1014,7 @@ fn row_of(rows: List[Row], key: str) -> Row {
     panic("no row {key}")
 }
 
-test "rows show defaults dim and stored values, and mark the next-start ones" {
+test "rows show defaults dim and stored values, and none waits for the next start" {
     let rows = build_rows(json.parse("{{}}").expect("p"), env())
     let m = row_of(rows, "default_model")
     assert(m.unset)
@@ -1022,8 +1026,9 @@ test "rows show defaults dim and stored values, and mark the next-start ones" {
     // the advisor row opens the model picker (with an off row), not a text input
     assert(row_of(rows, "advisor.model").kind == Kind.Advisor)
     assert_eq(shown_value(row_of(rows, "tui.show_thinking")), "default (off)")
-    assert(row_of(rows, "edit_mode").next)
-    assert(!row_of(rows, "compaction.enabled").next)
+    for r in rows {
+        assert(!r.next, r.key)
+    }
     assert_eq(rows[rows.len() - 1].name, "Version")
     assert_eq(rows[rows.len() - 1].value, "mora 9.9")
     assert_eq(rows[rows.len() - 2].value, "none yet")
@@ -1084,7 +1089,7 @@ test "change_for validates each editor and builds nested paths" {
     assert(change_for("routing", "global", 1000, 100, 100, ids).is_err())
     let c = change_for("advisor.every", "tool_batch", 1000, 100, 100, ids).expect("ok")
     assert_eq(c.path, ["advisor", "every"])
-    assert(c.next)
+    assert(!c.next)
     assert(change_for("advisor.every", "never", 1000, 100, 100, ids).is_err())
     let t = change_for("tui.show_thinking", "on", 1000, 100, 100, ids).expect("ok")
     assert_eq(t.path, ["tui", "show_thinking"])
@@ -1240,7 +1245,7 @@ test "reset only acts on a row that is set, and removes its key" {
     let c = reset_change(row_of(set, "advisor.model"))
     assert_eq(c.path, ["advisor", "model"])
     assert(c.val.is_none())
-    assert(c.next)
+    assert(!c.next)
     assert(!reset_change(row_of(set, "compaction.enabled")).next)
 }
 
@@ -1309,7 +1314,7 @@ test "the selected row shows its description and controls show inline" {
     let out = render(rows, 2, 80, 50, st, View { saved_key: "edit_mode" })
     let txt = out.join("\n").strip_ansi()
     assert(txt.contains("‹ replace ›"))
-    assert(txt.contains("(next start)"))
+    assert(!txt.contains("(next start)"))
     assert(txt.contains("✓ saved"))
     assert(txt.contains("[off]"))
     assert(txt.contains("‹ project › default"))
@@ -1332,7 +1337,6 @@ test "the selected row shows its description and controls show inline" {
 test "orchestrator rows: a toggle and two model pickers with off, saved under orchestrator" {
     let rows = rows_of("{{}}")
     assert_eq(row_of(rows, "orchestrator.enabled").value, "off")
-    assert(row_of(rows, "orchestrator.enabled").next)
     assert_eq(row_of(rows, "orchestrator.planner").value, SAME_AS_MODEL)
     assert(row_of(rows, "orchestrator.executor").kind == Kind.Advisor)
     assert(is_act(react(row_of(rows, "orchestrator.executor"), Input.Enter, lim()), "advisor"))
@@ -1346,7 +1350,7 @@ test "orchestrator rows: a toggle and two model pickers with off, saved under or
     let c = change_for("orchestrator.executor", "b/small, a/x", 1000, 100, 100, ids).expect("ok")
     assert_eq(c.path, ["orchestrator", "executor"])
     assert_eq(c.val, some(json.Value.str("b/small,a/x")))
-    assert(c.next)
+    assert(!c.next)
     assert(change_for("orchestrator.planner", "ghost/x", 1000, 100, 100, ids).is_err())
     assert(change_for("orchestrator.executor", "b/small,ghost/x", 1000, 100, 100, ids).is_err())
     assert(
@@ -1354,7 +1358,7 @@ test "orchestrator rows: a toggle and two model pickers with off, saved under or
     )
     let t = change_for("orchestrator.enabled", "on", 1000, 100, 100, ids).expect("ok")
     assert_eq(t.path, ["orchestrator", "enabled"])
-    assert(t.next)
+    assert(!t.next)
     assert_eq(off_desc("orchestrator.planner"), "use Model")
     assert_eq(off_desc("advisor.model"), "no advisor")
     assert_eq(off_desc("vision.model"), "no vision model")
@@ -1405,4 +1409,32 @@ test "roles show in a Roles section, as strings or chains, and edit like the pla
     assert(change_for("models.smol", "off", 1000, 100, 100, ids).expect("ok").val.is_none())
     assert(change_for("models.slow", "nomodel", 1000, 100, 100, ids).is_err())
     assert(change_for("models.commit", "ghost/x", 1000, 100, 100, ids).is_err())
+}
+
+test "live_agent_key names the settings that rebuild part of the agent" {
+    for k in [
+        "edit_mode",
+        "routing",
+        "shell",
+        "advisor.model",
+        "advisor.every",
+        "orchestrator.enabled",
+        "orchestrator.planner",
+        "orchestrator.executor",
+        "vision.model",
+        "models.smol",
+        "models.slow",
+        "models.vision",
+        "models.commit",
+    ] {
+        assert(live_agent_key(k), k)
+    }
+    for k in ["default_model", "compaction.enabled", "context_window", "tui.show_thinking"] {
+        assert(!live_agent_key(k), k)
+    }
+    // every editable row is covered by one of the two ways
+    let rows = rows_of("{{}}")
+    for r in rows {
+        assert(!r.next, r.key)
+    }
 }
