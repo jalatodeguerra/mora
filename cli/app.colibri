@@ -204,6 +204,10 @@ pub fn make_parser() -> args.Parser {
         help: "provider/model of an advisor that checks the final answer (see --advisor-every) and injects guidance (config.json: advisor.model)",
     )
     p.option(
+        "approval-model",
+        help: "provider/model that judges tool calls in smart permission mode (config.json: approval.model; default: the advisor model)",
+    )
+    p.option(
         "vision-model",
         help: "provider/model that describes images for models that cannot see them (config.json: vision.model)",
     )
@@ -673,6 +677,10 @@ pub fn run(front: fn(Wiring) -> int) -> int {
             ok(a)  => a
             err(e) => return fail("{e}")
         }
+        let approval_cfg = match approval_settings(parsed, cfg) {
+            ok(a)  => a
+            err(e) => return fail("{e}")
+        }
         let orch = match orchestrator_settings(parsed, cfg, models) {
             ok(o)  => o
             err(e) => return fail("{e}")
@@ -711,6 +719,7 @@ pub fn run(front: fn(Wiring) -> int) -> int {
                 web_search: cfg.web_search,
                 sandbox: sb,
                 advisor: advisor_cfg,
+                approval: approval_cfg,
                 roles: cfg.roles,
                 vision: match vision_settings(parsed, cfg, reg) {
                     ok(v)  => v
@@ -1330,6 +1339,7 @@ fn overrides_of(parsed: args.Parsed) -> Map[str, str] {
         ("edit_mode", "edit-mode"),
         ("advisor.model", "advisor"),
         ("advisor.every", "advisor-every"),
+        ("approval.model", "approval-model"),
         ("vision.model", "vision-model"),
         ("orchestrator.planner", "planner"),
         ("orchestrator.executor", "executor"),
@@ -1387,7 +1397,8 @@ pub class Built {
     memory_section: str
     /// The tool preset in use (`lean` or `full`).
     preset: str
-    /// The advisor of the permission judge (`smart` mode), shared with it.
+    /// The model of the permission judge (`smart` mode: the approval model, else the advisor),
+    /// shared with it.
     judge: List[advisor.Settings?]
     /// The `task` tool (none with `--subagent-depth 0`): `/review` derives its reviewer from it.
     task: task_tool.TaskTool?
@@ -1517,6 +1528,7 @@ impl Built {
         let c = reload_config(self.home, old)?
         let models = live.models()
         let advisor_cfg = advisor_settings(self.parsed, c)?
+        let approval_cfg = approval_settings(self.parsed, c)?
         let vision_cfg = vision_settings(self.parsed, c, self.registry)?
         let mut orch = orchestrator_settings(self.parsed, c, models)?
         if let some(n) = orch {
@@ -1545,7 +1557,7 @@ impl Built {
         self.agent_cfg.vision = vision_cfg
         self.agent_cfg.orchestrator = orch
         self.agent_cfg.advisor = advisor_cfg
-        self.judge[0] = advisor_cfg
+        self.judge[0] = approval_cfg
         live.set_advisor(advisor_cfg)
         let applied = live.reconfigure(
             loop.Reconfig {
@@ -1649,6 +1661,7 @@ pub fn build(
         d.rules
     }
     let advisor_cfg = advisor_settings(parsed, cfg)?
+    let approval_cfg = approval_settings(parsed, cfg)?
     let limits = limit_settings(parsed, cfg)?
     let vision_cfg = vision_settings(parsed, cfg, reg)?
     if vision_cfg.model.is_some() {
@@ -1745,8 +1758,9 @@ pub fn build(
         some(a) => some(permhooks.AskerPrompter { asker: a })
         none    => none
     }
-    // asks the advisor model that is in force when the call comes (`/settings` may change it)
-    let judge_cell: List[advisor.Settings?] = [advisor_cfg]
+    // asks the approval model (else the advisor) that is in force when the call comes
+    // (`/settings` may change it)
+    let judge_cell: List[advisor.Settings?] = [approval_cfg]
     let perm_judge: permhooks.Judge? = some(
         permhooks.LiveJudge {
             backend: provider.RegistryBackend { registry: reg },
@@ -1946,6 +1960,18 @@ pub fn advisor_settings(parsed: args.Parsed, cfg: config.Config) -> Result[advis
     return ok(
         some(advisor.Settings { model: model, every: every, prompt: cfg.advisor_prompt or "" }),
     )
+}
+
+/// The model that judges tool calls in `smart` permission mode: `--approval-model`, then
+/// `approval.model` (a role name works, its first model is used), else the advisor's settings
+/// (`advisor_settings`), else none. It never turns the advisor's turn reviews on.
+pub fn approval_settings(parsed: args.Parsed, cfg: config.Config) -> Result[advisor.Settings?] {
+    let raw = parsed.option("approval-model") or cfg.approval_model or {
+        return advisor_settings(parsed, cfg)
+    }
+    let spec = roles.expand(cfg.roles, raw)?
+    let model = parse_models(spec).map_err(fn(e) => error("--approval-model: {e.message()}"))?[0]
+    return ok(some(advisor.Settings { model: model }))
 }
 
 /// The vision settings: `--vision-model` then `vision.model` of the config, the `vision.models`
@@ -2313,6 +2339,31 @@ test "advisor settings: flag beats config, schedule is checked" {
         ).is_err(),
     )
     assert(advisor_settings(none_given, config.Config {}).expect("ok").is_none())
+}
+
+test "approval settings: approval model, then the advisor, else none" {
+    let p = make_parser()
+    let none_given = p.parse(["mora"]).expect("parses")
+    let both = config.parse(r#"{"advisor":{"model":"a/adv"},"approval":{"model":"a/appr"}}"#)
+        .expect("parses")
+    assert_eq(approval_settings(none_given, both).expect("ok").expect("some").model.to_str(), "a/appr")
+    let flagged = p.parse(["mora", "--approval-model", "x/y"]).expect("parses")
+    assert_eq(approval_settings(flagged, both).expect("ok").expect("some").model.to_str(), "x/y")
+    // the advisor is the fallback, and --advisor counts
+    let adv = config.parse(r#"{"advisor":{"model":"a/adv"}}"#).expect("parses")
+    assert_eq(approval_settings(none_given, adv).expect("ok").expect("some").model.to_str(), "a/adv")
+    let via = p.parse(["mora", "--advisor", "f/g"]).expect("parses")
+    assert_eq(approval_settings(via, config.Config {}).expect("ok").expect("some").model.to_str(), "f/g")
+    // an approval model alone does not switch the advisor on
+    let only = config.parse(r#"{"approval":{"model":"a/appr"}}"#).expect("parses")
+    assert(advisor_settings(none_given, only).expect("ok").is_none())
+    assert_eq(approval_settings(none_given, only).expect("ok").expect("some").model.to_str(), "a/appr")
+    assert(approval_settings(none_given, config.Config {}).expect("ok").is_none())
+    // a role name, and a bad model
+    let role = config.parse(r#"{"models":{"slow":"r/big,r/b2"},"approval":{"model":"slow"}}"#)
+        .expect("parses")
+    assert_eq(approval_settings(none_given, role).expect("ok").expect("some").model.to_str(), "r/big")
+    assert(approval_settings(p.parse(["mora", "--approval-model", "nomodel"]).expect("parses"), only).is_err())
 }
 
 test "the tool preset defaults to lean; --tools and tools.preset override it" {

@@ -42,8 +42,12 @@ import util.platform
 import util.redact
 import ai.usage
 
-/// The settings the permission judge asks with: the advisor's, else the `smol` role's first model.
+/// The settings the permission judge asks with: the approval model's, else the advisor's, else the
+/// `smol` role's first model.
 pub fn judge_settings(o: Options) -> advisor.Settings? {
+    if let some(a) = o.approval {
+        return some(a)
+    }
     if let some(a) = o.advisor {
         return some(a)
     }
@@ -80,7 +84,11 @@ pub struct Options {
     /// Confines the `bash` tool (shared by all sessions of the agent process).
     pub sandbox: sandbox.Sandbox
     pub advisor: advisor.Settings?
-    /// The model roles; `smol` is the model of the permission judge when there is no advisor.
+    /// The approval model (`--approval-model`, `approval.model`, else the advisor's settings): the
+    /// permission judge asks it first.
+    pub approval: advisor.Settings? = none
+    /// The model roles; `smol` is the model of the permission judge when there is no approval model
+    /// or advisor.
     pub roles: Map[str, str] = Map[str, str]()
     pub vision: vision.Settings
     /// Orchestrator mode; every session gets its own state.
@@ -376,8 +384,12 @@ fn judge_options(adv: advisor.Settings?, smol: str?) -> Options {
     }
 }
 
-test "the permission judge uses the advisor, else the smol role, else none" {
+test "the permission judge uses the approval model, else the advisor, else the smol role, else none" {
     let a = advisor.Settings { model: types.ModelRef.parse("a/adv").expect("m") }
+    let ap = advisor.Settings { model: types.ModelRef.parse("a/appr").expect("m") }
+    let mut o = judge_options(some(a), some("r/small"))
+    o.approval = some(ap)
+    assert_eq(judge_settings(o).expect("some").model.to_str(), "a/appr")
     let with_adv = judge_settings(judge_options(some(a), some("r/small,r/s2"))).expect("some")
     assert_eq(with_adv.model.to_str(), "a/adv")
     let via_role = judge_settings(judge_options(none, some("r/small,r/s2"))).expect("some")
