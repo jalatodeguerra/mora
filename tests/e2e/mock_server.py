@@ -17,6 +17,7 @@ streaming SSE, plus GET /v1/models. The model name picks a behaviour:
   bashrun  (openai wire) calls `bash` (`echo flora-bash-ok`), then quotes the first line of the result
   envdump  (openai wire) calls `bash` to print three environment variables, then quotes the result
   leak     (openai wire) calls `bash` to print the provider key and a GitHub-token-shaped string
+  plain-noeffort  like plain*, but answers 400 "Unrecognized request argument ... reasoning_effort" to a request that has the field
   plain*   (openai wire) one text answer without tools: "<model> answers (user messages: N)"; N counts
            the user messages of the request, so a test can tell whether a session kept its history
   wtwrite  (openai wire) like delegate, but the task runs with isolation "worktree" and the
@@ -278,6 +279,8 @@ class Handler(BaseHTTPRequestHandler):
                     "verdict": "needs changes", "summary": "One crash."}
                 self.emit_text(wire, [json.dumps(good) if retried else '{"verdict": "maybe"}'], usage=True)
             return self.sse_end()
+        if model == "plain-noeffort" and "reasoning_effort" in body:
+            return self.send_json(400, {"error": {"message": "Unrecognized request argument supplied: reasoning_effort"}})
         if model.startswith("plain") and wire == "openai":
             users = sum(1 for m in body["messages"] if m.get("role") == "user")
             self.sse_start()

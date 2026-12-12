@@ -54,6 +54,9 @@ pub struct AgentConfig {
     /// send their parent's, so the provider's prompt cache is shared with it.
     pub routing_id: str = ""
     pub max_tokens: int? = none
+    /// Thinking effort of the main model's calls (see `ai.thinking`); the orchestrator's phases
+    /// have their own. `default` sends nothing.
+    pub effort: str = "default"
     /// Retries per model for retryable errors (so 2 means 3 attempts).
     pub max_retries: int = 2
     /// Delay before the first retry in seconds; doubles each time.
@@ -551,6 +554,11 @@ impl Agent {
         self.cfg.limits = l
     }
 
+    /// Sets the thinking effort of the main model's calls from the next one.
+    pub fn set_effort(self, level: str) {
+        self.cfg.effort = level
+    }
+
     /// Sets the hard stop on model calls for the runs that follow.
     pub fn set_max_steps(self, n: int?) {
         self.cfg.max_steps = n
@@ -878,6 +886,7 @@ impl Agent {
             max_tokens: self.cfg.max_tokens,
             session_id: self.routing(),
             retry_delay: self.cfg.retry_base_delay,
+            effort: s.effort,
         }
         let done = match compaction.summarize(summarizer, self.history[0..idx], focus) {
             ok(t) => t
@@ -1615,6 +1624,10 @@ impl Agent {
                     tools: defs,
                     max_tokens: self.cfg.max_tokens,
                     session_id: self.routing(),
+                    effort: match self.cfg.orchestrator {
+                        some(o) => o.effort_for(o.state.phase)
+                        none    => self.cfg.effort
+                    },
                 }
                 // This call has its own abort so a rule can cut it short without ending the run.
                 let det = self.detector(rules_on)

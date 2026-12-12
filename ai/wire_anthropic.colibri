@@ -4,6 +4,7 @@ import ai.errors
 import ai.parser
 import ai.request
 import ai.sse
+import ai.thinking
 import ai.types
 import util.jsonx
 
@@ -14,6 +15,12 @@ fn ephemeral() -> json.Value {
     let c = jsonx.obj()
     c.str("type", "ephemeral")
     return c.build()
+}
+
+fn thinking_off() -> json.Value {
+    let t = jsonx.obj()
+    t.str("type", "disabled")
+    return t.build()
 }
 
 fn text_block(text: str) -> jsonx.Obj {
@@ -49,7 +56,28 @@ pub fn build_request(req: request.Request) -> str {
     let root = jsonx.obj()
     root.str("model", req.model.model)
     root.bool("stream", true)
-    root.int("max_tokens", req.max_tokens or DEFAULT_MAX_TOKENS)
+    let mut max_tokens = req.max_tokens or DEFAULT_MAX_TOKENS
+    // Thinking: adaptive models take an effort, older ones a token budget that comes on top of
+    // the answer's `max_tokens` (thinking counts against it, and the budget must stay below it).
+    let on = thinking.requested(req.effort) && req.effort != "off"
+    if req.effort == "off" {
+        root.val("thinking", thinking_off())
+    } else if on && thinking.anthropic_adaptive(req.model.model) {
+        let t = jsonx.obj()
+        t.str("type", "adaptive")
+        root.val("thinking", t.build())
+        let oc = jsonx.obj()
+        oc.str("effort", req.effort)
+        root.val("output_config", oc.build())
+    } else if on {
+        let budget = thinking.anthropic_budget(req.effort)
+        max_tokens += budget
+        let t = jsonx.obj()
+        t.str("type", "enabled")
+        t.int("budget_tokens", budget)
+        root.val("thinking", t.build())
+    }
+    root.int("max_tokens", max_tokens)
 
     if !req.tools.is_empty() {
         let sorted = request.sorted_tools(req.tools)
@@ -99,6 +127,19 @@ pub fn build_request(req: request.Request) -> str {
             }
             Assistant(a) => {
                 let blocks: List[jsonx.Obj] = []
+                // Signed thinking goes back first and unmodified, but only while thinking is
+                // requested and only to the model that wrote it (a signature is not portable).
+                if on && a.model == req.model.to_str() {
+                    for tb in a.thinking_blocks {
+                        if !tb.signature.is_empty() {
+                            let b = jsonx.obj()
+                            b.str("type", "thinking")
+                            b.str("thinking", tb.text)
+                            b.str("signature", tb.signature)
+                            blocks.push(b)
+                        }
+                    }
+                }
                 if !a.text.is_empty() {
                     blocks.push(text_block(a.text))
                 }
@@ -158,6 +199,11 @@ pub fn build_request(req: request.Request) -> str {
     return jsonx.stable_encode_first(root.build(), request.BODY_ORDER)
 }
 
+class BlockAcc {
+    text: StrBuilder
+    signature: StrBuilder
+}
+
 class CallAcc {
     id: str
     name: str
@@ -170,6 +216,8 @@ pub class Parser {
     on_event: fn(types.StreamEvent)
     text: StrBuilder
     thinking: StrBuilder
+    /// Thinking blocks by content-block index: text and signature.
+    blocks: Map[int, BlockAcc]
     calls: Map[int, CallAcc]
     stop_reason: str = ""
     usage: types.Usage = types.Usage {}
@@ -183,6 +231,7 @@ impl Parser {
             on_event: on_event,
             text: StrBuilder(),
             thinking: StrBuilder(),
+            blocks: Map[int, BlockAcc](),
             calls: Map[int, CallAcc](),
         }
     }
@@ -214,6 +263,9 @@ impl Parser {
             "content_block_start" => {
                 let idx = jsonx.get_int(v, "index") or 0
                 let cb = v.get("content_block") or jsonx.empty_obj()
+                if (jsonx.get_str(cb, "type") or "") == "thinking" {
+                    self.blocks[idx] = BlockAcc { text: StrBuilder(), signature: StrBuilder() }
+                }
                 if (jsonx.get_str(cb, "type") or "") == "tool_use" {
                     let acc = CallAcc {
                         id: jsonx.get_str(cb, "id") or "",
@@ -241,7 +293,16 @@ impl Parser {
                         let t = jsonx.get_str(d, "thinking") or ""
                         if !t.is_empty() {
                             self.thinking.push(t)
+                            if let some(b) = self.blocks.get(idx) {
+                                b.text.push(t)
+                            }
                             self.emit(types.StreamEvent.ThinkingDelta(text: t))
+                        }
+                    }
+                    "signature_delta" => {
+                        let t = jsonx.get_str(d, "signature") or ""
+                        if let some(b) = self.blocks.get(idx) {
+                            b.signature.push(t)
                         }
                     }
                     "input_json_delta" => {
@@ -296,6 +357,15 @@ impl Parser {
                 },
             )
         }
+        let bkeys = self.blocks.keys()
+        bkeys.sort()
+        let blocks: List[types.ThinkingBlock] = []
+        for k in bkeys {
+            let b = self.blocks[k]
+            blocks.push(
+                types.ThinkingBlock { text: b.text.to_str(), signature: b.signature.to_str() },
+            )
+        }
         let stop = match self.stop_reason {
             "max_tokens" => types.StopReason.Length
             "refusal"    => types.StopReason.Error
@@ -308,6 +378,7 @@ impl Parser {
         return types.AssistantMessage {
             text: self.text.to_str(),
             thinking: self.thinking.to_str(),
+            thinking_blocks: blocks,
             tool_calls: calls,
             stop: stop,
             usage: self.usage,

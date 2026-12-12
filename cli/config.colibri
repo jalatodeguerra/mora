@@ -14,7 +14,8 @@
 ///   "review": {"model": "opencode-go/glm-5.4"},
 ///   "vision": {"model": "openrouter/google/gemini-2.5-flash", "models": {"opencode-go/glm-5.1": false}},
 ///   "tui": {"show_thinking": false, "diff_preview": true, "group_tools": true},
-///   "limits": {"time": "15m", "turns": 40},
+///   "limits": {"time": "15m", "turns": 200},
+///   "thinking": {"model": "high", "planner": "high", "executor": "medium", "advisor": "low", "approval": "off", "subagents": "low", "compaction": "off"},
 ///   "tools": {"report_problem": true, "github": true},
 ///   "memory": {"reflect": "suggest", "reflect_print": "off", "max_chars": 2000},
 ///   "sandbox": {"enabled": false, "network": false, "allow_write": [], "deny_read": []},
@@ -40,6 +41,7 @@ import time
 import agent.compaction
 import agent.roles
 import ai.providers
+import ai.thinking
 import agent.budget
 import tools.pytool
 import tools.sandbox
@@ -139,6 +141,8 @@ pub struct Config {
     pub limits_time: float? = none
     /// `limits.turns`: model calls per run (also the hard stop).
     pub limits_turns: int? = none
+    /// `thinking`: role -> level (`default`, `off`, `low`, `medium`, `high`; see `ai.thinking`).
+    pub thinking: Map[str, str] = Map[str, str]()
     /// `tools.report_problem`: force the `report_problem` tool on or off (default: on in print
     /// and ACP mode, off in the interactive UI).
     pub tools_report_problem: bool? = none
@@ -148,6 +152,12 @@ pub struct Config {
     /// `lean`).
     pub tools_github: bool? = none
 }
+
+/// Most model calls `limits.turns` may allow.
+pub const MAX_TURNS = 10000
+
+/// The thinking level of `role` (`ai.thinking.ROLES`): the config's entry, else `default`.
+pub fn effort_for(cfg: Config, role: str) -> str => thinking.level_of(cfg.thinking, role)
 
 /// The environment scrubbing policy of the config.
 pub fn env_policy(cfg: Config) -> envscrub.Policy => envscrub.parse(cfg.env) or envscrub.Policy {}
@@ -331,10 +341,11 @@ pub fn parse(text: str) -> Result[Config] {
     }
     let limits_turns = jsonx.get_int(lim, "turns")
     if let some(n) = limits_turns {
-        if n < 1 {
-            return err("`limits.turns` must be at least 1")
+        if n < 1 || n > MAX_TURNS {
+            return err("`limits.turns` must be between 1 and {MAX_TURNS}")
         }
     }
+    let thinking_map = thinking.parse_section(v.get("thinking"))?
     let tools_sec = v.get("tools") or jsonx.empty_obj()
     let tools_preset = jsonx.get_str(tools_sec, "preset")
     if let some(pr) = tools_preset {
@@ -346,6 +357,7 @@ pub fn parse(text: str) -> Result[Config] {
         Config {
             limits_time: limits_time,
             limits_turns: limits_turns,
+            thinking: thinking_map,
             tools_report_problem: jsonx.get_bool(tools_sec, "report_problem"),
             tools_preset: tools_preset,
             tools_github: jsonx.get_bool(tools_sec, "github"),
@@ -886,4 +898,21 @@ test "config reads limits and the report_problem switch" {
     assert(!parse(r#"{"web_fetch":{"sites":false}}"#).expect("parses").web_fetch_sites)
     assert(parse(r#"{"limits":{"time":"soon"}}"#).is_err())
     assert(parse(r#"{"limits":{"turns":0}}"#).is_err())
+}
+
+test "config reads the thinking section and limits.turns up to 10000" {
+    let c = parse(
+        r#"{"thinking":{"model":"high","advisor":"low","approval":"off"},"limits":{"turns":300}}"#,
+    ).expect("parses")
+    assert_eq(effort_for(c, "model"), "high")
+    assert_eq(effort_for(c, "advisor"), "low")
+    assert_eq(effort_for(c, "approval"), "off")
+    // an unset role is default, never the model's level
+    assert_eq(effort_for(c, "executor"), "default")
+    assert_eq(effort_for(parse("{{}}").expect("parses"), "model"), "default")
+    assert_eq(c.limits_turns, some(300))
+    assert(parse(r#"{"thinking":{"model":"extreme"}}"#).is_err())
+    assert(parse(r#"{"thinking":{"smart":"low"}}"#).is_err())
+    assert(parse(r#"{"limits":{"turns":10001}}"#).is_err())
+    assert(parse(r#"{"limits":{"turns":10000}}"#).is_ok())
 }

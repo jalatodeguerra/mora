@@ -1,0 +1,139 @@
+/// Thinking effort: the per-role level, and what each wire sends for it.
+///
+/// A level is `default` (send nothing: the provider's own behavior, and what every role has until
+/// it is set), `off`, `low`, `medium` or `high`. API facts this is built on (checked 2026-12):
+///
+/// - OpenAI Chat Completions `reasoning_effort` (Responses: `reasoning.effort`) takes `none`,
+///   `minimal`, `low`, `medium`, `high`, `xhigh`, depending on the model; some models reject
+///   `none`. mora sends `none` / `low` / `medium` / `high`.
+/// - OpenRouter takes the unified `reasoning: {"effort": "none|minimal|low|medium|high|xhigh"}`.
+/// - Anthropic Messages: models up to 4.5 take `thinking: {"type": "enabled", "budget_tokens": N}`
+///   (N >= 1024 and below `max_tokens`); 4.6 takes both and deprecates the budget; 4.7 and later
+///   take only `thinking: {"type": "adaptive"}` with `output_config: {"effort": ...}` (`enabled`
+///   is a 400). Thinking blocks come back with a `signature` and go back unmodified in tool use.
+/// - A provider that does not know the parameter answers 400; `is_rejection` recognizes that so
+///   the call is repeated without it.
+import json
+import str
+import util.jsonx
+
+/// The levels, in the order the settings panel offers them.
+pub const LEVELS = ["default", "off", "low", "medium", "high"]
+
+/// The level that sends nothing.
+pub const DEFAULT = "default"
+
+/// The roles that have a level: the main model; the orchestrator's `planner` and `executor` phases;
+/// the `advisor`; the `approval` judge; `subagents` (`task` children); the `/review` and
+/// `/commit` agents; `compaction` summaries; the `vision` model; memory `reflect`ion.
+pub const ROLES = [
+    "model", "planner", "executor", "advisor", "approval", "subagents", "review", "commit",
+    "compaction", "vision", "reflect",
+]
+
+/// Whether `s` is a level.
+pub fn valid(s: str) -> bool => LEVELS.contains(s)
+
+/// Whether `level` asks the provider for anything.
+pub fn requested(level: str) -> bool => level != DEFAULT
+
+/// The `thinking` section of the config: role -> level. A role that is not a role of mora or a
+/// level that is not a level is an error (a typo would otherwise silently do nothing).
+pub fn parse_section(v: json.Value?) -> Result[Map[str, str]] {
+    let out = Map[str, str]()
+    let o = v or return ok(out)
+    if o.kind() != "map" {
+        return err("`thinking` must be an object of role -> level")
+    }
+    for k in o.keys() {
+        if !ROLES.contains(k) {
+            return err("`thinking.{k}` is not a role (use {ROLES.join(", ")})")
+        }
+        let lv = jsonx.get_str(o, k) or return err(
+            "`thinking.{k}` must be one of {LEVELS.join(", ")}",
+        )
+        if !valid(lv) {
+            return err("`thinking.{k}` must be one of {LEVELS.join(", ")}, not `{lv}`")
+        }
+        out[k] = lv
+    }
+    return ok(out)
+}
+
+/// The level of `role`: the section's entry, else `default`. A role never falls back to another.
+pub fn level_of(section: Map[str, str], role: str) -> str {
+    return section.get(role) or DEFAULT
+}
+
+/// The `reasoning_effort` of an OpenAI-style request for `level`; none sends nothing.
+pub fn openai_effort(level: str) -> str? {
+    return match level {
+        "off"    => some("none")
+        "low"    => some("low")
+        "medium" => some("medium")
+        "high"   => some("high")
+        _        => none
+    }
+}
+
+/// Thinking tokens an Anthropic request with a manual budget allows for `level` (0: none).
+pub fn anthropic_budget(level: str) -> int {
+    return match level {
+        "low"    => 2048
+        "medium" => 8192
+        "high"   => 24576
+        _        => 0
+    }
+}
+
+/// The whole numbers of a model id, in order: `claude-opus-4-5` is [4, 5], `claude-sonnet-4-20250514`
+/// is [4, 20250514].
+fn numbers_in(id: str) -> List[int] {
+    let out: List[int] = []
+    let mut cur = StrBuilder()
+    for c in "{id.to_lower()}-".graphemes() {
+        if c >= "0" && c <= "9" {
+            cur.push(c)
+        } else {
+            let t = cur.to_str()
+            if !t.is_empty() && t.len() < 10 {
+                out.push(str.parse_int(t) or 0)
+            }
+            cur = StrBuilder()
+        }
+    }
+    return out
+}
+
+/// Whether a Claude model takes adaptive thinking (`thinking.type: adaptive` plus
+/// `output_config.effort`) instead of a manual budget: 4.6 and later. An id that is not a Claude
+/// version (a third-party endpoint on the Anthropic wire) takes the manual budget.
+pub fn anthropic_adaptive(model: str) -> bool {
+    if !model.to_lower().contains("claude") && !model.to_lower().contains("fable") {
+        return false
+    }
+    let n = numbers_in(model)
+    if n.is_empty() {
+        return false
+    }
+    // a date such as 20250514 is not a minor version
+    let major = n[0]
+    let minor = if n.len() > 1 && n[1] < 100 { n[1] } else { 0 }
+    return major > 4 || (major == 4 && minor >= 6)
+}
+
+/// Whether an error message says the provider does not take the thinking / reasoning parameter.
+pub fn is_rejection(message: str) -> bool {
+    let low = message.to_lower()
+    for m in ["reasoning", "thinking", "effort"] {
+        if low.contains(m) {
+            return true
+        }
+    }
+    return false
+}
+
+/// The line shown once per model when the provider refused the parameter.
+pub fn rejected_notice(model: str) -> str {
+    return "{model} does not accept thinking effort; sent without it"
+}

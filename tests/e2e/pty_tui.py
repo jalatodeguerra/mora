@@ -667,7 +667,8 @@ check("the row shows the new value and a saved mark", "‹ replace ›" in txt a
 t.send("\x1b[D")
 c = wait_cfg(scfg, lambda c: c.get("edit_mode") == "hashline")
 check("Left cycles back", c.get("edit_mode") == "hashline", repr(c))
-for _ in range(3):
+# Shell, Max steps, Compaction
+for _ in range(4):
     t.send("\x1b[B")
 time.sleep(0.2)
 t.send(" ")
@@ -750,8 +751,8 @@ t.pump(0.4)
 if "Executor model (type to filter" in screen_txt(t):
     t.send("\x1b")
     t.pump(0.4)
-# Vision model, the four role rows, then Show thinking
-for _ in range(6):
+# Vision model, the four role rows, the eleven Thinking rows, then Show thinking
+for _ in range(6 + 11):
     t.send("\x1b[B")
     t.pump(0.2)
 t.send(" ")
@@ -788,7 +789,7 @@ txt = screen_txt(t)
 if "Model (type to filter" in txt:
     t.send("\x1b")
     t.pump(0.4)
-for _ in range(6):
+for _ in range(7):
     t.send("\x1b[B")
 time.sleep(0.2)
 txt = screen_txt(t)
@@ -809,7 +810,7 @@ t.send("/settings")
 time.sleep(0.2)
 t.send("\r")
 t.wait_for("settings")
-for _ in range(20):
+for _ in range(32):
     t.send("\x1b[B")
 t.pump(0.8)
 vt = VT(12)
@@ -990,7 +991,7 @@ t.send("/settings")
 time.sleep(0.2)
 t.send("\r")
 t.wait_for("Advisor model")
-for _ in range(9):
+for _ in range(10):
     t.send("\x1b[B")
 time.sleep(0.3)
 t.send("\r")

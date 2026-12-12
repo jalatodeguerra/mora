@@ -1023,6 +1023,8 @@ pub class Registry {
     given: Map[str, List[str]] = Map[str, List[str]]()
     /// Context windows a local server reported, per `provider/model` (0: it said nothing).
     windows: Map[str, int] = Map[str, int]()
+    /// `provider/model|effort` the provider refused (HTTP 400 about thinking): sent without it.
+    effort_refused: Map[str, bool] = Map[str, bool]()
 }
 
 impl Registry {
@@ -1101,6 +1103,20 @@ impl Registry {
             self.given.remove(id)
         } else {
             self.given[id] = clean
+        }
+    }
+
+    /// Whether `model` (`provider/model`) already refused thinking effort `effort` in this run.
+    pub fn effort_was_refused(self, model: str, effort: str) -> bool {
+        return self.effort_refused.contains_key("{model}|{effort}")
+    }
+
+    /// Records that `model` refused `effort` and says so once.
+    pub fn refuse_effort(self, model: str, effort: str, notice: str) {
+        let k = "{model}|{effort}"
+        if !self.effort_refused.contains_key(k) {
+            self.effort_refused[k] = true
+            self.warn(notice)
         }
     }
 

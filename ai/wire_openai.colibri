@@ -5,6 +5,7 @@ import ai.errors
 import ai.parser
 import ai.request
 import ai.sse
+import ai.thinking
 import ai.types
 import util.jsonx
 
@@ -67,6 +68,16 @@ pub fn build_request(req: request.Request) -> str {
     root.val("stream_options", so.build())
     if let some(n) = req.max_tokens {
         root.int("max_tokens", n)
+    }
+    // Thinking effort: OpenRouter has its own unified object, everything else the OpenAI field.
+    if let some(e) = thinking.openai_effort(req.effort) {
+        if req.model.provider == "openrouter" {
+            let r = jsonx.obj()
+            r.str("effort", e)
+            root.val("reasoning", r.build())
+        } else {
+            root.str("reasoning_effort", e)
+        }
     }
     if !req.tools.is_empty() {
         let tools: List[json.Value] = []

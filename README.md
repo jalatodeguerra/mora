@@ -47,8 +47,9 @@ $ colibri build . -o mora && ./mora -p "..."                      # one executab
 | `--tools lean\|full` | tool preset (default `lean`; `tools.preset` in `config.json`): `lean` drops `grep`, `find` and `ls`, `full` keeps every built-in tool (see [Lean tool preset](#lean-tool-preset)) |
 | `--no-skills` | do not discover or list skills |
 | `--list-resources` | list discovered context files, skills and prompt templates, then exit (same as `mora config`) |
-| `--max-steps N` | model calls per run (default 50); a hard stop the model is not told about |
+| `--max-steps N` | model calls per run (default 200; `limits.turns`, `/settings` > Max steps); a hard stop the model is not told about |
 | `--max-turns N` | like `--max-steps`, and the model is told the limit and how much is used (`limits.turns`) |
+| `--thinking LEVEL` | thinking effort of the main model: `default` (send nothing), `off`, `low`, `medium`, `high` (`thinking.model`; see [Thinking effort](#thinking-effort)) |
 | `--time-limit DUR` | wall-clock limit of a run: seconds or `90s`, `15m`, `1h`, `1h30m`; the model is told, the run stops at it (`limits.time`) |
 | `--context-window N` | the model's context window in tokens (default: `config.json`, then 128000) |
 | `--reserve-tokens N` | compact when the context exceeds window minus N (default 16384) |
@@ -214,7 +215,7 @@ an unknown `/name` is sent unchanged. `mora config` lists everything that was di
 Other sections: `web_search` (see [web_search tool](#web_search-tool)), `web_fetch` (`allow_private`, `sites`, see [web_fetch tool](#web_fetch-tool)),
 `sandbox` (see [Sandbox](#sandbox)), `python` (see [Python kernel](#python-kernel-python-tool)), `env` (see [Secrets in child processes](#secrets-in-child-processes-and-redaction)), `notify`
 and `pricing` (see [Notify and usage](#notify-and-usage)), `lsp`, `models` (see [Model roles](#model-roles)), `advisor`, `review` (`{"model": "p/m"}`, see [Review](#review)), `vision`,
-`orchestrator`, `compaction`, `permissions` (see [Permissions](#permissions)). `tui` (`show_thinking`, `diff_preview`, `group_tools`: see [Interactive mode](#interactive-mode)).
+`orchestrator`, `compaction`, `thinking` (see [Thinking effort](#thinking-effort)), `permissions` (see [Permissions](#permissions)). `tui` (`show_thinking`, `diff_preview`, `group_tools`: see [Interactive mode](#interactive-mode)).
 
 `/provider` in the interactive UI edits this file for you: pick a provider and a model (saved as
 `default_model`), or add a custom provider with a short form (id, wire, base URL, the *name* of the
@@ -223,7 +224,7 @@ provider of `config.json`. Other keys of the file are kept as they are; the file
 with 2-space indentation, and an invalid file is never overwritten.
 
 `/settings` is an interactive modal over the same file (it switches to the terminal's alternate screen, so it takes no rows from the transcript and the screen is exactly as before when it closes; items committed while it is open, such as the output of a running agent, are written after it closes, and a notice or error raised by a row shows above the modal's status line; a question of the model, such as a permission prompt, always takes the screen back and the modal returns after the answer), grouped under Model, Agent, Compaction, Advisor, Orchestrator, Vision,
-Roles, Interface and Info. Every row is edited in place with an inline control: toggles `[on]`, choices
+Roles, Thinking (one choice row per role, see [Thinking effort](#thinking-effort)), Interface and Info. The Agent group has Max steps (`limits.turns`, default 200, 1 to 10000; steps of 10, Shift+arrow 100). Every row is edited in place with an inline control: toggles `[on]`, choices
 `‹ hashline ›`, numbers `‹ 16384 ›` and models `name ▸`. Up/Down select; Left/Right change the value
 (toggles flip, choices cycle, numbers step: reserve and keep-recent tokens by 1024, the context window
 through 8k, 16k, 32k, 64k, 128k, 200k, 256k, 400k and 1M; Shift/Alt+arrow or PageUp/PageDown step ten
@@ -572,12 +573,57 @@ same backend (so its provider must be known to mora), and never blocks the run: 
 `AdvisorError(error)` event and the run goes on. Its tokens are part of `Outcome.usage` and also reported
 as `Outcome.advisor` (`--json` `agent_end.advisor_usage`, `-v` done line).
 
+### Thinking effort
+
+mora never asked models to think before; it only showed the reasoning they sent. The `thinking` section of
+`config.json` sets a level per role (`/settings` > Thinking edits it live, `--thinking LEVEL` overrides the main model's):
+
+```json
+{"thinking": {"model": "high", "planner": "high", "executor": "medium", "advisor": "low",
+              "approval": "off", "subagents": "low", "compaction": "off", "vision": "off"}}
+```
+
+Levels: `default` (send nothing: the provider's own behavior; what every role has until it is set, so nothing
+changes for anyone who does not configure it), `off`, `low`, `medium`, `high`. A role that is not set is
+`default`; it never inherits the `model` level.
+
+| Role | Which calls |
+| --- | --- |
+| `model` | the main model's calls (also the agent of `/new` and `/resume`) |
+| `planner`, `executor` | the orchestrator's plan phase and execute phase |
+| `advisor` | the advisor's reviews |
+| `approval` | the smart-mode approval judge, both stages (stage 1 only answers one word: `off` or `low` is recommended, high only costs time there) |
+| `subagents` | `task` children |
+| `review`, `commit` | the `/review` reviewer and the `/commit` planner |
+| `compaction` | compaction summaries |
+| `vision` | image descriptions of the vision model |
+| `reflect` | the memory reflection after a session |
+
+What is sent (checked against the providers' current documentation, 2026-12):
+
+| Wire / provider | `low` / `medium` / `high` | `off` | `default` |
+| --- | --- | --- | --- |
+| OpenAI Chat Completions style (OpenAI, OpenCode Go, DeepSeek and other compatible endpoints) | `reasoning_effort: "low"` / `"medium"` / `"high"` | `reasoning_effort: "none"` | nothing |
+| OpenRouter | `reasoning: {"effort": ...}` (its unified field) | `reasoning: {"effort": "none"}` | nothing |
+| Anthropic Messages, Claude 4.6 and later (4.7+ accept nothing else) | `thinking: {"type": "adaptive"}` and `output_config: {"effort": ...}` | `thinking: {"type": "disabled"}` | nothing |
+| Anthropic Messages, older Claude and other models on this wire | `thinking: {"type": "enabled", "budget_tokens": 2048 / 8192 / 24576}`, and `max_tokens` is raised by the budget (it must stay above it) | `thinking: {"type": "disabled"}` | nothing |
+
+A model that does not know the parameter (HTTP 400 naming reasoning, thinking or effort, for example a DeepSeek
+model, or a model that rejects `none`) is called again without it: mora prints `<model> does not accept thinking
+effort; sent without it` once and sends no effort to that model for the rest of the run. The Anthropic wire keeps the
+signed thinking blocks of an answer (`thinking_blocks` in the session file, with their signatures) and sends them back
+unmodified, before the tool calls of the same message, while thinking is on and the same model is called, as extended
+thinking with tools requires; `redacted_thinking` blocks are not kept. Other wires never see them.
+
 ### Limits and budget signals
 
 Models pace their work better when they can see the limits they work under, so mora tells them
 instead of cutting them off unannounced. `--time-limit 15m` (or `"limits": {"time": "15m"}` in
 `config.json`) sets a wall-clock limit per run and `--max-turns N` (`limits.turns`) a limit on model calls;
-both are optional and off by default. With a limit set the model gets a short `<system-reminder>` at the
+both are optional and off by default (the hard stop on model calls is then `--max-steps`, 200 unless
+`limits.turns` or `--max-steps` say otherwise; a run that reaches it ends with `stopped: max_steps (200) reached` and, in
+the interactive UI, a pointer to `/settings` > Max steps, which changes it at once for the running agent, `/new`,
+`/resume` and the subagents; `--max-steps` / `--max-turns` on the command line win over the saved value). With a limit set the model gets a short `<system-reminder>` at the
 start of the run (the limit, and that there is no need to rush) and again when 50%, 75% and 90% of it is
 used, with the elapsed and remaining time; the 90% notice asks it to finish up and say what remains. The
 context window is announced the same way when it first reaches 75% and 90%, with or without limits, but
@@ -1839,7 +1885,7 @@ other flags go before `acp` (`mora --model p/m --no-session acp`); logs go to st
 | `session/new {cwd, mcpServers}` | a session in `cwd` with the built-in tools, mora's own `mcp.json` servers plus the client's (stdio and http), the `task` tool; session files as usual |
 | `session/resume` | reopens the stored session like `session/load`, but sends no replay (the client keeps its own history); the context is back for the next prompt |
 | `session/list {cwd?, cursor?}` | the stored sessions, newest first: `sessionId`, `cwd`, `title` (the first user message, 100 bytes at most), `updatedAt` (ISO 8601, time of the last entry). `cwd` filters (absolute path; without it only sessions of the directory `mora acp` started in and of the `cwd`s of sessions opened on this connection are listed); 20 per page, `nextCursor` is opaque and goes back as `cursor`. Sessions without a user message yet are left out; with `--no-session` the list is empty |
-| `session/set_config_option` | `configId: "model"`, `value: "provider/model"` (any model of a known provider; `-32602` otherwise): the session's following model calls use it, without fallbacks. `configId: "mode"` takes a [permission mode](#permissions) id (same as `session/set_mode`, and sends `current_mode_update`); `configId: "advisor"` (`on` / `off`) exists only when an advisor is configured and switches it for the session. mora has no thinking/effort level and no model roles yet, so there are no options for them. `session/new`, `session/load` and `session/resume` list the options in `configOptions` (selects; categories `model` and `mode`; the current model is always among the model values) |
+| `session/set_config_option` | `configId: "model"`, `value: "provider/model"` (any model of a known provider; `-32602` otherwise): the session's following model calls use it, without fallbacks. `configId: "mode"` takes a [permission mode](#permissions) id (same as `session/set_mode`, and sends `current_mode_update`); `configId: "advisor"` (`on` / `off`) exists only when an advisor is configured and switches it for the session. the main model's and the subagents' thinking effort follow `thinking.model` / `thinking.subagents` of `config.json` (and `--thinking`); there is no ACP config option for them. `session/new`, `session/load` and `session/resume` list the options in `configOptions` (selects; categories `model` and `mode`; the current model is always among the model values) |
 | `session/load` | reopens the stored session, replays it as `session/update`s (user, thought and message chunks, tool calls with their results), then continues with its context |
 | `session/prompt` | runs the agent; text, `image` (base64 `data` + `mimeType`; PNG, JPEG, GIF or WebP, same size limit as `read`, at most 20 per prompt, wired to the model like TUI attachments including the vision fallback), embedded text `resource` blocks (context in the user message) and `resource_link` blocks (a `file://` link to a text file inside the session's `cwd` is read when it is at most 200 KB, no path component below `cwd` is a symlink and the permission rules allow reading it without asking (`.env`, `.mora/auth` and other protected files never); the text is redacted; any other link stays a reference) become the prompt; `audio` blocks are noted as omitted; a prompt whose first block is text starting with `/name args` expands the [prompt template](#context-files-and-prompt-templates) (or `/skill:name`) as the TUI does; streams `agent_message_chunk`, `agent_thought_chunk`, `tool_call` (kind `read`/`edit`/`execute`/`search`/`fetch`/`think`/`other`, title, `pending`), `tool_call_update` (`in_progress`, `completed`/`failed` with content; `write` and `edit` carry a `diff`) and `plan` (from the `todo` tool); `usage_update` after every turn (`used` = tokens in the context, `size` = the context window; no `cost`, mora does not price tokens); stop reasons `end_turn`, `max_turn_requests` (`--max-steps`, or a time limit, see [limits](#limits-and-budget-signals)), `max_tokens`, `cancelled`; a failing model call is a JSON-RPC error |
 | `session/cancel` | aborts the stream and running tools, releases pending permission requests, the turn ends `cancelled` |
@@ -1879,7 +1925,7 @@ Tool call ids are `t<turn>:<call id>` (unique per session, since models reuse ca
 calls add the task path, `t<turn>:<task>:<call id>`, and their titles are prefixed `[agent]`; their
 text is not streamed. Paths in titles, locations, diffs and `fs/*` requests are absolute and in the
 platform's native form (`E:\proj\a.txt` on Windows). The text of `read` results shown to the client has
-the hashline anchors (`12:a3f|`) removed; the model still gets them. Not implemented: audio in prompts, `session/delete`, `additionalDirectories`, `plan_update` (mora sends the plain `plan` update), thinking/effort and model-role config options (mora has neither), `cost` in `usage_update`.
+the hashline anchors (`12:a3f|`) removed; the model still gets them. Not implemented: audio in prompts, `session/delete`, `additionalDirectories`, `plan_update` (mora sends the plain `plan` update), thinking/effort and model-role config options, `cost` in `usage_update`.
 
 A session gets the same setup as the CLI: memory tools and the Memories prompt section (`--no-memory`),
 the `lsp` tool and diagnostics appended to edit results (`--no-lsp`, `lsp` in `config.json`), stream rules
@@ -2040,7 +2086,7 @@ main.colibri            entry point
 cli/                    app.colibri (flags, wiring), notify.colibri (`notify` program), secrets.colibri (known secrets for redaction), attach.colibri (image attachments), bench.colibri (`mora bench`; starter suite in bench/tasks), config.colibri, permcfg.colibri (permission settings), prompt.colibri, render.colibri
 tui/                    interactive UI: app (event loop), question (the ask_user panel), route (which panel owns keys and screen), agents (the /agents panel), commands (slash/menus/queue/footer), sources, transcript (events to items), markdown, editor, screen (inline renderer), ansi, text, history
 ai/                     provider layer (imports only util): types, request, sse, wire_openai,
-                        wire_anthropic, image (image files), parser (interface), providers (specs/registry/keys/wire choice),
+                        wire_anthropic, thinking (per-role effort levels and what each wire sends), image (image files), parser (interface), providers (specs/registry/keys/wire choice),
                         errors, usage (pricing, per-turn usage entries, `mora usage` totals), stream (the entry point: prepare + stream)
 mcp/                    MCP client: jsonrpc (framing, SSE, result flattening), config, client (stdio + HTTP),
                         tools (McpTool, connect_all)
@@ -2099,7 +2145,6 @@ $ tests/e2e/run.sh       # end-to-end against the mock provider (needs python3)
 
 ## Not done yet
 
-Permissions: no symlink resolution (a link inside the workspace pointing out of it is judged by its own path), no managed/enterprise policy files, no per-command save of compound-command rules (one rule is suggested), Windows `cmd`/PowerShell command analysis (the bash tool's shell is judged as POSIX). In the interactive UI: linking a `task` call to its subagent, Ctrl+Z and an external editor (Colibri #224/#225). A browser for abandoned branches (they stay in the file; rewind and fork work on the active branch), undo over ACP, image output, steering a running turn with an image, extended-thinking signatures on the Anthropic wire (thinking is not requested,
-so none are needed), model-catalog lookup of context windows (windows come from flags and
+Permissions: no symlink resolution (a link inside the workspace pointing out of it is judged by its own path), no managed/enterprise policy files, no per-command save of compound-command rules (one rule is suggested), Windows `cmd`/PowerShell command analysis (the bash tool's shell is judged as POSIX). In the interactive UI: linking a `task` call to its subagent, Ctrl+Z and an external editor (Colibri #224/#225). A browser for abandoned branches (they stay in the file; rewind and fork work on the active branch), undo over ACP, image output, steering a running turn with an image, redacted thinking blocks on the Anthropic wire, model-catalog lookup of context windows (windows come from flags and
 `config.json`), splitting a single huge turn when compacting, token streaming to stdout (line-granular because Colibri cannot flush partial lines, see
 NOTES-colibri-gaps.md).

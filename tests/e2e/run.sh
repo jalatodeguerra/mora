@@ -785,6 +785,40 @@ contains "$OUT" "refused: Tool call denied: denied by the rule Read(hello.txt)" 
 mora -p "go" --model mock/pystate --no-session --no-python --permission-mode bypass >/dev/null 2>&1
 [ "$(req_query '[t["function"]["name"] for t in posts[0]["body"]["tools"] if t["function"]["name"] == "python"]')" = "[]" ] && ok "--no-python removes the tool" || bad "--no-python"
 
+echo "== thinking effort: per-role config, --thinking, providers that refuse it"
+THINKHOME="$WORK/thinkhome"; mkdir -p "$THINKHOME"
+: > "$WORK/requests.jsonl"
+mora -p "hi" --model mock/plain --no-session >/dev/null 2>&1
+[ "$(req_query '"reasoning_effort" in posts[0]["body"] or "reasoning" in posts[0]["body"]')" = "False" ] && ok "thinking: nothing is sent by default" || bad "thinking default"
+echo '{"thinking": {"model": "high", "advisor": "low"}}' > "$THINKHOME/config.json"
+: > "$WORK/requests.jsonl"
+MORA_HOME="$THINKHOME" mora -p "hi" --model mock/plain --no-session >/dev/null 2>&1
+[ "$(req_query 'posts[0]["body"].get("reasoning_effort")')" = "high" ] && ok "thinking.model high -> reasoning_effort=high" || bad "thinking config: $(req_query 'posts[0]["body"].get("reasoning_effort")')"
+: > "$WORK/requests.jsonl"
+MORA_HOME="$THINKHOME" mora -p "hi" --model mock/plain --no-session --thinking off >/dev/null 2>&1
+[ "$(req_query 'posts[0]["body"].get("reasoning_effort")')" = "none" ] && ok "--thinking off beats the config (reasoning_effort=none)" || bad "--thinking off"
+: > "$WORK/requests.jsonl"
+MORA_HOME="$THINKHOME" mora -p "hi" --model mock/plain --no-session --thinking default >/dev/null 2>&1
+[ "$(req_query '"reasoning_effort" in posts[0]["body"]')" = "False" ] && ok "--thinking default sends nothing" || bad "--thinking default"
+OUT="$(mora -p "hi" --model mock/plain --no-session --thinking extreme 2>&1)"; RC=$?
+[ "$RC" != 0 ] && contains "$OUT" "is not a level" && ok "--thinking rejects an unknown level" || bad "--thinking extreme: $OUT"
+echo '{"thinking": {"model": "turbo"}}' > "$THINKHOME/config.json"
+OUT="$(MORA_HOME="$THINKHOME" mora -p "hi" --model mock/plain --no-session 2>&1)"; RC=$?
+[ "$RC" != 0 ] && contains "$OUT" "thinking.model" && ok "config: a bad thinking level is an error" || bad "bad thinking config: $OUT"
+: > "$WORK/requests.jsonl"
+OUT="$(mora -p "hi" --model mock/plain-noeffort --no-session --thinking medium 2>"$WORK/err_noeffort")"
+[ "$OUT" = "plain-noeffort answers (user messages: 1)" ] && ok "a provider that refuses the effort is retried without it" || bad "noeffort: $OUT"
+[ "$(req_query 'len(posts)')" = 2 ] && [ "$(req_query '"reasoning_effort" in posts[1]["body"]')" = "False" ] && ok "the retry carries no reasoning_effort" || bad "noeffort retry"
+[ "$(grep -c 'does not accept thinking effort; sent without it' "$WORK/err_noeffort")" = 1 ] && ok "the refusal is warned about once" || bad "noeffort warning: $(cat "$WORK/err_noeffort")"
+: > "$WORK/requests.jsonl"
+mora -p "hi" --model mock/default --wire anthropic --no-session --thinking high >/dev/null 2>&1
+[ "$(req_query 'posts[0]["body"]["thinking"]["budget_tokens"]')" = 24576 ] && [ "$(req_query 'posts[0]["body"]["max_tokens"]')" = 32768 ] && ok "anthropic wire: thinking enabled with a budget, max_tokens above it" || bad "anthropic thinking: $(req_query 'posts[0]["body"].get("thinking")')"
+: > "$WORK/requests.jsonl"
+mora -p "hi" --model mock/default --wire anthropic --no-session >/dev/null 2>&1
+[ "$(req_query '"thinking" in posts[0]["body"]')" = "False" ] && ok "anthropic wire: no thinking by default" || bad "anthropic default thinking"
+echo "== max steps: the default is 200, the flag and config row override it"
+mora --help 2>&1 | grep -q "default 200" && ok "--max-steps help names the default 200" || bad "max-steps help"
+
 echo
 echo "e2e: $PASS passed, $FAIL failed"
 [ "$FAIL" = 0 ]

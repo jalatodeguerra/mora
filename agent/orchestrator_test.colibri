@@ -531,3 +531,13 @@ test "orchestrator: the planner reminders say what it cannot do" {
     assert(t.contains("executor's job"))
     assert(orchestrator.review_text().contains("cannot run commands during review"))
 }
+
+test "the planner and the executor call with their own thinking effort" {
+    let (b, p, e) = routes([handoff(), say("x")], [say("y")])
+    let s = orchestrator.Settings { planner_effort: "high", executor_effort: "low", ..settings() }
+    let evs: List[events.Event] = []
+    let a = agent_for(b, s, evs)
+    let _ = a.run("x")
+    assert_eq(p.requests[0].effort, "high")
+    assert_eq(e.requests[0].effort, "low")
+}

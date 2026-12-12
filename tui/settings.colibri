@@ -3,7 +3,9 @@
 /// network or the config file; `tui.app` does that.
 import json
 import str
+import agent.budget
 import agent.compaction
+import ai.thinking
 import ai.types
 import cli.config
 import tui.ansi
@@ -136,6 +138,18 @@ fn pick_row(
     }
 }
 
+/// A thinking effort row: `default` sends nothing (the provider's own behavior).
+fn thinking_row(raw: json.Value, role: str, name: str, desc: str) -> Row {
+    return pick_row(
+        "thinking.{role}",
+        name,
+        nested_str(raw, "thinking", role),
+        thinking.DEFAULT,
+        thinking.LEVELS,
+        desc,
+    )
+}
+
 fn toggle_row(key: str, name: str, stored: bool?, default: bool, desc: str) -> Row {
     return Row {
         key: key,
@@ -238,6 +252,13 @@ pub fn build_rows(raw: json.Value, env: Env) -> List[Row] {
             kind: Kind.Text,
             stored: shell or "",
         },
+        number_row(
+            "limits.turns",
+            "Max steps",
+            nested_int(raw, "limits", "turns"),
+            budget.DEFAULT_MAX_STEPS,
+            "model calls per run; a run that reaches it stops",
+        ),
         toggle_row(
             "compaction.enabled",
             "Compaction",
@@ -333,6 +354,22 @@ pub fn build_rows(raw: json.Value, env: Env) -> List[Row] {
         role_row(raw, "slow", "strong model: the orchestrator's planner"),
         role_row(raw, "vision", "describes images (vision.model wins)"),
         role_row(raw, "commit", "reserved for commit messages"),
+        thinking_row(raw, "model", "Model", "the main model (and /new, /resume)"),
+        thinking_row(raw, "planner", "Planner", "orchestrator: plans, answers and reviews"),
+        thinking_row(raw, "executor", "Executor", "orchestrator: edits, builds and tests"),
+        thinking_row(raw, "advisor", "Advisor", "the advisor's reviews"),
+        thinking_row(
+            raw,
+            "approval",
+            "Approval judge",
+            "smart mode; off or low keeps stage 1 fast",
+        ),
+        thinking_row(raw, "subagents", "Subagents", "task children"),
+        thinking_row(raw, "review", "Review", "/review"),
+        thinking_row(raw, "commit", "Commit", "/commit messages"),
+        thinking_row(raw, "compaction", "Compaction summaries", "the summary calls"),
+        thinking_row(raw, "vision", "Vision", "image descriptions"),
+        thinking_row(raw, "reflect", "Memory reflection", "after a session"),
         toggle_row(
             "tui.show_thinking",
             "Show thinking",
@@ -448,6 +485,10 @@ pub fn cycle(options: List[str], cur: str, dir: int) -> str {
 /// The window goes through `windows()` and never below the room reserve and keep need; the
 /// others move by `STEP`, from 1024 up to where reserve + keep would reach the window. Never moves against `dir`.
 pub fn step_number(key: str, cur: int, dir: int, big: bool, lim: Limits) -> int {
+    if key == "limits.turns" {
+        let d = if big { 100 } else { 10 }
+        return (cur + dir * d).max(1).min(config.MAX_TURNS)
+    }
     if key == "context_window" {
         let floor = (lim.reserve + lim.keep + 1).max(MIN_WINDOW)
         let mut out = cur
@@ -641,6 +682,9 @@ pub fn section(r: Row) -> str {
     }
     if r.key.starts_with("models.") {
         return "Roles"
+    }
+    if r.key.starts_with("thinking.") {
+        return "Thinking"
     }
     if r.key.starts_with("tui.") {
         return "Interface"
@@ -888,6 +932,9 @@ pub fn parse_number(key: str, text: str, window: int, reserve: int, keep: int) -
     if n < 1 {
         return err("the number must be at least 1")
     }
+    if key == "limits.turns" && n > config.MAX_TURNS {
+        return err("at most {config.MAX_TURNS} steps")
+    }
     if key == "compaction.reserve_tokens" && n + keep >= window {
         return err(
             "reserve_tokens + keep_recent_tokens ({keep}) must stay below the context window ({window} tokens)",
@@ -937,7 +984,8 @@ fn set_str(path: List[str], v: str) -> Change {
 /// orchestrator settings and the model roles. The others apply on their own (model, compaction,
 /// the display).
 pub fn live_agent_key(key: str) -> bool {
-    return ["edit_mode", "routing", "shell", "vision.model"].contains(key)
+    return ["edit_mode", "routing", "shell", "vision.model", "limits.turns"].contains(key)
+        || key.starts_with("thinking.")
         || key.starts_with("advisor.")
         || key.starts_with("approval.")
         || key.starts_with("orchestrator.")
@@ -959,6 +1007,16 @@ pub fn change_for(
     match key {
         "edit_mode" => return ok(set_str(["edit_mode"], one_of(t, ["hashline", "replace"])?))
         "routing"   => return ok(set_str(["routing"], one_of(t, ["project", "session"])?))
+        "limits.turns" => {
+            let n = parse_number(key, t, window, reserve, keep)?
+            return ok(
+                Change {
+                    path: ["limits", "turns"],
+                    val: if let some(x) = n { some(json.Value.int(x)) } else { none },
+                    shown: if let some(x) = n { "{x}" } else { "default" },
+                },
+            )
+        }
         "advisor.every" => {
             return ok(
                 set_str(["advisor", "every"], one_of(t, ["final", "turn", "tool_batch"])?),
@@ -1029,7 +1087,17 @@ pub fn change_for(
             return chain_change(key, t, ids)
         }
         "models.vision" | "models.commit" => return chain_change(key, t, ids)
-        _                                 => return err("`{key}` has no editor")
+        "thinking.model" | "thinking.planner" | "thinking.executor" | "thinking.advisor" | "thinking.approval" | "thinking.subagents" | "thinking.review" | "thinking.commit" | "thinking.compaction" | "thinking.vision" | "thinking.reflect" => {
+            let lv = one_of(t, thinking.LEVELS)?
+            return ok(
+                Change {
+                    path: key.split("."),
+                    val: if lv == thinking.DEFAULT { none } else { some(json.Value.str(lv)) },
+                    shown: lv,
+                },
+            )
+        }
+        _ => return err("`{key}` has no editor")
     }
 }
 
@@ -1051,8 +1119,12 @@ fn chain_change(key: str, t: str, ids: List[str]) -> Result[Change] {
 /// The question above the editor for a text or number row.
 pub fn input_header(r: Row) -> str {
     return match r.kind {
-        Kind.Number => "{r.name}: tokens (a positive number; empty restores the default; Esc cancels)"
-        _           => "{r.name}: {r.desc} (empty unsets it; Esc cancels)"
+        Kind.Number => if r.key == "limits.turns" {
+            "{r.name}: model calls per run (1 to {config.MAX_TURNS}; empty restores the default; Esc cancels)"
+        } else {
+            "{r.name}: tokens (a positive number; empty restores the default; Esc cancels)"
+        }
+        _ => "{r.name}: {r.desc} (empty unsets it; Esc cancels)"
     }
 }
 
@@ -1111,8 +1183,8 @@ test "rows show defaults dim and stored values, and none waits for the next star
 test "selection skips the info rows and wraps" {
     let rows = build_rows(json.parse("{{}}").expect("p"), env())
     assert_eq(step(rows, 0, 1), 1)
-    assert_eq(step(rows, 0, -1), 22)
-    assert_eq(step(rows, 22, 1), 0)
+    assert_eq(step(rows, 0, -1), 34)
+    assert_eq(step(rows, 34, 1), 0)
 }
 
 test "number editor takes positive whole numbers, empty unsets, reserve stays below the window" {
@@ -1324,10 +1396,21 @@ test "rows sit under section headers in the documented order" {
             "Orchestrator",
             "Vision",
             "Roles",
+            "Thinking",
             "Interface",
             "Info",
         ],
     )
+}
+
+fn thinking_at(rows: List[Row]) -> int {
+    let mut at = 0
+    for (i, r) in rows.iter().enumerate() {
+        if r.key == "tui.show_thinking" {
+            at = i
+        }
+    }
+    return at
 }
 
 test "the panel never exceeds the rows it is given and scrolls with the selection" {
@@ -1344,18 +1427,18 @@ test "the panel never exceeds the rows it is given and scrolls with the selectio
             }
         }
     }
-    let one = render(rows, 20, 80, 1, st, View {})
+    let one = render(rows, thinking_at(rows), 80, 1, st, View {})
     assert_eq(one.len(), 1)
     assert(one[0].contains("Show thinking"))
-    let small = render(rows, 20, 80, 7, st, View {})
+    let small = render(rows, thinking_at(rows), 80, 7, st, View {})
     assert_eq(small.len(), 7)
     assert(small[small.len() - 1].contains("Esc close"))
     assert(small[small.len() - 2].contains("start with the thinking expanded"))
     assert(small.join("\n").contains("Show thinking"))
-    // everything fits: title, 10 headers, 22 rows, description and hint
-    let all = render(rows, 0, 80, 43, st, View {})
+    // everything fits: title, 11 headers, 34 rows, description and hint
+    let all = render(rows, 0, 80, 70, st, View {})
     // plus the top and bottom border of the box
-    assert_eq(all.len(), rows.len() + 10 + 3 + 2)
+    assert_eq(all.len(), rows.len() + 11 + 3 + 2)
     assert(all[0].starts_with("╭"))
     assert(all[all.len() - 1].starts_with("╰"))
     assert(all[2].starts_with("│ MODEL ─"))
@@ -1542,4 +1625,45 @@ test "the modal status shows a running agent and nothing when idle" {
     assert(modal_status(true, 3, st, 40).contains("● running · 3 tools"))
     assert(modal_status(true, 1, st, 40).contains("● running · 1 tool"))
     assert(modal_status(true, 0, st, 40).contains("● running"))
+}
+
+test "Max steps is a number row of limits.turns, 200 by default, 1 to 10000" {
+    let r = row_of(rows_of("{{}}"), "limits.turns")
+    assert_eq(r.value, "200")
+    assert(r.unset)
+    assert_eq(row_of(rows_of("{{\"limits\": {{\"turns\": 40}}}}"), "limits.turns").value, "40")
+    let c = change_for("limits.turns", "300", 128000, 16384, 20000, []).expect("ok")
+    assert_eq(c.path, ["limits", "turns"])
+    assert_eq(save_of(Act.Save("300")), "300")
+    assert(change_for("limits.turns", "0", 128000, 16384, 20000, []).is_err())
+    assert(change_for("limits.turns", "10001", 128000, 16384, 20000, []).is_err())
+    assert(change_for("limits.turns", "10000", 128000, 16384, 20000, []).is_ok())
+    assert(change_for("limits.turns", "", 128000, 16384, 20000, []).expect("ok").val.is_none())
+    assert(live_agent_key("limits.turns"))
+    assert_eq(step_number("limits.turns", 200, 1, false, lim()), 210)
+    assert_eq(step_number("limits.turns", 200, 1, true, lim()), 300)
+    assert_eq(step_number("limits.turns", 5, -1, false, lim()), 1)
+    assert_eq(step_number("limits.turns", 9995, 1, true, lim()), 10000)
+}
+
+test "a Thinking row per role: default, off, low, medium, high" {
+    let rows = rows_of("{{\"thinking\": {{\"advisor\": \"low\"}}}}")
+    let adv = row_of(rows, "thinking.advisor")
+    assert_eq(adv.value, "low")
+    assert(!adv.unset)
+    assert_eq(section(adv), "Thinking")
+    assert_eq(adv.options, ["default", "off", "low", "medium", "high"])
+    let m = row_of(rows, "thinking.model")
+    assert_eq(m.value, "default")
+    assert(m.unset)
+    for role in thinking.ROLES {
+        assert_eq(row_of(rows, "thinking.{role}").kind, Kind.Pick)
+        assert(live_agent_key("thinking.{role}"))
+    }
+    let c = change_for("thinking.planner", "high", 128000, 16384, 20000, []).expect("ok")
+    assert_eq(c.path, ["thinking", "planner"])
+    assert_eq(c.shown, "high")
+    let d = change_for("thinking.planner", "default", 128000, 16384, 20000, []).expect("ok")
+    assert(d.val.is_none())
+    assert(change_for("thinking.planner", "extreme", 128000, 16384, 20000, []).is_err())
 }

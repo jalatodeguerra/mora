@@ -154,10 +154,19 @@ pub struct ToolCall {
     pub arguments: str
 }
 
+/// One signed thinking block of the Anthropic wire. Sent back unmodified before the tool calls
+/// of the same message (extended thinking with tools requires it).
+pub struct ThinkingBlock {
+    pub text: str
+    pub signature: str
+}
+
 /// What the assistant produced in one model call.
 pub struct AssistantMessage {
     pub text: str = ""
     pub thinking: str = ""
+    /// The thinking blocks with their signatures (only the Anthropic wire has them).
+    pub thinking_blocks: List[ThinkingBlock] = []
     pub tool_calls: List[ToolCall] = []
     pub stop: StopReason = StopReason.Stop
     pub usage: Usage = Usage {}
@@ -277,6 +286,16 @@ impl Message {
                 o.str("role", "assistant")
                 o.str("text", m.text)
                 o.str("thinking", m.thinking)
+                if !m.thinking_blocks.is_empty() {
+                    let bs: List[json.Value] = []
+                    for b in m.thinking_blocks {
+                        let bo = jsonx.obj()
+                        bo.str("text", b.text)
+                        bo.str("signature", b.signature)
+                        bs.push(bo.build())
+                    }
+                    o.list("thinking_blocks", bs)
+                }
                 o.str("stop", m.stop.to_str())
                 o.str("model", m.model)
                 o.val("usage", m.usage.to_value())
@@ -332,11 +351,21 @@ impl Message {
                         },
                     )
                 }
+                let blocks: List[ThinkingBlock] = []
+                for b in jsonx.get_list(v, "thinking_blocks") or [] {
+                    blocks.push(
+                        ThinkingBlock {
+                            text: jsonx.get_str(b, "text") or "",
+                            signature: jsonx.get_str(b, "signature") or "",
+                        },
+                    )
+                }
                 ok(
                     Message.Assistant(
                         msg: AssistantMessage {
                             text: jsonx.get_str(v, "text") or "",
                             thinking: jsonx.get_str(v, "thinking") or "",
+                            thinking_blocks: blocks,
                             tool_calls: calls,
                             stop: StopReason.from_str(jsonx.get_str(v, "stop") or "stop"),
                             usage: Usage.from_value(v.get("usage") or jsonx.empty_obj()),
@@ -374,6 +403,7 @@ test "messages round trip through JSON" {
         msg: AssistantMessage {
             text: "hi",
             thinking: "hmm",
+            thinking_blocks: [ThinkingBlock { text: "hmm", signature: "sig==" }],
             tool_calls: [ToolCall { id: "c1", name: "read", arguments: r#"{"path":"a"}"# }],
             stop: StopReason.ToolUse,
             usage: Usage { input: 1, output: 2, cache_read: 3, cache_write: 4 },

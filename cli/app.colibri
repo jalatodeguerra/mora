@@ -33,6 +33,7 @@ import agent.tool
 import agent.store
 import ai.keystore
 import ai.providers
+import ai.thinking
 import ai.usage
 import ai.types
 import lsp.setup
@@ -82,8 +83,8 @@ import util.envscrub
 import util.platform
 import util.redact
 
-/// Model run in print mode when nothing else is configured: see `config.DEFAULT_MODEL`.
-pub const MAX_STEPS_DEFAULT = 50
+/// Model calls a run may make when `--max-steps`, `--max-turns` and `limits.turns` say nothing.
+pub const MAX_STEPS_DEFAULT = budget.DEFAULT_MAX_STEPS
 
 /// Builds the argument parser (also used for `--help`).
 pub fn make_parser() -> args.Parser {
@@ -110,7 +111,14 @@ pub fn make_parser() -> args.Parser {
         help: "Environment variable holding the key for the --base-url provider",
     )
     p.option("cwd", help: "Working directory (default: current directory)")
-    p.int_option("max-steps", default: MAX_STEPS_DEFAULT, help: "Stop after this many model calls")
+    p.int_option(
+        "max-steps",
+        help: "Stop after this many model calls (default {MAX_STEPS_DEFAULT}; config.json: limits.turns, /settings: Max steps)",
+    )
+    p.option(
+        "thinking",
+        help: "Thinking effort of the main model: default (send nothing), off, low, medium or high (config.json: thinking.model; per-role levels: thinking)",
+    )
     p.int_option(
         "max-turns",
         help: "Like --max-steps, and the model is told the limit and how much of it is used (config.json: limits.turns)",
@@ -709,7 +717,12 @@ pub fn run(front: fn(Wiring) -> int) -> int {
                 edit_mode: edit_mode,
                 tools_preset: tools_preset,
                 settings: settings,
-                max_steps: parsed.int_option("max-steps") or MAX_STEPS_DEFAULT,
+                max_steps: max_steps_of(parsed, cfg),
+                effort: match thinking_levels(parsed, cfg) {
+                    ok(l)  => thinking.level_of(l, "model")
+                    err(e) => return fail("{e}")
+                },
+                subagent_effort: config.effort_for(cfg, "subagents"),
                 limits: match limit_settings(parsed, cfg) {
                     ok(l)  => l
                     err(e) => return fail("{e}")
@@ -884,6 +897,7 @@ pub fn run(front: fn(Wiring) -> int) -> int {
             roles: cfg.roles,
             redactor: built.agent_cfg.redactor,
             session_id: built.session_id,
+            effort: config.effort_for(cfg, "reflect"),
         }
         for l in learn.headless(env, reflect_mode, agent) {
             io.eprintln(l)
@@ -910,7 +924,7 @@ pub fn run(front: fn(Wiring) -> int) -> int {
         }
         _ => {
             if let some(r) = outcome.reason {
-                io.eprintln("mora: stopped: {r}")
+                io.eprintln("mora: stopped: {r}{budget.steps_hint(r, false)}")
             }
             0
         }
@@ -1353,11 +1367,17 @@ fn overrides_of(parsed: args.Parsed) -> Map[str, str] {
         ("vision.model", "vision-model"),
         ("orchestrator.planner", "planner"),
         ("orchestrator.executor", "executor"),
+        ("thinking.model", "thinking"),
     ]
     for (key, flag) in flags {
         if parsed.option(flag).is_some() {
             out[key] = "--{flag}"
         }
+    }
+    if parsed.int_option("max-turns").is_some() {
+        out["limits.turns"] = "--max-turns"
+    } else if parsed.int_option("max-steps").is_some() {
+        out["limits.turns"] = "--max-steps"
     }
     if !out.contains_key("edit_mode") && os.env("MORA_EDIT_MODE").is_some() {
         out["edit_mode"] = "$MORA_EDIT_MODE"
@@ -1470,7 +1490,8 @@ impl Built {
             tt.with_agents(
                 [review.reviewer_agent(review.for_tools(prompt, present), source)],
                 fn() => some(ph.child()),
-            ),
+            )
+                .with_effort(config.effort_for(self.cfg, "review")),
         )
     }
 
@@ -1489,7 +1510,10 @@ impl Built {
             "",
             fn(m) { io.eprintln(m) },
         )
-        return ok(tt.with_agents([commit.committer_agent(single)], fn() => some(ph.child())))
+        return ok(
+            tt.with_agents([commit.committer_agent(single)], fn() => some(ph.child()))
+                .with_effort(config.effort_for(self.cfg, "commit")),
+        )
     }
 
     /// The model for commit messages: `explicit` (`--model`, `/commit --model`), else the
@@ -1541,6 +1565,9 @@ impl Built {
         let approval_cfg = approval_settings(self.parsed, c)?
         let policy = approval_policy(self.cwd, c)
         let vision_cfg = vision_settings(self.parsed, c, self.registry)?
+        let limits = limit_settings(self.parsed, c)?
+        let max_steps = max_steps_of(self.parsed, c)
+        let levels = thinking_levels(self.parsed, c)?
         let mut orch = orchestrator_settings(self.parsed, c, models)?
         if let some(n) = orch {
             // the same phase and plan, the tools of the agent keep working
@@ -1568,6 +1595,12 @@ impl Built {
         self.agent_cfg.vision = vision_cfg
         self.agent_cfg.orchestrator = orch
         self.agent_cfg.advisor = advisor_cfg
+        self.agent_cfg.limits = limits
+        self.agent_cfg.max_steps = some(max_steps)
+        self.agent_cfg.effort = thinking.level_of(levels, "model")
+        live.set_limits(limits)
+        live.set_max_steps(some(max_steps))
+        live.set_effort(thinking.level_of(levels, "model"))
         self.reviewer.cell[0] = approval_cfg
         self.reviewer.policy[0] = policy
         live.set_advisor(advisor_cfg)
@@ -1589,6 +1622,8 @@ impl Built {
             )
             tt.set_roles(c.roles)
             tt.set_vision(vision_cfg)
+            tt.set_max_steps(max_steps)
+            tt.set_effort(thinking.level_of(levels, "subagents"))
         }
         out.deferred = !applied
         return ok(out)
@@ -1679,6 +1714,7 @@ pub fn build(
     let advisor_cfg = advisor_settings(parsed, cfg)?
     let approval_cfg = approval_settings(parsed, cfg)?
     let limits = limit_settings(parsed, cfg)?
+    let levels_map = thinking_levels(parsed, cfg)?
     let vision_cfg = vision_settings(parsed, cfg, reg)?
     if vision_cfg.model.is_some() {
         tool_list.push(
@@ -1834,6 +1870,8 @@ pub fn build(
         redactor,
         cfg.pricing,
         cfg.roles,
+        max_steps_of(parsed, cfg),
+        thinking.level_of(levels_map, "subagents"),
     )
     // after the `task` tool took its copy of the tool list: subagents cannot ask the user
     if let some(a) = asker {
@@ -1851,7 +1889,8 @@ pub fn build(
         backend: provider.RegistryBackend { registry: reg },
         store: st,
         tools: tool_list,
-        max_steps: some(limits.turns or (parsed.int_option("max-steps") or MAX_STEPS_DEFAULT)),
+        max_steps: some(max_steps_of(parsed, cfg)),
+        effort: thinking.level_of(levels_map, "model"),
         limits: limits,
         on_event: on_event,
         cwd: cwd,
@@ -1960,13 +1999,44 @@ pub fn limit_settings(parsed: args.Parsed, cfg: config.Config) -> Result[budget.
             },
         )
     }
-    let turns = parsed.int_option("max-turns") or cfg.limits_turns
+    if let some(n) = parsed.int_option("max-steps") {
+        if n < 1 {
+            return err("--max-steps must be at least 1")
+        }
+    }
+    // an explicit --max-steps replaces the configured limit, which the model is told about
+    let turns = parsed.int_option("max-turns")
+        or (if parsed.int_option("max-steps").is_some() { none } else { cfg.limits_turns })
     if let some(n) = turns {
         if n < 1 {
             return err("--max-turns must be at least 1")
         }
     }
     return ok(budget.Limits { time_secs: secs, turns: turns })
+}
+
+/// Model calls a run may make: `--max-turns`, `--max-steps`, `limits.turns`, then
+/// `MAX_STEPS_DEFAULT`.
+pub fn max_steps_of(parsed: args.Parsed, cfg: config.Config) -> int {
+    return parsed.int_option("max-turns")
+        or (parsed.int_option("max-steps") or (cfg.limits_turns or MAX_STEPS_DEFAULT))
+}
+
+/// The thinking levels (role -> level) in force: `thinking` of the config, with `--thinking`
+/// replacing the main model's.
+pub fn thinking_levels(parsed: args.Parsed, cfg: config.Config) -> Result[Map[str, str]] {
+    let out = Map[str, str]()
+    for (k, v) in cfg.thinking {
+        out[k] = v
+    }
+    if let some(t) = parsed.option("thinking") {
+        let lv = t.trim().to_lower()
+        if !thinking.valid(lv) {
+            return err("--thinking: `{t}` is not a level (use {thinking.LEVELS.join(", ")})")
+        }
+        out["model"] = lv
+    }
+    return ok(out)
 }
 
 /// The advisor from `--advisor` / `--advisor-every`, then `config.json`; none when no model is named.
@@ -1979,8 +2049,16 @@ pub fn advisor_settings(parsed: args.Parsed, cfg: config.Config) -> Result[advis
     let every = advisor.Every.parse(every_name) or {
         return err("unknown advisor schedule `{every_name}` (use final, turn or tool_batch)")
     }
+    let levels = thinking_levels(parsed, cfg)?
     return ok(
-        some(advisor.Settings { model: model, every: every, prompt: cfg.advisor_prompt or "" }),
+        some(
+            advisor.Settings {
+                model: model,
+                every: every,
+                prompt: cfg.advisor_prompt or "",
+                effort: thinking.level_of(levels, "advisor"),
+            },
+        ),
     )
 }
 
@@ -1988,13 +2066,14 @@ pub fn advisor_settings(parsed: args.Parsed, cfg: config.Config) -> Result[advis
 /// `approval.model` (a role name works, its first model is used), else the first model of the
 /// `smol` role, else none. Never the advisor's model: the two are separate.
 pub fn approval_settings(parsed: args.Parsed, cfg: config.Config) -> Result[approval.Settings?] {
+    let effort = thinking.level_of(thinking_levels(parsed, cfg)?, "approval")
     let raw = parsed.option("approval-model") or cfg.approval_model or {
         let m = roles.chain(cfg.roles, roles.SMOL) or return ok(none)
-        return ok(some(approval.Settings { model: m[0] }))
+        return ok(some(approval.Settings { model: m[0], effort: effort }))
     }
     let spec = roles.expand(cfg.roles, raw)?
     let model = parse_models(spec).map_err(fn(e) => error("--approval-model: {e.message()}"))?[0]
-    return ok(some(approval.Settings { model: model }))
+    return ok(some(approval.Settings { model: model, effort: effort }))
 }
 
 /// The approval model's prompt slots from `approval.environment`, `approval.block` and
@@ -2030,6 +2109,7 @@ pub fn vision_settings(
         vision.Settings {
             model: model,
             overrides: cfg.vision_models,
+            effort: thinking.level_of(thinking_levels(parsed, cfg)?, "vision"),
             catalog: fn(m) => reg.accepts_images(m.provider, m.model),
         },
     )
@@ -2080,7 +2160,13 @@ pub fn orchestrator_settings(
             .map_err(fn(e) => error("orchestrator executor: {e.message()}"))?
         none       => models
     }
-    let base = orchestrator.Settings { planner: planner, executor: executor }
+    let levels = thinking_levels(parsed, cfg)?
+    let base = orchestrator.Settings {
+        planner: planner,
+        executor: executor,
+        planner_effort: thinking.level_of(levels, "planner"),
+        executor_effort: thinking.level_of(levels, "executor"),
+    }
     return ok(
         some(
             orchestrator.Settings {
@@ -2142,6 +2228,7 @@ pub fn compaction_settings(
             context_window: window,
             // the `smol` role writes the summaries when it is set
             models: roles.chain(cfg.roles, roles.SMOL) or [],
+            effort: thinking.level_of(thinking_levels(parsed, cfg)?, "compaction"),
             reserve_tokens: int_flag(parsed, "reserve-tokens")?
                 or (cfg.reserve_tokens or base.reserve_tokens),
             keep_recent_tokens: int_flag(parsed, "keep-recent-tokens")?
@@ -2215,6 +2302,8 @@ fn add_ecosystem_tools(
     redactor: redact.Redactor,
     pricing: Map[str, usage.Price],
     role_map: Map[str, str],
+    max_steps: int,
+    effort: str,
 ) -> (List[mcp_client.Client], int, task_tool.TaskTool?) {
     let clients: List[mcp_client.Client] = []
     let mut blocked = 0
@@ -2263,7 +2352,8 @@ fn add_ecosystem_tools(
                 make_hooks: fn() => some(child_hooks()),
                 home: if parsed.flag("no-session") { none } else { some(home) },
                 max_depth: depth,
-                max_steps: parsed.int_option("max-steps") or MAX_STEPS_DEFAULT,
+                max_steps: max_steps,
+                effort: effort,
                 compaction: settings,
                 memories: memory_notes,
                 vision: vision_cfg,
@@ -2624,4 +2714,60 @@ test "merged tools: the vision tool follows vision.model" {
     assert(names_of(on).contains("look_at_image"))
     let off = merged_tools(on, cur, vision.Settings {}, reg, none)
     assert_eq(names_of(off), names_of(cur))
+}
+
+test "max steps: 200 by default, limits.turns, --max-steps and --max-turns override in that order" {
+    let p = make_parser()
+    let cfg = config.parse(r#"{"limits":{"turns":300}}"#).expect("parses")
+    let plain = p.parse(["mora"]).expect("parses")
+    assert_eq(MAX_STEPS_DEFAULT, 200)
+    assert_eq(max_steps_of(plain, config.Config {}), 200)
+    assert_eq(max_steps_of(plain, cfg), 300)
+    let steps = p.parse(["mora", "--max-steps", "70"]).expect("parses")
+    assert_eq(max_steps_of(steps, cfg), 70)
+    // the model is not told about a configured limit that --max-steps replaced
+    assert_eq(limit_settings(steps, cfg).expect("ok").turns, none)
+    assert_eq(limit_settings(plain, cfg).expect("ok").turns, some(300))
+    let turns = p.parse(["mora", "--max-steps", "70", "--max-turns", "9"]).expect("parses")
+    assert_eq(max_steps_of(turns, cfg), 9)
+    assert_eq(limit_settings(turns, cfg).expect("ok").turns, some(9))
+    assert(limit_settings(p.parse(["mora", "--max-steps", "0"]).expect("parses"), cfg).is_err())
+    // overrides notice for the settings panel
+    assert_eq(overrides_of(steps).get("limits.turns"), some("--max-steps"))
+    assert_eq(overrides_of(turns).get("limits.turns"), some("--max-turns"))
+    assert(overrides_of(plain).get("limits.turns").is_none())
+}
+
+test "thinking levels: the config's roles, --thinking replaces the model's, each role gets its own" {
+    let p = make_parser()
+    let cfg = config.parse(
+        r#"{"thinking":{"model":"low","advisor":"medium","approval":"off","planner":"high","executor":"low","compaction":"off","vision":"low"},"advisor":{"model":"a/adv"},"approval":{"model":"a/app"},"orchestrator":{"enabled":true},"vision":{"model":"a/v"}}"#,
+    )
+        .expect("parses")
+    let plain = p.parse(["mora"]).expect("parses")
+    assert_eq(thinking.level_of(thinking_levels(plain, cfg).expect("ok"), "model"), "low")
+    let flagged = p.parse(["mora", "--thinking", "HIGH"]).expect("parses")
+    let lv = thinking_levels(flagged, cfg).expect("ok")
+    assert_eq(thinking.level_of(lv, "model"), "high")
+    assert_eq(thinking.level_of(lv, "advisor"), "medium")
+    assert_eq(overrides_of(flagged).get("thinking.model"), some("--thinking"))
+    assert(thinking_levels(p.parse(["mora", "--thinking", "max"]).expect("parses"), cfg).is_err())
+    assert_eq(advisor_settings(plain, cfg).expect("ok").expect("some").effort, "medium")
+    assert_eq(approval_settings(plain, cfg).expect("ok").expect("some").effort, "off")
+    assert_eq(vision_settings(plain, cfg, providers.Registry.new()).expect("ok").effort, "low")
+    let o = orchestrator_settings(plain, cfg, [types.ModelRef.parse("a/m").expect("m")])
+        .expect("ok")
+        .expect("some")
+    assert_eq(o.planner_effort, "high")
+    assert_eq(o.executor_effort, "low")
+    let comp = compaction_settings(plain, cfg, types.ModelRef.parse("a/m").expect("m")).expect("ok")
+    assert_eq(comp.effort, "off")
+    // nothing configured: everything sends nothing
+    let bare = config.Config {}
+    assert_eq(
+        compaction_settings(plain, bare, types.ModelRef.parse("a/m").expect("m")).expect(
+            "ok",
+        ).effort,
+        "default",
+    )
 }

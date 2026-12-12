@@ -1,0 +1,286 @@
+import json
+import ai.errors
+import ai.request
+import ai.sse
+import ai.stream
+import ai.thinking
+import ai.types
+import ai.wire_anthropic
+import ai.wire_openai
+import util.jsonx
+
+fn req_for(provider: str, model: str, effort: str, max_tokens: int? = none) -> request.Request {
+    return request.Request {
+        model: types.ModelRef { provider: provider, model: model },
+        system: "sys",
+        messages: [types.Message.user("hi")],
+        max_tokens: max_tokens,
+        effort: effort,
+    }
+}
+
+fn body(text: str) -> json.Value => json.parse(text).expect("valid json")
+
+test "levels: the section parses, unknown roles and levels are errors, an unset role is default" {
+    let m = thinking.parse_section(
+        json.parse(r#"{"model":"high","advisor":"low","approval":"off","executor":"medium"}"#).ok(),
+    )
+        .expect("parses")
+    assert_eq(thinking.level_of(m, "model"), "high")
+    assert_eq(thinking.level_of(m, "approval"), "off")
+    assert_eq(thinking.level_of(m, "planner"), "default")
+    assert_eq(thinking.level_of(thinking.parse_section(none).expect("ok"), "model"), "default")
+    assert(thinking.parse_section(json.parse(r#"{"model":"max"}"#).ok()).is_err())
+    assert(thinking.parse_section(json.parse(r#"{"smart":"low"}"#).ok()).is_err())
+    assert(thinking.parse_section(json.parse(r#"{"model":3}"#).ok()).is_err())
+    assert(thinking.parse_section(json.parse(r#"["high"]"#).ok()).is_err())
+}
+
+test "openai mapping: default sends nothing, off is none" {
+    assert_eq(thinking.openai_effort("default"), none)
+    assert_eq(thinking.openai_effort("off"), some("none"))
+    assert_eq(thinking.openai_effort("low"), some("low"))
+    assert_eq(thinking.openai_effort("medium"), some("medium"))
+    assert_eq(thinking.openai_effort("high"), some("high"))
+}
+
+test "which Claude ids take adaptive thinking" {
+    assert(thinking.anthropic_adaptive("claude-opus-5-5"))
+    assert(thinking.anthropic_adaptive("claude-sonnet-5"))
+    assert(thinking.anthropic_adaptive("claude-haiku-5-5"))
+    assert(thinking.anthropic_adaptive("claude-fable-5-2"))
+    assert(thinking.anthropic_adaptive("claude-opus-4-7"))
+    assert(thinking.anthropic_adaptive("claude-sonnet-4-6"))
+    assert(!thinking.anthropic_adaptive("claude-sonnet-4-5"))
+    assert(!thinking.anthropic_adaptive("claude-opus-4-1-20250805"))
+    assert(!thinking.anthropic_adaptive("claude-sonnet-4-20250514"))
+    assert(!thinking.anthropic_adaptive("claude-3-7-sonnet"))
+    assert(!thinking.anthropic_adaptive("MiniMax-M2"))
+}
+
+test "openai chat request: reasoning_effort only when a level is set" {
+    assert(
+        body(wire_openai.build_request(req_for("p", "m", "default")))
+            .get("reasoning_effort")
+            .is_none(),
+    )
+    for lv in [("off", "none"), ("low", "low"), ("medium", "medium"), ("high", "high")] {
+        let b = body(wire_openai.build_request(req_for("p", "m", lv.0)))
+        assert_eq(jsonx.get_str(b, "reasoning_effort"), some(lv.1))
+        assert(b.get("reasoning").is_none())
+    }
+}
+
+test "openrouter request: the unified reasoning object" {
+    let b = body(
+        wire_openai.build_request(req_for("openrouter", "anthropic/claude-sonnet-4.5", "high")),
+    )
+    assert(b.get("reasoning_effort").is_none())
+    assert_eq(jsonx.get_str(b.get("reasoning").expect("reasoning"), "effort"), some("high"))
+    let off = body(wire_openai.build_request(req_for("openrouter", "x/y", "off")))
+    assert_eq(jsonx.get_str(off.get("reasoning").expect("reasoning"), "effort"), some("none"))
+    assert(
+        body(wire_openai.build_request(req_for("openrouter", "x/y", "default")))
+            .get("reasoning")
+            .is_none(),
+    )
+}
+
+test "anthropic request, budget models: enabled with a budget, max_tokens grows by it" {
+    let none_set = body(wire_anthropic.build_request(req_for("a", "claude-sonnet-4-5", "default")))
+    assert(none_set.get("thinking").is_none())
+    assert_eq(jsonx.get_int(none_set, "max_tokens"), some(8192))
+    for lv in [("low", 2048), ("medium", 8192), ("high", 24576)] {
+        let b = body(
+            wire_anthropic.build_request(
+                req_for("a", "claude-sonnet-4-5", lv.0, max_tokens: some(4096)),
+            ),
+        )
+        let t = b.get("thinking").expect("thinking")
+        assert_eq(jsonx.get_str(t, "type"), some("enabled"))
+        assert_eq(jsonx.get_int(t, "budget_tokens"), some(lv.1))
+        assert_eq(jsonx.get_int(b, "max_tokens"), some(4096 + lv.1))
+        assert(b.get("output_config").is_none())
+    }
+}
+
+test "anthropic request, adaptive models: adaptive plus output_config.effort; off disables" {
+    let b = body(
+        wire_anthropic.build_request(
+            req_for("a", "claude-opus-5-5", "medium", max_tokens: some(4096)),
+        ),
+    )
+    assert_eq(jsonx.get_str(b.get("thinking").expect("thinking"), "type"), some("adaptive"))
+    assert_eq(jsonx.get_str(b.get("output_config").expect("oc"), "effort"), some("medium"))
+    assert_eq(jsonx.get_int(b, "max_tokens"), some(4096))
+    let off = body(wire_anthropic.build_request(req_for("a", "claude-opus-5-5", "off")))
+    assert_eq(jsonx.get_str(off.get("thinking").expect("thinking"), "type"), some("disabled"))
+    assert(off.get("output_config").is_none())
+}
+
+const THINK_STREAM = r#"event: message_start
+data: {"type":"message_start","message":{"usage":{"input_tokens":3}}}
+
+event: content_block_start
+data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Let me "}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"look."}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"SIG"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"NATURE"}}
+
+event: content_block_start
+data: {"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"t1","name":"read","input":{}}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{}"}}
+
+event: message_delta
+data: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":9}}
+
+event: message_stop
+data: {"type":"message_stop"}
+
+"#
+
+test "anthropic thinking: the signature is kept, saved, and sent back before the tool call" {
+    let p = wire_anthropic.Parser.new("a/claude-opus-5-5", fn(e) {})
+    let d = sse.SseDecoder.new()
+    for line in THINK_STREAM.split("\n") {
+        if let some(ev) = d.feed(line) {
+            let _ = p.feed(ev).expect("feeds")
+        }
+    }
+    let msg = p.finish()
+    assert_eq(msg.thinking, "Let me look.")
+    assert_eq(
+        msg.thinking_blocks,
+        [types.ThinkingBlock { text: "Let me look.", signature: "SIGNATURE" }],
+    )
+    // survives the session file
+    let saved = types.Message.Assistant(msg: msg)
+    let back = types.Message
+        .from_value(json.parse(saved.to_value().to_json().expect("json")).expect("p"))
+        .expect("m")
+    assert_eq(back, saved)
+    // goes back in the next request of the same model, first in its message
+    let mk = fn(model: str, effort: str) => request.Request {
+        model: types.ModelRef { provider: "a", model: model },
+        system: "s",
+        messages: [types.Message.user("go"), saved],
+        effort: effort,
+    }
+    let sent = body(wire_anthropic.build_request(mk("claude-opus-5-5", "high")))
+    let blocks = jsonx.get_list(
+        sent.get("messages").expect("m").as_list().expect("l")[1],
+        "content",
+    )
+        .expect("c")
+    assert_eq(jsonx.get_str(blocks[0], "type"), some("thinking"))
+    assert_eq(jsonx.get_str(blocks[0], "signature"), some("SIGNATURE"))
+    assert_eq(jsonx.get_str(blocks[0], "thinking"), some("Let me look."))
+    assert_eq(jsonx.get_str(blocks[1], "type"), some("tool_use"))
+    // not when thinking is not asked for, or for another model
+    for r in [
+        mk("claude-opus-5-5", "default"),
+        mk("claude-opus-5-5", "off"),
+        mk("claude-sonnet-5", "high"),
+    ] {
+        let b2 = body(wire_anthropic.build_request(r))
+        let c2 = jsonx.get_list(b2.get("messages").expect("m").as_list().expect("l")[1], "content")
+            .expect("c")
+        assert_eq(jsonx.get_str(c2[0], "type"), some("tool_use"))
+    }
+}
+
+test "the openai wire never carries thinking signatures" {
+    let m = types.Message.Assistant(
+        msg: types.AssistantMessage {
+            text: "t",
+            thinking: "x",
+            thinking_blocks: [types.ThinkingBlock { text: "x", signature: "SIG" }],
+            model: "p/m",
+        },
+    )
+    let r = request.Request {
+        model: types.ModelRef { provider: "p", model: "m" },
+        system: "s",
+        messages: [types.Message.user("a"), m],
+        effort: "high",
+    }
+    assert(!wire_openai.build_request(r).contains("SIG"))
+}
+
+fn answer() -> types.AssistantMessage => types.AssistantMessage { text: "ok" }
+
+fn http400(text: str) -> Result[types.AssistantMessage] {
+    return err(errors.from_http(400, "{{\"error\":{{\"message\":\"{text}\"}}}}"))
+}
+
+test "a 400 about reasoning is retried once without the effort and warned about once" {
+    let seen: List[str] = []
+    let notes: List[str] = []
+    let call = fn(q: request.Request) {
+        seen.push(q.effort)
+        if q.effort != "default" {
+            return http400("Unrecognized request argument: reasoning_effort")
+        }
+        return ok(answer())
+    }
+    let r = stream.with_effort_fallback(
+        req_for("p", "m", "high"),
+        false,
+        call,
+        fn(n) { notes.push(n) },
+    )
+    assert_eq(r.expect("ok").text, "ok")
+    assert_eq(seen, ["high", "default"])
+    assert_eq(notes, ["p/m does not accept thinking effort; sent without it"])
+    // a model that refused is not asked again
+    let seen2: List[str] = []
+    let r2 = stream.with_effort_fallback(
+        req_for("p", "m", "high"),
+        true,
+        fn(q) {
+            seen2.push(q.effort)
+            return ok(answer())
+        },
+        fn(n) { notes.push(n) },
+    )
+    assert(r2.is_ok())
+    assert_eq(seen2, ["default"])
+    assert_eq(notes.len(), 1)
+}
+
+test "other failures are not retried, and a default effort is passed straight through" {
+    let n = [0]
+    let r = stream.with_effort_fallback(
+        req_for("p", "m", "high"),
+        false,
+        fn(q) {
+            n[0] += 1
+            return http400("prompt is too long")
+        },
+        fn(x) {},
+    )
+    assert(r.is_err())
+    assert_eq(n[0], 1)
+    let r2 = stream.with_effort_fallback(
+        req_for("p", "m", "default"),
+        false,
+        fn(q) {
+            n[0] += 1
+            return http400("bad reasoning")
+        },
+        fn(x) {},
+    )
+    assert(r2.is_err())
+    assert_eq(n[0], 2)
+}
