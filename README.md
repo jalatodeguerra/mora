@@ -223,7 +223,7 @@ key variable, optional model; mora never asks for or stores the key). `/provider
 provider of `config.json`. Other keys of the file are kept as they are; the file is rewritten atomically
 with 2-space indentation, and an invalid file is never overwritten.
 
-`/settings` is an interactive panel over the same file, grouped under Model, Agent, Compaction, Advisor, Orchestrator, Vision,
+`/settings` is an interactive modal over the same file (it switches to the terminal's alternate screen, so it takes no rows from the transcript and the screen is exactly as before when it closes; items committed while it is open, such as the output of a running agent, are written after it closes, and a notice or error raised by a row shows above the modal's status line; a question of the model, such as a permission prompt, always takes the screen back and the modal returns after the answer), grouped under Model, Agent, Compaction, Advisor, Orchestrator, Vision,
 Roles, Interface and Info. Every row is edited in place with an inline control: toggles `[on]`, choices
 `‹ hashline ›`, numbers `‹ 16384 ›` and models `name ▸`. Up/Down select; Left/Right change the value
 (toggles flip, choices cycle, numbers step: reserve and keep-recent tokens by 1024, the context window
@@ -242,7 +242,7 @@ the orchestrator with its planner and executor, and the roles (subagents, compac
 tool servers (MCP, LSP) and hooks are not restarted. Two exceptions say so in a notice: turning the orchestrator on or off
 while a run is going waits for the next run, and a setting that a command-line flag (`--edit-mode`, `--advisor`,
 `--approval-model`, `--vision-model`, `--planner`, `--role`, ...) or `$MORA_SHELL` / `$MORA_EDIT_MODE` overrides is saved and counts at the next
-start. LSP servers and the advisor prompt are edited in `config.json` directly. The panel scrolls with the selection on short terminals.
+start. LSP servers and the advisor prompt are edited in `config.json` directly. The modal scrolls with the selection on short terminals.
 
 Prompt-cache routing: providers such as OpenCode Go key their prompt cache on a session header
 (`x-opencode-session`). By default mora sends a stable id for the project, the first 32 hex digits of
@@ -387,7 +387,7 @@ press Enter when nothing matches to use an id by hand. The advisor picker has an
 Commands (type `/` for the menu): `/model` (picker; or `/model provider/id`), `/login` and `/logout` (credentials, see [Login](#login)), `/provider` (picker of
 providers with wire, base URL and key status, then of its models; the choice is saved as `default_model`
 in `config.json`; "+ Add a custom provider…" runs a form, Esc cancels it; `/provider remove ID` for
-providers of `config.json`), `/settings` (interactive panel of the settings saved in `config.json`: Up/Down select,
+providers of `config.json`), `/settings` (interactive modal of the settings saved in `config.json`: Up/Down select,
 Left/Right change, Enter edits or picks, Space toggles, `r` resets, Esc closes; it opens during a run too, and a change applies at once), `/new`,
 `/resume [words]` (sessions of this directory, newest first; with words, those that mention them), `/reflect` (review what mora could remember; see [Learning loop](#learning-loop)), `/undo`, `/retry`, `/rewind`, `/fork` (see
 Session tree, undo and checkpoints), `/compact [focus]`, `/review [target] [-- instructions]` (see [Review](#review)), `/commit [--all] [--single] [--dry-run] [instructions]` (see [Commit](#commit)), `/permissions` (mode and rules with their source; Enter removes a session rule), `/agents` (the subagents of this session, see below), `/todo`, `/usage` (tokens and estimated cost of this session), `/copy` (last

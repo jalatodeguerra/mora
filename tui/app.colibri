@@ -243,6 +243,10 @@ class Ui {
     ask_draft: str = ""
     /// `/settings`: the panel is open (hidden while a picker or an input of a row is up).
     settings_open: bool = false
+    /// The last notice or hint raised while the settings modal was open (it would be committed
+    /// out of sight), shown above the modal's status line until the next key.
+    modal_note: str = ""
+    modal_note_err: bool = false
     set_rows: List[settings.Row] = []
     set_sel: int = 0
     /// Key of the row being edited with a picker or the editor, empty while the panel has the keys.
@@ -683,6 +687,10 @@ impl Ui {
     }
 
     fn notice(self, level: transcript.Level, text: str) {
+        if self.settings_open {
+            self.modal_note = text
+            self.modal_note_err = level == transcript.Level.Error
+        }
         self.commit_items([transcript.Item.Notice(level: level, text: text)])
     }
 
@@ -743,6 +751,14 @@ impl Ui {
             self.hint = ""
             self.hint_until = 0.0
         }
+        if self.modal_wanted() {
+            // the modal owns the screen: committed items wait in `pending` (and the streaming
+            // text in `live`), a repaint after a resize waits for the main screen to come back
+            let (lines, cursor) = self.modal_frame()
+            self.scr.draw_modal(lines, cursor)
+            return
+        }
+        self.scr.leave_modal()
         if self.repaint {
             self.repaint = false
             self.pending = []
@@ -771,6 +787,101 @@ impl Ui {
         }
         let (lines, cursor) = self.live_frame()
         self.scr.commit_and_draw(commit, lines, cursor)
+    }
+
+    /// The settings modal is up. A question (a permission prompt!) or a review always takes
+    /// the screen back: they are drawn on the main screen, and the modal returns after them.
+    fn modal_wanted(self) -> bool {
+        return self.settings_open
+            && self.asking.is_none()
+            && self.review.is_none()
+            && self.form.is_none()
+            && self.entry.is_none()
+    }
+
+    /// The modal screen: the settings box centered, a picker opened from a row in its place, the
+    /// editor box (a typed value, a picker's filter) and one status line at the bottom. The
+    /// cursor is in the editor box when it is shown.
+    fn modal_frame(self) -> (List[str], (int, int)?) {
+        let w = self.w
+        let h = self.h
+        let bottom: List[str] = []
+        let mut cursor_in_bottom: (int, int)? = none
+        let mut menu_rows: List[str] = []
+        let editing = self.set_input || self.menu.is_some()
+        if editing {
+            let mut ph = "value, or empty"
+            if self.menu.is_some() {
+                ph = "filter"
+            }
+            let border = self.theme.code(ansi.Hue.Berry)
+            let view = self.ed.render(w, self.theme, border, placeholder: ph, hint: "")
+            if self.set_input {
+                for r in self.set_rows {
+                    if r.key == self.set_key {
+                        bottom.push(
+                            viewkit.fit(
+                                viewkit.paint(self.st, viewkit.Tone.Dim, "  {settings.input_header(r)}"),
+                                w,
+                            ),
+                        )
+                    }
+                }
+            }
+            let at = bottom.len()
+            for l in view.lines {
+                bottom.push(l)
+            }
+            cursor_in_bottom = some((at + view.cursor_row, view.cursor_col))
+        }
+        let note = if self.modal_note.is_empty() { self.hint } else { self.modal_note }
+        let tone = if self.modal_note_err && !self.modal_note.is_empty() {
+            viewkit.Tone.Err
+        } else {
+            viewkit.Tone.Warn
+        }
+        let status = settings.modal_status(self.running, self.live.group.len(), self.st, w)
+        let room = (h - bottom.len() - 2).max(0)
+        if let some(m) = self.menu {
+            let cap = if m.kind.is_picker() { commands.PICKER_MAX_ROWS } else { commands.MENU_ROWS }
+            m.fit_rows(room, cap)
+            menu_rows = m.render(w, self.st)
+            if menu_rows.len() > room {
+                menu_rows = menu_rows[menu_rows.len() - room..]
+            }
+        }
+        let body: List[str] = if self.menu.is_some() {
+            menu_rows
+        } else {
+            let sv = settings.View {
+                editing: self.set_input,
+                text: self.ed.text(),
+                saved_key: self.saved_key,
+                path: commands.short_cwd("{self.b.home}/config.json", self.home_dir),
+            }
+            settings.center(settings.render(self.set_rows, self.set_sel, w, room, self.st, sv), w)
+        }
+        // the bottom block (editor, status) sits on the last rows; the body is centered above
+        let lines: List[str] = []
+        let free = (room - body.len()).max(0)
+        let lead = if self.menu.is_some() { 0 } else { free / 2 }
+        for _ in 0..lead {
+            lines.push("")
+        }
+        for l in body {
+            lines.push(l)
+        }
+        while lines.len() < h - bottom.len() - 2 {
+            lines.push("")
+        }
+        let top = lines.len()
+        for l in bottom {
+            lines.push(l)
+        }
+        lines.push(if note.is_empty() { "" } else { viewkit.fit(viewkit.paint(self.st, tone, "  {note}"), w) })
+        lines.push(status)
+        let cursor = if let some((r, c)) = cursor_in_bottom { some((top + r, c)) } else { none }
+        return (lines, cursor)
     }
 
     /// The live area (streaming text, queue, menu, editor box, footer) and the cursor in it.
@@ -871,18 +982,6 @@ impl Ui {
             }
         }
         let view = self.ed.render(self.w, self.theme, border, placeholder: ph, hint: hint)
-        if self.panel_shown() {
-            let room = self.h - lines.len() - below.len() - view.lines.len() - 1
-            let sv = settings.View {
-                editing: self.set_input,
-                text: self.ed.text(),
-                saved_key: self.saved_key,
-                path: commands.short_cwd("{self.b.home}/config.json", self.home_dir),
-            }
-            for l in settings.render(self.set_rows, self.set_sel, self.w, room, self.st, sv) {
-                lines.push(l)
-            }
-        }
         if route.hub_visible(self.asking.is_some(), self.review.is_some(), self.hub.open) {
             if let some(c) = self.b.controls() {
                 self.hub.sync(c, now)
@@ -968,6 +1067,7 @@ impl Ui {
     fn on_term(self, ev: term.Event) {
         match ev {
             Key(k) => {
+                self.modal_note = ""
                 if self.reflect_due > 0.0 {
                     self.reflect_due = time.now() + REFLECT_IDLE
                 }
@@ -2258,14 +2358,6 @@ impl Ui {
             && self.review.is_none()
             && self.menu.is_none()
             && self.set_key.is_empty()
-    }
-
-    /// The panel is on screen: also while a row is typed into.
-    fn panel_shown(self) -> bool {
-        return self.settings_open
-            && self.asking.is_none()
-            && self.menu.is_none()
-            && (self.set_key.is_empty() || self.set_input)
     }
 
     /// Reads config.json into the rows of the panel; `false` (with a notice) when it is unreadable.

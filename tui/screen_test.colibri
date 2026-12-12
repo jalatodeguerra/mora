@@ -334,3 +334,50 @@ test "repaint with a short history leaves blank padding above the live area" {
     term_feed(t, cap.frames[n])
     assert_eq(t.rows, ["h1", "h2", "h3", "", "", "", "box", "foot"])
 }
+
+test "a modal is drawn on the alternate screen and the main screen is not touched" {
+    let (s, cap) = setup(20, 5)
+    s.commit(["one", "two"])
+    s.draw(["live"], none)
+    let before = cap.frames.len()
+    s.draw_modal(["a modal", "second"], some((1, 3)))
+    assert(s.in_modal())
+    let f = cap.frames[before]
+    assert(f.contains("{E}[?1049h"))
+    assert(f.contains("a modal"))
+    assert(!f.contains("one"))
+    // an identical frame writes nothing
+    let n = cap.frames.len()
+    s.draw_modal(["a modal", "second"], some((1, 3)))
+    assert_eq(cap.frames.len(), n)
+    // a changed row rewrites only that row
+    s.draw_modal(["a modal", "third"], some((1, 3)))
+    assert(cap.frames[n].contains("third"))
+    assert(!cap.frames[n].contains("a modal"))
+    s.leave_modal()
+    assert(!s.in_modal())
+    assert(cap.frames[cap.frames.len() - 1].contains("{E}[?1049l"))
+}
+
+test "after leaving the modal the live area is drawn as before" {
+    let (s, cap) = setup(20, 5)
+    s.commit(["one"])
+    s.draw(["live"], some((0, 2)))
+    s.draw_modal(["m"], none)
+    s.leave_modal()
+    let n = cap.frames.len()
+    // the same live area: only the cursor comes back, no row is rewritten
+    s.draw(["live"], some((0, 2)))
+    assert_eq(cap.frames.len(), n + 1)
+    assert(!cap.frames[n].contains("live"))
+    assert(cap.frames[n].contains(SHOW))
+}
+
+test "clear_live leaves the alternate screen first" {
+    let (s, cap) = setup(20, 5)
+    s.draw(["live"], none)
+    s.draw_modal(["m"], none)
+    s.clear_live()
+    assert(cap.frames[cap.frames.len() - 1].starts_with("{E}[?1049l"))
+    assert(!s.in_modal())
+}

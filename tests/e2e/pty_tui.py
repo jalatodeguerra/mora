@@ -101,6 +101,8 @@ class VT:
         self.scrollback = []
         self.r = 0
         self.c = 0
+        self.saved = None  # the main screen while the alternate one is on
+        self.alt_seen = 0
 
     def feed(self, data):
         s = data.decode("utf-8", "replace")
@@ -115,7 +117,15 @@ class VT:
                 if m.re is self.CSI:
                     args, fin = m.group(1), m.group(3)
                     nums = [int(x) if x.isdigit() else 0 for x in args.lstrip("?").split(";")]
-                    if fin == "H":
+                    if args == "?1049" and fin in "hl":
+                        if fin == "h" and self.saved is None:
+                            self.saved = (self.rows, self.r, self.c)
+                            self.rows = [""] * self.h
+                            self.alt_seen += 1
+                        elif fin == "l" and self.saved is not None:
+                            self.rows, self.r, self.c = self.saved
+                            self.saved = None
+                    elif fin == "H":
                         self.r = min(max(nums[0] or 1, 1), self.h) - 1
                         self.c = (nums[1] if len(nums) > 1 and nums[1] else 1) - 1
                     elif fin == "K" and nums[0] == 2:
@@ -137,6 +147,9 @@ class VT:
             else:
                 self.rows[self.r] += ch
                 i += 1
+
+    def in_alt(self):
+        return self.saved is not None
 
     def text(self):
         return "\n".join(self.scrollback + self.rows)
@@ -805,7 +818,7 @@ vt.feed(t.buf)
 dump("settings, 12 rows", vt)
 rows_txt = "\n".join(vt.rows)
 check("a short terminal: the panel shows the selection and the key hint", "Show thinking" in rows_txt and "↑↓ move" in rows_txt, rows_txt)
-check("a short terminal: the editor and footer stay visible", "ctx" in vt.rows[-1] and "Ask mora" in "\n".join(vt.rows), repr(vt.rows))
+check("a short terminal: the modal fills the alternate screen", vt.in_alt() and len([r for r in vt.rows if r.strip()]) >= 8, repr(vt.rows))
 check("a short terminal: no row is wider than the terminal", all(len(r) <= 70 for r in vt.rows), repr(vt.rows))
 t.send("\x1b")
 t.send("\x04")
@@ -1520,5 +1533,64 @@ t.send("\x03")
 t.pump(0.5)
 t.send("\x04")
 t.finish()
+
+# --- /settings is a modal on the alternate screen: it takes no rows from the transcript -----
+mhome = tempfile.mkdtemp(prefix="mora-modal-")
+pid, fd = start(["--model", "mock/default", "--no-session"], {"MORA_HOME": mhome})
+t = Term(pid, fd)
+t.wait_for("coding agent")
+t.send("/hotkeys\r")
+t.wait_for("Alt+Up")
+t.pump(0.8)
+before = screen_of(t)
+t.send("/settings\r")
+check("the modal opens", t.wait_for("Reserve tokens"), tail(t))
+t.pump(0.5)
+vt = screen_of(t)
+check("the modal is on the alternate screen", vt.in_alt(), repr(vt.rows[:4]))
+box_top = next((k for k, r in enumerate(vt.rows) if "╭" in r), -1)
+check("the modal is a bordered box, centered", box_top >= 0 and vt.rows[box_top].index("╭") > 2 and "settings" in vt.rows[box_top + 1], repr(vt.rows[:6]))
+check("the modal has no editor box or footer of the main screen", not any("Ask mora" in r for r in vt.rows), repr(vt.rows))
+check("the modal shows the key hints", "Esc close" in "\n".join(vt.rows), repr(vt.rows))
+t.send("\x1b")
+t.pump(0.8)
+after = screen_of(t)
+check("closing leaves the alternate screen", not after.in_alt())
+check("the main screen is exactly as before the modal", after.rows == before.rows and after.scrollback == before.scrollback, repr(after.rows[-8:]) + " vs " + repr(before.rows[-8:]))
+# a shell job finishing while the modal is open commits only after it closed
+t.send("!sleep 1.2; echo SHELLDONE\r")
+t.pump(0.3)
+t.send("/settings\r")
+t.wait_for("Reserve tokens")
+t.pump(2.0)
+vt = screen_of(t)
+check("nothing committed while the modal is open reaches the alternate screen", vt.in_alt() and "SHELLDONE" not in "\n".join(vt.rows) and "SHELLDONE" not in "\n".join(vt.scrollback), repr(vt.rows))
+t.send("\x1b")
+t.pump(0.8)
+vt = screen_of(t)
+check("the item committed during the modal appears once after it closed", not vt.in_alt() and vt.text().count("SHELLDONE") >= 1, vt.text()[-400:])
+t.send("\x04")
+t.finish()
+
+# a question from the running agent takes the screen back from the modal, and the modal returns
+pid, fd = start(["--model", "mock/ask-single", "--no-session"], {"MORA_HOME": mhome})
+t = Term(pid, fd)
+t.wait_for("coding agent")
+t.send("ask me\r/settings\r")
+check("a permission/question prompt is visible while the settings were open", t.wait_for("Which database?"), tail(t))
+t.pump(0.6)
+vt = screen_of(t)
+check("the question is on the main screen, answerable", not vt.in_alt() and "Which database?" in "\n".join(vt.rows), repr(vt.rows))
+t.send("\r")
+t.pump(1.0)
+vt = screen_of(t)
+check("the modal comes back after the answer", vt.in_alt() and any("╭" in r for r in vt.rows), repr(vt.rows[:6]))
+t.send("\x1b")
+t.pump(0.6)
+vt = screen_of(t)
+check("closing shows the answer committed during the modal", not vt.in_alt() and "ask said:" in vt.text(), vt.text()[-400:])
+t.send("\x04")
+t.finish()
+
 
 sys.exit(0 if all(RESULTS) else 1)
