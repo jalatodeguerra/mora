@@ -66,6 +66,7 @@ $ colibri build . -o mora && ./mora -p "..."                      # one executab
 | `--no-memory` | no memory tools, no Memories hint, no saved notes, no reflection (see [Learning loop](#learning-loop)) |
 | `--advisor P/M`, `--advisor-every final\|turn\|tool_batch` | second model that reviews turns and injects guidance (also `advisor` in `config.json`) |
 | `--approval-model P/M` | model that judges tool calls in `smart` permission mode (also `approval.model` in `config.json`; default: the advisor model) |
+| `--approval-scope S` | `all` (default) or `asks`: whether the approval model reviews every tool call or only those that would ask you (`approval.scope`) |
 | `--vision-model P/M` | model that describes images for models that cannot see them (also `vision.model` in `config.json`; see Images) |
 | `--orchestrator`, `--planner P/M[,..]`, `--executor P/M[,..]`, `--no-orchestrator` | planner/executor mode: a strong model plans and reviews, a cheap one edits (also `orchestrator` in `config.json`; `--planner`/`--executor` imply `--orchestrator`; a missing one is `--model`) |
 | `--output-schema FILE` | print mode: the final answer must be one JSON value matching this JSON Schema file (see [Structured results](#structured-results)) |
@@ -236,7 +237,7 @@ nested objects), and the row shows a `saved` mark for a moment; held-down number
 once, 0.4 s after the last one. Unset rows show the default dimmed with `default`; the selected row's
 description is shown under the rows. The panel also opens while a run is going, and every change applies at once: the model,
 show thinking, compaction and the token numbers; and, from the agent's next model call (also within the run in progress),
-edit mode (the `read` and edit tools and the system prompt), routing, shell, the advisor and its schedule, the approval model, the vision model,
+edit mode (the `read` and edit tools and the system prompt), routing, shell, the advisor and its schedule, the approval model and scope, the vision model,
 the orchestrator with its planner and executor, and the roles (subagents, compaction summaries, the permission judge). The
 tool servers (MCP, LSP) and hooks are not restarted. Two exceptions say so in a notice: turning the orchestrator on or off
 while a run is going waits for the next run, and a setting that a command-line flag (`--edit-mode`, `--advisor`,
@@ -1420,7 +1421,7 @@ protected paths. `agent/permissions.colibri` (the engine), `permbash` (shell ana
 | `accept_edits` | allowed | inside the workspace allowed (not protected paths); `mkdir`, `touch`, `mv`, `cp` there too | as `default` | ask |
 | `plan` (also `read_only`) | allowed | denied: `read-only mode` | read-only commands only | denied (a `WebFetch(domain:...)` allow rule still lets the planner fetch) |
 | `bypass` | allowed | allowed, protected paths too | allowed | allowed |
-| `smart` | allowed | as `default`, but what would ask goes to the advisor model first | | |
+| `smart` | allowed | as `default`, but the approval model reviews every tool call first (see `approval.scope`): it approves, or escalates to you | | |
 
 *Workspace* is the working directory, the project root (git root) and `additional_directories`. A
 directory that is the home, `/` or above the home is never a workspace (started in `~`, nothing
@@ -1428,11 +1429,18 @@ counts as inside it: writes ask).
 `smart` needs a judge model: `--approval-model`, else `approval.model` (`"approval": {"model": "provider/model"}`, a
 role name works), else the advisor model (`--advisor`, `advisor.model`); ACP also falls back to the `smol` role. The
 approval model is only the judge: setting it does not switch the advisor's reviews on, and it can be set without an
-advisor. It is changed live in `/settings` (Approval model; `off` falls back to the advisor). The judge answers `ALLOW` (runs), `DENY`
-(refused, the model hears why) or `ASK` (you decide); an error or the 20 second timeout asks you, and
-with nobody to ask (print mode) denies. Without any judge model `smart` is `default`. Only the plain
-"needs your approval" asks go to the judge: a protected path, a path outside the workspace, a path that
-cannot be told in advance, a rule that asks, a hook's ask and an unanalysable command always ask you
+advisor. It is changed live in `/settings` (Approval model; `off` falls back to the advisor). The judge only
+approves or escalates: `ALLOW` runs the call; `DENY`, `ASK`, an error or the 20 second timeout ask you with the
+normal permission question, and the question says why ("approval model: ..."). With nobody to ask (print mode) an
+escalated call is denied. Without any judge model `smart` is `default`.
+
+`approval.scope` (`--approval-scope`, `/settings` Approval scope) says which calls the judge reviews:
+`all` (default) puts every tool call to it before it runs, `asks` only the calls that would ask you.
+Under `all` these never reach it: calls a rule of yours allows (an allow rule, or "yes, this session" /
+"yes, always"), the tools with no effect outside the conversation (`todo`, `ask_user`, `handoff`,
+`ask_planner`, `bash_output`, `memory_search`, `session_search`), and calls a deny rule refuses (denied
+without asking). Only the plain "needs your approval" asks go to the judge: a protected path, a path outside the
+workspace, a path that cannot be told in advance, a rule that asks, a hook's ask and an unanalysable command always ask you
 (print mode: denied). The judge is shown the whole call (the command, the full content or edit) as one
 JSON string between random marker lines, told it is untrusted data, and answers `ASK` for a call longer
 than 12000 characters (it is never shown a cut call). The judge stops when the turn is cancelled (ACP too).

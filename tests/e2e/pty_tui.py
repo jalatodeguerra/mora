@@ -712,6 +712,7 @@ check("Esc returns to the panel with the same row selected", "▌ Advisor model"
 t.send("\x1b[B")
 t.send("\x1b[B")
 t.send("\x1b[B")
+t.send("\x1b[B")
 time.sleep(0.2)
 t.send(" ")
 c = wait_cfg(scfg, lambda c: c.get("orchestrator") == {"enabled": True})
@@ -796,7 +797,7 @@ t.send("/settings")
 time.sleep(0.2)
 t.send("\r")
 t.wait_for("settings")
-for _ in range(20):
+for _ in range(21):
     t.send("\x1b[B")
 t.pump(0.8)
 vt = VT(12)

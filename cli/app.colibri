@@ -208,6 +208,10 @@ pub fn make_parser() -> args.Parser {
         help: "provider/model that judges tool calls in smart permission mode (config.json: approval.model; default: the advisor model)",
     )
     p.option(
+        "approval-scope",
+        help: "which tool calls the approval model reviews in smart mode: all (default) or asks, only those that would ask you (config.json: approval.scope)",
+    )
+    p.option(
         "vision-model",
         help: "provider/model that describes images for models that cannot see them (config.json: vision.model)",
     )
@@ -681,6 +685,10 @@ pub fn run(front: fn(Wiring) -> int) -> int {
             ok(a)  => a
             err(e) => return fail("{e}")
         }
+        let approval_scope_cfg = match approval_scope(parsed, cfg) {
+            ok(a)  => a
+            err(e) => return fail("{e}")
+        }
         let orch = match orchestrator_settings(parsed, cfg, models) {
             ok(o)  => o
             err(e) => return fail("{e}")
@@ -720,6 +728,7 @@ pub fn run(front: fn(Wiring) -> int) -> int {
                 sandbox: sb,
                 advisor: advisor_cfg,
                 approval: approval_cfg,
+                approval_scope: approval_scope_cfg,
                 roles: cfg.roles,
                 vision: match vision_settings(parsed, cfg, reg) {
                     ok(v)  => v
@@ -1340,6 +1349,7 @@ fn overrides_of(parsed: args.Parsed) -> Map[str, str] {
         ("advisor.model", "advisor"),
         ("advisor.every", "advisor-every"),
         ("approval.model", "approval-model"),
+        ("approval.scope", "approval-scope"),
         ("vision.model", "vision-model"),
         ("orchestrator.planner", "planner"),
         ("orchestrator.executor", "executor"),
@@ -1400,6 +1410,8 @@ pub class Built {
     /// The model of the permission judge (`smart` mode: the approval model, else the advisor),
     /// shared with it.
     judge: List[advisor.Settings?]
+    /// `approval.scope` in force (`all` or `asks`), shared with the permission hooks.
+    scope: List[str]
     /// The `task` tool (none with `--subagent-depth 0`): `/review` derives its reviewer from it.
     task: task_tool.TaskTool?
     /// MCP servers started for this session, and project servers the trust gate kept out.
@@ -1529,6 +1541,7 @@ impl Built {
         let models = live.models()
         let advisor_cfg = advisor_settings(self.parsed, c)?
         let approval_cfg = approval_settings(self.parsed, c)?
+        let scope = approval_scope(self.parsed, c)?
         let vision_cfg = vision_settings(self.parsed, c, self.registry)?
         let mut orch = orchestrator_settings(self.parsed, c, models)?
         if let some(n) = orch {
@@ -1558,6 +1571,7 @@ impl Built {
         self.agent_cfg.orchestrator = orch
         self.agent_cfg.advisor = advisor_cfg
         self.judge[0] = approval_cfg
+        self.scope[0] = scope
         live.set_advisor(advisor_cfg)
         let applied = live.reconfigure(
             loop.Reconfig {
@@ -1761,6 +1775,7 @@ pub fn build(
     // asks the approval model (else the advisor) that is in force when the call comes
     // (`/settings` may change it)
     let judge_cell: List[advisor.Settings?] = [approval_cfg]
+    let scope_cell: List[str] = [approval_scope(parsed, cfg)?]
     let perm_judge: permhooks.Judge? = some(
         permhooks.LiveJudge {
             backend: provider.RegistryBackend { registry: reg },
@@ -1777,6 +1792,7 @@ pub fn build(
         perm_judge,
         fn(m) { io.eprintln(m) },
     )?
+    perms.hooks.scope = scope_cell
     for w in perms.warnings {
         io.eprintln("mora: warning: permissions: {w}")
     }
@@ -1868,6 +1884,7 @@ pub fn build(
         memory_section: memory_section,
         preset: tools_preset_of(parsed, cfg),
         judge: judge_cell,
+        scope: scope_cell,
         task: task_found,
         mcp_started: mcp_clients.len(),
         mcp_blocked: mcp_blocked,
@@ -1972,6 +1989,17 @@ pub fn approval_settings(parsed: args.Parsed, cfg: config.Config) -> Result[advi
     let spec = roles.expand(cfg.roles, raw)?
     let model = parse_models(spec).map_err(fn(e) => error("--approval-model: {e.message()}"))?[0]
     return ok(some(advisor.Settings { model: model }))
+}
+
+/// Which calls the approval model reviews in `smart` mode: `--approval-scope`, then
+/// `approval.scope`, else `all`.
+pub fn approval_scope(parsed: args.Parsed, cfg: config.Config) -> Result[str] {
+    let raw = parsed.option("approval-scope") or cfg.approval_scope or return ok("all")
+    let v = raw.trim().to_lower()
+    if v != "all" && v != "asks" {
+        return err("approval scope `{raw}`: use all or asks")
+    }
+    return ok(v)
 }
 
 /// The vision settings: `--vision-model` then `vision.model` of the config, the `vision.models`
@@ -2339,6 +2367,17 @@ test "advisor settings: flag beats config, schedule is checked" {
         ).is_err(),
     )
     assert(advisor_settings(none_given, config.Config {}).expect("ok").is_none())
+}
+
+test "approval scope: flag, then config, else all" {
+    let p = make_parser()
+    let none_given = p.parse(["mora"]).expect("parses")
+    assert_eq(approval_scope(none_given, config.Config {}).expect("ok"), "all")
+    let cfg = config.parse(r#"{"approval":{"scope":"asks"}}"#).expect("parses")
+    assert_eq(approval_scope(none_given, cfg).expect("ok"), "asks")
+    let flagged = p.parse(["mora", "--approval-scope", "all"]).expect("parses")
+    assert_eq(approval_scope(flagged, cfg).expect("ok"), "all")
+    assert(approval_scope(p.parse(["mora", "--approval-scope", "x"]).expect("parses"), cfg).is_err())
 }
 
 test "approval settings: approval model, then the advisor, else none" {
