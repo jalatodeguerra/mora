@@ -283,6 +283,19 @@ class Handler(BaseHTTPRequestHandler):
             self.sse_start()
             self.emit_text(wire, [f"{model} answers (user messages: {users})"], usage=True)
             return self.sse_end()
+        if model == "multicall" and wire == "openai":
+            # one message with a short update and three parallel calls (the last one fails)
+            self.sse_start()
+            if tool_text is None:
+                self.sse({"choices": [{"delta": {"content": "Checking. "}}]})
+                for i, path in enumerate(["hello.txt", "hello.txt", "missing-file.txt"]):
+                    self.sse({"choices": [{"delta": {"tool_calls": [{"index": i, "id": f"call_m{i}", "type": "function", "function": {"name": "read", "arguments": json.dumps({"path": path})}}]}}]})
+                self.sse({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]})
+                self.sse({"choices": [], "usage": {"prompt_tokens": 10, "completion_tokens": 3}})
+                self.sse("[DONE]")
+            else:
+                self.emit_text(wire, ["multi done"], usage=True)
+            return self.sse_end()
         if model in ("pystate", "pybridge", "pyrefuse") and wire == "openai":
             # python tool: state across two cells; a bridged read; a bridged read refused by a deny rule
             n = dump.count('"role": "tool"')

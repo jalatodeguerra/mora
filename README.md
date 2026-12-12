@@ -214,7 +214,7 @@ an unknown `/name` is sent unchanged. `mora config` lists everything that was di
 Other sections: `web_search` (see [web_search tool](#web_search-tool)), `web_fetch` (`allow_private`, `sites`, see [web_fetch tool](#web_fetch-tool)),
 `sandbox` (see [Sandbox](#sandbox)), `python` (see [Python kernel](#python-kernel-python-tool)), `env` (see [Secrets in child processes](#secrets-in-child-processes-and-redaction)), `notify`
 and `pricing` (see [Notify and usage](#notify-and-usage)), `lsp`, `models` (see [Model roles](#model-roles)), `advisor`, `review` (`{"model": "p/m"}`, see [Review](#review)), `vision`,
-`orchestrator`, `compaction`, `permissions` (see [Permissions](#permissions)). `tui` (`show_thinking`, `diff_preview`: see [Interactive mode](#interactive-mode)).
+`orchestrator`, `compaction`, `permissions` (see [Permissions](#permissions)). `tui` (`show_thinking`, `diff_preview`, `group_tools`: see [Interactive mode](#interactive-mode)).
 
 `/provider` in the interactive UI edits this file for you: pick a provider and a model (saved as
 `default_model`), or add a custom provider with a short form (id, wire, base URL, the *name* of the
@@ -354,9 +354,21 @@ only the status line above the input box shows it.
 | Up / Down, PageUp / PageDown, Home / End | in a menu or picker: move the selection (Home / End only in pickers, they keep moving the cursor in the `/` and `@` menus); typing filters (fuzzy), Enter picks, Esc closes |
 | Ctrl+P, Alt+P | switch the model: next / previous of the ring (the default role's chain, then the models you used recently in this project; kept in `$MORA_HOME/state/model_mru.json`, five per project, the 50 most recently used projects). A hint line shows the new model. Shift+Ctrl+P is not distinguishable from Ctrl+P on most terminals, so Alt+P goes back (a terminal with Kitty keys also sends Shift+Ctrl+P as "back"). Also during a run: the next model call uses it |
 | Ctrl+T | show/hide thinking (committed in full for later turns) |
+| Ctrl+O | details of the tool calls: a modal on the alternate screen with the latest group (each call with its target, summary, first result lines and diff; the running group updates live); Left/Right step to earlier groups, Up/Down/PageUp/PageDown scroll, Esc or Ctrl+O closes. A question still takes the screen |
 | Ctrl+G, `/editor` | edit the message in `$VISUAL`, else `$EDITOR`, else `vi` (`notepad` on Windows); the text comes back into the input box when the editor exits 0 (refused in panels, questions, while typing an API key and while a run, `!cmd` or /compact is in progress) |
 | Ctrl+Z | suspend mora like a shell job (`fg` continues, and the screen is repainted); not available on Windows |
 | Ctrl+A/E, Alt+B/F, Ctrl+W, Ctrl+U/K, Alt+Backspace | editing |
+
+Tool groups: a run of consecutive tool calls (several calls of one message, or calls over several turns with
+no text, thinking, user or steering message, or notice in between; `[approval]` lines are printed at once and
+so appear above the group) is one group. While it runs the live area shows one line
+(`◆ 3 tools · read ×2, bash   3/3 done   4s`) above the usual running line; when it ends (text arrives, the
+turn ends, the run ends or is aborted) one line is committed: `◆ 5 tools · read ×3, edit, bash   ✗ 1 failed   12s`
+(tool count, breakdown by name in order of first use, failures in the error colour, first start to last end),
+followed by each failed call on its own line and the diff previews of the successful edits (the first 3, 6 changed
+lines each, then `… N more edits`; `tui.diff_preview: false` drops them). A batch of one call is committed as the
+single line described above, unchanged. Ctrl+O shows everything. `tui.group_tools: false` in `config.json` (or the
+Group tool calls row of `/settings`, applied at once) goes back to one line per call, committed as it finishes.
 
 Edit previews: when `write`, `edit`, `hashline_edit` or `resolve_conflict` finish, the committed line is
 followed by a compact diff of what changed (the file's own diff, not the arguments): `╭─ path  +N −M`, the
