@@ -330,3 +330,31 @@ test "the skill question: Do not save is last, the project is offered only when 
     )
     assert_eq(reflect.skill_pick(asking.Answer.Text(text: "x")), "")
 }
+
+test "an empty answer cut by the output limit is asked again with a larger budget" {
+    let ok_text = r#"{"add":[],"update":[],"forget":[]}"#
+    let mut cut = testkit.reply("")
+    cut.stop = types.StopReason.Length
+    let b = testkit.Scripted {
+        steps: [testkit.Step.Reply(msg: cut), testkit.Step.Reply(msg: testkit.reply(ok_text))],
+    }
+    let out = reflect.reflect(reflector(b, [model("p/m")]), convo(), []).expect("retried")
+    assert(out.proposal.is_empty())
+    assert_eq(b.requests.len(), 2)
+    assert(b.requests[1].max_tokens.expect("set") > b.requests[0].max_tokens.expect("set"))
+    // the retry asks the same question: no empty assistant turn is sent back
+    assert_eq(b.requests[1].messages.len(), 1)
+}
+
+test "an empty answer is not echoed back in the follow-up" {
+    let ok_text = r#"{"add":[],"update":[],"forget":[]}"#
+    let b = testkit.Scripted {
+        steps: [
+            testkit.Step.Reply(msg: testkit.reply("")),
+            testkit.Step.Reply(msg: testkit.reply(ok_text)),
+        ],
+    }
+    let out = reflect.reflect(reflector(b, [model("p/m")]), convo(), []).expect("retried")
+    assert(out.proposal.is_empty())
+    assert_eq(b.requests[1].messages.len(), 1)
+}

@@ -445,8 +445,32 @@ pub fn pick_models(role_map: Map[str, str], current: List[types.ModelRef]) -> Li
 
 const SYSTEM = "You maintain the long-term memory of a coding assistant. Reply with JSON only."
 
-/// One call: the text of the answer, its usage and the model.
+/// Output budget of a reflection call. A reasoning model spends part of it thinking before it
+/// writes the JSON, so it is well above what the answer itself needs.
+const MAX_TOKENS = 8192
+
+/// The budget of the retry after an answer that came back empty because the output limit was
+/// reached (the model thought until the limit and wrote nothing).
+const MAX_TOKENS_RETRY = 24576
+
+/// One call: the text of the answer, its usage and the model. An empty answer cut by the output
+/// limit is asked again once with a larger budget.
 fn ask(r: Reflector, messages: List[types.Message]) -> Result[(str, types.Usage, str)] {
+    let (text, u, model, cut) = ask_with(r, messages, MAX_TOKENS)?
+    if !(cut && text.trim().is_empty()) {
+        return ok((text, u, model))
+    }
+    let (text2, u2, model2, _) = ask_with(r, messages, MAX_TOKENS_RETRY)?
+    return ok((text2, u + u2, model2))
+}
+
+/// One call with `max_tokens`: the answer, its usage, the model and whether the output limit
+/// cut it.
+fn ask_with(
+    r: Reflector,
+    messages: List[types.Message],
+    max_tokens: int,
+) -> Result[(str, types.Usage, str, bool)] {
     let mut last: Error = error("no model configured")
     for model in r.models {
         let mut attempt = 0
@@ -456,7 +480,7 @@ fn ask(r: Reflector, messages: List[types.Message]) -> Result[(str, types.Usage,
                 system: SYSTEM,
                 messages: messages,
                 tools: [],
-                max_tokens: some(2048),
+                max_tokens: some(max_tokens),
                 session_id: r.session_id,
                 effort: r.effort,
             }
@@ -469,7 +493,7 @@ fn ask(r: Reflector, messages: List[types.Message]) -> Result[(str, types.Usage,
                         last = error(m.error or "model error")
                         break
                     }
-                    return ok((m.text, m.usage, m.model))
+                    return ok((m.text, m.usage, m.model, m.stop == types.StopReason.Length))
                 }
                 err(e) => {
                     if r.abort.is_aborted() {
@@ -509,10 +533,12 @@ pub fn reflect(
     if let some(v) = v1 {
         return ok(Outcome { proposal: parse(v, existing, r.redactor), usage: u1, model: model })
     }
-    convo.push(
-        types.Message.Assistant(msg: types.AssistantMessage { text: answer }),
-    )
-    convo.push(types.Message.user(structured.followup(errs)))
+    if !answer.trim().is_empty() {
+        convo.push(
+            types.Message.Assistant(msg: types.AssistantMessage { text: answer }),
+        )
+        convo.push(types.Message.user(structured.followup(errs)))
+    }
     let (again, u2, model2) = ask(r, convo)?
     let (v2, errs2) = structured.check_answer(sch, again)
     let v = v2 or {
