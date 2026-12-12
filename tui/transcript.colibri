@@ -55,6 +55,8 @@ pub class ToolRec {
     pub diff: str = ""
     /// Whether the committed line is followed by a preview of `diff` (`tui.diff_preview`).
     pub preview: bool = false
+    /// Already committed to the scrollback (alone or inside a group line).
+    pub shown: bool = false
 }
 
 /// A running subagent.
@@ -75,8 +77,11 @@ pub enum Item {
     Steer(text: str)
     /// `expanded`: show the text instead of one collapsed line.
     Thinking(text: str, secs: int, expanded: bool)
-    /// Finished tool calls: one call per item (rendered one line each).
+    /// One finished tool call, one line (a lone call of a batch, or any call with grouping off).
     Tools(tools: List[ToolRec])
+    /// A run of two or more finished calls collapsed to one line (counts, names, failures,
+    /// duration), followed by the failed calls and the diffs of the edits (`tui.group_tools`).
+    Group(tools: List[ToolRec])
     /// The expanded details of finished tool calls (Ctrl+O).
     Details(tools: List[ToolRec])
     /// Answer text; the first `skip` blocks were already committed with `drain_stable`.
@@ -92,11 +97,17 @@ pub enum Item {
 
 /// The live state: the open tool group, streaming thinking and answer, running subagents.
 pub class Live {
-    /// The records of the current batch of tool calls, finished ones included (each finished
-    /// call was already committed as its own line; the records stay for Ctrl+O).
+    /// The records of the current batch of tool calls, finished ones included. A batch is a run
+    /// of calls not interrupted by answer text, thinking, a user or steering message or a
+    /// notice; with `group_tools` the finished calls wait here and are committed together when
+    /// the batch closes, else each is committed the moment it finishes.
     pub group: List[ToolRec] = []
     /// The records of the last closed batch.
     pub last: List[ToolRec] = []
+    /// The recent closed batches, oldest first (`MAX_CLOSED`), for the Ctrl+O details.
+    pub closed: List[List[ToolRec]] = []
+    /// Collapse a run of 2+ calls into one line (`tui.group_tools`).
+    pub group_tools: bool = true
     pub thinking: str = ""
     pub think_start: float = 0.0
     pub text: str = ""
@@ -322,31 +333,59 @@ fn find_rec(live: Live, id: str) -> ToolRec? {
     return none
 }
 
-/// Moves the finished calls of the group to `last`. Calls still being written or run stay (their
-/// `ToolEnd` commits them) unless the run is over (`final`): then they are committed as
-/// interrupted, so every call is committed exactly once.
+/// Closed batches kept for the Ctrl+O details.
+const MAX_CLOSED = 30
+
+fn is_open(r: ToolRec) -> bool => r.status == Status.Pending || r.status == Status.Running
+
+/// Closes the batch: the finished calls not yet committed go to the scrollback (one `Group` line
+/// for two or more with grouping on, else one line each) and join `closed`. Calls still being
+/// written or run stay (with grouping on the whole batch waits for them) unless the run is over
+/// (`final`): then they are committed as interrupted, so every call is committed exactly once.
 fn close_group(live: Live, out: List[Item], final: bool) {
     if live.group.is_empty() {
         return
     }
-    let open = fn(r: ToolRec) => r.status == Status.Pending || r.status == Status.Running
     if final {
         for r in live.group {
-            if open(r) {
+            if is_open(r) {
                 r.status = Status.Failed
                 r.summary = "interrupted"
-                out.push(Item.Tools(tools: [r]))
             }
         }
-        live.last = live.group
-        live.group = []
+    } else if live.group_tools && live.group.any(is_open) {
         return
     }
-    let done = live.group.filter(fn(r) => !open(r))
-    if !done.is_empty() {
-        live.last = done
-        live.group = live.group.filter(open)
+    let done = live.group.filter(fn(r) => !is_open(r))
+    if done.is_empty() {
+        return
     }
+    let fresh = done.filter(fn(r) => !r.shown)
+    if live.group_tools && fresh.len() > 1 {
+        out.push(Item.Group(tools: fresh))
+    } else {
+        for r in fresh {
+            out.push(Item.Tools(tools: [r]))
+        }
+    }
+    for r in fresh {
+        r.shown = true
+    }
+    live.last = done
+    live.closed.push(done)
+    if live.closed.len() > MAX_CLOSED {
+        live.closed = live.closed[live.closed.len() - MAX_CLOSED..]
+    }
+    live.group = if final { [] } else { live.group.filter(is_open) }
+}
+
+/// The batches Ctrl+O can show, oldest first: the closed ones and the open one.
+pub fn batches(live: Live) -> List[List[ToolRec]] {
+    let out: List[List[ToolRec]] = live.closed.clone()
+    if !live.group.is_empty() {
+        out.push(live.group)
+    }
+    return out
 }
 
 fn close_thinking(live: Live, now: float, out: List[Item]) {
@@ -511,9 +550,12 @@ pub fn apply(live: Live, ev: events.Event, now: float) -> List[Item] {
             r.diff = res.diff
             r.preview = live.diff_preview
             r.tail = ""
-            // committed as its own line the moment it finishes (the loop reports results in call order, so lines appear in call order
-            // when the parallel unit ends)
-            out.push(Item.Tools(tools: [r]))
+            if !live.group_tools {
+                // committed as its own line the moment it finishes (the loop reports results in
+                // call order, so lines appear in call order when the parallel unit ends)
+                r.shown = true
+                out.push(Item.Tools(tools: [r]))
+            }
         }
         ToolProgress(id, text) => {
             if let some(r) = find_rec(live, id) {
@@ -747,7 +789,7 @@ fn counts(tools: List[ToolRec]) -> (int, int) {
     return (good, bad)
 }
 
-/// `read ×2 · bash` in order of first use.
+/// `read ×2, bash` in order of first use.
 fn names_of(tools: List[ToolRec]) -> str {
     let order: List[str] = []
     let n = Map[str, int]()
@@ -757,7 +799,7 @@ fn names_of(tools: List[ToolRec]) -> str {
         }
         n[r.name] = n.get_or(r.name, 0) + 1
     }
-    return order.map(fn(x) => if n[x] > 1 { "{x} ×{n[x]}" } else { x }).join(" · ")
+    return order.map(fn(x) => if n[x] > 1 { "{x} ×{n[x]}" } else { x }).join(", ")
 }
 
 fn status_mark(st: viewkit.Style, s: Status) -> str {
@@ -809,8 +851,36 @@ fn with_key_hint(st: viewkit.Style, line: str, w: int, key: str) -> str {
     return "{line}{viewkit.spaces(room + 2)}{viewkit.paint(st, viewkit.Tone.Faint, key)}"
 }
 
-/// Header of the expanded details: `◆ 3 tools  read ×2 · bash   ✗ 1 failed  ✓ 2`.
-fn group_header(st: viewkit.Style, tools: List[ToolRec], w: int) -> str {
+/// Seconds from the first call's start to the last one's end (`now` stands in for a call that
+/// has not ended).
+fn span_of(tools: List[ToolRec], now: float) -> float {
+    let mut from = 0.0
+    let mut to = 0.0
+    for r in tools {
+        if r.started > 0.0 && (from == 0.0 || r.started < from) {
+            from = r.started
+        }
+        let end = if is_open(r) { now } else { r.ended }
+        if end > to {
+            to = end
+        }
+    }
+    return if from > 0.0 && to > from { to - from } else { 0.0 }
+}
+
+/// The key that opens the tool details, shown faint at the right end of a group line.
+pub const DETAILS_HINT = "ctrl+o"
+
+/// `◆ 5 tools · read ×3, edit, bash   ✗ 1 failed   12s`, the faint `hint` flush right when there
+/// is room. `done` (while the group runs): `3/5 done` takes the place of the plain count.
+fn group_header(
+    st: viewkit.Style,
+    tools: List[ToolRec],
+    secs: float,
+    done: bool,
+    hint: str,
+    w: int,
+) -> str {
     let lead = "{viewkit.paint(st, viewkit.Tone.Accent, "◆")} "
     let (good, bad) = counts(tools)
     let parts_plain: List[str] = []
@@ -819,19 +889,25 @@ fn group_header(st: viewkit.Style, tools: List[ToolRec], w: int) -> str {
         parts_plain.push("✗ {bad} failed")
         parts.push(viewkit.paint(st, viewkit.Tone.Err, "✗ {bad} failed"))
     }
-    if good > 0 {
-        parts_plain.push("✓ {good}")
-        parts.push(viewkit.paint(st, viewkit.Tone.Ok, "✓ {good}"))
+    if done {
+        let t = "{good + bad}/{tools.len()} done"
+        parts_plain.push(t)
+        parts.push(viewkit.paint(st, viewkit.Tone.Dim, t))
     }
-    let right_plain = parts_plain.join("  ")
-    let right = parts.join("  ")
+    if secs >= 0.5 {
+        parts_plain.push(viewkit.dur(secs))
+        parts.push(viewkit.paint(st, viewkit.Tone.Dim, viewkit.dur(secs)))
+    }
+    let right_plain = parts_plain.join("   ")
+    let right = parts.join("   ")
     let count = "{tools.len()} tool{if tools.len() == 1 { "" } else { "s" }}"
-    let room = w - 2 - count.len() - viewkit.width(right_plain) - 5
+    let hint_room = if hint.is_empty() { 0 } else { hint.len() + 2 }
+    let room = w - 2 - count.len() - 3 - viewkit.width(right_plain) - 3 - hint_room
     let names = viewkit.fit(names_of(tools), room.max(0))
-    let nm = if names.is_empty() { "" } else { "  {viewkit.paint(st, viewkit.Tone.Dim, names)}" }
+    let nm = if names.is_empty() { "" } else { " · {viewkit.paint(st, viewkit.Tone.Dim, names)}" }
     let left = "{lead}{count}{nm}"
     let line = if right_plain.is_empty() { left } else { "{left}   {right}" }
-    return line
+    return if hint.is_empty() { line } else { with_key_hint(st, line, w, hint) }
 }
 
 /// One row of an edit: added or removed, its text, and the line number (0 when unknown).
@@ -954,9 +1030,51 @@ fn tool_lines(tools: List[ToolRec], w: int, st: viewkit.Style) -> List[str] {
 /// Changed lines shown under a finished edit before `… N more`.
 pub const PREVIEW_ROWS = 8
 
-/// A batch expanded (header, one line per tool, diffs, errors): what Ctrl+O prints.
-pub fn render_group(tools: List[ToolRec], w: int, st: viewkit.Style) -> List[str] {
-    let out: List[str] = [group_header(st, tools, w)]
+/// Changed lines of each diff preview under a group line, and how many previews it gets.
+const GROUP_PREVIEW_ROWS = 6
+const GROUP_PREVIEWS = 3
+
+/// A committed group: the group line, then each failed call on its own line (what failed,
+/// `✗ bash npm test   exit 1 · ...`), then the diffs of the successful edits (the first
+/// `GROUP_PREVIEWS`, `GROUP_PREVIEW_ROWS` rows each; `tui.diff_preview` off: none).
+fn group_lines(tools: List[ToolRec], w: int, st: viewkit.Style) -> List[str] {
+    let out: List[str] = [group_header(st, tools, span_of(tools, 0.0), false, DETAILS_HINT, w)]
+    for r in tools {
+        if r.status == Status.Failed {
+            let (plain, styled) = tool_right(st, r, (w / 2).max(10))
+            out.push(lr(st, "  {status_mark(st, r.status)} ", r.name, r.target, plain, styled, w))
+        }
+    }
+    let mut shown = 0
+    let mut more = 0
+    for r in tools {
+        if r.preview && r.status == Status.Ok && !r.diff.is_empty() {
+            if shown < GROUP_PREVIEWS {
+                for l in diff_lines(st, r, w, GROUP_PREVIEW_ROWS) {
+                    out.push(l)
+                }
+                shown += 1
+            } else {
+                more += 1
+            }
+        }
+    }
+    if more > 0 {
+        out.push(
+            viewkit.paint(
+                st,
+                viewkit.Tone.Dim,
+                "  … {more} more edit{if more == 1 { "" } else { "s" }}, ctrl+o for the diffs",
+            ),
+        )
+    }
+    return out
+}
+
+/// A batch expanded (header, one line per call with its result lines or diff): what Ctrl+O
+/// shows. `now` times a call that is still running.
+pub fn render_group(tools: List[ToolRec], w: int, st: viewkit.Style, now: float) -> List[str] {
+    let out: List[str] = [group_header(st, tools, span_of(tools, now), false, "", w)]
     for r in tools {
         let lead = "  {status_mark(st, r.status)} "
         let (plain, styled) = tool_right(st, r, (w / 2).max(10))
@@ -966,13 +1084,25 @@ pub fn render_group(tools: List[ToolRec], w: int, st: viewkit.Style) -> List[str
             for l in r.result {
                 if !l.trim().is_empty() && shown < 3 {
                     out.push(
-                        "      {viewkit.paint(st, viewkit.Tone.Err, viewkit.fit(l.trim_end(), w - 6))}",
+                        "      {viewkit.paint(st, viewkit.Tone.Err, viewkit.fit(l.trim_end().replace("\t", "    "), w - 6))}",
                     )
                     shown += 1
                 }
             }
         } else {
-            for l in diff_lines(st, r, w, 12) {
+            let diff = diff_lines(st, r, w, 12)
+            if diff.is_empty() {
+                let mut shown = 0
+                for l in r.result {
+                    if !l.trim().is_empty() && shown < 3 {
+                        out.push(
+                            "      {viewkit.paint(st, viewkit.Tone.Dim, viewkit.fit(l.trim_end().replace("\t", "    "), w - 6))}",
+                        )
+                        shown += 1
+                    }
+                }
+            }
+            for l in diff {
                 out.push(l)
             }
         }
@@ -1088,7 +1218,8 @@ pub fn render_item(item: Item, w: int, st: viewkit.Style) -> List[str] {
             }
         }
         Tools(tools)          => tool_lines(tools, w, st)
-        Details(tools)        => render_group(tools, w, st)
+        Group(tools)          => group_lines(tools, w, st)
+        Details(tools)        => render_group(tools, w, st, 0.0)
         Assistant(text, skip) => markdown.render_from(text, w, st, skip)
         Notice(level, text) => {
             let tone = tone_of(level)
@@ -1157,8 +1288,17 @@ pub const LIVE_TEXT_MAX = 30
 pub fn render_live(live: Live, w: int, st: viewkit.Style, frame: int, now: float) -> List[str] {
     let out: List[str] = []
     let spin = viewkit.paint(st, viewkit.Tone.Accent, viewkit.spinner(frame))
-    // finished calls are already in the scrollback; the running one is the status line below,
-    // here only its live output tail
+    // with grouping: the open batch as one line (a lone finished call shows as its own line);
+    // the running call is the status line below, here only its live output tail
+    if live.group_tools {
+        if live.group.len() > 1 {
+            out.push(
+                group_header(st, live.group, span_of(live.group, now), true, DETAILS_HINT, w),
+            )
+        } else if live.group.len() == 1 && !is_open(live.group[0]) {
+            out.push(tool_lines([live.group[0]], w, st)[0])
+        }
+    }
     if let some(r) = active_tool(live) {
         if r.status == Status.Running && !r.tail.is_empty() {
             for l in tail_lines(st, r.tail, w) {

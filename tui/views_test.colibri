@@ -223,6 +223,7 @@ fn tools_of(items: List[transcript.Item], i: int) -> List[transcript.ToolRec] {
 
 test "grouping: consecutive tools form one group, text and steer close it" {
     let live = transcript.Live.new()
+    live.group_tools = false
     let all: List[transcript.Item] = []
     let add = fn(xs: List[transcript.Item]) {
         for x in xs {
@@ -348,6 +349,8 @@ test "summaries per tool kind and failed counts" {
     )
 
     let live = transcript.Live.new()
+
+    live.group_tools = false
     let _ = run_tool(live, "1", "read", r#"{"path":"a"}"#, tool.ToolResult.text("1:a|x"), 0.0)
     let _ = run_tool(
         live,
@@ -362,12 +365,12 @@ test "summaries per tool kind and failed counts" {
     assert_eq(live.last.len(), 3)
     // no collapsed group line any more; the details header keeps the counts
     let head = plain(transcript.render_item(transcript.Item.Details(tools: live.last), 80, ST))
-    assert(head[0].starts_with("◆ 3 tools  read ×2 · bash   ✗ 1 failed  ✓ 2"))
-    assert_eq(viewkit.width(head[0].trim_end()), viewkit.width(head[0].trim_end()))
+    assert(head[0].starts_with("◆ 3 tools · read ×2, bash   ✗ 1 failed"))
 }
 
 test "each finished call is its own committed line: ok, failed, edit summary" {
     let live = transcript.Live.new()
+    live.group_tools = false
     let a = run_tool(
         live,
         "1",
@@ -407,6 +410,7 @@ test "each finished call is its own committed line: ok, failed, edit summary" {
 
 test "each result is committed as its ToolEnd arrives" {
     let live = transcript.Live.new()
+    live.group_tools = false
     let _ = transcript.apply(live, events.Event.AgentStart, 0.0)
     let c1 = call("1", "read", r#"{"path":"a"}"#)
     let c2 = call("2", "read", r#"{"path":"b"}"#)
@@ -516,6 +520,7 @@ test "thinking: collapsed line and expanded text" {
 
 test "live area: running group, subagents, thinking and answer tail" {
     let live = transcript.Live.new()
+    live.group_tools = false
     let _ = transcript.apply(live, events.Event.AgentStart, 0.0)
     let _ = run_tool(live, "1", "read", r#"{"path":"a"}"#, tool.ToolResult.text("x"), 1.0)
     let _ = transcript.apply(
@@ -559,9 +564,12 @@ test "live area: running group, subagents, thinking and answer tail" {
     assert_eq(live.subs.len(), 0)
 
     let l3 = transcript.Live.new()
+
+    l3.group_tools = false
     let _ = transcript.apply(l3, events.Event.ThinkingDelta(text: "pondering"), 0.0)
     assert_eq(plain(transcript.render_live(l3, 40, ST, 0, 1.0)), ["∴ pondering"])
     let l4 = transcript.Live.new()
+    l4.group_tools = false
     let _ = transcript.apply(l4, events.Event.TextDelta(text: "Para one.\n\nPara two\n"), 0.0)
     let d = transcript.drain_stable(l4, 40, ST)
     assert_eq(plain(d), ["Para one."])
@@ -719,6 +727,7 @@ test "an aborted run commits the partly streamed answer before the notice" {
 
 test "hashline_edit shows +a -b and a diff in the expanded group" {
     let live = transcript.Live.new()
+    live.group_tools = false
     let items = run_tool(
         live,
         "2",
@@ -890,6 +899,7 @@ test "a !cmd or compaction job shows the running line with spinner, elapsed time
 
 test "the diff gutter widens for line numbers of four digits and the text still fits" {
     let live = transcript.Live.new()
+    live.group_tools = false
     let items = run_tool(
         live,
         "1",
@@ -941,6 +951,7 @@ fn committed_count(items: List[transcript.Item]) -> int {
 
 test "mid-batch notice then ToolEnd commits each call exactly once" {
     let live = transcript.Live.new()
+    live.group_tools = false
     let _ = transcript.apply(live, events.Event.AgentStart, 0.0)
     let c1 = call("1", "read", r#"{"path":"a"}"#)
     let _ = transcript.apply(live, events.Event.ToolStart(call: c1), 1.0)
@@ -959,6 +970,7 @@ test "mid-batch notice then ToolEnd commits each call exactly once" {
 
 test "text after tool_use does not interrupt running calls; the run end does" {
     let live = transcript.Live.new()
+    live.group_tools = false
     let _ = transcript.apply(live, events.Event.AgentStart, 0.0)
     let c1 = call("1", "read", r#"{"path":"a"}"#)
     let c2 = call("2", "read", r#"{"path":"b"}"#)
@@ -986,6 +998,7 @@ test "text after tool_use does not interrupt running calls; the run end does" {
 
 test "ToolStart with the real id adopts the pending record of the same name" {
     let live = transcript.Live.new()
+    live.group_tools = false
     let _ = transcript.apply(live, events.Event.AgentStart, 0.0)
     let _ = transcript.apply(live, events.Event.ToolCallStart(id: "tmp-0", name: "read"), 0.5)
     let c = call("real", "read", r#"{"path":"a"}"#)
@@ -1038,6 +1051,7 @@ fn edit_done(live: transcript.Live, diff: str) -> List[transcript.Item] {
 
 test "a finished edit commits its line followed by a compact diff preview" {
     let live = transcript.Live.new()
+    live.group_tools = false
     let items = edit_done(live, "@@ -1,3 +1,3 @@\n a\n-b\n+c\n d\n")
     let ls = plain(transcript.render_item(items[0], 60, ST))
     assert(ls[0].starts_with("◆ edit src/a.colibri"))
@@ -1051,6 +1065,7 @@ test "a finished edit commits its line followed by a compact diff preview" {
 
 test "the diff preview shows 8 changed lines, then how many more" {
     let live = transcript.Live.new()
+    live.group_tools = false
     let rows = (1..21).map(fn(i) => "+line {i}").join("\n")
     let items = edit_done(live, "@@ -0,0 +1,20 @@\n{rows}\n")
     let ls = plain(transcript.render_item(items[0], 60, ST))
@@ -1061,10 +1076,12 @@ test "the diff preview shows 8 changed lines, then how many more" {
 
 test "tui.diff_preview off keeps the committed line alone; failed edits show no diff" {
     let live = transcript.Live.new()
+    live.group_tools = false
     live.diff_preview = false
     let items = edit_done(live, "@@ -1,1 +1,1 @@\n-b\n+c\n")
     assert_eq(transcript.render_item(items[0], 60, ST).len(), 1)
     let live2 = transcript.Live.new()
+    live2.group_tools = false
     let failed = run_tool(
         live2,
         "2",
@@ -1074,4 +1091,259 @@ test "tui.diff_preview off keeps the committed line alone; failed edits show no 
         0.0,
     )
     assert_eq(transcript.render_item(failed[0], 60, ST).len(), 1)
+}
+
+// ---- grouped tool calls (tui.group_tools) -----------------------------------------------------
+
+fn group_of(items: List[transcript.Item], i: int) -> List[transcript.ToolRec] {
+    return match items[i] {
+        Group(t) => t
+        _        => []
+    }
+}
+
+fn is_group(it: transcript.Item) -> bool {
+    return match it {
+        Group(_) => true
+        _        => false
+    }
+}
+
+fn is_tools(it: transcript.Item) -> bool {
+    return match it {
+        Tools(_) => true
+        _        => false
+    }
+}
+
+fn read_call(live: transcript.Live, id: str, t: float) -> List[transcript.Item] {
+    return run_tool(live, id, "read", r#"{"path":"a"}"#, tool.ToolResult.text("1:a|x\n2:b|y"), t)
+}
+
+test "grouping: text, calls, text commits one group line; the calls wait in the live group" {
+    let live = transcript.Live.new()
+    let all: List[transcript.Item] = []
+    let add = fn(xs: List[transcript.Item]) {
+        for x in xs {
+            all.push(x)
+        }
+    }
+    add(transcript.apply(live, events.Event.AgentStart, 0.0))
+    add(transcript.apply(live, events.Event.TextDelta(text: "Looking."), 0.5))
+    add(read_call(live, "1", 1.0))
+    // the text was committed; the finished call is not, it waits for the others
+    assert_eq(all.len(), 1)
+    add(read_call(live, "2", 2.0))
+    add(
+        run_tool(
+            live,
+            "3",
+            "bash",
+            r#"{"command":"cargo test"}"#,
+            tool.ToolResult.error("error: boom\n[exit code 1]"),
+            3.0,
+        ),
+    )
+    assert_eq(all.len(), 1)
+    assert_eq(live.group.len(), 3)
+    let l = plain(transcript.render_live(live, 80, ST, 0, 4.0))
+    assert(l[0].starts_with("◆ 3 tools · read ×2, bash   ✗ 1 failed   3/3 done"))
+    add(transcript.apply(live, events.Event.TextDelta(text: "Fixed."), 4.0))
+    assert_eq(all.len(), 2)
+    assert(is_group(all[1]))
+    assert_eq(group_of(all, 1).len(), 3)
+    assert_eq(live.group.len(), 0)
+    assert_eq(transcript.batches(live).len(), 1)
+    let ls = plain(transcript.render_item(all[1], 80, ST))
+    assert(ls[0].starts_with("◆ 3 tools · read ×2, bash   ✗ 1 failed   2.5s"))
+    assert(ls[0].ends_with("ctrl+o"))
+    // the failed call is listed under the line
+    assert_eq(ls.len(), 2)
+    assert(ls[1].starts_with("  ✗ bash cargo test"))
+    assert_fits(transcript.render_item(all[1], 30, ST), 30)
+}
+
+test "grouping: a lone call is committed as today's single line" {
+    let live = transcript.Live.new()
+    let all: List[transcript.Item] = []
+    let add = fn(xs: List[transcript.Item]) {
+        for x in xs {
+            all.push(x)
+        }
+    }
+    add(read_call(live, "1", 1.0))
+    assert_eq(all.len(), 0)
+    // finished, waiting for the next model turn: its line is in the live area
+    assert(plain(transcript.render_live(live, 60, ST, 0, 2.0))[0].starts_with("◆ read a"))
+    add(transcript.apply(live, events.Event.TextDelta(text: "ok"), 3.0))
+    assert_eq(all.len(), 1)
+    assert(is_tools(all[0]))
+    assert_eq(tools_of(all, 0).len(), 1)
+}
+
+test "grouping: calls over several turns with no text between are one group" {
+    let live = transcript.Live.new()
+    let all: List[transcript.Item] = []
+    let add = fn(xs: List[transcript.Item]) {
+        for x in xs {
+            all.push(x)
+        }
+    }
+    add(read_call(live, "1", 1.0))
+    add(
+        transcript.apply(
+            live,
+            events.Event.TurnEnd(msg: types.AssistantMessage {}, usage: types.Usage {}),
+            2.0,
+        ),
+    )
+    add(read_call(live, "2", 3.0))
+    add(transcript.apply(live, outcome(types.StopReason.Stop, none), 4.0))
+    assert_eq(all.len(), 1)
+    assert_eq(group_of(all, 0).len(), 2)
+}
+
+test "grouping: parallel calls reported in call order are one group" {
+    let live = transcript.Live.new()
+    let all: List[transcript.Item] = []
+    for id in ["a", "b", "c"] {
+        for it in transcript.apply(live, events.Event.ToolCallStart(id: id, name: "read"), 1.0) {
+            all.push(it)
+        }
+    }
+    for id in ["a", "b", "c"] {
+        for it in transcript.apply(
+            live,
+            events.Event.ToolStart(call: call(id, "read", r#"{"path":"x"}"#)),
+            1.0,
+        ) {
+            all.push(it)
+        }
+    }
+    for id in ["a", "b", "c"] {
+        for it in transcript.apply(
+            live,
+            events.Event.ToolEnd(call: call(id, "read", r#"{"path":"x"}"#), result: tool.ToolResult.text("1:a|x")),
+            2.0,
+        ) {
+            all.push(it)
+        }
+    }
+    assert_eq(all.len(), 0)
+    // a running call keeps the group open even when text arrives
+    for it in transcript.apply(live, events.Event.TextDelta(text: "done"), 3.0) {
+        all.push(it)
+    }
+    assert_eq(all.len(), 1)
+    assert_eq(group_of(all, 0).map(fn(r) => r.id), ["a", "b", "c"])
+}
+
+test "grouping: user and steer messages, thinking and notices close the group" {
+    let live = transcript.Live.new()
+    let n = fn(xs: List[transcript.Item]) => xs.filter(is_group).len()
+    let _ = read_call(live, "1", 1.0)
+    let _ = read_call(live, "2", 2.0)
+    assert_eq(n(transcript.push_steer(live, "s", 3.0)), 1)
+    let _ = read_call(live, "3", 4.0)
+    let _ = read_call(live, "4", 5.0)
+    assert_eq(n(transcript.apply(live, events.Event.ThinkingDelta(text: "hm"), 6.0)), 1)
+    let _ = read_call(live, "5", 7.0)
+    let _ = read_call(live, "6", 8.0)
+    assert_eq(n(transcript.apply(live, events.Event.Warning(text: "careful"), 9.0)), 1)
+    let _ = read_call(live, "7", 10.0)
+    let _ = read_call(live, "8", 11.0)
+    assert_eq(n(transcript.push_user(live, "next", 12.0)), 1)
+    assert_eq(transcript.batches(live).len(), 4)
+}
+
+test "grouping: aborting mid-group commits the group with the open call interrupted" {
+    let live = transcript.Live.new()
+    let all: List[transcript.Item] = []
+    let _ = read_call(live, "1", 1.0)
+    for it in transcript.apply(live, events.Event.ToolCallStart(id: "2", name: "bash"), 2.0) {
+        all.push(it)
+    }
+    for it in transcript.apply(
+        live,
+        events.Event.ToolStart(call: call("2", "bash", r#"{"command":"sleep 9"}"#)),
+        2.0,
+    ) {
+        all.push(it)
+    }
+    assert_eq(all.len(), 0)
+    for it in transcript.apply(live, outcome(types.StopReason.Aborted, none), 3.0) {
+        all.push(it)
+    }
+    assert(is_group(all[0]))
+    assert_eq(group_of(all, 0).len(), 2)
+    assert_eq(group_of(all, 0)[1].summary, "interrupted")
+    assert(plain(transcript.render_item(all[0], 80, ST))[0].contains("✗ 1 failed"))
+    assert(live.group.is_empty())
+}
+
+test "grouping: edits show their diffs under the group line, three at most" {
+    let live = transcript.Live.new()
+    let all: List[transcript.Item] = []
+    let mut i = 0
+    while i < 5 {
+        let mut res = tool.ToolResult.text("ok")
+        res.diff = "--- a/f\n+++ b/f\n@@ -1,1 +1,1 @@\n-old\n+new{i}\n"
+        for it in run_tool(live, "e{i}", "edit", r#"{"path":"f","old_string":"old","new_string":"new"}"#, res, 1.0 + float(i)) {
+            all.push(it)
+        }
+        i += 1
+    }
+    for it in transcript.apply(live, events.Event.TextDelta(text: "x"), 9.0) {
+        all.push(it)
+    }
+    let ls = plain(transcript.render_item(all[0], 80, ST))
+    assert(ls[0].starts_with("◆ 5 tools · edit ×5"))
+    assert_eq(ls.filter(fn(l) => l.contains("╭─")).len(), 3)
+    assert(ls[ls.len() - 1].contains("… 2 more edits"))
+    // with the diff preview off the group line stands alone
+    let live2 = transcript.Live.new()
+    live2.diff_preview = false
+    let _ = read_call(live2, "1", 1.0)
+    let mut res = tool.ToolResult.text("ok")
+    res.diff = "--- a/f\n+++ b/f\n@@ -1,1 +1,1 @@\n-old\n+new\n"
+    let _ = run_tool(live2, "2", "edit", r#"{"path":"f","old_string":"old","new_string":"new"}"#, res, 2.0)
+    let out = transcript.apply(live2, events.Event.TextDelta(text: "x"), 4.0)
+    assert_eq(plain(transcript.render_item(out[0], 80, ST)).len(), 1)
+}
+
+test "grouping off: one line per call as it finishes, the batches still recorded" {
+    let live = transcript.Live.new()
+    live.group_tools = false
+    let a = read_call(live, "1", 1.0)
+    let b = read_call(live, "2", 2.0)
+    assert_eq(a.len(), 1)
+    assert_eq(b.len(), 1)
+    assert(is_tools(a[0]))
+    assert(plain(transcript.render_live(live, 60, ST, 0, 3.0)).filter(fn(l) => l.contains("◆")).is_empty())
+    let out = transcript.apply(live, events.Event.TextDelta(text: "x"), 3.0)
+    assert_eq(out.len(), 0)
+    assert_eq(transcript.batches(live).len(), 1)
+    assert_eq(transcript.batches(live)[0].len(), 2)
+}
+
+test "grouping: switching it off mid-batch loses no call" {
+    let live = transcript.Live.new()
+    let _ = read_call(live, "1", 1.0)
+    let _ = read_call(live, "2", 2.0)
+    live.group_tools = false
+    let r3 = read_call(live, "3", 3.0)
+    assert_eq(r3.len(), 1)
+    let out = transcript.apply(live, events.Event.TextDelta(text: "x"), 4.0)
+    // calls 1 and 2 finished before the switch: they are committed one by one now
+    assert_eq(out.filter(is_tools).len(), 2)
+}
+
+test "the details view of a batch lists each call with its result lines and diff" {
+    let live = transcript.Live.new()
+    let _ = read_call(live, "1", 1.0)
+    let _ = run_tool(live, "2", "bash", r#"{"command":"x"}"#, tool.ToolResult.error("error: boom\n[exit code 1]"), 2.0)
+    let ls = plain(transcript.render_group(transcript.batches(live)[0], 60, ST, 5.0))
+    assert(ls[0].starts_with("◆ 2 tools · read, bash"))
+    assert(ls.any(fn(l) => l.contains("1:a|x")))
+    assert(ls.any(fn(l) => l.contains("error: boom")))
 }

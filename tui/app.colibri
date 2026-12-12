@@ -250,6 +250,11 @@ class Ui {
     /// out of sight), shown above the modal's status line until the next key.
     modal_note: str = ""
     modal_note_err: bool = false
+    /// Ctrl+O: the tool details modal is up, which batch it shows (index into
+    /// `transcript.batches`) and how far its body is scrolled.
+    details_open: bool = false
+    details_sel: int = 0
+    details_top: int = 0
     set_rows: List[settings.Row] = []
     set_sel: int = 0
     /// Key of the row being edited with a picker or the editor, empty while the panel has the keys.
@@ -795,7 +800,7 @@ impl Ui {
     /// The settings modal is up. A question (a permission prompt!) or a review always takes
     /// the screen back: they are drawn on the main screen, and the modal returns after them.
     fn modal_wanted(self) -> bool {
-        return self.settings_open
+        return (self.settings_open || self.details_open)
             && self.asking.is_none()
             && self.review.is_none()
             && self.form.is_none()
@@ -806,6 +811,9 @@ impl Ui {
     /// editor box (a typed value, a picker's filter) and one status line at the bottom. The
     /// cursor is in the editor box when it is shown.
     fn modal_frame(self) -> (List[str], (int, int)?) {
+        if self.details_open && !self.settings_open {
+            return (self.details_frame(), none)
+        }
         let w = self.w
         let h = self.h
         let bottom: List[str] = []
@@ -885,6 +893,83 @@ impl Ui {
         lines.push(status)
         let cursor = if let some((r, c)) = cursor_in_bottom { some((top + r, c)) } else { none }
         return (lines, cursor)
+    }
+
+    /// The details modal: a title line, the selected batch (each call with its result lines or
+    /// diff) scrolled to `details_top`, and the running status at the bottom.
+    fn details_frame(self) -> List[str] {
+        let w = self.w
+        let h = self.h
+        let all = transcript.batches(self.live)
+        if self.details_sel >= all.len() {
+            self.details_sel = (all.len() - 1).max(0)
+        }
+        let body: List[str] = []
+        if !all.is_empty() {
+            for l in transcript.render_group(all[self.details_sel], w - 2, self.st, time.now()) {
+                body.push("  {l}")
+            }
+        }
+        let room = (h - 3).max(1)
+        let top = self.details_top.min((body.len() - room).max(0)).max(0)
+        self.details_top = top
+        let dim = fn(s: str) => viewkit.paint(self.st, viewkit.Tone.Dim, s)
+        let title = "  {viewkit.paint(self.st, viewkit.Tone.Bold, "tool details")} {dim("group {self.details_sel + 1}/{all.len()}   ←/→ group · ↑/↓ scroll · esc or ctrl+o closes")}"
+        let lines: List[str] = [viewkit.fit(title, w), ""]
+        let end = (top + room).min(body.len())
+        for l in body[top..end] {
+            lines.push(viewkit.fit(l, w))
+        }
+        while lines.len() < h - 1 {
+            lines.push("")
+        }
+        lines.push(settings.modal_status(self.running, self.live.group.len(), self.st, w))
+        return lines
+    }
+
+    /// Ctrl+O: the details of the last batch of tool calls (the open one while it runs).
+    fn open_details(self) {
+        let all = transcript.batches(self.live)
+        if all.is_empty() {
+            self.set_hint("no tool calls yet", 2.0)
+            return
+        }
+        self.details_open = true
+        self.details_sel = all.len() - 1
+        self.details_top = 0
+    }
+
+    fn on_details_key(self, k: term.Key) {
+        let all = transcript.batches(self.live)
+        let page = (self.h - 4).max(1)
+        match k.code {
+            .Esc => self.details_open = false
+            .Left => self.details_sel = (self.details_sel - 1).max(0)
+            .Right => {
+                self.details_sel = (self.details_sel + 1).min((all.len() - 1).max(0))
+            }
+            .Up       => self.details_top = (self.details_top - 1).max(0)
+            .Down     => self.details_top += 1
+            .PageUp   => self.details_top = (self.details_top - page).max(0)
+            .PageDown => self.details_top += page
+            .Home     => self.details_top = 0
+            .End      => self.details_top = 1000000
+            .Char(c) => {
+                if k.ctrl && c == 'o' {
+                    self.details_open = false
+                } else if k.ctrl && c == 'c' {
+                    self.details_open = false
+                } else if k.ctrl && c == 'd' {
+                    self.quit = true
+                } else if !k.ctrl && !k.alt && (c == 'q') {
+                    self.details_open = false
+                }
+            }
+            _ => {}
+        }
+        if k.code == .Left || k.code == .Right {
+            self.details_top = 0
+        }
     }
 
     /// The live area (streaming text, queue, menu, editor box, footer) and the cursor in it.
@@ -1341,6 +1426,10 @@ impl Ui {
             }
             Editor => {}
         }
+        if self.details_open {
+            self.on_details_key(k)
+            return
+        }
         if self.on_menu_key(k) {
             return
         }
@@ -1407,6 +1496,7 @@ impl Ui {
                     2.0,
                 )
             }
+            ExpandTools => self.open_details()
             PullQueue => self.pull_queue()
             NextModel => self.cycle_model(1)
             PrevModel => self.cycle_model(-1)
@@ -2714,6 +2804,10 @@ impl Ui {
         }
         if key == "tui.diff_preview" {
             self.live.diff_preview = if let some(v) = ch.val { v.as_bool() or true } else { true }
+            return
+        }
+        if key == "tui.group_tools" {
+            self.live.group_tools = if let some(v) = ch.val { v.as_bool() or true } else { true }
             return
         }
         if key.starts_with("compaction.") || key == "context_window" {
@@ -4113,9 +4207,14 @@ impl Ui {
 
     fn reset_conversation(self) {
         let keep = self.live.show_thinking
+        let keep_diff = self.live.diff_preview
+        let keep_group = self.live.group_tools
         self.live = transcript.Live.new()
         self.hub.clear()
         self.live.show_thinking = keep
+        self.live.diff_preview = keep_diff
+        self.live.group_tools = keep_group
+        self.details_open = false
         self.last_answer = ""
         self.reflected_len = 0
         self.cancel_reflection()
@@ -4636,6 +4735,7 @@ fn run(b: cli_app.Built, ch: Channel[Msg]) -> int {
     }
     ui.live.show_thinking = b.cfg.show_thinking or false
     ui.live.diff_preview = b.cfg.diff_preview or true
+    ui.live.group_tools = b.cfg.group_tools or true
     ui.refresh_ctx()
     let sig = os.interrupted()
     let _ = go watch_signals(sig, ch)
