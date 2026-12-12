@@ -2,6 +2,7 @@ import json
 import ai.errors
 import ai.request
 import ai.types
+import agent.budget
 import agent.events
 import agent.hooks
 import agent.loop
@@ -1000,4 +1001,32 @@ test "turning the orchestrator on during a run waits for the next run" {
     assert_eq(b.requests[1].system, "sys")
     let _ = a.run("next")
     assert(a.orchestrator().is_some())
+}
+
+test "the main model's calls carry the thinking effort of the config, default sends nothing" {
+    let b = Scripted { steps: [Step.Reply(msg: reply("a")), Step.Reply(msg: reply("b"))] }
+    let a = make_agent(b, store.MemoryStore.new(), [])
+    let _ = a.run("x")
+    assert_eq(b.requests[0].effort, "default")
+    a.set_effort("medium")
+    let _ = a.run("y")
+    assert_eq(b.requests[1].effort, "medium")
+}
+
+test "the default step limit lets a run go well past 50 calls" {
+    let steps: List[Step] = []
+    for i in 0..60 {
+        steps.push(Step.Reply(msg: call_msg([echo_call("c{i}", "x")])))
+    }
+    steps.push(Step.Reply(msg: reply("done")))
+    let a = make_agent(
+        Scripted { steps: steps },
+        store.MemoryStore.new(),
+        [EchoTool {}],
+        max_steps: some(budget.DEFAULT_MAX_STEPS),
+    )
+    let out = a.run("go")
+    assert_eq(out.text, "done")
+    assert_eq(out.steps, 61)
+    assert_eq(budget.DEFAULT_MAX_STEPS, 200)
 }

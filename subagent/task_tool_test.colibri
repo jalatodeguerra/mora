@@ -789,3 +789,16 @@ test "no subagent is started once the time limit is used up" {
     assert(r2.is_error)
     assert_eq(b.requests.len(), 0)
 }
+
+test "children use the subagents' thinking effort and step limit, and follow later changes" {
+    let b = simple_brain()
+    let evs: List[events.Event] = []
+    let c = task_tool.TaskConfig { effort: "low", ..config(b, evs) }
+    assert_eq(c.max_steps, 200)
+    let tt = task_tool.TaskTool.new(c)
+    let _ = parent_agent(tt, b, evs).run("delegate")
+    assert_eq(b.requests[0].effort, "default")
+    assert_eq(b.requests[1].effort, "low")
+    tt.set_effort("high")
+    assert_eq(tt.with_effort("off").cfg_effort(), "off")
+}

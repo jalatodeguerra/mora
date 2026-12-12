@@ -6,6 +6,7 @@ import ai.parser
 import ai.providers
 import ai.request
 import ai.sse
+import ai.thinking
 import ai.types
 import ai.wire_anthropic
 import ai.wire_openai
@@ -162,6 +163,51 @@ pub fn stream(
     let model = req.model.to_str()
     let p = prepare(reg, req)?
     return stream_with_fallback(reg, p, model, abort, on_event)
+}
+
+/// Streams `req` like `stream`, and when the provider refuses the thinking effort (HTTP 400 that
+/// talks about reasoning / thinking / effort) repeats the call once without it, warning once per
+/// model and level. A model that refused is sent without the effort from then on.
+pub fn stream_with_effort_fallback(
+    reg: providers.Registry,
+    req: request.Request,
+    abort: abort.Abort,
+    on_event: fn(types.StreamEvent),
+) -> Result[types.AssistantMessage] {
+    return with_effort_fallback(
+        req,
+        reg.effort_was_refused(req.model.to_str(), req.effort),
+        fn(q) => stream(reg, q, abort, on_event),
+        fn(notice) { reg.refuse_effort(req.model.to_str(), req.effort, notice) },
+    )
+}
+
+/// The fallback of `stream_with_effort_fallback` around any `call`. `refused`: this model already
+/// refused the effort, so it is not sent. `refuse` is told (with the notice) when it refuses now.
+pub fn with_effort_fallback(
+    req: request.Request,
+    refused: bool,
+    call: fn(request.Request) -> Result[types.AssistantMessage],
+    refuse: fn(str),
+) -> Result[types.AssistantMessage] {
+    if !thinking.requested(req.effort) {
+        return call(req)
+    }
+    let plain = request.Request { effort: thinking.DEFAULT, ..req }
+    if refused {
+        return call(plain)
+    }
+    let r = call(req)
+    let api = match r {
+        err(e) => e.as[errors.ApiError]()
+        ok(_)  => none
+    }
+    let a = api or return r
+    if a.status == 400 && thinking.is_rejection(a.message) {
+        refuse(thinking.rejected_notice(req.model.to_str()))
+        return call(plain)
+    }
+    return r
 }
 
 /// Streams `p`. When the provider has several keys and the one in use is refused (401/403: out

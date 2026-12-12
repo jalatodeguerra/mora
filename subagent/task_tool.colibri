@@ -49,7 +49,9 @@ pub struct TaskConfig {
     pub home: str? = none
     /// How many levels of subagents may exist: 1 means children cannot delegate again.
     pub max_depth: int = 1
-    pub max_steps: int = 40
+    pub max_steps: int = budget.DEFAULT_MAX_STEPS
+    /// Thinking effort of the children's calls (see `ai.thinking`).
+    pub effort: str = "default"
     pub max_retries: int = 2
     pub retry_base_delay: float = 1.0
     pub max_tokens: int? = none
@@ -108,10 +110,33 @@ impl TaskTool {
         self.cfg.vision = v
     }
 
+    /// A new step limit for the children that start later.
+    pub fn set_max_steps(self, n: int) {
+        self.cfg.max_steps = n
+    }
+
+    /// A new thinking effort for the children that start later.
+    pub fn set_effort(self, level: str) {
+        self.cfg.effort = level
+    }
+
+    /// A copy whose children think at `level` (`/review`, `/commit`).
+    pub fn with_effort(self, level: str) -> TaskTool {
+        return TaskTool {
+            cfg: TaskConfig { effort: level, ..self.cfg },
+            depth: self.depth,
+            counter: self.counter,
+            gate: self.gate,
+        }
+    }
+
     /// New compaction settings for the children that start later.
     pub fn set_compaction(self, s: compaction.Settings) {
         self.cfg.compaction = s
     }
+
+    /// The thinking effort the children get.
+    pub fn cfg_effort(self) -> str => self.cfg.effort
 
     /// The registry of running children.
     pub fn controls(self) -> registry.Controls => self.cfg.controls
@@ -368,6 +393,7 @@ impl tool.Tool for TaskTool {
                 tools: tools,
                 hooks: (self.cfg.make_hooks)() or self.cfg.hooks,
                 max_steps: some(self.cfg.max_steps),
+                effort: self.cfg.effort,
                 limits: budget.Limits { time_secs: time_left },
                 on_event: forward,
                 cwd: child_cwd,
