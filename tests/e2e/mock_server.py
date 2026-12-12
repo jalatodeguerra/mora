@@ -37,6 +37,7 @@ streaming SSE, plus GET /v1/models. The model name picks a behaviour:
   rule     streams "FORBIDDEN" in the text, slowly; once a request carries a stream-rule reminder
            it answers "Followed the rule." (logs an ABORT line when the client closed the stream)
   advised  calls `read`; once a request carries an "Advisor:" reminder it answers "Heeded advice."
+  judge    a permission judge (smart mode): answers "ALLOW: fine"
   reviewer an advisor model: guidance "Run the tests." unless it sees the final "Heeded advice." answer (then "OK")
   remember calls `memory_save`, then answers "Saved."
   ask-single / ask-multi / ask-text / ask-other  (openai wire) call `ask_user` (single choice with
@@ -178,6 +179,10 @@ class Handler(BaseHTTPRequestHandler):
         if model == "reviewer":
             self.sse_start()
             self.emit_text(wire, ["OK" if "Heeded advice." in dump else "Run the tests."], usage=True)
+            return self.sse_end()
+        if model == "judge":
+            self.sse_start()
+            self.emit_text(wire, ["ALLOW: fine"], usage=True)
             return self.sse_end()
         if model == "advised":
             self.sse_start()

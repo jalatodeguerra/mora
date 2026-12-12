@@ -3833,7 +3833,10 @@ impl Ui {
         // an override of a built-in falls back to it, so the provider stays known
         let builtin = providers.builtin().filter(fn(s) => s.id == id)
         if builtin.is_empty() {
-            if let some(why) = provider.in_use_by(id, cur.to_str(), adv) {
+            let appr = self.b.parsed.option("approval-model") or self.b.cfg.approval_model
+            let used = provider.in_use_by(id, cur.to_str(), adv)
+                or (if (appr or "").starts_with("{id}/") { some("the approval model ({appr or ""})") } else { none })
+            if let some(why) = used {
                 self.notice(
                     transcript.Level.Error,
                     "`{id}` is used by {why}; switch to another model first (/model), then remove it",

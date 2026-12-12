@@ -65,6 +65,7 @@ $ colibri build . -o mora && ./mora -p "..."                      # one executab
 | `--allow RULE`, `--deny RULE` | add a permission rule, e.g. `--allow 'Bash(npm test *)'`; repeatable |
 | `--no-memory` | no memory tools, no Memories hint, no saved notes, no reflection (see [Learning loop](#learning-loop)) |
 | `--advisor P/M`, `--advisor-every final\|turn\|tool_batch` | second model that reviews turns and injects guidance (also `advisor` in `config.json`) |
+| `--approval-model P/M` | model that judges tool calls in `smart` permission mode (also `approval.model` in `config.json`; default: the advisor model) |
 | `--vision-model P/M` | model that describes images for models that cannot see them (also `vision.model` in `config.json`; see Images) |
 | `--orchestrator`, `--planner P/M[,..]`, `--executor P/M[,..]`, `--no-orchestrator` | planner/executor mode: a strong model plans and reviews, a cheap one edits (also `orchestrator` in `config.json`; `--planner`/`--executor` imply `--orchestrator`; a missing one is `--model`) |
 | `--output-schema FILE` | print mode: the final answer must be one JSON value matching this JSON Schema file (see [Structured results](#structured-results)) |
@@ -235,11 +236,11 @@ nested objects), and the row shows a `saved` mark for a moment; held-down number
 once, 0.4 s after the last one. Unset rows show the default dimmed with `default`; the selected row's
 description is shown under the rows. The panel also opens while a run is going, and every change applies at once: the model,
 show thinking, compaction and the token numbers; and, from the agent's next model call (also within the run in progress),
-edit mode (the `read` and edit tools and the system prompt), routing, shell, the advisor and its schedule, the vision model,
+edit mode (the `read` and edit tools and the system prompt), routing, shell, the advisor and its schedule, the approval model, the vision model,
 the orchestrator with its planner and executor, and the roles (subagents, compaction summaries, the permission judge). The
 tool servers (MCP, LSP) and hooks are not restarted. Two exceptions say so in a notice: turning the orchestrator on or off
 while a run is going waits for the next run, and a setting that a command-line flag (`--edit-mode`, `--advisor`,
-`--vision-model`, `--planner`, `--role`, ...) or `$MORA_SHELL` / `$MORA_EDIT_MODE` overrides is saved and counts at the next
+`--approval-model`, `--vision-model`, `--planner`, `--role`, ...) or `$MORA_SHELL` / `$MORA_EDIT_MODE` overrides is saved and counts at the next
 start. LSP servers and the advisor prompt are edited in `config.json` directly. The panel scrolls with the selection on short terminals.
 
 Prompt-cache routing: providers such as OpenCode Go key their prompt cache on a session header
@@ -1424,9 +1425,12 @@ protected paths. `agent/permissions.colibri` (the engine), `permbash` (shell ana
 *Workspace* is the working directory, the project root (git root) and `additional_directories`. A
 directory that is the home, `/` or above the home is never a workspace (started in `~`, nothing
 counts as inside it: writes ask).
-`smart` needs an advisor model (`--advisor`, `advisor.model`): it answers `ALLOW` (runs), `DENY`
+`smart` needs a judge model: `--approval-model`, else `approval.model` (`"approval": {"model": "provider/model"}`, a
+role name works), else the advisor model (`--advisor`, `advisor.model`); ACP also falls back to the `smol` role. The
+approval model is only the judge: setting it does not switch the advisor's reviews on, and it can be set without an
+advisor. It is changed live in `/settings` (Approval model; `off` falls back to the advisor). The judge answers `ALLOW` (runs), `DENY`
 (refused, the model hears why) or `ASK` (you decide); an error or the 20 second timeout asks you, and
-with nobody to ask (print mode) denies. Without an advisor `smart` is `default`. Only the plain
+with nobody to ask (print mode) denies. Without any judge model `smart` is `default`. Only the plain
 "needs your approval" asks go to the judge: a protected path, a path outside the workspace, a path that
 cannot be told in advance, a rule that asks, a hook's ask and an unanalysable command always ask you
 (print mode: denied). The judge is shown the whole call (the command, the full content or edit) as one

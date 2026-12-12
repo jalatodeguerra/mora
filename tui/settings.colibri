@@ -181,6 +181,7 @@ pub fn build_rows(raw: json.Value, env: Env) -> List[Row] {
     let model = jsonx.get_str(raw, "default_model")
     let custom = config.provider_ids(raw)
     let adv = nested_str(raw, "advisor", "model")
+    let appr = nested_str(raw, "approval", "model")
     let planner = nested_str(raw, "orchestrator", "planner")
     let executor = nested_str(raw, "orchestrator", "executor")
     let vis = nested_str(raw, "vision", "model")
@@ -283,6 +284,16 @@ pub fn build_rows(raw: json.Value, env: Env) -> List[Row] {
             ["final", "turn", "tool_batch"],
             "when the advisor looks",
         ),
+        Row {
+            key: "approval.model",
+            name: "Approval model",
+            value: appr or "off",
+            unset: appr.is_none(),
+            desc: "judges tool calls in smart mode; off uses the advisor",
+            next: false,
+            kind: Kind.Advisor,
+            stored: appr or "",
+        },
         orch_on,
         Row {
             key: "orchestrator.planner",
@@ -586,6 +597,9 @@ pub fn off_desc(key: str) -> str {
     if key.starts_with("orchestrator.") {
         return "use Model"
     }
+    if key == "approval.model" {
+        return "use the advisor"
+    }
     if key.starts_with("vision.") {
         return "no vision model"
     }
@@ -606,7 +620,7 @@ pub fn section(r: Row) -> str {
     if r.key.starts_with("compaction.") || r.key == "context_window" {
         return "Compaction"
     }
-    if r.key.starts_with("advisor.") {
+    if r.key.starts_with("advisor.") || r.key == "approval.model" {
         return "Advisor"
     }
     if r.key.starts_with("orchestrator.") {
@@ -894,6 +908,7 @@ fn set_str(path: List[str], v: str) -> Change {
 pub fn live_agent_key(key: str) -> bool {
     return ["edit_mode", "routing", "shell", "vision.model"].contains(key)
         || key.starts_with("advisor.")
+        || key == "approval.model"
         || key.starts_with("orchestrator.")
         || key.starts_with("models.")
 }
@@ -969,6 +984,15 @@ pub fn change_for(
             }
             let ref = check_model_ref(t, ids)?
             return ok(set_str(["advisor", "model"], ref.to_str()))
+        }
+        "approval.model" => {
+            if t.is_empty() || t == "off" {
+                return ok(
+                    Change { path: ["approval", "model"], val: none, shown: "off" },
+                )
+            }
+            let ref = check_model_ref(t, ids)?
+            return ok(set_str(["approval", "model"], ref.to_str()))
         }
         "orchestrator.planner" | "orchestrator.executor" | "models.smol" | "models.slow" => {
             return chain_change(key, t, ids)
@@ -1056,8 +1080,8 @@ test "rows show defaults dim and stored values, and none waits for the next star
 test "selection skips the info rows and wraps" {
     let rows = build_rows(json.parse("{{}}").expect("p"), env())
     assert_eq(step(rows, 0, 1), 1)
-    assert_eq(step(rows, 0, -1), 20)
-    assert_eq(step(rows, 20, 1), 0)
+    assert_eq(step(rows, 0, -1), 21)
+    assert_eq(step(rows, 21, 1), 0)
 }
 
 test "number editor takes positive whole numbers, empty unsets, reserve stays below the window" {
@@ -1288,16 +1312,16 @@ test "the panel never exceeds the rows it is given and scrolls with the selectio
             }
         }
     }
-    let one = render(rows, 19, 80, 1, st, View {})
+    let one = render(rows, 20, 80, 1, st, View {})
     assert_eq(one.len(), 1)
     assert(one[0].contains("Show thinking"))
-    let small = render(rows, 19, 80, 7, st, View {})
+    let small = render(rows, 20, 80, 7, st, View {})
     assert_eq(small.len(), 7)
     assert(small[small.len() - 1].contains("Esc close"))
     assert(small[small.len() - 2].contains("start with the thinking expanded"))
     assert(small.join("\n").contains("Show thinking"))
-    // everything fits: title, 9 headers, 21 rows, description and hint
-    let all = render(rows, 0, 80, 40, st, View {})
+    // everything fits: title, 9 headers, 22 rows, description and hint
+    let all = render(rows, 0, 80, 41, st, View {})
     // plus the top and bottom border of the box
     assert_eq(all.len(), rows.len() + 9 + 3 + 2)
     assert(all[0].starts_with("╭"))
@@ -1362,6 +1386,19 @@ test "orchestrator rows: a toggle and two model pickers with off, saved under or
     assert_eq(off_desc("orchestrator.planner"), "use Model")
     assert_eq(off_desc("advisor.model"), "no advisor")
     assert_eq(off_desc("vision.model"), "no vision model")
+    // the approval model row: picker with an off row, stored under approval.model, live
+    let arows = rows_of(r#"{"approval":{"model":"a/j"}}"#)
+    assert(row_of(arows, "approval.model").kind == Kind.Advisor)
+    assert_eq(row_of(arows, "approval.model").value, "a/j")
+    assert_eq(shown_value(row_of(rows_of("{{}}"), "approval.model")), "default (off)")
+    assert_eq(off_desc("approval.model"), "use the advisor")
+    assert_eq(section(row_of(arows, "approval.model")), "Advisor")
+    assert(is_act(react(row_of(arows, "approval.model"), Input.Enter, lim()), "advisor"))
+    let a = change_for("approval.model", "a/b", 1000, 100, 100, ids).expect("ok")
+    assert_eq(a.path, ["approval", "model"])
+    assert(!a.next)
+    assert(change_for("approval.model", "off", 1000, 100, 100, ids).expect("ok").val.is_none())
+    assert(change_for("approval.model", "nomodel", 1000, 100, 100, ids).is_err())
 }
 
 test "the vision model row opens the model picker with an off row" {
@@ -1418,6 +1455,7 @@ test "live_agent_key names the settings that rebuild part of the agent" {
         "shell",
         "advisor.model",
         "advisor.every",
+        "approval.model",
         "orchestrator.enabled",
         "orchestrator.planner",
         "orchestrator.executor",
