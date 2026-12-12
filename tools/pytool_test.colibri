@@ -5,7 +5,7 @@ import fs
 import json
 import os
 import time
-import agent.advisor
+import agent.approval
 import agent.events
 import agent.hooks
 import agent.loop
@@ -807,13 +807,13 @@ test "plan mode refuses python whatever the rules say; its questions offer no al
     let r = through_agent(dir, hooks_of(e, none), py, "open('p.txt', 'w').write('x')")
     assert(r[0].contains("read-only mode"), r[0])
     assert(!fs.exists("{dir}/p.txt"))
-    // a question about python has no suggestion: only "once" is offered
+    // a question about python has no suggestion: only "once" is offered (smart mode reviews it)
     let call = types.ToolCall { id: "c", name: "python", arguments: args("1").to_json() or "" }
     let v = engine(dir, permissions.Mode.Default, []).decide(call)
     match v {
         Ask(why, sug) => {
             assert_eq(sug, "")
-            assert(!permissions.judgeable(why), why)
+            assert(permissions.judgeable(why), why)
         }
         _ => assert(false, "expected a question")
     }
@@ -956,46 +956,53 @@ test "a required sandbox that is unavailable refuses to run code" {
     assert(r.content.contains("sandbox is required"), r.content)
 }
 
-class Spy {
-    seen: List[permhooks.Request] = []
-}
-
-impl permhooks.Judge for Spy {
-    fn judge(self, req: permhooks.Request, cancel: abort.Abort) -> Result[advisor.Judgement] {
-        self.seen.push(req)
-        return ok(advisor.Judgement.Allow(why: "fine"))
-    }
-}
-
-test "smart mode puts python to the person, never to the judge" {
+test "smart mode: the approval model reviews python; with none, the person decides" {
     let py = interpreter() or return
     let dir = scratch()
     defer fs.remove_tree(dir)
-    let spy = Spy {}
+    let backend = testkit.Scripted {
+        steps: [testkit.Step.Reply(msg: testkit.reply("ALLOW"))],
+    }
+    let rev = approval.Reviewer {
+        backend: backend,
+        cell: [some(approval.Settings { model: testkit.model("p/appr") })],
+        policy: [approval.policy_of(dir, none, none, none)],
+        session_id: "s",
+    }
     let h = permhooks.PermissionHooks.new(
         engine(dir, permissions.Mode.Smart, []),
         none,
-        some(spy),
+        some(rev),
         fn(r) => ok("x"),
         "",
         fn(m) {},
     )
-    // python is never put to the judge: with no one to ask it is refused
-    let r = through_agent(dir, h, py, "print(6 * 7)")
-    assert(r[0].contains("no one to ask"), r[0])
-    assert_eq(spy.seen.len(), 0)
+    // the code is the action the reviewer sees; its ALLOW lets it run with no one to ask
+    assert_eq(through_agent(dir, h, py, "print(6 * 7)")[0], "42")
+    assert_eq(backend.requests.len(), 1)
+    assert(backend.requests[0].messages[0].to_value().to_json().expect("json").contains("print(6 * 7)"))
+    // without an approval model, smart is the default mode: no one to ask refuses it
+    let none_rev: approval.Reviewer? = none
+    let h1 = permhooks.PermissionHooks.new(
+        engine(dir, permissions.Mode.Smart, []),
+        none,
+        none_rev,
+        fn(r) => ok("x"),
+        "",
+        fn(m) {},
+    )
+    assert(through_agent(dir, h1, py, "print(6 * 7)")[0].contains("no one to ask"))
     // with a person, they decide
     let p = Scripted { answer: permhooks.Choice.Once }
     let h2 = permhooks.PermissionHooks.new(
         engine(dir, permissions.Mode.Smart, []),
         some(p),
-        some(spy),
+        none_rev,
         fn(r) => ok("x"),
         "",
         fn(m) {},
     )
     assert_eq(through_agent(dir, h2, py, "print(6 * 7)")[0], "42")
-    assert_eq(spy.seen.len(), 0)
     assert_eq(p.seen.len(), 1)
     assert_eq(p.seen[0].detail, "print(6 * 7)")
 }

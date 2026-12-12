@@ -10,7 +10,7 @@
 ///   "compaction": {"enabled": true, "reserve_tokens": 16384, "keep_recent_tokens": 20000},
 ///   "models": {"smol": "opencode-go/deepseek-v4.1-flash", "slow": "p/strong,p/strong-fallback"},
 ///   "advisor": {"model": "opencode-go/glm-5.4", "every": "turn", "prompt": "..."},
-///   "approval": {"model": "opencode-go/deepseek-v4.1-flash", "scope": "all"},
+///   "approval": {"model": "opencode-go/deepseek-v4.1-flash", "environment": ["..."], "block": ["..."], "allow": ["..."]},
 ///   "review": {"model": "opencode-go/glm-5.4"},
 ///   "vision": {"model": "openrouter/google/gemini-2.5-flash", "models": {"opencode-go/glm-5.1": false}},
 ///   "tui": {"show_thinking": false, "diff_preview": true},
@@ -77,12 +77,14 @@ pub struct Config {
     pub advisor_model: str? = none
     pub advisor_every: str? = none
     pub advisor_prompt: str? = none
-    /// `approval.model` (`provider/model` or a role): the model that judges tool calls in `smart`
-    /// permission mode; default the advisor model.
+    /// `approval.model` (`provider/model` or a role): the model that reviews risky actions in
+    /// `smart` permission mode; default the `smol` role. Never the advisor.
     pub approval_model: str? = none
-    /// `approval.scope`: `all` (default: the approval model reviews every tool call in `smart`
-    /// mode) or `asks` (only the calls that would otherwise ask the person).
-    pub approval_scope: str? = none
+    /// `approval.environment`, `approval.block` and `approval.allow`: the slots of the approval
+    /// model's prompt. A list replaces that slot's defaults entirely; none keeps them.
+    pub approval_environment: List[str]? = none
+    pub approval_block: List[str]? = none
+    pub approval_allow: List[str]? = none
     /// `review.model` (`provider/model[,fallback]`): the model `/review` and `mora review` use;
     /// default the advisor model, else the current model.
     pub review_model: str? = none
@@ -161,6 +163,18 @@ pub fn context_window_for(cfg: Config, model: str) -> int {
         }
     }
     return cfg.context_window or compaction.DEFAULT_CONTEXT_WINDOW
+}
+
+/// The strings of the list `key` of `v` (other items are skipped); none when it is not a list.
+fn string_list(v: json.Value, key: str) -> List[str]? {
+    let items = jsonx.get_list(v, key)?
+    let out: List[str] = []
+    for it in items {
+        if let some(t) = it.as_str() {
+            out.push(t)
+        }
+    }
+    return some(out)
 }
 
 /// Parses config JSON text.
@@ -348,7 +362,9 @@ pub fn parse(text: str) -> Result[Config] {
             advisor_every: jsonx.get_str(adv, "every"),
             advisor_prompt: jsonx.get_str(adv, "prompt"),
             approval_model: jsonx.get_str(v.get("approval") or jsonx.empty_obj(), "model"),
-            approval_scope: jsonx.get_str(v.get("approval") or jsonx.empty_obj(), "scope"),
+            approval_environment: string_list(v.get("approval") or jsonx.empty_obj(), "environment"),
+            approval_block: string_list(v.get("approval") or jsonx.empty_obj(), "block"),
+            approval_allow: string_list(v.get("approval") or jsonx.empty_obj(), "allow"),
             review_model: jsonx.get_str(v.get("review") or jsonx.empty_obj(), "model"),
             vision_model: jsonx.get_str(vis, "model"),
             vision_models: vision_models,
@@ -658,8 +674,11 @@ test "config reads the advisor section" {
     assert_eq(c.advisor_model, some("p/m"))
     assert_eq(parse(r#"{"approval":{"model":"p/j"}}"#).expect("parses").approval_model, some("p/j"))
     assert_eq(c.approval_model, none)
-    assert_eq(parse(r#"{"approval":{"scope":"asks"}}"#).expect("parses").approval_scope, some("asks"))
-    assert_eq(c.approval_scope, none)
+    let slots = parse(r#"{"approval":{"block":["a","b"],"allow":[],"scope":"asks"}}"#).expect("parses")
+    assert_eq(slots.approval_block, some(["a", "b"]))
+    assert_eq(slots.approval_allow, some([]))
+    assert_eq(slots.approval_environment, none)
+    assert_eq(c.approval_block, none)
     assert_eq(c.advisor_every, some("tool_batch"))
     assert_eq(c.advisor_prompt, some("Be strict."))
     assert_eq(parse("{{}}").expect("parses").advisor_model, none)

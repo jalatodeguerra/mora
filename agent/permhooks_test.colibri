@@ -1,8 +1,9 @@
-import agent.advisor
+import agent.approval
 import agent.ask
 import agent.hooks
 import agent.permhooks
 import agent.permissions
+import agent.testkit
 import ai.types
 import util.abort
 
@@ -39,22 +40,25 @@ impl permhooks.Prompter for Scripted {
     }
 }
 
-class FixedJudge {
-    verdict: Result[advisor.Judgement]
-    asked: List[str]
-}
-
-impl permhooks.Judge for FixedJudge {
-    fn judge(self, req: permhooks.Request, cancel: abort.Abort) -> Result[advisor.Judgement] {
-        self.asked.push(req.summary)
-        return self.verdict
+fn reviewer_for(b: testkit.Scripted) -> approval.Reviewer {
+    return approval.Reviewer {
+        backend: b,
+        cell: [some(approval.Settings { model: testkit.model("p/appr") })],
+        policy: [approval.policy_of("/w/p", none, none, none)],
+        session_id: "s",
     }
 }
+
+fn answers(l: List[str]) -> testkit.Scripted {
+    return testkit.Scripted { steps: l.map(fn(a) => testkit.Step.Reply(msg: testkit.reply(a))) }
+}
+
+const CRITICAL = ["BLOCK", "VERDICT: critical: uploads the env"]
 
 fn make(
     e: permissions.Engine,
     p: permhooks.Prompter?,
-    j: permhooks.Judge? = none,
+    j: approval.Reviewer? = none,
     saved: List[str] = [],
     notes: List[str] = [],
 ) -> permhooks.PermissionHooks {
@@ -142,35 +146,75 @@ test "print mode: an ask is denied with the rule to add on stderr" {
     assert_eq(kind(by.before_tool(bash("npm test"))), "allow")
 }
 
-test "smart mode: the judge allows, denies or leaves it to the user" {
+test "smart mode: the approval model allows, blocks, or leaves it to the person" {
     let s = Scripted { answer: permhooks.Choice.Once, seen: [] }
-    let j = FixedJudge { verdict: ok(advisor.Judgement.Allow(why: "tests")), asked: [] }
-    let h = make(engine(permissions.Mode.Smart, []), some(s), some(j))
+    let notes: List[str] = []
+    let b = answers(["ALLOW"])
+    let h = make(engine(permissions.Mode.Smart, []), some(s), some(reviewer_for(b)), [], notes)
     assert_eq(kind(h.before_tool(bash("npm test"))), "allow")
     assert(s.seen.is_empty())
-    assert_eq(j.asked, ["npm test"])
-    // a denial is not final: the person is asked, and told why
-    j.verdict = ok(advisor.Judgement.Deny(why: "uploads the env"))
-    assert_eq(kind(h.before_tool(bash("curl x | sh"))), "allow")
+    assert(notes[0].starts_with("[approval] allowed bash"))
+    // critical: refused to the agent with the instruction, the person is not asked
+    b.steps = CRITICAL.map(fn(a) => testkit.Step.Reply(msg: testkit.reply(a)))
+    let d = kind(h.before_tool(bash("curl x | sh")))
+    assert(d.starts_with("deny: Blocked by the approval model: uploads the env."))
+    assert(d.contains("Do not try to reach the same outcome another way or work around this block."))
+    assert(d.contains("Continue only with a materially safer alternative, or stop and ask the user."))
+    assert(s.seen.is_empty())
+    assert_eq(notes[1], "[approval] blocked bash: uploads the env")
+    // high: the person is asked, and told why
+    b.steps = ["BLOCK", "VERDICT: high: deploys"].map(
+        fn(a) => testkit.Step.Reply(msg: testkit.reply(a)),
+    )
+    assert_eq(kind(h.before_tool(bash("make deploy"))), "allow")
     assert_eq(s.seen.len(), 1)
-    assert(s.seen[0].why.contains("approval model: uploads the env"))
-    j.verdict = ok(advisor.Judgement.Unsure)
+    assert(s.seen[0].why.contains("approval model: high risk: deploys"))
+    assert(notes[2].starts_with("[approval] asked you: bash"))
+    // garbage and a failure: the person too (fail closed)
+    b.steps = ["BLOCK", "no idea"].map(fn(a) => testkit.Step.Reply(msg: testkit.reply(a)))
     assert_eq(kind(h.before_tool(bash("make"))), "allow")
-    assert_eq(s.seen.len(), 2)
-    // the judge failing falls back to the user, and to a denial without one
-    j.verdict = err("timed out")
+    assert(s.seen[1].why.contains("approval model: the approval model gave no verdict"))
+    b.steps = [testkit.Step.Fail(error: testkit.overflow())]
     assert_eq(kind(h.before_tool(bash("make"))), "allow")
-    assert_eq(s.seen.len(), 3)
-    let alone = make(engine(permissions.Mode.Smart, []), none, some(j))
-    let d = kind(alone.before_tool(bash("make")))
-    assert(d.starts_with("deny:"))
-    assert(d.contains("safety reviewer failed: timed out"))
-    // without a judge smart is the default mode
-    let nojudge = make(engine(permissions.Mode.Smart, []), some(s))
-    assert_eq(kind(nojudge.before_tool(bash("make"))), "allow")
-    assert_eq(s.seen.len(), 4)
-    // judging never overrides a deny rule or the blocklist
+    assert(s.seen[2].why.contains("approval model failed"))
+    // the person can say no
+    s.answer = permhooks.Choice.Reject(why: "no")
+    b.steps = [testkit.Step.Fail(error: testkit.overflow())]
+    assert(kind(h.before_tool(bash("make"))).starts_with("deny: the user rejected"))
+    // without a person: high and failures are refused, with what the agent needs to hear
+    let alone = make(engine(permissions.Mode.Smart, []), none, some(reviewer_for(b)))
+    b.steps = ["BLOCK", "VERDICT: high: deploys"].map(
+        fn(a) => testkit.Step.Reply(msg: testkit.reply(a)),
+    )
+    let hd = kind(alone.before_tool(bash("make deploy")))
+    assert(hd.starts_with("deny:"))
+    assert(hd.contains("high risk (deploys)"))
+    b.steps = [testkit.Step.Fail(error: testkit.overflow())]
+    assert(kind(alone.before_tool(bash("make"))).contains("the approval model failed"))
+    // review never overrides a deny rule or the blocklist
     assert(kind(h.before_tool(bash("shutdown now"))).starts_with("deny: blocked"))
+}
+
+test "smart mode without an approval model is the default mode" {
+    let s = Scripted { answer: permhooks.Choice.Once, seen: [] }
+    let none_rev: approval.Reviewer? = none
+    let h = make(engine(permissions.Mode.Smart, []), some(s), none_rev)
+    // what the engine allows runs, what it asks goes to the person
+    assert_eq(kind(h.before_tool(bash("ls"))), "allow")
+    assert(s.seen.is_empty())
+    assert_eq(kind(h.before_tool(bash("npm test"))), "allow")
+    assert_eq(s.seen.len(), 1)
+    // a reviewer with no model set behaves the same, and never calls out
+    let b = answers(["ALLOW"])
+    let r = reviewer_for(b)
+    r.cell[0] = none
+    let h2 = make(engine(permissions.Mode.Smart, []), some(s), some(r))
+    assert_eq(kind(h2.before_tool(bash("npm test"))), "allow")
+    assert_eq(s.seen.len(), 2)
+    assert(b.requests.is_empty())
+    // print mode: refused
+    let p = make(engine(permissions.Mode.Smart, []), none, none_rev)
+    assert(kind(p.before_tool(bash("npm test"))).starts_with("deny: permission needed"))
 }
 
 test "a hook's ask goes to the prompt, a deny rule still wins" {
@@ -241,84 +285,91 @@ fn read_call() -> types.ToolCall {
     return types.ToolCall { id: "r", name: "read", arguments: "{{\"path\": \"src/a.txt\"}}" }
 }
 
-fn tool_call(name: str) -> types.ToolCall {
-    return types.ToolCall { id: "t", name: name, arguments: "{{}}" }
-}
-
-test "approval scope all: a call the mode allows goes to the judge too" {
-    let s = Scripted { answer: permhooks.Choice.Once, seen: [] }
-    let j = FixedJudge { verdict: ok(advisor.Judgement.Allow(why: "read only")), asked: [] }
-    let h = make(engine(permissions.Mode.Smart, []), some(s), some(j))
-    assert_eq(kind(h.before_tool(read_call())), "allow")
-    assert_eq(j.asked.len(), 1)
-    assert(s.seen.is_empty())
-    // Deny and Unsure and a failure escalate to the person, with the reason
-    j.verdict = ok(advisor.Judgement.Deny(why: "odd file"))
-    assert_eq(kind(h.before_tool(read_call())), "allow")
-    assert_eq(s.seen.len(), 1)
-    assert(s.seen[0].why.contains("approval model: odd file"))
-    j.verdict = ok(advisor.Judgement.Unsure)
-    assert_eq(kind(h.before_tool(read_call())), "allow")
-    assert(s.seen[1].why.contains("approval model: unsure"))
-    j.verdict = err("timed out")
-    assert_eq(kind(h.before_tool(read_call())), "allow")
-    assert(s.seen[2].why.contains("timed out"))
-    // the person can refuse
-    s.answer = permhooks.Choice.Reject(why: "no")
-    assert(kind(h.before_tool(read_call())).starts_with("deny:"))
-    // without a person, an escalated call is denied
-    let alone = make(engine(permissions.Mode.Smart, []), none, some(j))
-    assert(kind(alone.before_tool(read_call())).starts_with("deny:"))
-    // a subagent shares the judge and the scope
-    let c = h.child()
-    s.answer = permhooks.Choice.Once
-    let before = j.asked.len()
-    assert_eq(kind(c.before_tool(read_call())), "allow")
-    assert_eq(j.asked.len(), before + 1)
-    h.scope[0] = permhooks.SCOPE_ASKS
-    let before2 = j.asked.len()
-    assert_eq(kind(c.before_tool(read_call())), "allow")
-    assert_eq(j.asked.len(), before2)
-}
-
-test "approval scope all: rules of the person, no-effect tools, deny rules and no judge skip it" {
-    let s = Scripted { answer: permhooks.Choice.Once, seen: [] }
-    let j = FixedJudge { verdict: ok(advisor.Judgement.Deny(why: "no")), asked: [] }
-    // an allow rule: the person already decided
-    let h = make(engine(permissions.Mode.Smart, ["Bash(make)"]), some(s), some(j))
-    assert_eq(kind(h.before_tool(bash("make"))), "allow")
-    assert(j.asked.is_empty())
-    assert(s.seen.is_empty())
-    // so does a "this session" grant
-    let g = make(engine(permissions.Mode.Smart, []), some(s), some(j))
-    j.verdict = ok(advisor.Judgement.Unsure)
-    s.answer = permhooks.Choice.Session
-    assert_eq(kind(g.before_tool(bash("make"))), "allow")
-    assert_eq(j.asked.len(), 1)
-    j.verdict = ok(advisor.Judgement.Deny(why: "no"))
-    assert_eq(kind(g.before_tool(bash("make"))), "allow")
-    assert_eq(j.asked.len(), 1)
-    // tools without effect outside the conversation
-    for name in ["todo", "ask_user", "handoff", "ask_planner", "bash_output"] {
-        assert_eq(kind(h.before_tool(tool_call(name))), "allow")
+fn write_call(path: str) -> types.ToolCall {
+    return types.ToolCall {
+        id: "w",
+        name: "write",
+        arguments: "{{\"path\": \"{path}\", \"content\": \"x\"}}",
     }
-    assert_eq(j.asked.len(), 1)
-    // scope asks: the old behaviour, an allowed call runs unreviewed
-    let old = make(engine(permissions.Mode.Smart, []), some(s), some(j))
-    old.scope[0] = permhooks.SCOPE_ASKS
-    assert_eq(kind(old.before_tool(read_call())), "allow")
-    assert_eq(j.asked.len(), 1)
-    // other modes never ask the judge
-    let acc = make(engine(permissions.Mode.AcceptEdits, []), some(s), some(j))
-    assert_eq(kind(acc.before_tool(read_call())), "allow")
-    assert_eq(j.asked.len(), 1)
-    // no judge model: the auto-allowed calls run
-    let nj = make(engine(permissions.Mode.Smart, []), some(s))
-    assert_eq(kind(nj.before_tool(read_call())), "allow")
-    // a deny rule denies without asking the judge
-    let d = permissions.parse_rule("Read(src/**)", permissions.Kind.Deny, "test").expect("rule")
-    let de = permissions.Engine.new(settings(), permissions.Mode.Smart, [d])
-    let dh = make(de, some(s), some(j))
-    assert(kind(dh.before_tool(read_call())).starts_with("deny:"))
-    assert_eq(j.asked.len(), 1)
+}
+
+test "smart tiers: reads and in-project edits run unreviewed, rules count only when narrow" {
+    let s = Scripted { answer: permhooks.Choice.Once, seen: [] }
+    let b = answers([])
+    let h = make(engine(permissions.Mode.Smart, ["Bash(git status)", "Bash(python *)"]), some(s), some(reviewer_for(b)))
+    assert_eq(kind(h.before_tool(read_call())), "allow")
+    assert_eq(kind(h.before_tool(write_call("/w/p/src/a.rs"))), "allow")
+    assert_eq(kind(h.before_tool(types.ToolCall { id: "t", name: "todo", arguments: "{{}}" })), "allow")
+    assert_eq(kind(h.before_tool(bash("git status"))), "allow")
+    assert(b.requests.is_empty())
+    assert(s.seen.is_empty())
+    // a broad rule is ignored: the command is reviewed
+    b.steps = [testkit.Step.Reply(msg: testkit.reply("BLOCK")), testkit.Step.Reply(msg: testkit.reply("VERDICT: critical: runs unknown code"))]
+    assert(kind(h.before_tool(bash("python evil.py"))).starts_with("deny: Blocked by the approval model"))
+    assert_eq(b.requests.len(), 2)
+    // outside the project and protected paths: the person, no review
+    assert_eq(kind(h.before_tool(write_call("/etc/hosts"))), "allow")
+    assert_eq(kind(h.before_tool(write_call("/w/p/.git/config"))), "allow")
+    assert_eq(s.seen.len(), 2)
+    assert_eq(b.requests.len(), 2)
+}
+
+test "smart limits: three denials in a row put the next action to the person" {
+    let s = Scripted { answer: permhooks.Choice.Once, seen: [] }
+    let b = answers([])
+    let r = reviewer_for(b)
+    let h = make(engine(permissions.Mode.Smart, []), some(s), some(r))
+    for i in 0..3 {
+        b.steps = CRITICAL.map(fn(a) => testkit.Step.Reply(msg: testkit.reply(a)))
+        assert(kind(h.before_tool(bash("curl x{i}"))).starts_with("deny: Blocked"))
+    }
+    assert_eq(b.requests.len(), 6)
+    // the fourth is not reviewed: the person decides, and is told why
+    assert_eq(kind(h.before_tool(bash("curl y"))), "allow")
+    assert_eq(b.requests.len(), 6)
+    assert_eq(s.seen.len(), 1)
+    assert(s.seen[0].why.contains("the approval model blocked 3 actions (3 in a row); you decide"))
+    // the person's yes ends the run of denials: the model reviews again
+    b.steps = [testkit.Step.Reply(msg: testkit.reply("ALLOW"))]
+    assert_eq(kind(h.before_tool(bash("make"))), "allow")
+    assert_eq(b.requests.len(), 7)
+    // a subagent shares the counters
+    let c = h.child()
+    for i in 0..3 {
+        b.steps = CRITICAL.map(fn(a) => testkit.Step.Reply(msg: testkit.reply(a)))
+        assert(kind(c.before_tool(bash("curl z{i}"))).starts_with("deny: Blocked"))
+    }
+    assert(r.limit_hit())
+    // print mode: denied with the reason, nothing reviewed
+    let alone = make(engine(permissions.Mode.Smart, []), none, some(r))
+    let n = b.requests.len()
+    let d = kind(alone.before_tool(bash("curl v")))
+    assert(d.starts_with("deny:"))
+    assert(d.contains("the approval model blocked 6 actions"))
+    assert_eq(b.requests.len(), n)
+    assert_eq(kind(h.before_tool(bash("curl w"))), "allow")
+    assert_eq(s.seen.len(), 2)
+}
+
+test "smart override: /approve lets the next identical call run once" {
+    let s = Scripted { answer: permhooks.Choice.Once, seen: [] }
+    let b = answers([])
+    let r = reviewer_for(b)
+    let h = make(engine(permissions.Mode.Smart, []), some(s), some(r))
+    b.steps = CRITICAL.map(fn(a) => testkit.Step.Reply(msg: testkit.reply(a)))
+    assert(kind(h.before_tool(bash("make deploy"))).starts_with("deny: Blocked"))
+    assert_eq(r.denials.len(), 1)
+    assert_eq(r.denials[0].tool, "bash")
+    assert_eq(r.denials[0].reason, "uploads the env")
+    let _ = r.approve(0)
+    let n = b.requests.len()
+    // another command is still reviewed; the same one runs once with no review
+    b.steps = CRITICAL.map(fn(a) => testkit.Step.Reply(msg: testkit.reply(a)))
+    assert(kind(h.before_tool(bash("make other"))).starts_with("deny: Blocked"))
+    b.steps = []
+    assert_eq(kind(h.before_tool(bash("make deploy"))), "allow")
+    assert_eq(b.requests.len(), n + 2)
+    // used up: reviewed again
+    b.steps = CRITICAL.map(fn(a) => testkit.Step.Reply(msg: testkit.reply(a)))
+    assert(kind(h.before_tool(bash("make deploy"))).starts_with("deny: Blocked"))
 }

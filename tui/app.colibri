@@ -55,6 +55,7 @@ import tui.route
 import tui.screen
 import tui.settings
 import tui.sources
+import tui.text
 import tui.transcript
 import tui.viewkit
 import util.abort
@@ -166,6 +167,8 @@ class Ui {
     busy_label: str = ""
     busy_start: float = 0.0
     menu: commands.Menu? = none
+    /// Whether the notice about smart mode without an approval model was shown.
+    approval_noticed: bool = false
     frame: int = 0
     tick_pending: bool = false
     quit: bool = false
@@ -1471,6 +1474,49 @@ impl Ui {
         )
     }
 
+    /// `/approve`: the last actions the approval model blocked, newest first. Picking one lets
+    /// the next identical call (same tool, same arguments) run once without review.
+    fn open_approve_menu(self) {
+        let rev = self.b.reviewer
+        if rev.denials.is_empty() {
+            self.notice(
+                transcript.Level.Dim,
+                "the approval model has blocked nothing in this session",
+            )
+            return
+        }
+        let items: List[commands.MenuItem] = [
+            commands.header_item("blocked by the approval model (Enter lets that call run once)"),
+        ]
+        let mut i = rev.denials.len()
+        while i > 0 {
+            i -= 1
+            let d = rev.denials[i]
+            let line = d.summary.replace("\n", " ")
+            items.push(
+                commands.MenuItem {
+                    value: "{i}",
+                    label: "{d.tool}  {text.truncate(line, 70)}",
+                    desc: d.reason,
+                },
+            )
+        }
+        self.ed.clear()
+        self.menu = some(
+            commands.Menu.new(commands.MenuKind.Approve, "approve one retry (Esc closes)", items),
+        )
+    }
+
+    fn pick_approve(self, value: str) {
+        let i = str.parse_int(value).ok() or return
+        if let some(d) = self.b.reviewer.approve(i) {
+            self.notice(
+                transcript.Level.Dim,
+                "[approval] the next identical {d.tool} call runs once without review",
+            )
+        }
+    }
+
     fn pick_permission(self, value: str) {
         let e = self.b.engine
         let i = str.parse_int(value).ok() or return
@@ -1880,6 +1926,12 @@ impl Ui {
                 self.ed.clear()
                 self.pick_permission(it.value)
             }
+            Approve => {
+                let it = sel or return
+                self.menu = none
+                self.ed.clear()
+                self.pick_approve(it.value)
+            }
             Setting => {
                 let it = sel or return
                 self.menu = none
@@ -2050,6 +2102,13 @@ impl Ui {
     }
 
     fn start_run(self, shown: str, prompt: str, images: List[types.Image] = []) {
+        if self.b.engine.mode.name() == "smart" && !self.b.reviewer.ready() && !self.approval_noticed {
+            self.approval_noticed = true
+            self.notice(
+                transcript.Level.Warn,
+                "smart mode has no approval model, so it behaves like default mode: set one under Approval model in /settings (or give the smol role a model)",
+            )
+        }
         self.aborting = false
         self.reflect_due = 0.0
         self.commit_items(transcript.push_user(self.live, shown, time.now()))
@@ -2102,6 +2161,7 @@ impl Ui {
                 }
             }
             "permissions" => self.open_permissions_menu()
+            "approve"     => self.open_approve_menu()
             "editor" => {
                 if let some(why) = self.editor_refusal() {
                     self.set_hint(why, 2.5)

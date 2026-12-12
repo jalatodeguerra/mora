@@ -2,6 +2,7 @@
 import io
 import json
 import agent.advisor
+import agent.approval
 import agent.budget
 import agent.roles
 import agent.vision
@@ -10,7 +11,6 @@ import agent.orchestrator
 import agent.compaction
 import agent.cmdhooks
 import agent.hooks
-import agent.permhooks
 import agent.permissions
 import cli.permcfg
 import resources.trust
@@ -42,17 +42,14 @@ import util.platform
 import util.redact
 import ai.usage
 
-/// The settings the permission judge asks with: the approval model's, else the advisor's, else the
-/// `smol` role's first model.
-pub fn judge_settings(o: Options) -> advisor.Settings? {
+/// The approval model of `smart` mode: `--approval-model` / `approval.model` (resolved by
+/// `cli.app.approval_settings`, which also falls back to the `smol` role), never the advisor.
+pub fn judge_settings(o: Options) -> approval.Settings? {
     if let some(a) = o.approval {
         return some(a)
     }
-    if let some(a) = o.advisor {
-        return some(a)
-    }
     let m = roles.chain(o.roles, roles.SMOL)?
-    return some(advisor.Settings { model: m[0] })
+    return some(approval.Settings { model: m[0] })
 }
 
 /// What the command needs from `cli.app` (which owns the flag handling).
@@ -84,13 +81,12 @@ pub struct Options {
     /// Confines the `bash` tool (shared by all sessions of the agent process).
     pub sandbox: sandbox.Sandbox
     pub advisor: advisor.Settings?
-    /// The approval model (`--approval-model`, `approval.model`, else the advisor's settings): the
-    /// permission judge asks it first.
-    pub approval: advisor.Settings? = none
-    /// `approval.scope`: `all` or `asks`.
-    pub approval_scope: str = "all"
-    /// The model roles; `smol` is the model of the permission judge when there is no approval model
-    /// or advisor.
+    /// The approval model (`--approval-model`, `approval.model`, else the `smol` role): `smart`
+    /// mode asks it to review risky actions. Never the advisor.
+    pub approval: approval.Settings? = none
+    /// The slots of its prompt (`approval.environment`, `.block`, `.allow`).
+    pub policy: fn(str) -> approval.Policy = fn(c) => approval.policy_of(c, none, none, none)
+    /// The model roles; `smol` is the approval model when none is set.
     pub roles: Map[str, str] = Map[str, str]()
     pub vision: vision.Settings
     /// Orchestrator mode; every session gets its own state.
@@ -336,17 +332,8 @@ pub fn run(o: Options) -> int {
                 }
             }
         },
-        approval_scope: [o.approval_scope],
-        judge: match judge_settings(o) {
-            some(a) => some(
-                permhooks.AdvisorJudge {
-                    backend: provider.RegistryBackend { registry: o.registry },
-                    settings: a,
-                    session_id: "permissions",
-                },
-            )
-            none => none
-        },
+        judge_settings: judge_settings(o),
+        policy: o.policy,
     }
     let srv = server.Server.new(env, fn(line) { io.write("{line}\n") }, stdin_source())
     if o.verbose {
@@ -387,15 +374,15 @@ fn judge_options(adv: advisor.Settings?, smol: str?) -> Options {
     }
 }
 
-test "the permission judge uses the approval model, else the advisor, else the smol role, else none" {
+test "the approval model is the approval setting, else the smol role, else none; never the advisor" {
     let a = advisor.Settings { model: types.ModelRef.parse("a/adv").expect("m") }
-    let ap = advisor.Settings { model: types.ModelRef.parse("a/appr").expect("m") }
+    let ap = approval.Settings { model: types.ModelRef.parse("a/appr").expect("m") }
     let mut o = judge_options(some(a), some("r/small"))
     o.approval = some(ap)
     assert_eq(judge_settings(o).expect("some").model.to_str(), "a/appr")
-    let with_adv = judge_settings(judge_options(some(a), some("r/small,r/s2"))).expect("some")
-    assert_eq(with_adv.model.to_str(), "a/adv")
-    let via_role = judge_settings(judge_options(none, some("r/small,r/s2"))).expect("some")
+    let via_role = judge_settings(judge_options(some(a), some("r/small,r/s2"))).expect("some")
     assert_eq(via_role.model.to_str(), "r/small")
+    // an advisor alone does not make a reviewer
+    assert(judge_settings(judge_options(some(a), none)).is_none())
     assert(judge_settings(judge_options(none, none)).is_none())
 }

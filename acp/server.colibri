@@ -9,11 +9,11 @@ import io
 import json
 import path
 import rand
+import agent.approval
 import agent.ask
 import agent.budget
 import agent.events
 import agent.hooks
-import agent.permhooks
 import agent.permissions
 import agent.loop
 import agent.provider
@@ -43,7 +43,6 @@ import util.redact
 import ai.usage
 import agent.compaction
 import agent.advisor
-import agent.permhooks
 import agent.permissions
 import agent.vision
 import agent.orchestrator
@@ -117,10 +116,11 @@ pub struct Env {
         permissions.Mode.Default,
         [],
     )
-    /// Judges calls in `smart` mode (the advisor model); without one `smart` asks the client.
-    pub judge: permhooks.Judge? = none
-    /// `approval.scope` (`all` or `asks`), see `permhooks.PermissionHooks.scope`.
-    pub approval_scope: List[str] = [permhooks.SCOPE_ALL]
+    /// The approval model of `smart` mode (never the advisor); without one `smart` behaves as
+    /// `default`: the client is asked.
+    pub judge_settings: approval.Settings? = none
+    /// The slots of the approval model's prompt for a session's directory.
+    pub policy: fn(str) -> approval.Policy = fn(c) => approval.policy_of(c, none, none, none)
     /// Masks secrets in tool results, errors and the session files.
     pub redactor: redact.Redactor = redact.Redactor.new()
     pub pricing: Map[str, usage.Price] = Map[str, usage.Price]()
@@ -210,6 +210,8 @@ class Session {
     turn: int = 0
     /// Last use (a counter of the server), for closing the least recently used session.
     used: int = 0
+    /// The approval model's reviewer of this session (none without an approval model).
+    reviewer: approval.Reviewer? = none
     /// Whether the advisor (`built.advisor`) is on; `session/set_config_option` toggles it.
     advisor_on: bool = true
     /// ACP tool call id of the running `bash` call by the model's call id.
@@ -743,12 +745,24 @@ impl Server {
                 pricing: self.env.pricing,
             },
         )
+        let mut reviewer: approval.Reviewer? = none
+        if let some(js) = self.env.judge_settings {
+            let r = approval.Reviewer {
+                backend: self.env.backend,
+                cell: [some(js)],
+                policy: [self.env.policy(cwd)],
+                session_id: sid,
+            }
+            r.set_history(fn() => agent.messages())
+            reviewer = some(r)
+        }
         let s = Session {
             id: sid,
             cwd: cwd,
             st: st,
             built: built,
             agent: agent,
+            reviewer: reviewer,
             models: self.env.models,
             engine: self.env.engine(cwd),
             advisor_on: built.advisor.is_some(),
@@ -856,7 +870,7 @@ impl Server {
         let s = self.open_session(st, sid, cwd, self.mcp_from(params))
         let r = jsonx.obj()
         r.str("sessionId", sid)
-        r.val("modes", modes_value(s.engine.mode.name(), self.env.judge.is_some()))
+        r.val("modes", modes_value(s.engine.mode.name(), self.env.judge_settings.is_some()))
         r.list("configOptions", self.config_options(s))
         self.reply_ok(id, r.build())
         self.announce_commands(s)
@@ -1015,7 +1029,7 @@ impl Server {
             }
         }
         let r = jsonx.obj()
-        r.val("modes", modes_value(s.engine.mode.name(), self.env.judge.is_some()))
+        r.val("modes", modes_value(s.engine.mode.name(), self.env.judge_settings.is_some()))
         r.list("configOptions", self.config_options(s))
         self.reply_ok(id, r.build())
         self.announce_commands(s)
@@ -1039,7 +1053,7 @@ impl Server {
         let out = [proto.model_config_option(current, values)]
         let modes: List[(str, str, str)] = []
         for m in ["default", "accept_edits", "plan", "bypass", "smart"] {
-            if m != "smart" || self.env.judge.is_some() {
+            if m != "smart" || self.env.judge_settings.is_some() {
                 modes.push((m, m, ""))
             }
         }
@@ -1472,22 +1486,32 @@ impl Server {
                 Allow      => permissions.Verdict.Ask(why: why, suggestion: "")
             }
         }
-        match verdict {
-            Deny(reason) => return hooks.ToolDecision.Deny(reason: reason)
-            Allow        => {
-                // scope `all`: the judge reviews what the mode allows by itself too
-                if hook_ask.is_none() && self.reviewed(s, call) {
-                    let decision = self.resolve_ask(s, tid, call, "", "", true)
-                    if let some(d) = decision {
+        if s.engine.mode.name() == "smart" && hook_ask.is_none() {
+            // tiers 1 and 2 run, tier 3 goes to the approval model (see `approval.route`)
+            match approval.route(s.engine, call, verdict) {
+                Deny(reason) => return hooks.ToolDecision.Deny(reason: reason)
+                Run          => {}
+                Person => {
+                    if let Ask(why, suggestion) = verdict {
+                        if let some(d) = self.resolve_ask(s, tid, call, why, suggestion, "") {
+                            return d
+                        }
+                    }
+                }
+                Review => {
+                    if let some(d) = self.review(s, tid, call, verdict) {
                         return d
                     }
                 }
             }
-            Ask(why, suggestion) => {
-                let ask_judge = hook_ask.is_none() && permissions.judgeable(why)
-                let decision = self.resolve_ask(s, tid, call, why, suggestion, ask_judge)
-                if let some(d) = decision {
-                    return d
+        } else {
+            match verdict {
+                Deny(reason) => return hooks.ToolDecision.Deny(reason: reason)
+                Allow        => {}
+                Ask(why, suggestion) => {
+                    if let some(d) = self.resolve_ask(s, tid, call, why, suggestion, "") {
+                        return d
+                    }
                 }
             }
         }
@@ -1495,16 +1519,71 @@ impl Server {
         return hooks.ToolDecision.Allow
     }
 
-    /// Whether a call the engine allows goes to the judge first (see `PermissionHooks.reviewed`).
-    fn reviewed(self, s: Session, call: types.ToolCall) -> bool {
-        if s.engine.mode.name() != "smart" || self.env.approval_scope[0] != permhooks.SCOPE_ALL {
-            return false
+    /// A tier-3 call in `smart` mode: the approval model decides; `none` means allowed. Without a
+    /// model `smart` behaves as `default` (what the engine allows runs, what it asks goes to the
+    /// client).
+    fn review(
+        self,
+        s: Session,
+        tid: str,
+        call: types.ToolCall,
+        v: permissions.Verdict,
+    ) -> hooks.ToolDecision? {
+        let mut why = ""
+        let mut suggestion = ""
+        if let Ask(w, g) = v {
+            why = w
+            suggestion = g
         }
-        let j = self.env.judge or return false
-        return j.ready() && s.engine.default_allows(call)
+        let rev = s.reviewer or {
+            return if why.is_empty() { none } else { self.resolve_ask(s, tid, call, why, suggestion, "") }
+        }
+        if !rev.ready() {
+            return if why.is_empty() { none } else { self.resolve_ask(s, tid, call, why, suggestion, "") }
+        }
+        if rev.take_override(call.name, call.arguments) {
+            return none
+        }
+        if rev.limit_hit() {
+            return self.resolve_ask(s, tid, call, why, suggestion, rev.limit_text())
+        }
+        let cancel = s.agent.abort_handle()
+        let full = s.engine.detail(call)
+        return match rev.review(call.name, full.0, full.1, call.id, cancel) {
+            Allow(_) => {
+                rev.note_allow()
+                none
+            }
+            Block(reason) => {
+                if cancel.is_aborted() {
+                    return some(hooks.ToolDecision.Deny(reason: "the turn was cancelled"))
+                }
+                rev.note_block(
+                    approval.Denial {
+                        tool: call.name,
+                        summary: s.engine.summary(call),
+                        arguments: call.arguments,
+                        reason: reason,
+                    },
+                )
+                self.log("[approval] blocked {call.name}: {reason}")
+                some(hooks.ToolDecision.Deny(reason: approval.block_text(reason)))
+            }
+            Escalate(note, _) => {
+                if cancel.is_aborted() {
+                    return some(hooks.ToolDecision.Deny(reason: "the turn was cancelled"))
+                }
+                let d = self.resolve_ask(s, tid, call, why, suggestion, "approval model: {note}")
+                if d.is_none() {
+                    rev.note_allow()
+                }
+                d
+            }
+        }
     }
 
-    /// Settles an ask: `none` means allowed.
+    /// Asks the client about a call (`why` from the engine, `note` from the approval model);
+    /// `none` means allowed.
     fn resolve_ask(
         self,
         s: Session,
@@ -1512,37 +1591,14 @@ impl Server {
         call: types.ToolCall,
         why: str,
         suggestion: str,
-        ask_judge: bool,
+        note: str,
     ) -> hooks.ToolDecision? {
-        // only a plain "needs approval" ask may go to the judge (never a protected path, a path
-        // outside the workspace, a rule that asks or a hook's ask); the judge stops when the turn
-        // is cancelled
-        let mut shown = why
-        if s.engine.mode.name() == "smart" && ask_judge {
-            if let some(j) = self.env.judge {
-                if j.ready() {
-                    let full = s.engine.detail(call)
-                    let req = permhooks.Request {
-                        call: call,
-                        tool: call.name,
-                        summary: s.engine.summary(call),
-                        why: if why.is_empty() { "the permission mode allows it; reviewing it before it runs" } else { why },
-                        suggestion: suggestion,
-                        detail: full.0,
-                        detail_complete: full.1,
-                    }
-                    // the judge approves or escalates to the client, it never denies
-                    let note = match j.judge(req, s.agent.abort_handle()) {
-                        ok(v) => match v {
-                            Allow(_) => return none
-                            Deny(w) => "approval model: {if w.is_empty() { "judged unsafe" } else { w }}"
-                            Unsure => "approval model: unsure"
-                        }
-                        err(e) => "approval model failed: {e.message()}"
-                    }
-                    shown = if why.is_empty() { note } else { "{why} ({note})" }
-                }
-            }
+        let shown = if note.is_empty() {
+            why
+        } else if why.is_empty() {
+            note
+        } else {
+            "{why} ({note})"
         }
         let choice = self.ask_permission(s, tid, call, shown)
         if choice == "cancelled" {

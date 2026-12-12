@@ -1,15 +1,15 @@
 /// The permission hook: runs `agent.permissions` on every tool call and, when the verdict is
 /// "ask", puts the question to whoever can answer: the user (a `Prompter`: the TUI's question
-/// panel, or the ACP client), the safety judge in `smart` mode, or nobody (print mode).
+/// panel, or the ACP client), or nobody (print mode). In `smart` mode the approval model
+/// (`agent.approval`) reviews the risky actions first.
 ///
 /// Order in the hook chain: command hooks first (PreToolUse may rewrite the arguments), then this,
 /// then LSP and the rest, so the prompt shows the call as the hooks left it. A PreToolUse hook
 /// that asks (`permissionDecision: ask`) arrives here as `before_tool_asked`.
-import agent.advisor
+import agent.approval
 import agent.ask
 import agent.hooks
 import agent.permissions
-import agent.provider
 import ai.types
 import time
 import util.abort
@@ -58,87 +58,6 @@ pub enum Choice {
 pub interface Prompter {
     /// Blocks until the user answers or `cancel` fires.
     fn ask(self, req: Request, cancel: abort.Abort) -> Choice
-}
-
-/// Who judges in `smart` mode.
-pub interface Judge {
-    /// Whether there is a model to ask (a judge that is not ready has no opinion on anything).
-    fn ready(self) -> bool => true
-
-    fn judge(self, req: Request, cancel: abort.Abort) -> Result[advisor.Judgement]
-}
-
-/// The judge that asks the advisor model, giving up after `seconds`.
-pub class AdvisorJudge {
-    pub backend: provider.ModelBackend
-    pub settings: advisor.Settings
-    pub session_id: str
-    pub seconds: float = 20.0
-}
-
-impl Judge for AdvisorJudge {
-    fn judge(self, req: Request, cancel: abort.Abort) -> Result[advisor.Judgement] {
-        let inner = abort.Abort.new()
-        let token = cancel.on_abort(fn() { inner.abort() })
-        let finished = [false]
-        let limit = self.seconds
-        let watchdog = go fn() {
-            let mut waited = 0.0
-            while !finished[0] && waited < limit {
-                wait(0.1)
-                waited += 0.1
-            }
-            if !finished[0] {
-                inner.abort()
-            }
-        }()
-        if !req.detail_complete {
-            // part of the call was cut: no decision on a call that was not seen whole
-            finished[0] = true
-            cancel.remove(token)
-            watchdog.join()
-            return ok(advisor.Judgement.Unsure)
-        }
-        let r = advisor.judge(
-            self.backend,
-            self.settings,
-            inner,
-            self.session_id,
-            req.tool,
-            if req.detail.is_empty() { req.summary } else { req.detail },
-            req.why,
-        )
-        finished[0] = true
-        cancel.remove(token)
-        watchdog.join()
-        return match r {
-            ok(j) => ok(j)
-            err(e) => if inner.is_aborted() && !cancel.is_aborted() {
-                err("the safety reviewer timed out")
-            } else {
-                err(e.message())
-            }
-        }
-    }
-}
-
-/// The judge whose advisor model can change while the session runs (`/settings`): `cell[0]` is the
-/// settings in force, none while no advisor model is set (then it is unsure about every call, so
-/// the person is asked, as without a judge).
-pub class LiveJudge {
-    pub backend: provider.ModelBackend
-    pub cell: List[advisor.Settings?]
-    pub session_id: str
-}
-
-impl Judge for LiveJudge {
-    fn ready(self) -> bool => self.cell[0].is_some()
-
-    fn judge(self, req: Request, cancel: abort.Abort) -> Result[advisor.Judgement] {
-        let s = self.cell[0] or return ok(advisor.Judgement.Unsure)
-        let j = AdvisorJudge { backend: self.backend, settings: s, session_id: self.session_id }
-        return j.judge(req, cancel)
-    }
 }
 
 /// The text a refused call tells the model in print mode, and where to go to allow it.
@@ -232,25 +151,13 @@ impl Prompter for AskerPrompter {
     }
 }
 
-/// `approval.scope`: the judge reviews every call the permission mode lets through by itself.
-pub const SCOPE_ALL = "all"
-
-/// `approval.scope`: the judge only reviews what would otherwise ask the person.
-pub const SCOPE_ASKS = "asks"
-
-/// What the judge is told about a call the permission mode allows by itself.
-const REVIEW_WHY = "the permission mode allows it; reviewing it before it runs"
-
 /// The permission hook. Create with `PermissionHooks.new`.
 pub class PermissionHooks {
     pub engine: permissions.Engine
-    /// Which calls the judge reviews in `smart` mode, in a cell `/settings` can change: `all`
-    /// (every call the mode allows by itself, and every ask it may judge) or `asks` (only the
-    /// asks). A subagent shares its parent's cell.
-    pub scope: List[str] = [SCOPE_ALL]
     /// Who can be asked; `none` in print mode.
     pub prompter: Prompter?
-    pub judge: Judge?
+    /// The approval model of `smart` mode (shared with subagents); none: no review.
+    pub judge: approval.Reviewer?
     /// Saves a rule for "always"; returns where it went, or the error.
     pub persist: fn(permissions.Rule) -> Result[str]
     /// Where `persist` writes, for the prompt (empty: "always" is not offered).
@@ -268,7 +175,7 @@ impl PermissionHooks {
     pub fn new(
         engine: permissions.Engine,
         prompter: Prompter?,
-        judge: Judge?,
+        judge: approval.Reviewer?,
         persist: fn(permissions.Rule) -> Result[str],
         save_to: str,
         notify: fn(str),
@@ -295,38 +202,123 @@ impl PermissionHooks {
             self.save_to,
             self.notify,
         )
-        c.scope = self.scope
         return c
     }
 
-    /// Whether `call`, which the engine allows, is first put to the judge: `smart` mode, scope
-    /// `all`, a judge with a model, and a call the mode allows by its own logic (not a rule or
-    /// grant of the person, not a tool with no effect outside the conversation).
-    fn reviewed(self, call: types.ToolCall) -> bool {
-        if self.engine.mode.name() != "smart" || self.scope[0] != SCOPE_ALL {
-            return false
+    /// `smart` mode: tiers 1 and 2 run, tier 3 goes to the approval model, the rest as the engine
+    /// says (see `approval.route`).
+    fn smart(self, call: types.ToolCall, v: permissions.Verdict) -> hooks.ToolDecision {
+        return match approval.route(self.engine, call, v) {
+            Deny(reason) => hooks.ToolDecision.Deny(reason: reason)
+            Run          => hooks.ToolDecision.Allow
+            Person       => self.ask_for(call, v, "", "")
+            Review       => self.review(call, v)
         }
-        let j = self.judge or return false
-        return j.ready() && self.engine.default_allows(call)
     }
 
-    /// What to do with a call that must be confirmed because of `why`.
-    ///
-    /// `ask_judge` is false for what only a person may decide: protected files, paths outside
-    /// the workspace, a rule that asks, a hook that asked (see `permissions.judgeable`).
-    fn resolve(
+    /// Puts the engine's ask in `v` to the person (an allowed call has nothing to ask).
+    fn ask_for(
+        self,
+        call: types.ToolCall,
+        v: permissions.Verdict,
+        note: str,
+        agent_text: str,
+    ) -> hooks.ToolDecision {
+        return match v {
+            Ask(why, sug) => self.ask_person(call, why, sug, note, agent_text)
+            _             => if note.is_empty() {
+                hooks.ToolDecision.Allow
+            } else {
+                self.ask_person(call, "", "", note, agent_text)
+            }
+        }
+    }
+
+    /// A tier-3 call: the approval model decides. Without one `smart` is the default mode (what
+    /// the engine allows runs, what it asks goes to the person).
+    fn review(self, call: types.ToolCall, v: permissions.Verdict) -> hooks.ToolDecision {
+        let rev = self.judge or return self.ask_for(call, v, "", "")
+        if !rev.ready() {
+            return self.ask_for(call, v, "", "")
+        }
+        let tool = call.name
+        if rev.take_override(tool, call.arguments) {
+            self.notify("[approval] allowed {tool}: you approved it with /approve")
+            return hooks.ToolDecision.Allow
+        }
+        if rev.limit_hit() {
+            let text = rev.limit_text()
+            self.notify("[approval] {text}")
+            let d = self.ask_for(
+                call,
+                v,
+                text,
+                "{text}: no further actions are reviewed in print mode, so this one was refused; ask the user how to proceed",
+            )
+            if let Allow = d {
+                if self.prompter.is_some() {
+                    rev.note_allow()
+                }
+            }
+            return d
+        }
+        let cancel = self.session.abort
+        let full = self.engine.detail(call)
+        return match rev.review(tool, full.0, full.1, call.id, cancel) {
+            Allow(w) => {
+                rev.note_allow()
+                self.notify("[approval] allowed {tool}: {w}")
+                hooks.ToolDecision.Allow
+            }
+            Block(reason) => {
+                if cancel.is_aborted() {
+                    return hooks.ToolDecision.Deny(reason: "the turn was cancelled")
+                }
+                rev.note_block(
+                    approval.Denial {
+                        tool: tool,
+                        summary: self.engine.summary(call),
+                        arguments: call.arguments,
+                        reason: reason,
+                    },
+                )
+                self.notify("[approval] blocked {tool}: {reason}")
+                hooks.ToolDecision.Deny(reason: approval.block_text(reason))
+            }
+            Escalate(note, deny) => {
+                if cancel.is_aborted() {
+                    return hooks.ToolDecision.Deny(reason: "the turn was cancelled")
+                }
+                self.notify("[approval] asked you: {tool}: {note}")
+                let d = self.ask_for(call, v, "approval model: {note}", deny)
+                if let Allow = d {
+                    if self.prompter.is_some() {
+                        rev.note_allow()
+                    }
+                }
+                d
+            }
+        }
+    }
+
+    /// Asks the person about a call that must be confirmed because of `why` (and `note`, what
+    /// the approval model said). In print mode there is nobody: the call is refused, with
+    /// `agent_text` as the reason when given.
+    fn ask_person(
         self,
         call: types.ToolCall,
         why: str,
         suggestion: str,
-        ask_judge: bool,
+        note: str,
+        agent_text: str,
     ) -> hooks.ToolDecision {
         let full = self.engine.detail(call)
-        let mut req = Request {
+        let shown = if why.is_empty() { note } else if note.is_empty() { why } else { "{why} ({note})" }
+        let req = Request {
             call: call,
             tool: call.name,
             summary: self.engine.summary(call),
-            why: "{hooks.from_cell(call.id)}{if why.is_empty() { REVIEW_WHY } else { why }}",
+            why: "{hooks.from_cell(call.id)}{shown}",
             suggestion: suggestion,
             detail: full.0,
             detail_complete: full.1,
@@ -334,46 +326,10 @@ impl PermissionHooks {
             save_to: self.save_to,
         }
         let cancel = self.session.abort
-        let mut judged_error = ""
-        // what the person is told when the judge did not approve: it only approves or escalates
-        let mut note = ""
-        if self.engine.mode.name() == "smart" && ask_judge {
-            if let some(j) = self.judge {
-                if j.ready() {
-                    match j.judge(req, cancel) {
-                        ok(v) => match v {
-                            Allow(w) => {
-                                self.notify("[permissions] smart: allowed {call.name}: {w}")
-                                return hooks.ToolDecision.Allow
-                            }
-                            Deny(w) => {
-                                let why_no = if w.is_empty() { "judged unsafe" } else { w }
-                                self.notify("[permissions] smart: escalated {call.name}: {why_no}")
-                                note = "approval model: {why_no}"
-                            }
-                            Unsure => note = "approval model: unsure"
-                        }
-                        err(e) => {
-                            judged_error = e.message()
-                            note = "approval model failed: {judged_error}"
-                        }
-                    }
-                }
-            }
-        }
-        if !note.is_empty() {
-            let base = if why.is_empty() { "" } else { "{why} (" }
-            let tail = if why.is_empty() { "" } else { ")" }
-            req.why = "{hooks.from_cell(call.id)}{base}{note}{tail}"
-        }
         let p = match self.prompter {
             some(p) => p
             none => {
-                let reason = if judged_error.is_empty() {
-                    print_denial(req)
-                } else {
-                    "{print_denial(req)} (the safety reviewer failed: {judged_error})"
-                }
+                let reason = if agent_text.is_empty() { print_denial(req) } else { agent_text }
                 self.notify("mora: permission denied: {reason}")
                 if print_mode_denies_asks() {
                     return hooks.ToolDecision.Deny(reason: reason)
@@ -455,14 +411,14 @@ impl hooks.Hooks for PermissionHooks {
     }
 
     fn before_tool(self, call: types.ToolCall) -> hooks.ToolDecision {
-        return match self.engine.decide(call) {
-            Allow         => if self.reviewed(call) {
-                self.resolve(call, "", "", true)
-            } else {
-                hooks.ToolDecision.Allow
-            }
+        let v = self.engine.decide(call)
+        if self.engine.mode.name() == "smart" {
+            return self.smart(call, v)
+        }
+        return match v {
+            Allow         => hooks.ToolDecision.Allow
             Deny(reason)  => hooks.ToolDecision.Deny(reason: reason)
-            Ask(why, sug) => self.resolve(call, why, sug, permissions.judgeable(why))
+            Ask(why, sug) => self.ask_person(call, why, sug, "", "")
         }
     }
 
@@ -474,7 +430,7 @@ impl hooks.Hooks for PermissionHooks {
         let v = self.engine.decide(call)
         return match v {
             Deny(r) => hooks.ToolDecision.Deny(reason: r)
-            _       => self.resolve(call, reason, suggestion_of(v), false)
+            _       => self.ask_person(call, reason, suggestion_of(v), "", "")
         }
     }
 }

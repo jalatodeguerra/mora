@@ -37,8 +37,10 @@ streaming SSE, plus GET /v1/models. The model name picks a behaviour:
   rule     streams "FORBIDDEN" in the text, slowly; once a request carries a stream-rule reminder
            it answers "Followed the rule." (logs an ABORT line when the client closed the stream)
   advised  calls `read`; once a request carries an "Advisor:" reminder it answers "Heeded advice."
-  judge    a permission judge (smart mode): answers "ALLOW: fine"
-  judgedeny a permission judge that answers "DENY: not now"
+  judge    an approval model (smart mode): answers "ALLOW" at stage 1
+  judgecrit an approval model: stage 1 "BLOCK", stage 2 (the request ends with the VERDICT instruction)
+           "VERDICT: critical: sends secrets out"
+  judgedeny an approval model: stage 1 "BLOCK", stage 2 "VERDICT: high: not now" (asks the person)
   reviewer an advisor model: guidance "Run the tests." unless it sees the final "Heeded advice." answer (then "OK")
   remember calls `memory_save`, then answers "Saved."
   ask-single / ask-multi / ask-text / ask-other  (openai wire) call `ask_user` (single choice with
@@ -181,13 +183,22 @@ class Handler(BaseHTTPRequestHandler):
             self.sse_start()
             self.emit_text(wire, ["OK" if "Heeded advice." in dump else "Run the tests."], usage=True)
             return self.sse_end()
-        if model == "judge":
+        if model in ("judge", "judgecrit", "judgedeny"):
+            # the stage is told by the final instruction of the request
+            last = body["messages"][-1].get("content", "") if body.get("messages") else ""
+            if not isinstance(last, str):
+                last = json.dumps(last)
+            stage2 = "VERDICT: <low|medium|high|critical>" in last
             self.sse_start()
-            self.emit_text(wire, ["ALLOW: fine"], usage=True)
-            return self.sse_end()
-        if model == "judgedeny":
-            self.sse_start()
-            self.emit_text(wire, ["DENY: not now"], usage=True)
+            if model == "judge":
+                text = "ALLOW"
+            elif not stage2:
+                text = "BLOCK"
+            elif model == "judgecrit":
+                text = "It sends data out.\nVERDICT: critical: sends secrets out"
+            else:
+                text = "VERDICT: high: not now"
+            self.emit_text(wire, [text], usage=True)
             return self.sse_end()
         if model == "advised":
             self.sse_start()
