@@ -10,7 +10,7 @@
 ///   "compaction": {"enabled": true, "reserve_tokens": 16384, "keep_recent_tokens": 20000},
 ///   "models": {"smol": "opencode-go/deepseek-v4.1-flash", "slow": "p/strong,p/strong-fallback"},
 ///   "advisor": {"model": "opencode-go/glm-5.4", "every": "turn", "prompt": "..."},
-///   "approval": {"model": "opencode-go/deepseek-v4.1-flash"},
+///   "approval": {"model": "opencode-go/deepseek-v4.1-flash", "scope": "all"},
 ///   "review": {"model": "opencode-go/glm-5.4"},
 ///   "vision": {"model": "openrouter/google/gemini-2.5-flash", "models": {"opencode-go/glm-5.1": false}},
 ///   "tui": {"show_thinking": false, "diff_preview": true},
@@ -80,6 +80,9 @@ pub struct Config {
     /// `approval.model` (`provider/model` or a role): the model that judges tool calls in `smart`
     /// permission mode; default the advisor model.
     pub approval_model: str? = none
+    /// `approval.scope`: `all` (default: the approval model reviews every tool call in `smart`
+    /// mode) or `asks` (only the calls that would otherwise ask the person).
+    pub approval_scope: str? = none
     /// `review.model` (`provider/model[,fallback]`): the model `/review` and `mora review` use;
     /// default the advisor model, else the current model.
     pub review_model: str? = none
@@ -345,6 +348,7 @@ pub fn parse(text: str) -> Result[Config] {
             advisor_every: jsonx.get_str(adv, "every"),
             advisor_prompt: jsonx.get_str(adv, "prompt"),
             approval_model: jsonx.get_str(v.get("approval") or jsonx.empty_obj(), "model"),
+            approval_scope: jsonx.get_str(v.get("approval") or jsonx.empty_obj(), "scope"),
             review_model: jsonx.get_str(v.get("review") or jsonx.empty_obj(), "model"),
             vision_model: jsonx.get_str(vis, "model"),
             vision_models: vision_models,
@@ -654,6 +658,8 @@ test "config reads the advisor section" {
     assert_eq(c.advisor_model, some("p/m"))
     assert_eq(parse(r#"{"approval":{"model":"p/j"}}"#).expect("parses").approval_model, some("p/j"))
     assert_eq(c.approval_model, none)
+    assert_eq(parse(r#"{"approval":{"scope":"asks"}}"#).expect("parses").approval_scope, some("asks"))
+    assert_eq(c.approval_scope, none)
     assert_eq(c.advisor_every, some("tool_batch"))
     assert_eq(c.advisor_prompt, some("Be strict."))
     assert_eq(parse("{{}}").expect("parses").advisor_model, none)

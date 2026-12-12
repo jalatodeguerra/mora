@@ -140,6 +140,19 @@ pub const NEEDS_APPROVAL = "needs your approval"
 /// Whether an ask with this `why` may be put to the safety judge (`smart` mode).
 pub fn judgeable(why: str) -> bool => why.ends_with(NEEDS_APPROVAL)
 
+/// The tools that have no effect outside the conversation (they only show the model something of
+/// its own session, or ask the person): the safety judge never reviews them, whatever
+/// `approval.scope` says.
+pub const JUDGE_EXEMPT_TOOLS = [
+    "todo",
+    "ask_user",
+    "handoff",
+    "ask_planner",
+    "bash_output",
+    "memory_search",
+    "session_search",
+]
+
 /// The long options of `mkdir`, `touch`, `mv` and `cp` that do not name a path, spelled in full;
 /// any other long option (an abbreviation of `--target-directory`, `--reference`, ...) asks.
 const FS_LONG_OPTS = [
@@ -504,6 +517,37 @@ impl Engine {
             Free         => self.decide_free(call, c)
             FreeMutating => self.decide_memory(call, c)
             Other        => self.decide_other(call, c)
+        }
+    }
+
+    /// Whether the call is allowed by the mode's own safety logic and not by a rule the person
+    /// wrote or a "yes, always" / "this session" answer: it is allowed now, and it would be
+    /// allowed with every allow rule removed. Only such calls go to the judge when the approval
+    /// scope is `all`.
+    pub fn default_allows(self, call: types.ToolCall) -> bool {
+        if JUDGE_EXEMPT_TOOLS.contains(call.name) {
+            return false
+        }
+        let allowed = match self.decide(call) {
+            Allow => true
+            _     => false
+        }
+        if !allowed {
+            return false
+        }
+        let bare = Engine {
+            mode: self.mode,
+            rules: self.rules.filter(fn(r) => r.kind.name() != "allow"),
+            a: self.a,
+            windows: self.windows,
+            dirs: self.dirs,
+            mora_home: self.mora_home,
+            home: self.home,
+            hash_patch: self.hash_patch,
+        }
+        return match bare.decide(call) {
+            Allow => true
+            _     => false
         }
     }
 

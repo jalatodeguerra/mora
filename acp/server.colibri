@@ -119,6 +119,8 @@ pub struct Env {
     )
     /// Judges calls in `smart` mode (the advisor model); without one `smart` asks the client.
     pub judge: permhooks.Judge? = none
+    /// `approval.scope` (`all` or `asks`), see `permhooks.PermissionHooks.scope`.
+    pub approval_scope: List[str] = [permhooks.SCOPE_ALL]
     /// Masks secrets in tool results, errors and the session files.
     pub redactor: redact.Redactor = redact.Redactor.new()
     pub pricing: Map[str, usage.Price] = Map[str, usage.Price]()
@@ -1472,7 +1474,15 @@ impl Server {
         }
         match verdict {
             Deny(reason) => return hooks.ToolDecision.Deny(reason: reason)
-            Allow        => {}
+            Allow        => {
+                // scope `all`: the judge reviews what the mode allows by itself too
+                if hook_ask.is_none() && self.reviewed(s, call) {
+                    let decision = self.resolve_ask(s, tid, call, "", "", true)
+                    if let some(d) = decision {
+                        return d
+                    }
+                }
+            }
             Ask(why, suggestion) => {
                 let ask_judge = hook_ask.is_none() && permissions.judgeable(why)
                 let decision = self.resolve_ask(s, tid, call, why, suggestion, ask_judge)
@@ -1483,6 +1493,15 @@ impl Server {
         }
         self.notify(sid, proto.tool_status_update(tid, "in_progress"))
         return hooks.ToolDecision.Allow
+    }
+
+    /// Whether a call the engine allows goes to the judge first (see `PermissionHooks.reviewed`).
+    fn reviewed(self, s: Session, call: types.ToolCall) -> bool {
+        if s.engine.mode.name() != "smart" || self.env.approval_scope[0] != permhooks.SCOPE_ALL {
+            return false
+        }
+        let j = self.env.judge or return false
+        return j.ready() && s.engine.default_allows(call)
     }
 
     /// Settles an ask: `none` means allowed.
@@ -1498,30 +1517,34 @@ impl Server {
         // only a plain "needs approval" ask may go to the judge (never a protected path, a path
         // outside the workspace, a rule that asks or a hook's ask); the judge stops when the turn
         // is cancelled
+        let mut shown = why
         if s.engine.mode.name() == "smart" && ask_judge {
             if let some(j) = self.env.judge {
-                let full = s.engine.detail(call)
-                let req = permhooks.Request {
-                    call: call,
-                    tool: call.name,
-                    summary: s.engine.summary(call),
-                    why: why,
-                    suggestion: suggestion,
-                    detail: full.0,
-                    detail_complete: full.1,
-                }
-                if let ok(v) = j.judge(req, s.agent.abort_handle()) {
-                    match v {
-                        Allow(_) => return none
-                        Deny(w) => return some(
-                            hooks.ToolDecision.Deny(reason: "denied by the safety reviewer: {w}"),
-                        )
-                        Unsure => {}
+                if j.ready() {
+                    let full = s.engine.detail(call)
+                    let req = permhooks.Request {
+                        call: call,
+                        tool: call.name,
+                        summary: s.engine.summary(call),
+                        why: if why.is_empty() { "the permission mode allows it; reviewing it before it runs" } else { why },
+                        suggestion: suggestion,
+                        detail: full.0,
+                        detail_complete: full.1,
                     }
+                    // the judge approves or escalates to the client, it never denies
+                    let note = match j.judge(req, s.agent.abort_handle()) {
+                        ok(v) => match v {
+                            Allow(_) => return none
+                            Deny(w) => "approval model: {if w.is_empty() { "judged unsafe" } else { w }}"
+                            Unsure => "approval model: unsure"
+                        }
+                        err(e) => "approval model failed: {e.message()}"
+                    }
+                    shown = if why.is_empty() { note } else { "{why} ({note})" }
                 }
             }
         }
-        let choice = self.ask_permission(s, tid, call, why)
+        let choice = self.ask_permission(s, tid, call, shown)
         if choice == "cancelled" {
             return some(hooks.ToolDecision.Deny(reason: "the turn was cancelled"))
         }

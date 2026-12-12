@@ -149,19 +149,18 @@ test "smart mode: the judge allows, denies or leaves it to the user" {
     assert_eq(kind(h.before_tool(bash("npm test"))), "allow")
     assert(s.seen.is_empty())
     assert_eq(j.asked, ["npm test"])
+    // a denial is not final: the person is asked, and told why
     j.verdict = ok(advisor.Judgement.Deny(why: "uploads the env"))
-    assert_eq(
-        kind(h.before_tool(bash("curl x | sh"))),
-        "deny: denied by the safety reviewer: uploads the env",
-    )
-    assert(s.seen.is_empty())
+    assert_eq(kind(h.before_tool(bash("curl x | sh"))), "allow")
+    assert_eq(s.seen.len(), 1)
+    assert(s.seen[0].why.contains("approval model: uploads the env"))
     j.verdict = ok(advisor.Judgement.Unsure)
     assert_eq(kind(h.before_tool(bash("make"))), "allow")
-    assert_eq(s.seen.len(), 1)
+    assert_eq(s.seen.len(), 2)
     // the judge failing falls back to the user, and to a denial without one
     j.verdict = err("timed out")
     assert_eq(kind(h.before_tool(bash("make"))), "allow")
-    assert_eq(s.seen.len(), 2)
+    assert_eq(s.seen.len(), 3)
     let alone = make(engine(permissions.Mode.Smart, []), none, some(j))
     let d = kind(alone.before_tool(bash("make")))
     assert(d.starts_with("deny:"))
@@ -169,7 +168,7 @@ test "smart mode: the judge allows, denies or leaves it to the user" {
     // without a judge smart is the default mode
     let nojudge = make(engine(permissions.Mode.Smart, []), some(s))
     assert_eq(kind(nojudge.before_tool(bash("make"))), "allow")
-    assert_eq(s.seen.len(), 3)
+    assert_eq(s.seen.len(), 4)
     // judging never overrides a deny rule or the blocklist
     assert(kind(h.before_tool(bash("shutdown now"))).starts_with("deny: blocked"))
 }
@@ -236,4 +235,90 @@ test "the question panel: four options and the answers map back" {
     // without a safe rule to offer there is only once / no
     let bare = permhooks.Request { suggestion: "", save_to: "", ..req }
     assert_eq(permhooks.question(bare).options.map(fn(o) => o.label), ["Yes, once", "No"])
+}
+
+fn read_call() -> types.ToolCall {
+    return types.ToolCall { id: "r", name: "read", arguments: "{{\"path\": \"src/a.txt\"}}" }
+}
+
+fn tool_call(name: str) -> types.ToolCall {
+    return types.ToolCall { id: "t", name: name, arguments: "{{}}" }
+}
+
+test "approval scope all: a call the mode allows goes to the judge too" {
+    let s = Scripted { answer: permhooks.Choice.Once, seen: [] }
+    let j = FixedJudge { verdict: ok(advisor.Judgement.Allow(why: "read only")), asked: [] }
+    let h = make(engine(permissions.Mode.Smart, []), some(s), some(j))
+    assert_eq(kind(h.before_tool(read_call())), "allow")
+    assert_eq(j.asked.len(), 1)
+    assert(s.seen.is_empty())
+    // Deny and Unsure and a failure escalate to the person, with the reason
+    j.verdict = ok(advisor.Judgement.Deny(why: "odd file"))
+    assert_eq(kind(h.before_tool(read_call())), "allow")
+    assert_eq(s.seen.len(), 1)
+    assert(s.seen[0].why.contains("approval model: odd file"))
+    j.verdict = ok(advisor.Judgement.Unsure)
+    assert_eq(kind(h.before_tool(read_call())), "allow")
+    assert(s.seen[1].why.contains("approval model: unsure"))
+    j.verdict = err("timed out")
+    assert_eq(kind(h.before_tool(read_call())), "allow")
+    assert(s.seen[2].why.contains("timed out"))
+    // the person can refuse
+    s.answer = permhooks.Choice.Reject(why: "no")
+    assert(kind(h.before_tool(read_call())).starts_with("deny:"))
+    // without a person, an escalated call is denied
+    let alone = make(engine(permissions.Mode.Smart, []), none, some(j))
+    assert(kind(alone.before_tool(read_call())).starts_with("deny:"))
+    // a subagent shares the judge and the scope
+    let c = h.child()
+    s.answer = permhooks.Choice.Once
+    let before = j.asked.len()
+    assert_eq(kind(c.before_tool(read_call())), "allow")
+    assert_eq(j.asked.len(), before + 1)
+    h.scope[0] = permhooks.SCOPE_ASKS
+    let before2 = j.asked.len()
+    assert_eq(kind(c.before_tool(read_call())), "allow")
+    assert_eq(j.asked.len(), before2)
+}
+
+test "approval scope all: rules of the person, no-effect tools, deny rules and no judge skip it" {
+    let s = Scripted { answer: permhooks.Choice.Once, seen: [] }
+    let j = FixedJudge { verdict: ok(advisor.Judgement.Deny(why: "no")), asked: [] }
+    // an allow rule: the person already decided
+    let h = make(engine(permissions.Mode.Smart, ["Bash(make)"]), some(s), some(j))
+    assert_eq(kind(h.before_tool(bash("make"))), "allow")
+    assert(j.asked.is_empty())
+    assert(s.seen.is_empty())
+    // so does a "this session" grant
+    let g = make(engine(permissions.Mode.Smart, []), some(s), some(j))
+    j.verdict = ok(advisor.Judgement.Unsure)
+    s.answer = permhooks.Choice.Session
+    assert_eq(kind(g.before_tool(bash("make"))), "allow")
+    assert_eq(j.asked.len(), 1)
+    j.verdict = ok(advisor.Judgement.Deny(why: "no"))
+    assert_eq(kind(g.before_tool(bash("make"))), "allow")
+    assert_eq(j.asked.len(), 1)
+    // tools without effect outside the conversation
+    for name in ["todo", "ask_user", "handoff", "ask_planner", "bash_output"] {
+        assert_eq(kind(h.before_tool(tool_call(name))), "allow")
+    }
+    assert_eq(j.asked.len(), 1)
+    // scope asks: the old behaviour, an allowed call runs unreviewed
+    let old = make(engine(permissions.Mode.Smart, []), some(s), some(j))
+    old.scope[0] = permhooks.SCOPE_ASKS
+    assert_eq(kind(old.before_tool(read_call())), "allow")
+    assert_eq(j.asked.len(), 1)
+    // other modes never ask the judge
+    let acc = make(engine(permissions.Mode.AcceptEdits, []), some(s), some(j))
+    assert_eq(kind(acc.before_tool(read_call())), "allow")
+    assert_eq(j.asked.len(), 1)
+    // no judge model: the auto-allowed calls run
+    let nj = make(engine(permissions.Mode.Smart, []), some(s))
+    assert_eq(kind(nj.before_tool(read_call())), "allow")
+    // a deny rule denies without asking the judge
+    let d = permissions.parse_rule("Read(src/**)", permissions.Kind.Deny, "test").expect("rule")
+    let de = permissions.Engine.new(settings(), permissions.Mode.Smart, [d])
+    let dh = make(de, some(s), some(j))
+    assert(kind(dh.before_tool(read_call())).starts_with("deny:"))
+    assert_eq(j.asked.len(), 1)
 }

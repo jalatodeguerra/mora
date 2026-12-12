@@ -19,6 +19,8 @@
 /// - Resize: how the terminal reflowed the committed rows is unknown. `resize` alone only moves
 ///   `top` to `height - live_len`; the app instead debounces resizes and calls `repaint` with
 ///   the history re-rendered at the new width (see there).
+/// - Modal: `draw_modal` shows a full-screen view on the alternate screen (`CSI ?1049h`), so
+///   nothing of the main screen is drawn over or scrolled; `leave_modal` brings it back as it was.
 /// - Exit: the region is erased and the cursor left at `top`, so the shell prompt follows the
 ///   transcript.
 ///
@@ -62,6 +64,12 @@ pub class Screen {
     /// The next frame wipes the visible screen and repaints it (`repaint`).
     wipe: bool = false
     frames: int = 0
+    /// The alternate screen is on (a modal is shown there; the main screen is untouched).
+    modal: bool = false
+    /// What each row of the alternate screen holds.
+    modal_grid: List[str] = []
+    modal_size: (int, int) = (0, 0)
+    modal_cursor: (int, int)? = none
 }
 
 fn flushing_stdout(s: str) {
@@ -147,10 +155,92 @@ impl Screen {
         self.frame(lines, live, cursor)
     }
 
+    /// The alternate screen is showing a modal.
+    pub fn in_modal(self) -> bool => self.modal
+
+    /// Shows `lines` (top-aligned, at most `height`; the rest of the rows blank) on the
+    /// alternate screen, entering it on the first call, with the hardware cursor at `cursor`
+    /// (row, column within `lines`; `none` hides it). The main screen, with the committed rows
+    /// and the live area, stays as it was underneath; nothing is committed to it meanwhile.
+    pub fn draw_modal(self, lines: List[str], cursor: (int, int)?) {
+        let b = StrBuilder()
+        let mut wrote = false
+        if !self.modal || self.modal_size != (self.width, self.height) {
+            if !self.modal {
+                b.push(ansi.hide_cursor())
+                b.push("\u{1b}[?1049h")
+            }
+            self.modal = true
+            self.modal_size = (self.width, self.height)
+            self.modal_cursor = none
+            self.modal_grid = []
+            for _ in 0..self.height {
+                self.modal_grid.push(UNKNOWN)
+            }
+            wrote = true
+        }
+        for r in 0..self.height {
+            let want = if r < lines.len() { lines[r] } else { "" }
+            if self.modal_grid[r] != want {
+                if !wrote {
+                    b.push(ansi.hide_cursor())
+                    self.modal_cursor = none
+                }
+                wrote = true
+                b.push(goto(r, 0))
+                b.push(ansi.erase_line())
+                b.push(want)
+                self.modal_grid[r] = want
+            }
+        }
+        let mut want = cursor
+        if let some((r, c)) = want {
+            want = if r < 0 || r >= self.height.min(lines.len()) {
+                none
+            } else {
+                some((r, c.max(0).min(self.width - 1)))
+            }
+        }
+        if wrote || want != self.modal_cursor {
+            if let some((r, c)) = want {
+                b.push(goto(r, c))
+                b.push(ansi.show_cursor())
+            } else {
+                b.push(ansi.hide_cursor())
+            }
+            self.modal_cursor = want
+        }
+        let body = b.to_str()
+        if !body.is_empty() {
+            self.emit("{ansi.sync_begin()}{body}{ansi.sync_end()}")
+        }
+    }
+
+    /// Leaves the alternate screen: the main screen is back exactly as it was (the terminal
+    /// restores it), the cursor hidden until the next frame places it.
+    pub fn leave_modal(self) {
+        if !self.modal {
+            return
+        }
+        self.modal = false
+        self.modal_grid = []
+        self.modal_cursor = none
+        self.cursor = none
+        self.cursor_visible = false
+        self.emit("{ansi.hide_cursor()}\u{1b}[?1049l")
+    }
+
     /// Erases the live region and leaves the cursor at column 0 of the first row below the
     /// committed lines, visible (for exit).
     pub fn clear_live(self) {
         let b = StrBuilder()
+        if self.modal {
+            // the live region to erase is on the main screen
+            self.modal = false
+            self.modal_grid = []
+            self.modal_cursor = none
+            b.push("\u{1b}[?1049l")
+        }
         if self.started {
             let mut r = self.top
             while r < self.height {
