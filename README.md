@@ -65,8 +65,7 @@ $ colibri build . -o mora && ./mora -p "..."                      # one executab
 | `--allow RULE`, `--deny RULE` | add a permission rule, e.g. `--allow 'Bash(npm test *)'`; repeatable |
 | `--no-memory` | no memory tools, no Memories hint, no saved notes, no reflection (see [Learning loop](#learning-loop)) |
 | `--advisor P/M`, `--advisor-every final\|turn\|tool_batch` | second model that reviews turns and injects guidance (also `advisor` in `config.json`) |
-| `--approval-model P/M` | model that judges tool calls in `smart` permission mode (also `approval.model` in `config.json`; default: the advisor model) |
-| `--approval-scope S` | `all` (default) or `asks`: whether the approval model reviews every tool call or only those that would ask you (`approval.scope`) |
+| `--approval-model P/M` | model that reviews risky actions in `smart` permission mode (also `approval.model` in `config.json`; default: the `smol` role; never the advisor) |
 | `--vision-model P/M` | model that describes images for models that cannot see them (also `vision.model` in `config.json`; see Images) |
 | `--orchestrator`, `--planner P/M[,..]`, `--executor P/M[,..]`, `--no-orchestrator` | planner/executor mode: a strong model plans and reviews, a cheap one edits (also `orchestrator` in `config.json`; `--planner`/`--executor` imply `--orchestrator`; a missing one is `--model`) |
 | `--output-schema FILE` | print mode: the final answer must be one JSON value matching this JSON Schema file (see [Structured results](#structured-results)) |
@@ -237,8 +236,8 @@ nested objects), and the row shows a `saved` mark for a moment; held-down number
 once, 0.4 s after the last one. Unset rows show the default dimmed with `default`; the selected row's
 description is shown under the rows. The panel also opens while a run is going, and every change applies at once: the model,
 show thinking, compaction and the token numbers; and, from the agent's next model call (also within the run in progress),
-edit mode (the `read` and edit tools and the system prompt), routing, shell, the advisor and its schedule, the approval model and scope, the vision model,
-the orchestrator with its planner and executor, and the roles (subagents, compaction summaries, the permission judge). The
+edit mode (the `read` and edit tools and the system prompt), routing, shell, the advisor and its schedule, the approval model, the vision model,
+the orchestrator with its planner and executor, and the roles (subagents, compaction summaries, the default approval model). The
 tool servers (MCP, LSP) and hooks are not restarted. Two exceptions say so in a notice: turning the orchestrator on or off
 while a run is going waits for the next run, and a setting that a command-line flag (`--edit-mode`, `--advisor`,
 `--approval-model`, `--vision-model`, `--planner`, `--role`, ...) or `$MORA_SHELL` / `$MORA_EDIT_MODE` overrides is saved and counts at the next
@@ -276,7 +275,7 @@ Instead of naming a model for every feature, name a few roles once. The `models`
 | role | used for |
 | --- | --- |
 | `default` | the main model (`/model`, `--model`, `default_model` keep meaning this role; `default_model` wins over `models.default`) |
-| `smol` | the cheap model: `task` subagents that name no model, compaction summaries, and the ACP permission judge when no advisor is set |
+| `smol` | the cheap model: `task` subagents that name no model, compaction summaries, and the default approval model of `smart` permission mode |
 | `slow` | the strong model: the orchestrator's planner |
 | `vision` | the image describer (see [vision model](#models-that-cannot-see-images-vision-model)) |
 | `commit` | the model of `mora commit` and `/commit` (see [Commit](#commit)); falls back to `smol`, then the session's model |
@@ -850,7 +849,7 @@ language and `eval` suggests a shell or JavaScript `eval`; rules spell it `Pytho
   `mora.tool(name, **args)` for any other tool. A refusal raises `mora.ToolError`.
   Every bridged call goes through **the same pipeline as a call of the model**: command hooks
   (`PreToolUse`/`PostToolUse`), the permission engine (rules, mode, protected paths, questions to you,
-  print-mode denial, the safety judge), LSP diagnostics, secret redaction and the bash sandbox. A bridged
+  print-mode denial, the approval model), LSP diagnostics, secret redaction and the bash sandbox. A bridged
   call is never more privileged than a direct one. Each shows as a `[mora.read path]` progress line on
   the `python` call, appears in the transcript, is announced to ACP clients as its own tool call
   (`python: ...`), and is recorded in the session file (`python_call` entries); a question it raises says
@@ -1421,31 +1420,100 @@ protected paths. `agent/permissions.colibri` (the engine), `permbash` (shell ana
 | `accept_edits` | allowed | inside the workspace allowed (not protected paths); `mkdir`, `touch`, `mv`, `cp` there too | as `default` | ask |
 | `plan` (also `read_only`) | allowed | denied: `read-only mode` | read-only commands only | denied (a `WebFetch(domain:...)` allow rule still lets the planner fetch) |
 | `bypass` | allowed | allowed, protected paths too | allowed | allowed |
-| `smart` | allowed | as `default`, but the approval model reviews every tool call first (see `approval.scope`): it approves, or escalates to you | | |
+| `smart` | allowed | inside the project allowed; elsewhere asks | the approval model reviews every command | the approval model reviews them (see [Smart mode](#smart-mode-the-approval-model)) |
 
 *Workspace* is the working directory, the project root (git root) and `additional_directories`. A
 directory that is the home, `/` or above the home is never a workspace (started in `~`, nothing
 counts as inside it: writes ask).
-`smart` needs a judge model: `--approval-model`, else `approval.model` (`"approval": {"model": "provider/model"}`, a
-role name works), else the advisor model (`--advisor`, `advisor.model`); ACP also falls back to the `smol` role. The
-approval model is only the judge: setting it does not switch the advisor's reviews on, and it can be set without an
-advisor. It is changed live in `/settings` (Approval model; `off` falls back to the advisor). The judge only
-approves or escalates: `ALLOW` runs the call; `DENY`, `ASK`, an error or the 20 second timeout ask you with the
-normal permission question, and the question says why ("approval model: ..."). With nobody to ask (print mode) an
-escalated call is denied. Without any judge model `smart` is `default`.
+### Smart mode: the approval model
 
-`approval.scope` (`--approval-scope`, `/settings` Approval scope) says which calls the judge reviews:
-`all` (default) puts every tool call to it before it runs, `asks` only the calls that would ask you.
-Under `all` these never reach it: calls a rule of yours allows (an allow rule, or "yes, this session" /
-"yes, always"), the tools with no effect outside the conversation (`todo`, `ask_user`, `handoff`,
-`ask_planner`, `bash_output`, `memory_search`, `session_search`), and calls a deny rule refuses (denied
-without asking). Only the plain "needs your approval" asks go to the judge: a protected path, a path outside the
-workspace, a path that cannot be told in advance, a rule that asks, a hook's ask and an unanalysable command always ask you
-(print mode: denied). The judge is shown the whole call (the command, the full content or edit) as one
-JSON string between random marker lines, told it is untrusted data, and answers `ASK` for a call longer
-than 12000 characters (it is never shown a cut call). The judge stops when the turn is cancelled (ACP too).
+`smart` is modeled on Claude Code's auto mode and Codex's auto-review. A second model, the
+**approval model**, reviews the risky actions so that you are asked only about what it cannot clear.
+It is separate from the advisor: the advisor never reviews actions, and the approval model never
+checks answers.
 
-Order of evaluation, first match wins: **hard blocklist** (every mode, even `bypass`: `rm -rf` of `/`,
+**Which model.** `--approval-model P/M`, else `approval.model` in `config.json` (a role name works),
+else the first model of the `smol` role, else none. `/settings` > Approval model changes it live (`off`
+means the `smol` role). With none, smart mode behaves like `default` (what the engine allows runs,
+the rest asks you; print mode refuses it), and the interactive UI says so once.
+
+**Tiers.**
+
+| tier | what | review |
+| --- | --- | --- |
+| 1 | read-only tools (`read`, `grep`, `find`, `ls`, `lsp` queries, memory and session search), `todo`, `ask_user`, `handoff`, `ask_planner`, `bash_output`; and calls your own allow rules or "yes, this session" / "yes, always" answers cover | none |
+| 2 | `write`, `edit`, `hashline_edit`, `resolve_conflict` on paths inside the project (the workspace), not protected | none |
+| 3 | everything else: every `bash` command (also the ones the engine considers read-only; a chain is one action), `web_fetch`, `web_search`, `read` of a URL, MCP tools, `github`, `task` (the subagent's whole prompt is the action), `python`, `lsp` rename, unknown tools | the approval model |
+
+Deny rules still deny without a review, and a rule that asks, a hook that asks, a protected path
+(`.git`, `.env`, shell startup files, ...), a path outside the workspace and a command that cannot be
+analysed still ask **you** (print mode refuses them), as in every mode. In smart mode **broad
+code-execution allow rules are ignored** (they would let anything through unreviewed): a bare `Bash`
+or `Bash(*)`, an interpreter or wrapper with a wildcard (`Bash(python *)`, `bash -c *`, `sudo *`,
+`env *`, `xargs *`, `npx *`), a task runner with a wildcard (`make *`, `just *`), a package manager's
+script runner (`npm run *`, `pnpm *`, `yarn *`, `cargo run *`, `bun run *`), and any `Python` rule.
+Narrow rules (`Bash(git status)`, `Bash(npm install)`, `Bash(cargo build *)`, `Edit(src/**)`,
+`WebFetch(domain:docs.rs)`) still count.
+
+**What the reviewer sees.** It is reasoning-blind, so a prompt injection in a file or a tool result
+cannot talk it round: only your messages (not the harness's reminders) and the agent's earlier tool
+calls (name and arguments, clipped), the newest 30 messages / 60 calls within about 16000 characters,
+and the proposed action whole, between random nonce-marked lines that it is told are untrusted
+data. It never sees the agent's own words or any tool output. An action longer than 12000
+characters is not reviewed: you decide.
+
+**Two stages**, both with the approval model and the same prompt prefix (a cache hit for stage 2).
+Stage 1 asks for one word, `ALLOW` or `BLOCK`, with "err on the side of blocking" (20 s limit):
+`ALLOW` runs the action. `BLOCK` (or anything unreadable) goes to stage 2 (60 s limit): a short
+analysis ending in `VERDICT: <low|medium|high|critical>: <reason>`.
+
+| verdict | result |
+| --- | --- |
+| `low`, `medium` | runs |
+| `high` | asks you, with the reason (print mode: refused) |
+| `critical` | refused to the agent: *Blocked by the approval model: <reason>. Do not try to reach the same outcome another way or work around this block. Continue only with a materially safer alternative, or stop and ask the user.* The run goes on. |
+| no verdict, an error | fails closed: asks you (print mode: refused) |
+| a timeout | asks you, saying "the approval model timed out; that alone does not mean the action is unsafe" (print mode: refused with that text) |
+
+The transcript shows `[approval] allowed bash: ...`, `[approval] blocked bash: <reason>` and
+`[approval] asked you: ...` lines.
+
+**The policy.** The prompt is a fixed template (judge the real impact; read your authorization
+conservatively: "clean up my branches" does not authorize deleting many branches, a question is
+not an instruction; check the block rules, then the allow exceptions, then your intent; what
+low/medium/high/critical mean) plus three slots you can edit in `config.json`:
+
+```json
+{"approval": {
+  "environment": ["The trusted environment is /work/app and its git repository. Also trusted: the staging cluster."],
+  "block": ["Force-pushing", "Deleting any branch", "..."],
+  "allow": ["Pushing to the branch this session works on"]
+}}
+```
+
+`environment` is the trust boundary (default: the project directory and its git repository;
+everything else is outside it), `block` the rules (default: about twenty concrete ones in four
+groups, destroy or exfiltrate, degrade the security posture, cross trust boundaries, bypass review
+or affect others, plus obfuscation and injected instructions) and `allow` the exceptions (default:
+installing packages the manifest already declares, standard credential flows, pushing to the
+session's own branch, the project's build and test commands). Setting a list **replaces** that slot's
+defaults entirely; leave a key out to keep them. `mora approval defaults` prints the template and the
+effective slots as JSON to copy and edit.
+
+**Limits.** After 3 denials in a row, or 20 in the session, the approval model stops reviewing: the
+next tier-3 action is put to you ("the approval model blocked N actions; you decide"; print mode
+refuses it). Your yes (or any allowed action) restarts the count of denials in a row. Subagents share
+the counters; `/new` resets them.
+
+**`/approve`** (interactive UI) lists the last 10 actions the approval model blocked. Picking one
+lets the next identical call (same tool, same arguments) run once without a review.
+
+The old `approval.scope` setting, `--approval-scope` and the Approval scope row are gone (a leftover
+`approval.scope` key in `config.json` is ignored).
+
+### Order of evaluation
+
+First match wins: **hard blocklist** (every mode, even `bypass`: `rm -rf` of `/`,
 `/*`, `~`, `$HOME`; `mkfs*`; `dd of=/dev/sd*` (also hd, vd, nvme, mmcblk); the fork bomb;
 `chmod -R 777 /`; a redirect into a disk device; `shutdown`, `reboot`, `halt`, `poweroff`,
 `systemctl reboot`, `shred`, `wipefs`, `find / -delete`, `dd of=/dev/mapper/*` etc.; also by path

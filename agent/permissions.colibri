@@ -42,7 +42,7 @@ pub enum Mode {
     Plan
     /// Everything is allowed except `deny` rules and the hard blocklist.
     Bypass
-    /// Like `Default`, but an ask goes to the advisor model first (see `agent.permhooks`).
+    /// Like `Default`, but the approval model reviews risky actions first (see `agent.approval`).
     Smart
 }
 
@@ -134,24 +134,11 @@ pub const DETAIL_CAP = 12000
 
 /// What the `why` of a plain "needs approval" ask ends with: the asks the mode's default produces
 /// (nothing in the call is protected, outside the workspace or covered by a rule). Only those may
-/// go to the safety judge; every other ask is for a person.
+/// go to the approval model; every other ask is for a person.
 pub const NEEDS_APPROVAL = "needs your approval"
 
-/// Whether an ask with this `why` may be put to the safety judge (`smart` mode).
+/// Whether an ask with this `why` may be put to the approval model (`smart` mode).
 pub fn judgeable(why: str) -> bool => why.ends_with(NEEDS_APPROVAL)
-
-/// The tools that have no effect outside the conversation (they only show the model something of
-/// its own session, or ask the person): the safety judge never reviews them, whatever
-/// `approval.scope` says.
-pub const JUDGE_EXEMPT_TOOLS = [
-    "todo",
-    "ask_user",
-    "handoff",
-    "ask_planner",
-    "bash_output",
-    "memory_search",
-    "session_search",
-]
 
 /// The long options of `mkdir`, `touch`, `mv` and `cp` that do not name a path, spelled in full;
 /// any other long option (an abbreviation of `--target-directory`, `--reference`, ...) asks.
@@ -520,24 +507,13 @@ impl Engine {
         }
     }
 
-    /// Whether the call is allowed by the mode's own safety logic and not by a rule the person
-    /// wrote or a "yes, always" / "this session" answer: it is allowed now, and it would be
-    /// allowed with every allow rule removed. Only such calls go to the judge when the approval
-    /// scope is `all`.
-    pub fn default_allows(self, call: types.ToolCall) -> bool {
-        if JUDGE_EXEMPT_TOOLS.contains(call.name) {
-            return false
-        }
-        let allowed = match self.decide(call) {
-            Allow => true
-            _     => false
-        }
-        if !allowed {
-            return false
-        }
-        let bare = Engine {
+    /// A copy of this engine (same mode, workspace and hash patcher) that keeps only the rules
+    /// `keep` accepts: how the approval tiers ask "would this call still be allowed without that
+    /// rule?" (see `agent.approval`).
+    pub fn with_rules(self, keep: fn(Rule) -> bool) -> Engine {
+        return Engine {
             mode: self.mode,
-            rules: self.rules.filter(fn(r) => r.kind.name() != "allow"),
+            rules: self.rules.filter(keep),
             a: self.a,
             windows: self.windows,
             dirs: self.dirs,
@@ -545,9 +521,73 @@ impl Engine {
             home: self.home,
             hash_patch: self.hash_patch,
         }
-        return match bare.decide(call) {
-            Allow => true
-            _     => false
+    }
+
+    /// Whether an allow rule of this engine covers `call` by itself (every simple command of a
+    /// shell line, the path, the domain, the tool), whatever the mode would allow without it.
+    /// `agent.approval` uses it, on an engine without the broad rules, to tell "the person
+    /// allowed this" from "the mode's own logic allows this".
+    pub fn rule_covers(self, call: types.ToolCall) -> bool {
+        let args = json.parse(
+            if call.arguments.trim().is_empty() { "{{}}" } else { call.arguments },
+        )
+            .ok()
+            or jsonx.empty_obj()
+        let c = Call.of(call.name, args)
+        return match c.cat {
+            Bash => {
+                let parsed = permbash.parse(c.command or "")
+                if parsed.broken || parsed.subst || parsed.parts.is_empty() {
+                    return false
+                }
+                if self.tool_rules(Kind.Allow, c).any(fn(r) => r.spec.is_none()) {
+                    return true
+                }
+                for part in parsed.parts {
+                    let hit = self.first_rule(
+                        Kind.Allow,
+                        c,
+                        fn(r, sp) => part_rule_matches(sp, part, true),
+                    )
+                    if hit.is_none() {
+                        return false
+                    }
+                }
+                true
+            }
+            Fetch => {
+                let host = domain_of(c.url or "")
+                self.first_rule(Kind.Allow, c, fn(r, sp) => domain_rule_matches(sp, host)).is_some()
+            }
+            Write | Read => {
+                let p = self.resolve(c.path or ".")
+                self.first_rule(Kind.Allow, c, fn(r, sp) => self.path_accept(p, r, sp)).is_some()
+            }
+            _ => self.first_rule(Kind.Allow, c, fn(r, sp) => c.spec_matches(sp)).is_some()
+        }
+    }
+
+    /// What kind of tool the engine takes `call` for: `bash`, `python`, `edit` (writes a file:
+    /// the edit tools and `lsp` rename), `read` (reads paths, also `lsp` queries), `fetch` (a
+    /// URL, also `github` and `read` of a URL), `search` (web search), `task`, `free` (no effect
+    /// outside the conversation), `memory` (mora's own memory) or `other` (MCP, unknown).
+    pub fn tool_class(self, call: types.ToolCall) -> str {
+        let args = json.parse(
+            if call.arguments.trim().is_empty() { "{{}}" } else { call.arguments },
+        )
+            .ok()
+            or jsonx.empty_obj()
+        return match Call.of(call.name, args).cat {
+            Bash         => "bash"
+            Python       => "python"
+            Write        => "edit"
+            Read         => "read"
+            Fetch        => "fetch"
+            Search       => "search"
+            Task         => "task"
+            Free         => "free"
+            FreeMutating => "memory"
+            Other        => "other"
         }
     }
 
@@ -622,7 +662,7 @@ impl Engine {
     /// The `python` tool: arbitrary code, so it is refused in plan mode whatever the rules say
     /// (like a bash command that is not read-only), and its questions offer no "always" rule: only
     /// an explicit `Python` rule written by the user allows it (that is as wide as allowing every
-    /// bash command). Python questions are never put to the smart judge.
+    /// bash command). In `smart` mode the approval model reviews the code.
     fn decide_python(self, call: types.ToolCall, c: Call) -> Verdict {
         if let some(r) = self.first_rule(Kind.Deny, c, fn(r, s) => c.spec_matches(s)) {
             return Verdict.Deny(reason: self.deny_text(r))
@@ -639,7 +679,7 @@ impl Engine {
         if bypass || self.first_rule(Kind.Allow, c, fn(r, s) => c.spec_matches(s)).is_some() {
             return Verdict.Allow
         }
-        return Verdict.Ask(why: "`python` runs arbitrary code", suggestion: "")
+        return Verdict.Ask(why: "`python` runs arbitrary code and {NEEDS_APPROVAL}", suggestion: "")
     }
 
     /// MCP tools and tools mora does not know: ask unless a rule allows them.
