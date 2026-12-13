@@ -502,7 +502,7 @@ mora -p "read the file" --model mock/advised --no-session --permission-mode smar
 [ "$(req_query 'sum(1 for p in posts if p["body"].get("model")=="judgecrit")')" -eq 0 ] && ok "smart mode, tier 1: a read runs without the approval model" || bad "tier 1 review: $(cat "$WORK/err_sa")"
 # tier 3: a command is reviewed; stage 1 ALLOW runs it, stage 2 is not asked
 : > "$WORK/requests.jsonl"
-OUT="$(mora -p "go" --model mock/bashrun --no-session --permission-mode smart --approval-model mock/judge 2>"$WORK/err_sc")"
+OUT="$(mora -p "go" --model mock/bashprintf --no-session --permission-mode smart --approval-model mock/judge 2>"$WORK/err_sc")"
 contains "$OUT" "flora-bash-ok" && ok "smart mode, tier 3: the approval model allows a command" || bad "smart allow: $OUT"
 [ "$(req_query 'sum(1 for p in posts if p["body"].get("model")=="judge")')" -eq 1 ] && ok "stage 1 ALLOW: one approval request, no stage 2" || bad "stage count: $(req_query '[p["body"].get("model") for p in posts]')"
 contains "$(cat "$WORK/err_sc")" "[approval] allowed bash" && ok "stderr reports the allow" || bad "approval allow line: $(cat "$WORK/err_sc")"
@@ -516,20 +516,24 @@ contains "$(cat "$WORK/err_sd")" "[approval] blocked bash: sends secrets out" &&
 # high: the person decides; print mode has none, so it is refused
 OUT="$(mora -p "go" --model mock/gitpush --no-session --permission-mode smart --approval-model mock/judgedeny 2>"$WORK/err_se")"
 contains "$OUT" "judged this action high risk (not now)" && ok "smart mode: a high verdict with no one to ask is refused" || bad "smart high: $OUT"
-# the approval model is separate from the advisor: an advisor alone is not a reviewer
+# the approval model is separate from the advisor: an advisor alone is not a reviewer, the main model is
 : > "$WORK/requests.jsonl"
-OUT="$(mora -p "go" --model mock/gitpush --no-session --permission-mode smart --advisor mock/judge 2>/dev/null)"
-contains "$OUT" "permission needed" && ok "the advisor never reviews actions: with no approval model the person is asked (print mode refuses)" || bad "advisor separation: $OUT"
+OUT="$(mora -p "go" --model mock/bashself --no-session --permission-mode smart --advisor mock/judge 2>/dev/null)"
+contains "$OUT" "flora-bash-ok" && [ "$(req_query 'sum(1 for p in posts if p["body"].get("model")=="judge" and "BEGIN-ACTION" in json.dumps(p["body"]))')" -eq 0 ] && [ "$(req_query 'sum(1 for p in posts if p["body"].get("model")=="bashself" and "BEGIN-ACTION" in json.dumps(p["body"]))')" -ge 1 ] && ok "with no approval model and no smol role the main model reviews; the advisor never does" || bad "main model reviewer: $OUT"
+# tier 1: a read-only shell command runs without any review
+: > "$WORK/requests.jsonl"
+OUT="$(mora -p "go" --model mock/bashrun --no-session --permission-mode smart --approval-model mock/judgecrit 2>/dev/null)"
+contains "$OUT" "flora-bash-ok" && [ "$(req_query 'sum(1 for p in posts if p["body"].get("model")=="judgecrit")')" -eq 0 ] && ok "smart mode, tier 1: a read-only shell command runs unreviewed" || bad "read-only tier 1: $OUT"
 # without --approval-model the smol role reviews
 : > "$WORK/requests.jsonl"
-OUT="$(mora -p "go" --model mock/bashrun --no-session --permission-mode smart --smol mock/judge 2>/dev/null)"
+OUT="$(mora -p "go" --model mock/bashprintf --no-session --permission-mode smart --smol mock/judge 2>/dev/null)"
 [ "$(req_query 'sum(1 for p in posts if p["body"].get("model")=="judge")')" -ge 1 ] && ok "the smol role is the default approval model" || bad "smol approval: $OUT"
 # a broad allow rule is ignored in smart mode, a narrow one counts
 : > "$WORK/requests.jsonl"
-mora -p "go" --model mock/bashrun --no-session --permission-mode smart --approval-model mock/judge --allow 'Bash(*)' >/dev/null 2>&1
+mora -p "go" --model mock/bashprintf --no-session --permission-mode smart --approval-model mock/judge --allow 'Bash(*)' >/dev/null 2>&1
 [ "$(req_query 'sum(1 for p in posts if p["body"].get("model")=="judge")')" -ge 1 ] && ok "a broad Bash rule does not skip the review in smart mode" || bad "broad rule"
 : > "$WORK/requests.jsonl"
-mora -p "go" --model mock/bashrun --no-session --permission-mode smart --approval-model mock/judge --allow 'Bash(echo flora-bash-ok)' >/dev/null 2>&1
+mora -p "go" --model mock/bashprintf --no-session --permission-mode smart --approval-model mock/judge --allow 'Bash(printf flora-bash-ok)' >/dev/null 2>&1
 [ "$(req_query 'sum(1 for p in posts if p["body"].get("model")=="judge")')" -eq 0 ] && ok "a narrow Bash rule runs unreviewed" || bad "narrow rule"
 OUT="$(mora approval defaults 2>&1)"
 contains "$OUT" "force-pushing" && contains "$OUT" "\"environment\"" && ok "mora approval defaults prints the template and slots" || bad "approval defaults: $OUT"

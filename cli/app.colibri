@@ -1602,6 +1602,7 @@ impl Built {
         live.set_max_steps(some(max_steps))
         live.set_effort(thinking.level_of(levels, "model"))
         self.reviewer.cell[0] = approval_cfg
+        self.reviewer.main_effort[0] = thinking.level_of(levels, "approval")
         self.reviewer.policy[0] = policy
         live.set_advisor(advisor_cfg)
         let applied = live.reconfigure(
@@ -1645,6 +1646,7 @@ impl Built {
         // a new session: the approval model reads this agent's conversation, from a clean count
         self.reviewer.reset()
         self.reviewer.set_history(fn() => a.messages())
+        self.reviewer.set_main(fn() => some(a.models()[0]), self.reviewer.main_effort[0])
         return a
     }
 }
@@ -1908,6 +1910,8 @@ pub fn build(
     }
     let agent = loop.Agent.new(agent_cfg)
     reviewer.set_history(fn() => agent.messages())
+    // no approval model: the agent's main model reviews, whichever `/model` switched to
+    reviewer.set_main(fn() => some(agent.models()[0]), thinking.level_of(levels_map, "approval"))
     let built = Built {
         agent: agent,
         home: home,
@@ -2064,7 +2068,8 @@ pub fn advisor_settings(parsed: args.Parsed, cfg: config.Config) -> Result[advis
 
 /// The model that reviews risky actions in `smart` permission mode: `--approval-model`, then
 /// `approval.model` (a role name works, its first model is used), else the first model of the
-/// `smol` role, else none. Never the advisor's model: the two are separate.
+/// `smol` role, else none: then the agent's main model reviews (`approval.Reviewer.main`, it
+/// follows `/model`). Never the advisor's model: the two are separate.
 pub fn approval_settings(parsed: args.Parsed, cfg: config.Config) -> Result[approval.Settings?] {
     let effort = thinking.level_of(thinking_levels(parsed, cfg)?, "approval")
     let raw = parsed.option("approval-model") or cfg.approval_model or {

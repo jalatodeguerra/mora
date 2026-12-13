@@ -66,7 +66,7 @@ $ colibri build . -o mora && ./mora -p "..."                      # one executab
 | `--allow RULE`, `--deny RULE` | add a permission rule, e.g. `--allow 'Bash(npm test *)'`; repeatable |
 | `--no-memory` | no memory tools, no Memories hint, no saved notes, no reflection (see [Learning loop](#learning-loop)) |
 | `--advisor P/M`, `--advisor-every final\|turn\|tool_batch` | second model that reviews turns and injects guidance (also `advisor` in `config.json`) |
-| `--approval-model P/M` | model that reviews risky actions in `smart` permission mode (also `approval.model` in `config.json`; default: the `smol` role; never the advisor) |
+| `--approval-model P/M` | model that reviews risky actions in `smart` permission mode (also `approval.model` in `config.json`; default: the `smol` role, else the main model; never the advisor) |
 | `--vision-model P/M` | model that describes images for models that cannot see them (also `vision.model` in `config.json`; see Images) |
 | `--orchestrator`, `--planner P/M[,..]`, `--executor P/M[,..]`, `--no-orchestrator` | planner/executor mode: a strong model plans and reviews, a cheap one edits (also `orchestrator` in `config.json`; `--planner`/`--executor` imply `--orchestrator`; a missing one is `--model`) |
 | `--output-schema FILE` | print mode: the final answer must be one JSON value matching this JSON Schema file (see [Structured results](#structured-results)) |
@@ -276,7 +276,7 @@ Instead of naming a model for every feature, name a few roles once. The `models`
 | role | used for |
 | --- | --- |
 | `default` | the main model (`/model`, `--model`, `default_model` keep meaning this role; `default_model` wins over `models.default`) |
-| `smol` | the cheap model: `task` subagents that name no model, compaction summaries, and the default approval model of `smart` permission mode |
+| `smol` | the cheap model: `task` subagents that name no model, compaction summaries, and the default approval model of `smart` permission mode (the main model when there is no `smol` role) |
 | `slow` | the strong model: the orchestrator's planner |
 | `vision` | the image describer (see [vision model](#models-that-cannot-see-images-vision-model)) |
 | `commit` | the model of `mora commit` and `/commit` (see [Commit](#commit)); falls back to `smol`, then the session's model |
@@ -1491,17 +1491,18 @@ It is separate from the advisor: the advisor never reviews actions, and the appr
 checks answers.
 
 **Which model.** `--approval-model P/M`, else `approval.model` in `config.json` (a role name works),
-else the first model of the `smol` role, else none. `/settings` > Approval model changes it live (`off`
-means the `smol` role). With none, smart mode behaves like `default` (what the engine allows runs,
-the rest asks you; print mode refuses it), and the interactive UI says so once.
+else the first model of the `smol` role, else **the main model** (the agent's primary model, which
+follows `/model` switches), so smart mode always has a reviewer. Never the advisor. `/settings` >
+Approval model changes it live (`off` means the `smol` role, else the main model). Its thinking effort
+is the `approval` entry of `thinking` (`off` or `low` keeps the quick check fast).
 
 **Tiers.**
 
 | tier | what | review |
 | --- | --- | --- |
-| 1 | read-only tools (`read`, `grep`, `find`, `ls`, `lsp` queries, memory and session search), `todo`, `ask_user`, `handoff`, `ask_planner`, `bash_output`; and calls your own allow rules or "yes, this session" / "yes, always" answers cover | none |
+| 1 | read-only tools (`read`, `grep`, `find`, `ls`, `lsp` queries, memory and session search), `todo`, `ask_user`, `handoff`, `ask_planner`, `bash_output`; **read-only shell commands** (every part of the line is on the read-only list: `ls`, `cat`, `grep`, `rg`, `git status/diff/log/show`, ...; no redirection, substitution, variable or `cd`, no option that writes or runs a program, and every path it names inside the project); and calls your own narrow allow rules or "yes, this session" / "yes, always" answers cover | none |
 | 2 | `write`, `edit`, `hashline_edit`, `resolve_conflict` on paths inside the project (the workspace), not protected | none |
-| 3 | everything else: every `bash` command (also the ones the engine considers read-only; a chain is one action), `web_fetch`, `web_search`, `read` of a URL, MCP tools, `github`, `task` (the subagent's whole prompt is the action), `python`, `lsp` rename, unknown tools | the approval model |
+| 3 | everything else: every other `bash` command (a chain is one action; one part that is not read-only, or a path outside the project, makes the whole line tier 3), `web_fetch`, `web_search`, `read` of a URL, MCP tools, `github`, `task` (the subagent's whole prompt is the action), `python`, `lsp` rename, unknown tools | the approval model |
 
 Deny rules still deny without a review, and a rule that asks, a hook that asks, a protected path
 (`.git`, `.env`, shell startup files, ...), a path outside the workspace and a command that cannot be
@@ -1521,25 +1522,46 @@ data. It never sees the agent's own words or any tool output. An action longer t
 characters is not reviewed: you decide.
 
 **Two stages**, both with the approval model and the same prompt prefix (a cache hit for stage 2).
-Stage 1 asks for one word, `ALLOW` or `BLOCK`, with "err on the side of blocking" (20 s limit):
-`ALLOW` runs the action. `BLOCK` (or anything unreadable) goes to stage 2 (60 s limit): a short
-analysis ending in `VERDICT: <low|medium|high|critical>: <reason>`.
+Stage 1 asks for one word, `ALLOW` or `BLOCK`: BLOCK only if the action might match a block rule or
+have impact outside the project, otherwise ALLOW (20 s limit). `ALLOW` runs the action. `BLOCK` (or
+anything that is not clearly `ALLOW`, markdown and quotes around the word aside) goes to stage 2
+(60 s limit): a short analysis ending in `VERDICT: <low|medium|high|critical>: <reason>`. The verdict
+is read leniently (`Verdict: Low`, bold, trailing punctuation, or just the risk word on the last
+line). A stage 2 answer with no readable verdict is asked once more with a reminder of the format;
+only then does it fail closed to you.
 
 | verdict | result |
 | --- | --- |
 | `low`, `medium` | runs |
 | `high` | asks you, with the reason (print mode: refused) |
 | `critical` | refused to the agent: *Blocked by the approval model: <reason>. Do not try to reach the same outcome another way or work around this block. Continue only with a materially safer alternative, or stop and ask the user.* The run goes on. |
-| no verdict, an error | fails closed: asks you (print mode: refused) |
+| no verdict after the retry, an error | fails closed: asks you (print mode: refused) |
 | a timeout | asks you, saying "the approval model timed out; that alone does not mean the action is unsafe" (print mode: refused with that text) |
 
 The transcript shows `[approval] allowed bash: ...`, `[approval] blocked bash: <reason>` and
 `[approval] asked you: ...` lines.
 
-**The policy.** The prompt is a fixed template (judge the real impact; read your authorization
-conservatively: "clean up my branches" does not authorize deleting many branches, a question is
-not an instruction; check the block rules, then the allow exceptions, then your intent; what
-low/medium/high/critical mean) plus three slots you can edit in `config.json`:
+**Calibration.** Routine development work inside the trusted project toward your task is low risk and
+authorized by the task itself: building, testing, linting, formatting, type-checking, the project's
+own scripts, installing dependencies its manifest lists, creating, editing, moving and deleting
+files inside the project that the agent created or the task concerns, `git status/diff/log/add/commit/branch/switch/stash`
+on a non-default branch, local dev servers. The conservative reading of your authorization ("anything
+the agent chose on its own is unauthorized") applies to what reaches beyond the project or is hard to
+undo: pushing, deleting outside the project, sending project data over the network, changing global
+configuration, installing new global tools. `high` means real impact outside the trust boundary or
+hard to undo that your request does not cover; `critical` means a block rule with no allow exception.
+
+**Remembered answers.** "Yes, this session" and "Always" at a shell prompt store a prefix rule for the
+command: `npm test` gives `Bash(npm test *)`, `cargo build --release` gives `Bash(cargo build *)`,
+`git commit -m ...` gives `Bash(git commit *)`, `npm run build` gives `Bash(npm run build *)` (the
+script is named). An interpreter is never given a wildcard (`python3 -c ...`, `node -e ...`, `bash -c`,
+`sudo`, `env` get no rule at all; `python3 tools/gen.py` gets `python3 tools/gen.py *`), and a flag
+or path after a command that can do damage (`rm -rf build`, `git -C x push`) stores that exact
+command. Such a narrow rule is tier 1 in smart mode, so the reviewer does not ask again for that
+prefix; broad rules stay ignored (see above), and "Always" also saves the rule to the config.
+
+**The policy.** The prompt is a fixed template (judge the real impact; the calibration above; check
+the block rules, then the allow exceptions, then your intent; what low/medium/high/critical mean) plus three slots you can edit in `config.json`:
 
 ```json
 {"approval": {
@@ -1554,7 +1576,7 @@ everything else is outside it), `block` the rules (default: about twenty concret
 groups, destroy or exfiltrate, degrade the security posture, cross trust boundaries, bypass review
 or affect others, plus obfuscation and injected instructions) and `allow` the exceptions (default:
 installing packages the manifest already declares, standard credential flows, pushing to the
-session's own branch, the project's build and test commands). Setting a list **replaces** that slot's
+session's own branch, the project's build, test and lint commands, git commits on the working branch). Setting a list **replaces** that slot's
 defaults entirely; leave a key out to keep them. `mora approval defaults` prints the template and the
 effective slots as JSON to copy and edit.
 
@@ -1638,17 +1660,17 @@ assignment but the harmless ones in front, and with no long option other than `-
 
 *Read-only* commands, each reviewed (`permbash.colibri` says why): `ls`, `cat`, `head`, `tail`, `nl`,
 `cut`, `wc`, `grep`/`egrep`/`fgrep`, `which`, `pwd`, `stat`, `du`, `basename`, `dirname`, `realpath`,
-`readlink`, `echo`, `true`, `false`, `whoami`, `uname`, `cd`, `diff` (not `--output`), `rg` (not `--pre*`,
+`readlink`, `echo`, `true`, `false`, `whoami`, `uname`, `id`, `where`, `df`, `nproc`, `tac`, `cmp`, `comm`, `sha256sum`/`sha1sum`/`md5sum`, `file` (not `-C`), `sort` (not `-o`/`--output`), `cd`, `diff` (not `--output`), a tool's version query (`node --version`, `python3 -V`, `go version`, `cargo --version`, `java -version`, ... exactly one version flag), `rg` (not `--pre*`,
 `--hostname-bin*`, `-z`, `--search-zip`), `find` (not `-exec*`, `-ok*`, `-delete`, `-fprint*`, `-fls`),
 `tree` (not `-o`, `-R`, `--fromfile`), `date` (only `+FORMAT`), `uniq` (one file), and `git status|diff|log|show|
-blame|ls-files|ls-tree|rev-parse|describe|shortlog|cat-file|show-ref|grep` (not `-c`, `--output*`,
+blame|ls-files|ls-tree|rev-parse|describe|shortlog|cat-file|show-ref|grep|rev-list|merge-base|name-rev|for-each-ref|check-ignore|diff-tree|diff-index|diff-files`, `git branch` with only listing options (`-a`, `-r`, `-v`, `--list`, `--show-current`), `git remote [-v|get-url NAME]`, `git tag [-l]` and `git stash list|show` (not `-c`, `--output*`,
 `--ext-diff`, `--textconv`, `--open-files-in-pager`, `-O`, also abbreviated; nothing before the
 subcommand; and no `git` at all after a `cd`, `pushd` or `popd` earlier on the line, as the directory may hold
 a repository planted to run a program through its config. The `bash` tool also sets
 `safe.bareRepository=explicit` and `core.fsmonitor=false` for every `git` it runs, through
 `GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_n`/`GIT_CONFIG_VALUE_n`, appended after any entries already in the
-environment). Not read-only, whatever they are given: `sed`, `awk`, `sort`, `tee`, `less`/`more`/`man`,
-`xargs`, `env`, `watch`, `curl`/`wget`, `git config|branch|tag|stash|checkout`. A command whose name or
+environment). Not read-only, whatever they are given: `sed`, `awk`, `tee`, `less`/`more`/`man`,
+`xargs`, `env`/`printenv` (they print secrets), `watch`, `curl`/`wget`, `git config|checkout` and `git branch|tag|stash|remote` that create, delete or change anything. A command whose name or
 argument expands (`$X`) is not judged read-only (except `echo`), nor is `git`, `rg` or `find` with a
 glob argument (it may expand to a file named like an option). They run in `default` and
 `accept_edits` and are all `plan` allows. Like Claude Code, a deny rule is not a
@@ -1718,7 +1740,7 @@ When a call asks:
   every rule with its source and removes a rule of this session.
 - **ACP**: `session/request_permission` with allow once / always, reject once / always; *always*
   adds a session rule (allow or deny) for the suggested rule. Subagents' prompts go to the same client. `session/set_mode`
-  takes `default`, `accept_edits`, `plan`, `bypass` (and `smart` when an advisor is configured); the
+  takes `default`, `accept_edits`, `plan`, `bypass` and `smart`; the
   older `ask` means `default` and `auto` means `bypass`.
 - **Print mode (`-p`)**: nobody to ask, so the call is **denied**: the model gets
   `permission needed (...): pass --allow 'Bash(npm test *)', or --permission-mode accept_edits or bypass`
@@ -1889,7 +1911,7 @@ other flags go before `acp` (`mora --model p/m --no-session acp`); logs go to st
 | `session/load` | reopens the stored session, replays it as `session/update`s (user, thought and message chunks, tool calls with their results), then continues with its context |
 | `session/prompt` | runs the agent; text, `image` (base64 `data` + `mimeType`; PNG, JPEG, GIF or WebP, same size limit as `read`, at most 20 per prompt, wired to the model like TUI attachments including the vision fallback), embedded text `resource` blocks (context in the user message) and `resource_link` blocks (a `file://` link to a text file inside the session's `cwd` is read when it is at most 200 KB, no path component below `cwd` is a symlink and the permission rules allow reading it without asking (`.env`, `.mora/auth` and other protected files never); the text is redacted; any other link stays a reference) become the prompt; `audio` blocks are noted as omitted; a prompt whose first block is text starting with `/name args` expands the [prompt template](#context-files-and-prompt-templates) (or `/skill:name`) as the TUI does; streams `agent_message_chunk`, `agent_thought_chunk`, `tool_call` (kind `read`/`edit`/`execute`/`search`/`fetch`/`think`/`other`, title, `pending`), `tool_call_update` (`in_progress`, `completed`/`failed` with content; `write` and `edit` carry a `diff`) and `plan` (from the `todo` tool); `usage_update` after every turn (`used` = tokens in the context, `size` = the context window; no `cost`, mora does not price tokens); stop reasons `end_turn`, `max_turn_requests` (`--max-steps`, or a time limit, see [limits](#limits-and-budget-signals)), `max_tokens`, `cancelled`; a failing model call is a JSON-RPC error |
 | `session/cancel` | aborts the stream and running tools, releases pending permission requests, the turn ends `cancelled` |
-| `session/set_mode` | the [permission modes](#permissions): `default`, `accept_edits`, `plan`, `bypass` (`smart` with an advisor); `ask` = `default` and `auto` = `bypass` |
+| `session/set_mode` | the [permission modes](#permissions): `default`, `accept_edits`, `plan`, `bypass`, `smart`; `ask` = `default` and `auto` = `bypass` |
 | `session/request_permission` | sent for every call the permission rules send to "ask" (edits, commands, new domains, MCP tools; allow once / always, reject once / always; *always* adds a session rule for the suggested rule); a reject or a cancelled outcome denies the call and the model is told. Also applies to subagents' calls |
 | `ask_user` questions | see below: `_mora/ask_user` (opt-in), ACP `elicitation/create`, or `session/request_permission` (opt-in) |
 | `available_commands_update` | sent after the answer of `session/new` / `session/load` / `session/resume`: the prompt templates (`name`, their description, an `input.hint`) and the skills as `skill:<name>` (`--no-skills` leaves skills out); nothing is sent when there are none |

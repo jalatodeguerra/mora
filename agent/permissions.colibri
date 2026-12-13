@@ -591,6 +591,72 @@ impl Engine {
         }
     }
 
+    /// Whether `call` is a shell command that only reads inside the workspace: every part is
+    /// read-only (`permbash.is_read_only`: nothing it writes, no redirection to a file, no
+    /// option that runs a program), no substitution or variable in it, no `cd`, and every path
+    /// it names (also the pattern of a `grep`: it is checked as a path too) lies in the workspace.
+    /// `smart` mode runs such a command without a review.
+    pub fn workspace_read_only(self, call: types.ToolCall) -> bool {
+        let args = json.parse(
+            if call.arguments.trim().is_empty() { "{{}}" } else { call.arguments },
+        )
+            .ok()
+            or jsonx.empty_obj()
+        let c = Call.of(call.name, args)
+        match c.cat {
+            Bash => {}
+            _ => return false
+        }
+        let parsed = permbash.parse(c.command or "")
+        if parsed.broken || parsed.subst || parsed.parts.is_empty() {
+            return false
+        }
+        for part in parsed.parts {
+            if !permbash.is_read_only(part) || permbash.moves(part) || permbash.unsafe_env(part) {
+                return false
+            }
+            if !self.reads_in_workspace(part) {
+                return false
+            }
+        }
+        return true
+    }
+
+    fn reads_in_workspace(self, part: permbash.Part) -> bool {
+        for raw in permbash.command_raws(part) {
+            if raw.contains("$") || raw.contains("`") || raw.starts_with("~") {
+                return false
+            }
+        }
+        for a in permbash.read_args(part) {
+            if a.contains("~/") || a == "~" || permpath.has_dotdot(a) || permpath.odd(a, self.windows) {
+                return false
+            }
+            // the text before the first glob character is the directory that is searched
+            let mut cut = a.len()
+            for i in 0..a.len() {
+                if "*?[{{".contains(a[i..i + 1]) {
+                    cut = i
+                    break
+                }
+            }
+            let fixed = a[0..cut]
+            if !permpath.is_abs(fixed, self.windows) && cut == a.len() && !a.contains("/") {
+                // a bare word (a name, a pattern, a revision) cannot leave the workspace
+                continue
+            }
+            if !permpath.is_abs(fixed, self.windows) {
+                // relative: below the working directory (no `cd` came before)
+                continue
+            }
+            let p = self.resolve(fixed)
+            if !self.in_workspace(p) {
+                return false
+            }
+        }
+        return true
+    }
+
     fn read_only_denial(self, what: str) -> Verdict {
         return Verdict.Deny(
             reason: "read-only mode: {what} is not available (switch the permission mode to allow it)",
