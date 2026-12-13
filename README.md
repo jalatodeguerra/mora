@@ -44,7 +44,7 @@ $ colibri build . -o mora && ./mora -p "..."                      # one executab
 | `--cwd DIR` | working directory for tools (default: current) |
 | `--image FILE` | attach an image (PNG, JPEG, GIF, WebP; max 3.75 MB) to the prompt; repeatable (see Images) |
 | `--edit-mode hashline\|replace` | file editing style (default `hashline`, see below; also `$MORA_EDIT_MODE`, `edit_mode` in `config.json`) |
-| `--tools lean\|full` | tool preset (default `lean`; `tools.preset` in `config.json`): `lean` drops `grep`, `find` and `ls`, `full` keeps every built-in tool (see [Lean tool preset](#lean-tool-preset)) |
+| `--tools lean\|full` | tool preset (default `lean`; `tools.preset` in `config.json`, `/settings` > Tool preset): `lean` drops `grep`, `find` and `ls`, `full` keeps every built-in tool (see [Lean tool preset](#lean-tool-preset)) |
 | `--no-skills` | do not discover or list skills |
 | `--list-resources` | list discovered context files, skills and prompt templates, then exit (same as `mora config`) |
 | `--max-steps N` | model calls per run (default 200; `limits.turns`, `/settings` > Max steps); a hard stop the model is not told about |
@@ -223,13 +223,13 @@ key variable, optional model; mora never asks for or stores the key). `/provider
 provider of `config.json`. Other keys of the file are kept as they are; the file is rewritten atomically
 with 2-space indentation, and an invalid file is never overwritten.
 
-`/settings` is an interactive modal over the same file (it switches to the terminal's alternate screen, so it takes no rows from the transcript and the screen is exactly as before when it closes; items committed while it is open, such as the output of a running agent, are written after it closes, and a notice or error raised by a row shows above the modal's status line; a question of the model, such as a permission prompt, always takes the screen back and the modal returns after the answer), grouped under Model, Agent, Compaction, Advisor, Orchestrator, Vision,
-Roles, Thinking (one choice row per role, see [Thinking effort](#thinking-effort)), Interface and Info. The Agent group has Max steps (`limits.turns`, default 200, 1 to 10000; steps of 10, Shift+arrow 100). Every row is edited in place with an inline control: toggles `[on]`, choices
+`/settings` is an interactive modal over the same file (it switches to the terminal's alternate screen, so it takes no rows from the transcript and the screen is exactly as before when it closes; items committed while it is open, such as the output of a running agent, are written after it closes, and a notice or error raised by a row shows above the modal's status line; a question of the model, such as a permission prompt, always takes the screen back and the modal returns after the answer), grouped under Model, Agent, Compaction, Advisor, Approval, Permissions, Sandbox, Tools, Web, Review, Memory, Orchestrator, Vision,
+Roles, Thinking (one choice row per role, see [Thinking effort](#thinking-effort)), Interface and Info. The Agent group has Max steps (`limits.turns`, default 200, 1 to 10000; steps of 10, Shift+arrow 100) and Time limit (`limits.time`, a text row: `90s`, `15m`, `1h30m`; empty means no limit). Permissions has Permission mode (`permissions.mode`: default, accept_edits, plan, smart, bypass; a project's trusted `.mora/settings.json` that names a mode wins over it); Sandbox the `sandbox` toggles (enabled, network, required); Tools the tool preset (`tools.preset`, lean or full), the `github` and `report_problem` tools; Web `web_fetch` (private hosts, site APIs) and `web_search` (on/off, provider); Review the model of `/review` (`review.model`, with an `off` row for the advisor/current model fallback); Memory the reflection mode (`memory.reflect`: suggest, auto, off) and the characters of notes injected (`memory.max_chars`, at least 200); and Orchestrator also `review`, `max_reviews`, `check_every` and `escalate_after`. Every row is edited in place with an inline control: toggles `[on]`, choices
 `‹ hashline ›`, numbers `‹ 16384 ›` and models `name ▸`. Up/Down select; Left/Right change the value
 (toggles flip, choices cycle, numbers step: reserve and keep-recent tokens by 1024, the context window
 through 8k, 16k, 32k, 64k, 128k, 200k, 256k, 400k and 1M; Shift/Alt+arrow or PageUp/PageDown step ten
 times as far), clamped to what is valid (the window must exceed reserve + keep). Space toggles; Enter
-cycles a choice, opens the shared model picker on the Model, Advisor model and Vision model rows (also Right; Esc comes
+cycles a choice, opens the shared model picker on the Model, Advisor model, Review model and Vision model rows (also Right; Esc comes
 back to the same row), opens the `/provider` picker on Providers, and types an exact value into the
 row on the number rows and Shell (empty unsets). `r`, Delete or Backspace reset a row to its default
 (the key is removed from `config.json`). Each change is saved at once, only that key (nested ones as
@@ -238,11 +238,11 @@ once, 0.4 s after the last one. Unset rows show the default dimmed with `default
 description is shown under the rows. The panel also opens while a run is going, and every change applies at once: the model,
 show thinking, compaction and the token numbers; and, from the agent's next model call (also within the run in progress),
 edit mode (the `read` and edit tools and the system prompt), routing, shell, the advisor and its schedule, the approval model, the vision model,
-the orchestrator with its planner and executor, and the roles (subagents, compaction summaries, the default approval model). The
+the orchestrator with its planner, executor and limits, the roles (subagents, compaction summaries, the default approval model), the time limit, the tool preset and the `github`, `report_problem`, `web_fetch` and `web_search` tools (the tool list and the system prompt are rebuilt), the sandbox (the next bash command runs under it; a sandbox that cannot start warns once), and the review model. The permission mode switches at once, like Shift+Tab. A change of `memory.reflect` applies to the next reflection; `memory.max_chars` to the next conversation (`/new`, `/resume`), because the notes are that conversation's first message. The
 tool servers (MCP, LSP) and hooks are not restarted. Two exceptions say so in a notice: turning the orchestrator on or off
 while a run is going waits for the next run, and a setting that a command-line flag (`--edit-mode`, `--advisor`,
-`--approval-model`, `--vision-model`, `--planner`, `--role`, ...) or `$MORA_SHELL` / `$MORA_EDIT_MODE` overrides is saved and counts at the next
-start. LSP servers and the advisor prompt are edited in `config.json` directly. The modal scrolls with the selection on short terminals.
+`--approval-model`, `--vision-model`, `--planner`, `--role`, `--permission-mode`, `--time-limit`, `--tools`, `--review-model`, `--sandbox` / `--no-sandbox`, ...) or `$MORA_SHELL` / `$MORA_EDIT_MODE` overrides is saved and counts at the next
+start. Lists and maps (`sandbox.allow_write`, `env`, `python`, `pricing`, `notify`, `lsp`, the approval and advisor prompts, `orchestrator.planner_tools`, `web_fetch`/`web_search` URLs) stay in `config.json`, which you edit directly. The modal scrolls with the selection on short terminals.
 
 Prompt-cache routing: providers such as OpenCode Go key their prompt cache on a session header
 (`x-opencode-session`). By default mora sends a stable id for the project, the first 32 hex digits of
@@ -618,7 +618,7 @@ thinking with tools requires; `redacted_thinking` blocks are not kept. Other wir
 ### Limits and budget signals
 
 Models pace their work better when they can see the limits they work under, so mora tells them
-instead of cutting them off unannounced. `--time-limit 15m` (or `"limits": {"time": "15m"}` in
+instead of cutting them off unannounced. `--time-limit 15m` (or `/settings` > Time limit, or `"limits": {"time": "15m"}` in
 `config.json`) sets a wall-clock limit per run and `--max-turns N` (`limits.turns`) a limit on model calls;
 both are optional and off by default (the hard stop on model calls is then `--max-steps`, 200 unless
 `limits.turns` or `--max-steps` say otherwise; a run that reaches it ends with `stopped: max_steps (200) reached` and, in
@@ -660,7 +660,7 @@ outcome: secrets are masked before anything is clipped or written. `--json` adds
 `agent_end` (present when there were any), text mode lists them on stderr at the end, and ACP sends an
 `agent_thought_chunk` per report plus `_meta["mora.problems"]` in the `session/prompt` response. The tool
 is on in print mode and in ACP, off in the interactive UI; `"tools": {"report_problem": true|false}` in
-`config.json` overrides either. Subagents do not get it.
+`config.json` (or the Report problem tool row of `/settings`, applied at once) overrides either. Subagents do not get it.
 
 ### Orchestrator mode
 
@@ -669,7 +669,7 @@ read-only, writes the plan and reviews; the **executor** (a cheaper model) edits
 on with `--orchestrator` (uses `config.json`), `--planner P/M` and/or `--executor P/M` (either implies it;
 the one not given is the `--model` chain), or `"orchestrator": {"enabled": true, "planner": "p/strong",
 "executor": "p/cheap,p/fallback", "review": true, "max_reviews": 2, "check_every": 15,
-"escalate_after": 2, "planner_tools": [...]}`; `--no-orchestrator` turns it off. The advisor is ignored in
+"escalate_after": 2, "planner_tools": [...]}`; `--no-orchestrator` turns it off. `/settings` > Orchestrator edits `enabled`, `review`, `max_reviews`, `check_every`, `escalate_after`, the planner and the executor (`planner_tools` stays in `config.json`). The advisor is ignored in
 this mode (mora warns).
 
 Every run starts with the planner (a reminder tells it its role). It explores with `planner_tools`
@@ -714,7 +714,7 @@ JSONL lines (`id`, `ts`, `scope`, `content`, `tags`, `pinned`, `used`) in `<proj
 a static `# Memories` hint that `memory_search` exists; the notes themselves are a `<system-reminder>`
 message built once at session start (so the system prompt and the tool list stay cache-stable). Per scope,
 at most `memory.max_chars` characters (default 2000, about 500 tokens per scope, so up to about 1000 tokens
-with both scopes, added to every session's first message; raise it if you keep many notes, or lower it) are
+with both scopes, added to every session's first message; raise it if you keep many notes, or lower it; `/settings` > Memory characters, from the next conversation) are
 injected: pinned notes first, then the most recently used or updated; the rest is counted ("N older
 memories not shown (use memory_search)"). `memory_search` is read-only: it stamps the notes it returns as
 used in `$MORA_HOME/memory-used.json` (keyed by project path and note id, written best-effort), not in the
@@ -744,7 +744,7 @@ written. The call is a user message, so no system prompt changes, and its tokens
 ledger (`mora usage`, `/usage`). It never runs in subagents, and not for trivial runs (fewer than two
 user turns and no tool calls) or when nothing changed since the session's last reflection.
 
-`config.json`: `"memory": {"reflect": "off" | "suggest" | "auto", "reflect_print": "off" | "suggest" | "auto", "max_chars": 2000}`.
+`config.json`: `"memory": {"reflect": "off" | "suggest" | "auto", "reflect_print": "off" | "suggest" | "auto", "max_chars": 2000}`. `/settings` > Memory edits `reflect` (from the next reflection) and `max_chars`; `reflect_print` is edited in the file.
 
 | `memory.reflect` | what happens |
 | --- | --- |
@@ -940,7 +940,7 @@ language and `eval` suggests a shell or JavaScript `eval`; rules spell it `Pytho
 ### Sandbox
 
 An optional OS sandbox for the commands the `bash` tool runs, foreground and background (off by
-default). Turn it on in `$MORA_HOME/config.json` or per run with `--sandbox` (`--no-sandbox` wins over both):
+default). Turn it on in `$MORA_HOME/config.json` or the Sandbox rows of `/settings` (applied at the next bash command), or per run with `--sandbox` (`--no-sandbox` wins over both):
 
 ```json
 {"sandbox": {"enabled": true, "network": false, "allow_write": ["~/.cache/pip"], "deny_read": ["~/.ssh", "secrets.json"], "required": false}}
@@ -1168,7 +1168,7 @@ address `169.254.169.254`, and `fe80::/10`), carrier-grade NAT (`100.64/10`), `1
 (`198.18/15`), multicast/reserved (`224.0.0.0/4` and above, so also `255.255.255.255`; `ff00::/8`) or
 unspecified (`0.0.0.0`, `::`) range is not fetched, also when a redirect leads there (`http://2130706433/`,
 `127.1`, `0x7f.0.0.1`, `::ffff:127.0.0.1`, `::ffff:0:127.0.0.1` and 6to4 `2002:7f00:1::` are caught too). A URL
-that cannot be parsed is refused (fail closed). `"web_fetch": {"allow_private": true}` in `config.json` lifts
+that cannot be parsed is refused (fail closed). `"web_fetch": {"allow_private": true}` in `config.json` (or the Fetch private hosts row of `/settings`) lifts
 the rule (local dev servers). **Limit:** the check is on the text of the URL: Colibri has no DNS
 call that resolves without connecting, so a public name whose record points at a private address
 (and DNS rebinding) is not caught; use the sandbox network switch or a firewall when that matters.
@@ -1848,7 +1848,7 @@ Untracked files that look like secrets (`.env*`, `*.pem`, `*.key`, `credentials*
 keys, `auth.json`, `.netrc`, `.npmrc`) or that a `Read` deny rule covers are left out of the diff, and the
 reviewer's task text goes through the secret redactor.
 
-Model: `--review-model`, else `review.model` in `config.json`, else the advisor model if one is
+Model: `--review-model`, else `review.model` in `config.json` (the Review model row of `/settings`; `off` removes it), else the advisor model if one is
 configured, else the model chain the session is using now (not the `smol` role). The bundled prompt (focus on correctness, security and broken
 behaviour, evidence required, no style nits) can be replaced by `~/.mora/review.md` or, in a trusted
 project (see [Project trust](#project-trust)), `./.mora/review.md` (the project file wins).

@@ -2932,9 +2932,43 @@ impl Ui {
             }
             return
         }
+        if key == "permissions.mode" {
+            self.apply_permission_setting(ch)
+            return
+        }
         if settings.live_agent_key(key) {
             self.apply_agent_setting(key)
         }
+    }
+
+    /// `permissions.mode` was saved or reset: the session's mode follows at once, unless
+    /// `--permission-mode` was given (the saved value counts at the next start) or a trusted
+    /// project's settings name a mode (they win over `config.json`).
+    fn apply_permission_setting(self, ch: settings.Change) {
+        if self.b.parsed.option("permission-mode").is_some() {
+            self.notice(
+                transcript.Level.Warn,
+                "--permission-mode is set and wins over permissions.mode; the saved value counts at the next start",
+            )
+            return
+        }
+        let root = trust.project_root(self.b.cwd)
+        let loaded = permcfg.load(
+            self.b.home,
+            root,
+            trust.project_trusted(self.b.home, self.b.cwd),
+        )
+        let m = loaded.mode or permissions.Mode.Default
+        if let some(v) = ch.val {
+            let want = permissions.Mode.parse(v.as_str() or "")
+            if want.is_some() && want != some(m) {
+                self.notice(
+                    transcript.Level.Warn,
+                    "a project setting (permissions.mode in its settings file) wins: the mode stays {m.name()}",
+                )
+            }
+        }
+        self.set_permission_mode(m)
     }
 
     /// Compaction settings from `self.b.cfg` (and the flags) for the model in use, given to the
@@ -2978,6 +3012,12 @@ impl Ui {
                         transcript.Level.Dim,
                         "the orchestrator switches at the start of the next run (a run is going)",
                     )
+                }
+                if !r.notice.is_empty() {
+                    self.notice(transcript.Level.Warn, r.notice)
+                }
+                if key == "memory.reflect" && !self.b.parsed.flag("no-memory") {
+                    self.reflect_mode = reflect.effective_mode(self.b.cfg.memory_reflect, true)
                 }
                 // the `smol` role writes the summaries, the orchestrator bounds the window
                 self.refresh_compaction(true)
@@ -4794,6 +4834,7 @@ pub fn launch(wr: cli_app.Wiring) -> int {
             return 1
         }
     }
+    built.sandbox = wr.sandbox
     let code = run(built, ch)
     built.close()
     // A background job blocked in a request (the model catalog) would keep the program waiting

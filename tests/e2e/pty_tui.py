@@ -667,8 +667,8 @@ check("the row shows the new value and a saved mark", "‹ replace ›" in txt a
 t.send("\x1b[D")
 c = wait_cfg(scfg, lambda c: c.get("edit_mode") == "hashline")
 check("Left cycles back", c.get("edit_mode") == "hashline", repr(c))
-# Shell, Max steps, Compaction
-for _ in range(4):
+# Shell, Max steps, Time limit, Compaction
+for _ in range(5):
     t.send("\x1b[B")
 time.sleep(0.2)
 t.send(" ")
@@ -723,9 +723,8 @@ t.send("\x1b")
 t.pump(0.6)
 txt = screen_txt(t)
 check("Esc returns to the panel with the same row selected", "▌ Advisor model" in txt and "Reserve tokens" in txt, txt)
-t.send("\x1b[B")
-t.send("\x1b[B")
-t.send("\x1b[B")
+for _ in range(17):  # Advisor every .. Memory, then the Orchestrator toggle
+    t.send("\x1b[B")
 time.sleep(0.2)
 t.send(" ")
 c = wait_cfg(scfg, lambda c: c.get("orchestrator") == {"enabled": True})
@@ -733,8 +732,8 @@ check("Space on Orchestrator saves orchestrator.enabled", c.get("orchestrator") 
 t.send(" ")
 c = wait_cfg(scfg, lambda c: c.get("orchestrator") == {"enabled": False})
 check("Space again turns it off", c.get("orchestrator") == {"enabled": False}, repr(c))
-t.send("\x1b[B")
-t.send("\x1b[B")
+for _ in range(6):  # its four extras, the planner, then the executor
+    t.send("\x1b[B")
 time.sleep(0.2)
 t.send("\r")
 check("Enter on Executor model opens the picker", t.wait_for("Executor model (type to filter"), plain(t.buf[-2500:]))
@@ -789,7 +788,7 @@ txt = screen_txt(t)
 if "Model (type to filter" in txt:
     t.send("\x1b")
     t.pump(0.4)
-for _ in range(7):
+for _ in range(8):
     t.send("\x1b[B")
 time.sleep(0.2)
 txt = screen_txt(t)
@@ -810,7 +809,7 @@ t.send("/settings")
 time.sleep(0.2)
 t.send("\r")
 t.wait_for("settings")
-for _ in range(32):
+for _ in range(51):
     t.send("\x1b[B")
 t.pump(0.8)
 vt = VT(12)
@@ -991,7 +990,7 @@ t.send("/settings")
 time.sleep(0.2)
 t.send("\r")
 t.wait_for("Advisor model")
-for _ in range(10):
+for _ in range(11):
     t.send("\x1b[B")
 time.sleep(0.3)
 t.send("\r")
@@ -1680,5 +1679,47 @@ txt = screen_of(t).text()
 check("with group_tools off every call has its own line", txt.count("◆ read hello.txt") == 2 and "◆ read missing-file.txt" in txt and "tools ·" not in txt, txt[-600:])
 t.send("\x04")
 t.finish()
+
+# --- scenario: /settings rows for permission mode and tool preset apply at once; /permissions
+# --- removes a remembered rule from config.json ---------------------------------------------
+qhome = tempfile.mkdtemp(prefix="mora-perm-")
+qcfg = os.path.join(qhome, "config.json")
+with open(qcfg, "w") as f:
+    json.dump({"permissions": {"allow": ["Bash(ls *)"]}, "keep": 1}, f)
+pid, fd = start(["--model", "mock/default", "--no-session"], {"MORA_HOME": qhome}, edit_mode=None)
+t = Term(pid, fd)
+t.wait_for("coding agent")
+t.send("/settings")
+time.sleep(0.2)
+t.send("\r")
+check("the panel opens (permissions)", t.wait_for("Reserve tokens"), tail(t))
+t.pump(0.6)
+for _ in range(14):
+    t.send("\x1b[B")
+time.sleep(0.2)
+t.send("\x1b[C")
+t.pump(0.8)
+c = wait_cfg(qcfg, lambda c: c.get("permissions", {}).get("mode") == "accept_edits")
+check("Right on Permission mode saves accept_edits and keeps the rules", c.get("permissions", {}).get("mode") == "accept_edits" and c["permissions"].get("allow") == ["Bash(ls *)"] and c.get("keep") == 1, repr(c))
+t.send("\x1b")
+t.pump(0.8)
+check("the session's mode follows at once (footer)", "accept edits" in "\n".join(screen_of(t).rows[-2:]), repr(screen_of(t).rows[-3:]))
+t.send("/permissions\r")
+check("/permissions lists the saved rule with its source", t.wait_for("Bash(ls *)", 5) and t.wait_for("config.json", 5), tail(t))
+for _ in range(4):  # from the current mode (accept edits): plan, smart, bypass, the rule
+    t.send("\x1b[B")
+t.pump(0.3)
+t.send("\r")
+check("Enter on a saved rule asks first", t.wait_for("Enter again to confirm", 5), tail(t))
+c = json.load(open(qcfg))
+check("the file still has it after the first Enter", c["permissions"]["allow"] == ["Bash(ls *)"], repr(c))
+t.send("\r")
+c = wait_cfg(qcfg, lambda c: c.get("permissions", {}).get("allow") == [])
+check("the second Enter removes it from config.json", c["permissions"].get("allow") == [] and c["permissions"].get("mode") == "accept_edits", repr(c))
+check("the notice says where it was removed", t.wait_for("removed allow rule", 5), tail(t))
+t.send("\x1b")
+t.send("\x04")
+t.finish()
+
 
 sys.exit(0 if all(RESULTS) else 1)

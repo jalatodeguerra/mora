@@ -245,6 +245,15 @@ fn first_line(program: str, args: List[str]) -> str {
     return out.stdout.trim()
 }
 
+/// Whether two settings confine commands the same way.
+pub fn same_settings(a: Settings, b: Settings) -> bool {
+    return a.enabled == b.enabled
+        && a.network == b.network
+        && a.required == b.required
+        && a.allow_write == b.allow_write
+        && a.deny_read == b.deny_read
+}
+
 /// Detects the sandbox for the real system and creates its private temp directory.
 pub fn start(settings: Settings) -> Sandbox {
     let sb = detect(settings, os.platform(), locate_system, probe)
@@ -290,6 +299,28 @@ pub fn start(settings: Settings) -> Sandbox {
 impl Sandbox {
     /// Commands are confined.
     pub fn active(self) -> bool => self.mode == Mode.Bwrap || self.mode == Mode.Seatbelt
+
+    /// Takes over what `fresh` (from `start` or `detect`) found, in place: the bash tool and its
+    /// background jobs hold this object, so the next command runs under the new settings. A
+    /// temporary directory both have is kept (a running job still uses it); one that is no longer
+    /// needed is removed.
+    pub fn adopt(self, fresh: Sandbox) {
+        if !self.tmp.is_empty() && !fresh.tmp.is_empty() {
+            let _ = fs.remove_tree(fresh.tmp)
+            fresh.tmp = self.tmp
+        } else if !self.tmp.is_empty() {
+            self.close()
+        }
+        self.settings = fresh.settings
+        self.mode = fresh.mode
+        self.notice = fresh.notice
+        self.reason = fresh.reason
+        self.tmp = fresh.tmp
+        self.exe = fresh.exe
+        self.hide = fresh.hide
+        self.resolv = fresh.resolv
+        self.usertmp = fresh.usertmp
+    }
 
     /// Removes the private temp directory and any placeholder still in place.
     pub fn close(self) {
@@ -1412,6 +1443,26 @@ test "detect: probe success, fallback, required, windows, absolute program paths
     assert(win.mode == Mode.Off)
     assert(win.notice.contains("windows") && win.notice.contains("UNSANDBOXED"))
     assert(!win.active())
+}
+
+test "adopt turns the sandbox of a running session on and off in place" {
+    let sb = Sandbox { settings: Settings {} }
+    assert(!sb.active())
+    sb.env = envscrub.Policy { enabled: false }
+    let on = Settings { enabled: true, network: true }
+    sb.adopt(detect(on, "linux", locate_all, probe_ok))
+    assert(sb.active())
+    assert_eq(sb.exe, "/usr/bin/bwrap")
+    assert(sb.settings.network)
+    assert(!sb.env.enabled)
+    // a warning of the new state is there to show
+    sb.adopt(detect(on, "linux", locate_all, probe_blocked))
+    assert(!sb.active() && sb.notice.contains("UNSANDBOXED"))
+    sb.adopt(detect(Settings {}, "linux", locate_all, probe_ok))
+    assert(!sb.active() && sb.notice.is_empty())
+    assert(same_settings(Settings { enabled: true }, Settings { enabled: true }))
+    assert(!same_settings(Settings { enabled: true }, Settings { enabled: true, network: true }))
+    assert(!same_settings(Settings {}, Settings { deny_read: ["/x"] }))
 }
 
 test "the sandbox program is only looked up in fixed system directories" {
