@@ -1697,6 +1697,9 @@ t.pump(0.6)
 for _ in range(14):
     t.send("\x1b[B")
 time.sleep(0.2)
+t.send("\x1b[D")  # Left from default is bypass: asks first, saves nothing
+t.pump(0.8)
+check("Left to bypass asks before saving", "same key again" in tail(t) and "mode" not in json.load(open(qcfg)).get("permissions", {}), tail(t))
 t.send("\x1b[C")
 t.pump(0.8)
 c = wait_cfg(qcfg, lambda c: c.get("permissions", {}).get("mode") == "accept_edits")
