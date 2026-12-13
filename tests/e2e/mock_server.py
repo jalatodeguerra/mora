@@ -15,6 +15,8 @@ streaming SSE, plus GET /v1/models. The model name picks a behaviour:
            (which carries the LSP diagnostics when a language server is configured for .fx)
   acpwrite (openai wire) calls `write` (acp_out.txt), then quotes the tool result
   bashrun  (openai wire) calls `bash` (`echo flora-bash-ok`), then quotes the first line of the result
+  bashprintf (openai wire) like bashrun, with `printf flora-bash-ok` (not a read-only command, so smart mode reviews it)
+  bashself (openai wire) like bashprintf; asked to review an action (no tools, BEGIN-ACTION in the prompt) it answers ALLOW
   envdump  (openai wire) calls `bash` to print three environment variables, then quotes the result
   leak     (openai wire) calls `bash` to print the provider key and a GitHub-token-shaped string
   plain-noeffort  like plain*, but answers 400 "Unrecognized request argument ... reasoning_effort" to a request that has the field
@@ -184,6 +186,10 @@ class Handler(BaseHTTPRequestHandler):
             self.sse_start()
             self.emit_text(wire, ["OK" if "Heeded advice." in dump else "Run the tests."], usage=True)
             return self.sse_end()
+        if model == "bashself" and not body.get("tools") and "BEGIN-ACTION" in dump:
+            self.sse_start()
+            self.emit_text(wire, ["ALLOW"], usage=True)
+            return self.sse_end()
         if model in ("judge", "judgecrit", "judgedeny"):
             # the stage is told by the final instruction of the request
             last = body["messages"][-1].get("content", "") if body.get("messages") else ""
@@ -313,7 +319,7 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 self.emit_text(wire, [model + " said: " + (tool_text or "").replace("\n", "|")], usage=True)
             return self.sse_end()
-        if model in ("mcp", "delegate", "lspedit", "acpwrite", "wtwrite", "slowtask", "bashrun", "readimg", "envwrite", "rmroot", "gitpush", "envdump", "leak"):
+        if model in ("mcp", "delegate", "lspedit", "acpwrite", "wtwrite", "slowtask", "bashrun", "bashprintf", "bashself", "readimg", "envwrite", "rmroot", "gitpush", "envdump", "leak"):
             return self.scripted(body, wire, model, tool_text)
         self.sse_start()
         if model == "hang":
@@ -339,7 +345,7 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 self.emit_named_call("write", json.dumps({"path": "sample.fx", "content": "ok line\nBAD line\n"}))
         elif tool_text is not None:
-            prefix = {"mcp": "mcp said: ", "acpwrite": "write finished: ", "bashrun": "bash said: ", "envdump": "bash said: ", "leak": "bash said: ", "rmroot": "bash said: ", "gitpush": "bash said: ", "envwrite": "write finished: ", "readimg": "image said: ", "slowtask": "task said: "}.get(model, "delegate finished: ")
+            prefix = {"mcp": "mcp said: ", "acpwrite": "write finished: ", "bashrun": "bash said: ", "bashprintf": "bash said: ", "bashself": "bash said: ", "envdump": "bash said: ", "leak": "bash said: ", "rmroot": "bash said: ", "gitpush": "bash said: ", "envwrite": "write finished: ", "readimg": "image said: ", "slowtask": "task said: "}.get(model, "delegate finished: ")
             if model == "wtwrite" and "task" not in names:
                 self.emit_text(wire, ["child report"])
             else:
@@ -361,6 +367,8 @@ class Handler(BaseHTTPRequestHandler):
             self.emit_named_call("read", '{"path": "pic.png"}')
         elif model == "bashrun":
             self.emit_named_call("bash", '{"command": "echo flora-bash-ok"}')
+        elif model in ("bashprintf", "bashself"):
+            self.emit_named_call("bash", '{"command": "printf flora-bash-ok"}')
         elif model == "envdump":
             self.emit_named_call("bash", '{"command": "echo \\"[${MOCK_KEY}][${E2E_PLAIN}][${E2E_API_KEY}]\\""}')
         elif model == "leak":

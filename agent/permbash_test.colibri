@@ -318,11 +318,100 @@ test "the parser is linear and capped" {
 }
 
 test "suggested rules strip only safe variables and never cover shells" {
-    assert_eq(permbash.suggest(permbash.parse("LANG=C npm run build").parts[0]), "npm run *")
+    assert_eq(permbash.suggest(permbash.parse("LANG=C npm run build").parts[0]), "npm run build *")
     assert_eq(permbash.suggest(permbash.parse("FOO=1 npm run build").parts[0]), "")
     assert_eq(permbash.suggest(permbash.parse("PATH=. make").parts[0]), "")
     assert_eq(permbash.suggest(permbash.parse("bash -c 'make'").parts[0]), "")
     assert_eq(permbash.suggest(permbash.parse("sudo make install").parts[0]), "")
     assert_eq(permbash.suggest(permbash.parse("$X run").parts[0]), "")
     assert_eq(permbash.suggest(permbash.parse("timeout 5 npm test").parts[0]), "npm test *")
+}
+
+test "read-only list: common harmless commands" {
+    for c in [
+        "pwd",
+        "which node",
+        "where node",
+        "echo hi",
+        "head -n 5 README.md",
+        "tail -f log.txt",
+        "wc -l src/a.rs",
+        "sort names.txt",
+        "sort -u -k2 names.txt",
+        "diff a.txt b.txt",
+        "stat Cargo.toml",
+        "file target/x",
+        "du -sh .",
+        "df -h",
+        "id",
+        "sha256sum Cargo.lock",
+        "git show HEAD",
+        "git blame src/a.rs",
+        "git branch",
+        "git branch -a",
+        "git branch --show-current",
+        "git branch -vv",
+        "git remote -v",
+        "git remote get-url origin",
+        "git rev-parse --show-toplevel",
+        "git ls-files",
+        "git tag",
+        "git tag -l",
+        "git stash list",
+        "git rev-list --count HEAD",
+        "git merge-base main HEAD",
+        "git for-each-ref refs/heads",
+        "node --version",
+        "node -v",
+        "python --version",
+        "python3 -V",
+        "cargo --version",
+        "go version",
+        "java -version",
+        "npm -v",
+        "git --version",
+        "docker version",
+    ] {
+        assert(ro(c))
+    }
+}
+
+test "read-only list: what writes, runs code or may print secrets still asks" {
+    for c in [
+        "env",
+        "printenv",
+        "printenv HOME",
+        "sort -o out.txt in.txt",
+        "sort --output=out.txt in.txt",
+        "sort -ro out in",
+        "file -C",
+        "git branch newbranch",
+        "git branch -D old",
+        "git branch -m a b",
+        "git branch --delete x",
+        "git remote add x y",
+        "git remote set-url origin z",
+        "git remote show origin",
+        "git tag v1",
+        "git tag -d v1",
+        "git stash",
+        "git stash drop",
+        "git stash pop",
+        "git config user.name x",
+        "git -c core.pager=sh log",
+        "node script.js",
+        "node -e 'x'",
+        "python -c 'import os'",
+        "python --version --help",
+        "cargo run",
+        "cargo build",
+        "npm test",
+        "npm version patch",
+        "go version x",
+        "docker -v run x",
+        "head $(cat f)",
+        "cat a > b",
+    ] {
+        assert(!ro(c))
+    }
 }

@@ -1593,13 +1593,13 @@ t.send("\x04")
 t.finish()
 
 # --- smart mode: the approval model notice, the blocked action and /approve --------------------
-# no approval model: one notice (no smol role in this home), and /approve has nothing to list
+# no approval model: the main model reviews, no notice; /approve has nothing to list
 pid, fd = start(["--model", "mock/default", "--no-session", "--permission-mode", "smart"], {"MORA_HOME": shome})
 t = Term(pid, fd)
 t.wait_for("coding agent")
 t.send("hello\r")
-check("smart mode without an approval model says so once", t.wait_for("smart mode has no approval model", 8), tail(t))
-t.pump(1.0)
+t.pump(2.0)
+check("smart mode without an approval model shows no warning", "has no approval model" not in screen_of(t).text(), tail(t))
 t.send("/approve\r")
 check("/approve with nothing blocked says so", t.wait_for("has blocked nothing", 5), tail(t))
 t.send("\x04")

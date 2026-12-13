@@ -1125,8 +1125,8 @@ pub fn candidates(part: Part, restrictive: bool) -> List[str] {
 
 /// The commands that only read, each reviewed: what could make it write or run something is
 /// checked in `is_read_only`. Not here on purpose: `sed` (`w`, `-i`), `awk` (`system()`), `tee`,
-/// `sort` (`-o`), `less`/`more`/`man` (pagers run `!cmd`), `xargs`, `env`, `watch`, `curl`,
-/// `wget`, `git config|branch|tag|stash|checkout`, and `printf` (`-v`).
+/// `less`/`more`/`man` (pagers run `!cmd`), `xargs`, `env`, `watch`, `curl`,
+/// `wget`, `printenv` (secrets), `git config|checkout` and `git branch|tag|stash` that change something, and `printf` (`-v`).
 const READ_ONLY = [
     // lists directories (no write option)
     "ls",
@@ -1160,11 +1160,70 @@ const READ_ONLY = [
     "cd",
     // compares files: `--output` is refused below
     "diff",
+    // describe files and disks (`file -C` writes a database: refused below)
+    "file",
+    "df",
+    "where",
+    "id",
+    "nproc",
+    "tac",
+    "cmp",
+    "comm",
+    "sha1sum",
+    "sha256sum",
+    "md5sum",
 ]
+
+/// Tools that print their version: only with exactly one of `VERSION_FLAGS` (or `version` for
+/// the ones that have the subcommand).
+const VERSION_CMDS = [
+    "node",
+    "nodejs",
+    "deno",
+    "bun",
+    "python",
+    "python2",
+    "python3",
+    "pip",
+    "pip3",
+    "uv",
+    "ruby",
+    "gem",
+    "php",
+    "perl",
+    "java",
+    "javac",
+    "go",
+    "cargo",
+    "rustc",
+    "rustup",
+    "npm",
+    "pnpm",
+    "yarn",
+    "npx",
+    "gcc",
+    "g++",
+    "clang",
+    "make",
+    "cmake",
+    "dotnet",
+    "mvn",
+    "gradle",
+    "docker",
+    "kubectl",
+    "colibri",
+    "mora",
+    "gh",
+    "git",
+]
+const VERSION_FLAGS = ["--version", "-V", "-version", "-v", "version"]
+
+/// `git branch` and `git remote` options that only list.
+const GIT_BRANCH_LIST = ["-a", "-r", "-v", "-vv", "--list", "--all", "--remotes", "--verbose", "--show-current"]
 
 /// Commands read-only only in a restricted form (see `is_read_only`): `tree` without `-o`,
 /// `date` without arguments to set the clock, `uniq` with at most one file.
-const READ_ONLY_SPECIAL = ["tree", "date", "uniq", "rg", "find", "git"]
+const READ_ONLY_SPECIAL = ["tree", "date", "uniq", "rg", "find", "git", "sort"]
 
 const READ_ONLY_GIT = [
     "status",
@@ -1180,6 +1239,14 @@ const READ_ONLY_GIT = [
     "cat-file",
     "show-ref",
     "grep",
+    "rev-list",
+    "merge-base",
+    "name-rev",
+    "for-each-ref",
+    "check-ignore",
+    "diff-tree",
+    "diff-index",
+    "diff-files",
 ]
 
 /// `git` options that write a file, run a program or open a pager (also matched as abbreviations,
@@ -1304,7 +1371,18 @@ pub fn is_read_only(part: Part) -> bool {
             }
         }
     }
+    // `node --version`, `python3 -V`, `go version`
+    if VERSION_CMDS.contains(name) && args.len() == 1 && VERSION_FLAGS.contains(args[0]) {
+        // `-v` is verbose for some (`make -v` is the version too, but `docker -v` ... also a
+        // version); a bare `version` is a subcommand only where there is one
+        if args[0] != "version" || ["go", "cargo", "docker", "kubectl", "gh", "git", "dotnet", "rustup"].contains(name) {
+            return true
+        }
+    }
     if READ_ONLY.contains(name) {
+        if name == "file" {
+            return !args.any(fn(a) => long_opt_is(a, "--compile") || short_has(a, "C"))
+        }
         if name == "diff" {
             return !args.any(fn(a) => long_opt_is(a, "--output"))
         }
@@ -1346,8 +1424,33 @@ pub fn is_read_only(part: Part) -> bool {
         }
         return !args.any(fn(a) => FIND_WRITERS.contains(a))
     }
+    if name == "sort" {
+        return !args.any(
+            fn(a) => long_opt_is(a, "--output")
+                || long_opt_is(a, "--compress-program")
+                || short_has(a, "o"),
+        )
+    }
     if name == "git" {
-        if args.is_empty() || !READ_ONLY_GIT.contains(args[0]) || globbed {
+        if args.is_empty() || globbed {
+            return false
+        }
+        if args[0] == "branch" {
+            return args[1..args.len()].all(fn(a) => GIT_BRANCH_LIST.contains(a))
+        }
+        if args[0] == "remote" {
+            return args.len() == 1
+                || (args.len() == 2 && (args[1] == "-v" || args[1] == "--verbose"))
+                || (args.len() == 3 && args[1] == "get-url" && !args[2].starts_with("-"))
+        }
+        if args[0] == "tag" {
+            return args.len() == 1 || (args.len() == 2 && (args[1] == "-l" || args[1] == "--list"))
+        }
+        if args[0] == "stash" {
+            return args.len() >= 2 && (args[1] == "list" || args[1] == "show")
+                && !args.any(fn(a) => GIT_DANGEROUS.any(fn(o) => long_opt_is(a, o)))
+        }
+        if !READ_ONLY_GIT.contains(args[0]) {
             return false
         }
         return !args.any(
@@ -1515,16 +1618,111 @@ pub fn suggest(part: Part) -> str {
         return w[0]
     }
     let second = w[1]
+    let first = base_name(w[0])
     let plain = !is_flag(second)
         && !second.contains("/")
         && !second.contains(".")
         && !second.contains("=")
         && !second.contains("$")
+    // an interpreter: never its bare name (`python -c *` would allow any code); a script or a
+    // module is named in the rule
+    if INTERPRETERS.contains(first) {
+        if second == "-m" && w.len() > 2 && !is_flag(w[2]) && !has_glob(w[2]) {
+            return "{w[0]} -m {w[2]} *"
+        }
+        if is_flag(second) || has_glob(second) || second.contains("$") {
+            return ""
+        }
+        return "{w[0]} {second} *"
+    }
+    // a package manager's script runner names the script: `npm run build *`, not `npm run *`
+    if ["npm", "pnpm", "yarn", "bun"].contains(first)
+        && ["run", "run-script"].contains(second)
+        && w.len() > 2
+        && !is_flag(w[2])
+        && !has_glob(w[2])
+        && !w[2].contains("$") {
+        return "{w[0]} {second} {w[2]} *"
+    }
     if plain {
         return "{w[0]} {second} *"
     }
+    // a flag or a path after a command that can do damage: only this exact command
+    if WIDE_FIRST.contains(first) {
+        let t = part.text.trim()
+        if has_glob(t) || t.contains("$") || t.contains("`") {
+            return ""
+        }
+        return t
+    }
     return "{w[0]} *"
 }
+
+fn has_glob(s: str) -> bool => s.contains("*") || s.contains("?")
+
+/// Interpreters: a rule for one of them with a wildcard right after the name would let any code
+/// run.
+const INTERPRETERS = [
+    "python",
+    "python2",
+    "python3",
+    "node",
+    "nodejs",
+    "deno",
+    "bun",
+    "ruby",
+    "perl",
+    "php",
+    "lua",
+    "rscript",
+    "pwsh",
+    "powershell",
+    "npx",
+    "pnpx",
+    "bunx",
+    "uvx",
+    "pipx",
+    "nohup",
+    "time",
+    "timeout",
+    "nice",
+    "watch",
+    "ssh",
+    "cmd",
+]
+
+/// Commands whose rule is the exact command when it has no plain subcommand (`rm -rf build`,
+/// `git -C x push`): a wildcard after the name would cover too much.
+const WIDE_FIRST = [
+    "rm",
+    "git",
+    "curl",
+    "wget",
+    "chmod",
+    "chown",
+    "dd",
+    "mv",
+    "cp",
+    "kill",
+    "pkill",
+    "killall",
+    "docker",
+    "kubectl",
+    "find",
+    "tar",
+    "unzip",
+    "scp",
+    "rsync",
+    "mkfs",
+    "truncate",
+    "shred",
+    "ln",
+    "gh",
+    "terraform",
+    "helm",
+    "aws",
+    "gcloud",
+]
 
 /// Commands that run whatever they are given: a rule for them would allow everything.
 const NEVER_SUGGEST = [
@@ -1847,12 +2045,12 @@ test "read-only commands" {
 }
 
 test "suggested rules" {
-    assert_eq(suggest(parse("npm run build --prod").parts[0]), "npm run *")
+    assert_eq(suggest(parse("npm run build --prod").parts[0]), "npm run build *")
     assert_eq(suggest(parse("git push origin main").parts[0]), "git push *")
     assert_eq(suggest(parse("git status").parts[0]), "git status *")
     assert_eq(suggest(parse("ls").parts[0]), "ls")
     assert_eq(suggest(parse("cargo build --release").parts[0]), "cargo build *")
-    assert_eq(suggest(parse("python3 script.py x").parts[0]), "python3 *")
+    assert_eq(suggest(parse("python3 script.py x").parts[0]), "python3 script.py *")
     assert_eq(suggest(parse("make -j4").parts[0]), "make *")
 }
 

@@ -118,8 +118,8 @@ pub struct Env {
         permissions.Mode.Default,
         [],
     )
-    /// The approval model of `smart` mode (never the advisor); without one `smart` behaves as
-    /// `default`: the client is asked.
+    /// The approval model of `smart` mode (never the advisor); without one the session's main
+    /// model reviews.
     pub judge_settings: approval.Settings? = none
     /// The slots of the approval model's prompt for a session's directory.
     pub policy: fn(str) -> approval.Policy = fn(c) => approval.policy_of(c, none, none, none)
@@ -212,7 +212,7 @@ class Session {
     turn: int = 0
     /// Last use (a counter of the server), for closing the least recently used session.
     used: int = 0
-    /// The approval model's reviewer of this session (none without an approval model).
+    /// The approval model's reviewer of this session (the main model reviews when none is set).
     reviewer: approval.Reviewer? = none
     /// Whether the advisor (`built.advisor`) is on; `session/set_config_option` toggles it.
     advisor_on: bool = true
@@ -748,17 +748,16 @@ impl Server {
                 pricing: self.env.pricing,
             },
         )
-        let mut reviewer: approval.Reviewer? = none
-        if let some(js) = self.env.judge_settings {
-            let r = approval.Reviewer {
-                backend: self.env.backend,
-                cell: [some(js)],
-                policy: [self.env.policy(cwd)],
-                session_id: sid,
-            }
-            r.set_history(fn() => agent.messages())
-            reviewer = some(r)
+        // the approval model: the configured one, else the session's main model
+        let r = approval.Reviewer {
+            backend: self.env.backend,
+            cell: [self.env.judge_settings],
+            policy: [self.env.policy(cwd)],
+            session_id: sid,
         }
+        r.set_history(fn() => agent.messages())
+        r.set_main(fn() => some(agent.models()[0]), "default")
+        let reviewer: approval.Reviewer? = some(r)
         let s = Session {
             id: sid,
             cwd: cwd,
@@ -873,7 +872,7 @@ impl Server {
         let s = self.open_session(st, sid, cwd, self.mcp_from(params))
         let r = jsonx.obj()
         r.str("sessionId", sid)
-        r.val("modes", modes_value(s.engine.mode.name(), self.env.judge_settings.is_some()))
+        r.val("modes", modes_value(s.engine.mode.name(), true))
         r.list("configOptions", self.config_options(s))
         self.reply_ok(id, r.build())
         self.announce_commands(s)
@@ -1032,7 +1031,7 @@ impl Server {
             }
         }
         let r = jsonx.obj()
-        r.val("modes", modes_value(s.engine.mode.name(), self.env.judge_settings.is_some()))
+        r.val("modes", modes_value(s.engine.mode.name(), true))
         r.list("configOptions", self.config_options(s))
         self.reply_ok(id, r.build())
         self.announce_commands(s)
@@ -1056,7 +1055,7 @@ impl Server {
         let out = [proto.model_config_option(current, values)]
         let modes: List[(str, str, str)] = []
         for m in ["default", "accept_edits", "plan", "bypass", "smart"] {
-            if m != "smart" || self.env.judge_settings.is_some() {
+            if true {
                 modes.push((m, m, ""))
             }
         }
