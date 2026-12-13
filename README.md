@@ -351,7 +351,7 @@ only the status line above the input box shows it.
 | Up / Down | move in the editor; on the first/last line browse prompt history (`$MORA_HOME/history.jsonl`) |
 | Alt+Up | pull queued messages back into the editor |
 | Tab | complete `/command` or `@file` |
-| Shift+Tab | cycle the permission mode: default, accept edits, plan (shown in the footer) |
+| Shift+Tab | cycle the permission mode: default, accept edits, plan, smart (shown in the footer; `/permissions` picks any mode, bypass too) |
 | Up / Down, PageUp / PageDown, Home / End | in a menu or picker: move the selection (Home / End only in pickers, they keep moving the cursor in the `/` and `@` menus); typing filters (fuzzy), Enter picks, Esc closes |
 | Ctrl+P, Alt+P | switch the model: next / previous of the ring (the default role's chain, then the models you used recently in this project; kept in `$MORA_HOME/state/model_mru.json`, five per project, the 50 most recently used projects). A hint line shows the new model. Shift+Ctrl+P is not distinguishable from Ctrl+P on most terminals, so Alt+P goes back (a terminal with Kitty keys also sends Shift+Ctrl+P as "back"). Also during a run: the next model call uses it |
 | Ctrl+T | show/hide thinking (committed in full for later turns) |
@@ -402,7 +402,7 @@ in `config.json`; "+ Add a custom provider…" runs a form, Esc cancels it; `/pr
 providers of `config.json`), `/settings` (interactive modal of the settings saved in `config.json`: Up/Down select,
 Left/Right change, Enter edits or picks, Space toggles, `r` resets, Esc closes; it opens during a run too, and a change applies at once), `/new`,
 `/resume [words]` (sessions of this directory, newest first; with words, those that mention them), `/reflect` (review what mora could remember; see [Learning loop](#learning-loop)), `/undo`, `/retry`, `/rewind`, `/fork` (see
-Session tree, undo and checkpoints), `/compact [focus]`, `/review [target] [-- instructions]` (see [Review](#review)), `/commit [--all] [--single] [--dry-run] [instructions]` (see [Commit](#commit)), `/permissions` (mode and rules with their source; Enter removes a session rule), `/agents` (the subagents of this session, see below), `/todo`, `/usage` (tokens and estimated cost of this session), `/copy` (last
+Session tree, undo and checkpoints), `/compact [focus]`, `/review [target] [-- instructions]` (see [Review](#review)), `/commit [--all] [--single] [--dry-run] [instructions]` (see [Commit](#commit)), `/permissions` (switch the mode, and the rules with their source; Enter removes a rule you saved, after a second Enter), `/agents` (the subagents of this session, see below), `/todo`, `/usage` (tokens and estimated cost of this session), `/copy` (last
 answer to the clipboard through OSC 52), `/hotkeys`, `/quit` (`/exit`). Prompt templates appear as
 `/name` and skills as `/skill:name`. `@path` completes files of the project (`.gitignore`
 respected). `!cmd` runs a shell command with the bash tool, shows the output and adds it to the
@@ -1470,7 +1470,7 @@ protected paths. `agent/permissions.colibri` (the engine), `permbash` (shell ana
 
 ### Modes
 
-`--permission-mode` / `permissions.mode` / Shift+Tab in the UI / ACP `session/set_mode`:
+`--permission-mode` / `permissions.mode` / Shift+Tab in the UI (default, accept edits, plan, smart; bypass is not in the cycle) / `/permissions` and `/settings` > Permission mode in the UI / ACP `session/set_mode`:
 
 | mode | reads | edits | bash | web_fetch, MCP, other tools |
 | --- | --- | --- | --- | --- |
@@ -1736,8 +1736,8 @@ When a call asks:
   the model why* (type a reason, the model receives it). Esc refuses. The reason is the first line and is
   never cut; the whole command follows, and when it is longer than the panel `e` shows all of it. Control
   characters, ESC, CR, C1 and bidi overrides in a command or path are shown escaped (`\x1b`, `\u202e`);
-  ACP permission titles are escaped the same way. Prompts of parallel calls and subagents queue up. `/permissions` lists the mode and
-  every rule with its source and removes a rule of this session.
+  ACP permission titles are escaped the same way. Prompts of parallel calls and subagents queue up. `/permissions` lists the five modes (Enter switches, bypass asks for a second Enter) and
+  every rule with its source. Enter, then Enter again, removes a rule of this session or a command line flag, and also a rule saved in `$MORA_HOME/config.json` or the project's `.mora/settings.json` (it is deleted from that file and from the running engine, so "Yes, always" answers are not permanent); rules of `.claude/settings.json` are read-only there.
 - **ACP**: `session/request_permission` with allow once / always, reject once / always; *always*
   adds a session rule (allow or deny) for the suggested rule. Subagents' prompts go to the same client. `session/set_mode`
   takes `default`, `accept_edits`, `plan`, `bypass` and `smart`; the
