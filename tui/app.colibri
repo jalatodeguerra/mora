@@ -232,6 +232,9 @@ class Ui {
     /// The `/permissions` row (its value) that waits for a second Enter: bypass mode, or the
     /// removal of a remembered rule.
     perm_confirm: str = ""
+    /// `/settings`: the Permission mode row asked once before saving `bypass`; the same change
+    /// again saves it, any other change forgets the question.
+    bypass_confirm: bool = false
     /// `/login openrouter manual`: the sign-in waiting for the pasted code.
     login_pending: login.Manual? = none
     /// Set to `[true]` to end the browser sign-in's wait.
@@ -835,7 +838,11 @@ impl Ui {
                     if r.key == self.set_key {
                         bottom.push(
                             viewkit.fit(
-                                viewkit.paint(self.st, viewkit.Tone.Dim, "  {settings.input_header(r)}"),
+                                viewkit.paint(
+                                    self.st,
+                                    viewkit.Tone.Dim,
+                                    "  {settings.input_header(r)}",
+                                ),
                                 w,
                             ),
                         )
@@ -892,7 +899,13 @@ impl Ui {
         for l in bottom {
             lines.push(l)
         }
-        lines.push(if note.is_empty() { "" } else { viewkit.fit(viewkit.paint(self.st, tone, "  {note}"), w) })
+        lines.push(
+            if note.is_empty() {
+                ""
+            } else {
+                viewkit.fit(viewkit.paint(self.st, tone, "  {note}"), w)
+            },
+        )
         lines.push(status)
         let cursor = if let some((r, c)) = cursor_in_bottom { some((top + r, c)) } else { none }
         return (lines, cursor)
@@ -946,7 +959,7 @@ impl Ui {
         let all = transcript.batches(self.live)
         let page = (self.h - 4).max(1)
         match k.code {
-            .Esc => self.details_open = false
+            .Esc  => self.details_open = false
             .Left => self.details_sel = (self.details_sel - 1).max(0)
             .Right => {
                 self.details_sel = (self.details_sel + 1).min((all.len() - 1).max(0))
@@ -1500,9 +1513,9 @@ impl Ui {
                 )
             }
             ExpandTools => self.open_details()
-            PullQueue => self.pull_queue()
-            NextModel => self.cycle_model(1)
-            PrevModel => self.cycle_model(-1)
+            PullQueue   => self.pull_queue()
+            NextModel   => self.cycle_model(1)
+            PrevModel   => self.cycle_model(-1)
         }
     }
 
@@ -2647,6 +2660,7 @@ impl Ui {
         self.set_key = ""
         self.set_input = false
         self.set_sel = 0
+        self.bypass_confirm = false
         if self.load_settings_rows() {
             self.settings_open = true
         }
@@ -2702,11 +2716,13 @@ impl Ui {
             .Up => {
                 if plain {
                     self.set_sel = settings.step(self.set_rows, self.set_sel, -1)
+                    self.bypass_confirm = false
                 }
             }
             .Down => {
                 if plain {
                     self.set_sel = settings.step(self.set_rows, self.set_sel, 1)
+                    self.bypass_confirm = false
                 }
             }
             .Left => {
@@ -2751,6 +2767,29 @@ impl Ui {
         }
     }
 
+    /// Whether `act` on the row `key` may go ahead: switching the Permission mode row to
+    /// `bypass` (it allows everything) asks first, and the same key again confirms.
+    fn confirm_bypass(self, key: str, act: settings.Act) -> bool {
+        let to_bypass = key == "permissions.mode" && match act {
+            Save(t) => t == "bypass"
+            _       => false
+        }
+        if !to_bypass {
+            self.bypass_confirm = false
+            return true
+        }
+        if self.bypass_confirm {
+            self.bypass_confirm = false
+            return true
+        }
+        self.bypass_confirm = true
+        self.notice(
+            transcript.Level.Warn,
+            "bypass allows everything: press the same key again to confirm",
+        )
+        return false
+    }
+
     /// What key `inp` does on the selected row.
     fn act_setting(self, inp: settings.Input) {
         if self.set_sel < 0 || self.set_sel >= self.set_rows.len() {
@@ -2758,6 +2797,9 @@ impl Ui {
         }
         let r = self.set_rows[self.set_sel]
         let act = settings.react(r, inp, self.setting_limits())
+        if !self.confirm_bypass(r.key, act) {
+            return
+        }
         match act {
             Nothing => {}
             Save(text) => {
@@ -4237,7 +4279,13 @@ impl Ui {
         if builtin.is_empty() {
             let appr = self.b.parsed.option("approval-model") or self.b.cfg.approval_model
             let used = provider.in_use_by(id, cur.to_str(), adv)
-                or (if (appr or "").starts_with("{id}/") { some("the approval model ({appr or ""})") } else { none })
+                or (
+                    if (appr or "").starts_with("{id}/") {
+                        some("the approval model ({appr or ""})")
+                    } else {
+                        none
+                    }
+                )
             if let some(why) = used {
                 self.notice(
                     transcript.Level.Error,
