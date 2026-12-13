@@ -476,6 +476,8 @@ pub struct Wiring {
     pub models: List[types.ModelRef]
     pub tool_list: List[tool.Tool]
     pub edit_mode: str
+    /// The sandbox the bash tool in `tool_list` holds.
+    pub sandbox: sandbox.Sandbox
 }
 
 /// Runs the CLI and returns the process exit code. `front` is the interactive UI: it is called
@@ -801,6 +803,7 @@ pub fn run(front: fn(Wiring) -> int) -> int {
                     models: models,
                     tool_list: tool_list,
                     edit_mode: edit_mode,
+                    sandbox: sb,
                 },
             )
         }
@@ -1280,9 +1283,9 @@ pub fn merged_tools(
     }
     let mut vision_placed = false
     // searches the preset now keeps (orchestrator on) come back where they sat at the start
-    let returning = all.LEAN_DROPPED.filter(
-        fn(n) => fresh_names.contains(n) && !cur_names.contains(n),
-    )
+    let returnable = all.LEAN_DROPPED.clone()
+    returnable.push("web_search")
+    let returning = returnable.filter(fn(n) => fresh_names.contains(n) && !cur_names.contains(n))
     let mut returned = false
     for t in cur {
         let n = t.name()
@@ -1292,6 +1295,10 @@ pub fn merged_tools(
             out.push(new_edit or t)
         } else if all.LEAN_DROPPED.contains(n) && !fresh_names.contains(n) {
             // dropped by the preset now (orchestrator off)
+        } else if n == "web_search" && !fresh_names.contains(n) {
+            // turned off by `web_search.enabled`
+        } else if n == "web_fetch" || n == "web_search" {
+            out.push(fresh.find(fn(x) => x.name() == n) or t)
         } else if n == "look_at_image" {
             if let some(v) = new_vision {
                 out.push(v)
@@ -1334,6 +1341,36 @@ pub fn merged_tools(
     return out
 }
 
+/// `tools` with the `report_problem` tool present (`on`) or absent. It sits before `task` when it
+/// has to be added, as at the start.
+pub fn with_report_problem(
+    tools: List[tool.Tool],
+    on: bool,
+    home: str,
+    cwd: str,
+) -> List[tool.Tool] {
+    let have = tools.any(fn(t) => t.name() == "report_problem")
+    if have == on {
+        return tools
+    }
+    if !on {
+        return tools.filter(fn(t) => t.name() != "report_problem")
+    }
+    let out: List[tool.Tool] = []
+    let mut placed = false
+    for t in tools {
+        if t.name() == "task" && !placed {
+            out.push(report_problem.ReportProblemTool.for_project(home, cwd))
+            placed = true
+        }
+        out.push(t)
+    }
+    if !placed {
+        out.push(report_problem.ReportProblemTool.for_project(home, cwd))
+    }
+    return out
+}
+
 /// What `Built.reload_live` did.
 pub struct Reloaded {
     /// The agent keeps its orchestrator on or off until its next run (a run was going).
@@ -1341,6 +1378,8 @@ pub struct Reloaded {
     /// Config keys the command line or the environment overrides, and what overrides them: the
     /// saved value counts at the next start only.
     pub overridden: Map[str, str] = Map[str, str]()
+    /// A warning to show (the sandbox that came on but cannot be used).
+    pub notice: str = ""
 }
 
 /// The config file as `Built.reload_live` reads it: the role flags laid over it, the context
@@ -1373,6 +1412,25 @@ fn overrides_of(parsed: args.Parsed) -> Map[str, str] {
         if parsed.option(flag).is_some() {
             out[key] = "--{flag}"
         }
+    }
+    if parsed.option("time-limit").is_some() {
+        out["limits.time"] = "--time-limit"
+    }
+    if parsed.option("tools").is_some() {
+        out["tools.preset"] = "--tools"
+    }
+    if parsed.option("review-model").is_some() {
+        out["review.model"] = "--review-model"
+    }
+    if parsed.flag("sandbox") || parsed.flag("no-sandbox") {
+        out["sandbox.enabled"] = if parsed.flag("no-sandbox") {
+            "--no-sandbox"
+        } else {
+            "--sandbox"
+        }
+    }
+    if parsed.flag("no-memory") {
+        out["memory.max_chars"] = "--no-memory"
     }
     if parsed.int_option("max-turns").is_some() {
         out["limits.turns"] = "--max-turns"
@@ -1427,6 +1485,8 @@ pub class Built {
     memory_section: str
     /// The tool preset in use (`lean` or `full`).
     preset: str
+    /// The sandbox of the bash tool (the one `run` started); `/settings` changes it in place.
+    pub sandbox: sandbox.Sandbox = sandbox.disabled()
     /// The approval model's reviewer (`smart` mode), shared with the permission hooks: its model
     /// and policy follow `/settings`, its history the current agent.
     pub reviewer: approval.Reviewer
@@ -1564,6 +1624,7 @@ impl Built {
         let advisor_cfg = advisor_settings(self.parsed, c)?
         let approval_cfg = approval_settings(self.parsed, c)?
         let policy = approval_policy(self.cwd, c)
+        let preset = tools_preset_of(self.parsed, c)
         let vision_cfg = vision_settings(self.parsed, c, self.registry)?
         let limits = limit_settings(self.parsed, c)?
         let max_steps = max_steps_of(self.parsed, c)
@@ -1578,16 +1639,25 @@ impl Built {
         let fresh = match all.tools_with_preset(
             edit_mode_of(self.parsed, c),
             sandbox.disabled(),
-            self.preset,
+            preset,
             orch.is_some(),
         ) {
             ok(t)  => configure_builtin(t, c)
             err(e) => return err(e)
         }
-        let tools = merged_tools(self.agent_cfg.tools, fresh, vision_cfg, self.registry, orch)
+        let merged = merged_tools(self.agent_cfg.tools, fresh, vision_cfg, self.registry, orch)
+        let tools = with_report_problem(
+            merged,
+            report_problem.enabled(c.tools_report_problem, true),
+            self.home,
+            self.cwd,
+        )
         let system = "{prompt.build_with(tools, self.cwd, self.context_files, self.skills)}{self.memory_section}"
         let mut out = Reloaded { overridden: overrides_of(self.parsed) }
         sync_shell(old.shell, c.shell, out.overridden)
+        self.preset = preset
+        out.notice = self.reload_sandbox(c)?
+        self.reload_memory(c)
         sync_routing(c.routing, self.cwd)
         self.cfg = c
         self.agent_cfg.tools = tools
@@ -1628,6 +1698,39 @@ impl Built {
         }
         out.deferred = !applied
         return ok(out)
+    }
+
+    /// The sandbox of the bash tool from the `sandbox` settings and `--sandbox` / `--no-sandbox`,
+    /// in place (the bash tool and its jobs hold the object): the next command runs under it.
+    /// Returns the sandbox's warning when it was just turned on and cannot be used.
+    fn reload_sandbox(self, c: config.Config) -> Result[str] {
+        let want = sandbox.parse_settings(
+            c.sandbox,
+            self.parsed.flag("sandbox"),
+            self.parsed.flag("no-sandbox"),
+        )?
+        if sandbox.same_settings(want, self.sandbox.settings) {
+            return ok("")
+        }
+        self.sandbox.adopt(sandbox.start(want))
+        return ok(self.sandbox.notice)
+    }
+
+    /// The notes of the memory, cut to `memory.max_chars`, for the next conversation: the agent
+    /// of `/new` and `/resume`, and this one while it has no messages yet.
+    fn reload_memory(self, c: config.Config) {
+        if self.parsed.flag("no-memory") {
+            return
+        }
+        let notes = memstore.notes_block(
+            memstore.load_all(memstore.paths(self.home, self.cwd)),
+            c.memory_max_chars or memstore.DEFAULT_MAX_CHARS,
+        )
+        self.agent_cfg.memories = notes
+        self.agent.set_memories(notes)
+        if let some(tt) = self.task {
+            tt.set_memories(notes)
+        }
     }
 
     /// A new agent with the same tools and settings on `store` (`/new`, `/resume`). Subagents
@@ -2719,6 +2822,86 @@ test "merged tools: the vision tool follows vision.model" {
     assert(names_of(on).contains("look_at_image"))
     let off = merged_tools(on, cur, vision.Settings {}, reg, none)
     assert_eq(names_of(off), names_of(cur))
+}
+
+fn builtin_cfg(preset: str, cfg_text: str) -> List[tool.Tool] {
+    let t = all.tools_with_preset("hashline", sandbox.disabled(), preset, false).expect("tools")
+    return configure_builtin(t, cfg_with_roles(cfg_text))
+}
+
+test "merged tools: tools.preset, tools.github and web_search follow the settings" {
+    let reg = providers.Registry.new()
+    let cur = builtin_for("hashline", "lean", false)
+    assert(!names_of(cur).contains("github"))
+    let full = merged_tools(cur, builtin_cfg("full", "{{}}"), vision.Settings {}, reg, none)
+    for n in ["grep", "find", "ls", "github"] {
+        assert(names_of(full).contains(n), n)
+    }
+    let back = merged_tools(full, builtin_cfg("lean", "{{}}"), vision.Settings {}, reg, none)
+    assert_eq(names_of(back), names_of(cur))
+    // github alone, on a lean preset, and off again
+    let gh_cfg = r#"{"tools":{"github":true}}"#
+    let gh = merged_tools(cur, builtin_cfg("lean", gh_cfg), vision.Settings {}, reg, none)
+    assert(names_of(gh).contains("github"))
+    assert(!names_of(gh).contains("grep"))
+    let no_gh = merged_tools(gh, builtin_cfg("lean", "{{}}"), vision.Settings {}, reg, none)
+    assert_eq(names_of(no_gh), names_of(cur))
+    // web_search: off removes it, on brings it back where the todo tool is
+    let off = merged_tools(
+        cur,
+        builtin_cfg("lean", r#"{"web_search":{"enabled":false}}"#),
+        vision.Settings {},
+        reg,
+        none,
+    )
+    assert(!names_of(off).contains("web_search"))
+    assert(names_of(cur).contains("web_search"))
+    let again = merged_tools(off, builtin_cfg("lean", "{{}}"), vision.Settings {}, reg, none)
+    assert_eq(names_of(again).len(), names_of(cur).len())
+    for n in names_of(cur) {
+        assert(names_of(again).contains(n), n)
+    }
+    // web_fetch is rebuilt from the settings, not dropped
+    assert(names_of(again).contains("web_fetch"))
+}
+
+test "with_report_problem adds the tool before task, and removes it" {
+    let cur = builtin_for("hashline", "lean", false)
+    let with_task = cur.clone()
+    let plain = with_report_problem(cur, true, "/h", "/w")
+    assert(names_of(plain).contains("report_problem"))
+    assert_eq(names_of(with_report_problem(plain, true, "/h", "/w")), names_of(plain))
+    assert_eq(names_of(with_report_problem(plain, false, "/h", "/w")), names_of(cur))
+    assert_eq(names_of(with_report_problem(cur, false, "/h", "/w")), names_of(with_task))
+}
+
+test "overrides: flags that beat the new settings rows" {
+    let p = make_parser()
+    let none_given = overrides_of(p.parse(["mora"]).expect("parses"))
+    for k in ["limits.time", "tools.preset", "review.model", "sandbox.enabled"] {
+        assert(!none_given.contains_key(k), k)
+    }
+    let flags = overrides_of(
+        p.parse(
+            [
+                "mora",
+                "--time-limit",
+                "5m",
+                "--tools",
+                "full",
+                "--review-model",
+                "a/b",
+                "--no-sandbox",
+            ],
+        )
+            .expect("parses"),
+    )
+    assert_eq(flags.get("limits.time"), some("--time-limit"))
+    assert_eq(flags.get("tools.preset"), some("--tools"))
+    assert_eq(flags.get("review.model"), some("--review-model"))
+    assert_eq(flags.get("sandbox.enabled"), some("--no-sandbox"))
+    let on = overrides_of(p.parse(["mora", "--sandbox"]).expect("parses"))
+    assert_eq(on.get("sandbox.enabled"), some("--sandbox"))
 }
 
 test "max steps: 200 by default, limits.turns, --max-steps and --max-turns override in that order" {

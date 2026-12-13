@@ -149,3 +149,51 @@ test "install: Yes, always in an untrusted project is a session rule and writes 
     assert(fs.is_file("{trust.project_root(proj)}/.mora/settings.json"))
     assert(!fs.exists("{home}/config.json"))
 }
+
+test "remove_rule drops one rule, keeps the rest of the file and refuses an invalid one" {
+    let (base, home, proj) = sandbox()
+    defer fs.remove_tree(base)
+    let file = "{proj}/.mora/settings.json"
+    write_json(
+        file,
+        "{{\"hooks\": {{\"Stop\": []}}, \"permissions\": {{\"mode\": \"plan\", \"allow\": [\"Bash(make *)\", \"Edit(/src/**)\"], \"deny\": [\"Read(.env)\"]}}}}",
+    )
+    assert(permcfg.remove_rule(file, permissions.Kind.Allow, "Bash(make *)").expect("removed"))
+    // not there any more, and a kind it was never in
+    assert(!permcfg.remove_rule(file, permissions.Kind.Allow, "Bash(make *)").expect("again"))
+    assert(!permcfg.remove_rule(file, permissions.Kind.Ask, "Edit(/src/**)").expect("kind"))
+    let v = json.parse(fs.read(file).expect("read")).expect("json")
+    let p = v.get("permissions") or jsonx.empty_obj()
+    assert_eq(
+        (jsonx.get_list(p, "allow") or []).map(fn(x) => x.as_str() or ""),
+        ["Edit(/src/**)"],
+    )
+    assert_eq((jsonx.get_list(p, "deny") or []).len(), 1)
+    assert_eq(jsonx.get_str(p, "mode"), some("plan"))
+    assert(v.get("hooks").is_some())
+    // the last rule leaves an empty list, and the file loads as before
+    assert(permcfg.remove_rule(file, permissions.Kind.Allow, "Edit(/src/**)").expect("last"))
+    let after = json.parse(fs.read(file).expect("read")).expect("json")
+    assert_eq((jsonx.get_list(after.get("permissions").expect("p"), "allow") or []).len(), 0)
+    // a save after a remove works again
+    permcfg.save_rule(file, permissions.Kind.Allow, "Bash(ls *)").expect("saved")
+    assert(permcfg.remove_rule(file, permissions.Kind.Allow, "Bash(ls *)").expect("removed"))
+    // a missing file or one without permissions is a no-op, an invalid one is left alone
+    assert(!permcfg.remove_rule("{base}/none.json", permissions.Kind.Allow, "X").expect("missing"))
+    write_json("{base}/other.json", "{{\"a\": 1}}")
+    assert(!permcfg.remove_rule("{base}/other.json", permissions.Kind.Allow, "X").expect("none"))
+    write_json(file, "{{ not json")
+    assert(permcfg.remove_rule(file, permissions.Kind.Allow, "Bash(x)").is_err())
+    assert_eq(fs.read(file).expect("read"), "{{ not json")
+}
+
+test "editable_file names the files mora may edit" {
+    assert_eq(permcfg.editable_file("/h", "/p", "config.json"), some("/h/config.json"))
+    assert_eq(
+        permcfg.editable_file("/h", "/p", ".mora/settings.json"),
+        some("/p/.mora/settings.json"),
+    )
+    assert(permcfg.editable_file("/h", "/p", ".claude/settings.json").is_none())
+    assert(permcfg.editable_file("/h", "/p", "--allow").is_none())
+    assert(permcfg.editable_file("/h", "/p", "session").is_none())
+}

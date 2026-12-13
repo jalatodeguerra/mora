@@ -14,6 +14,7 @@ import agent.annotations
 import agent.ask
 import agent.events
 import agent.loop
+import agent.permissions
 import agent.reflect
 import agent.rewind
 import agent.store
@@ -28,6 +29,7 @@ import cli.attach
 import cli.config
 import cli.learn
 import cli.notify
+import cli.permcfg
 import memory.store as memstore
 import resources.skills as skilldirs
 import resources.templates
@@ -227,6 +229,9 @@ class Ui {
     confirm_id: str = ""
     /// Provider a pending `/logout` confirmation is about.
     logout_id: str = ""
+    /// The `/permissions` row (its value) that waits for a second Enter: bypass mode, or the
+    /// removal of a remembered rule.
+    perm_confirm: str = ""
     /// `/login openrouter manual`: the sign-in waiting for the pasted code.
     login_pending: login.Manual? = none
     /// Set to `[true]` to end the browser sign-in's wait.
@@ -1524,31 +1529,65 @@ impl Ui {
         }
     }
 
-    /// Shift+Tab: default, accept edits, plan, default...
+    /// Shift+Tab: default, accept edits, plan, smart, default... (bypass is not in the cycle).
     fn cycle_mode(self) {
-        let e = self.b.engine
-        e.mode = e.mode.cycle()
-        self.set_hint("permissions: {e.mode.label()}", 2.0)
+        self.set_permission_mode(self.b.engine.mode.cycle())
     }
 
-    /// `/permissions`: the mode, then every rule with where it came from. Enter on a rule of this
-    /// session removes it; rules of the settings files are edited there.
+    /// Sets the mode of the session (Shift+Tab, `/permissions`, `/settings`) and says so.
+    fn set_permission_mode(self, m: permissions.Mode) {
+        self.b.engine.mode = m
+        self.set_hint("permissions: {m.label()}", 2.0)
+    }
+
+    /// `/permissions`: the modes (Enter switches), then every rule with where it came from. Enter
+    /// on a rule of this session removes it; Enter on one of `config.json` or the project's
+    /// `.mora/settings.json` removes it from that file too. Both ask for a second Enter first.
     fn open_permissions_menu(self) {
+        self.perm_confirm = ""
+        self.show_permissions_menu("")
+    }
+
+    /// The `/permissions` menu with the row `value` selected (the first when empty).
+    fn show_permissions_menu(self, value: str) {
         let e = self.b.engine
         let items: List[commands.MenuItem] = [
-            commands.header_item(
-                "mode: {e.mode.name()} (Shift+Tab cycles default, accept_edits, plan)",
-            ),
+            commands.header_item("mode (Enter switches; Shift+Tab cycles all but bypass)"),
         ]
-        for (i, r) in e.rules.iter().enumerate() {
+        for m in permissions.Mode.all() {
+            let v = "mode:{m.name()}"
+            let on = m == e.mode
+            let ask = self.perm_confirm == v
             items.push(
                 commands.MenuItem {
-                    value: "{i}",
+                    value: v,
+                    label: "{if on { "●" } else { "○" }} {m.label()}",
+                    desc: if ask {
+                        "Enter again to confirm: {m.describe()}"
+                    } else if m == permissions.Mode.Bypass {
+                        "{m.describe()} (asks to confirm)"
+                    } else {
+                        m.describe()
+                    },
+                },
+            )
+        }
+        items.push(commands.header_item("rules"))
+        for (i, r) in e.rules.iter().enumerate() {
+            let v = "rule:{i}"
+            let ask = self.perm_confirm == v
+            items.push(
+                commands.MenuItem {
+                    value: v,
                     label: "{r.kind.name()}  {r.raw}",
-                    desc: if r.source == "session" || r.source.starts_with("--") {
+                    desc: if ask {
+                        "Enter again to confirm: {self.rule_removal(r)}"
+                    } else if self.rule_file(r).is_some()
+                        || r.source == "session"
+                        || r.source.starts_with("--") {
                         "{r.source} - Enter removes it"
                     } else {
-                        "{r.source}"
+                        "{r.source} (read-only: edit that file)"
                     },
                 },
             )
@@ -1557,9 +1596,42 @@ impl Ui {
             items.push(commands.note_item("no rules: see `permissions` in the README"))
         }
         self.ed.clear()
-        self.menu = some(
-            commands.Menu.new(commands.MenuKind.Permission, "permissions (Esc closes)", items),
+        let menu = commands.Menu.new(
+            commands.MenuKind.Permission,
+            "permissions (Esc closes)",
+            items,
         )
+        // the selection starts on the current mode, or stays where the last Enter was
+        let want = if value.is_empty() { "mode:{e.mode.name()}" } else { value }
+        let _ = menu.select_value(want)
+        self.menu = some(menu)
+    }
+
+    /// The settings file that holds the rule `r` and that mora may edit: `config.json`, or the
+    /// project's `.mora/settings.json` (a trusted project only; a rule of it cannot be loaded
+    /// otherwise).
+    fn rule_file(self, r: permissions.Rule) -> str? {
+        return permcfg.editable_file(self.b.home, trust.project_root(self.b.cwd), r.source)
+    }
+
+    /// Where a rule saved with "always" lives, when it was written: the project's file.
+    fn saved_file(self) -> str? {
+        if !trust.project_trusted(self.b.home, self.b.cwd) {
+            return none
+        }
+        return some(permcfg.save_target(self.b.home, trust.project_root(self.b.cwd), true))
+    }
+
+    /// What Enter on the rule `r` would remove, for the confirmation.
+    fn rule_removal(self, r: permissions.Rule) -> str {
+        if let some(f) = self.rule_file(r) {
+            return "removes it from {f} and from this session"
+        }
+        return if r.source == "session" {
+            "removes it from this session and its saved file"
+        } else {
+            "removes it for this session"
+        }
     }
 
     /// `/approve`: the last actions the approval model blocked, newest first. Picking one lets
@@ -1606,31 +1678,77 @@ impl Ui {
     }
 
     fn pick_permission(self, value: str) {
+        if value.starts_with("mode:") {
+            self.pick_permission_mode(value)
+            return
+        }
         let e = self.b.engine
-        let i = str.parse_int(value).ok() or return
+        let i = str.parse_int(value["rule:".len()..value.len()]).ok() or return
         if i < 0 || i >= e.rules.len() {
             return
         }
         let r = e.rules[i]
-        if r.source == "session" || r.source.starts_with("--") {
-            e.remove_rule(i)
-            self.notice(
-                transcript.Level.Dim,
-                "removed {r.kind.name()} rule {r.raw} for this session",
-            )
-            if r.source == "session" {
-                self.notice(
-                    transcript.Level.Dim,
-                    "(a rule saved with \"Yes, always\" stays in its file)",
-                )
-            }
-        } else {
+        let file = self.rule_file(r)
+        let removable = file.is_some() || r.source == "session" || r.source.starts_with("--")
+        if !removable {
             self.notice(
                 transcript.Level.Dim,
                 "{r.raw} comes from {r.source}: edit that file to change it",
             )
+            self.perm_confirm = ""
+            self.show_permissions_menu(value)
+            return
         }
-        self.open_permissions_menu()
+        // the first Enter asks, the second removes
+        if self.perm_confirm != value {
+            self.perm_confirm = value
+            self.show_permissions_menu(value)
+            return
+        }
+        self.perm_confirm = ""
+        // a rule saved with "always" is in the project's file while the session calls it `session`
+        let target = file or (if r.source == "session" { self.saved_file() } else { none })
+        let mut from_file = false
+        if let some(f) = target {
+            match permcfg.remove_rule(f, r.kind, r.raw) {
+                ok(did) => from_file = did
+                err(er) => {
+                    self.notice(
+                        transcript.Level.Error,
+                        "{r.raw} not removed from {f}: {er.message()}",
+                    )
+                    self.show_permissions_menu("")
+                    return
+                }
+            }
+        }
+        e.remove_rule(i)
+        if from_file {
+            self.notice(
+                transcript.Level.Dim,
+                "removed {r.kind.name()} rule {r.raw} from {target or ""}",
+            )
+        } else {
+            self.notice(
+                transcript.Level.Dim,
+                "removed {r.kind.name()} rule {r.raw} for this session",
+            )
+        }
+        self.show_permissions_menu("")
+    }
+
+    /// Enter on a mode row of `/permissions`: switches the session's mode like Shift+Tab does;
+    /// bypass allows everything, so it asks for a second Enter.
+    fn pick_permission_mode(self, value: str) {
+        let m = permissions.Mode.parse(value["mode:".len()..value.len()]) or return
+        if m == permissions.Mode.Bypass && self.b.engine.mode != m && self.perm_confirm != value {
+            self.perm_confirm = value
+            self.show_permissions_menu(value)
+            return
+        }
+        self.perm_confirm = ""
+        self.set_permission_mode(m)
+        self.show_permissions_menu(value)
     }
 
     fn ctrl_c(self) {
@@ -2814,9 +2932,43 @@ impl Ui {
             }
             return
         }
+        if key == "permissions.mode" {
+            self.apply_permission_setting(ch)
+            return
+        }
         if settings.live_agent_key(key) {
             self.apply_agent_setting(key)
         }
+    }
+
+    /// `permissions.mode` was saved or reset: the session's mode follows at once, unless
+    /// `--permission-mode` was given (the saved value counts at the next start) or a trusted
+    /// project's settings name a mode (they win over `config.json`).
+    fn apply_permission_setting(self, ch: settings.Change) {
+        if self.b.parsed.option("permission-mode").is_some() {
+            self.notice(
+                transcript.Level.Warn,
+                "--permission-mode is set and wins over permissions.mode; the saved value counts at the next start",
+            )
+            return
+        }
+        let root = trust.project_root(self.b.cwd)
+        let loaded = permcfg.load(
+            self.b.home,
+            root,
+            trust.project_trusted(self.b.home, self.b.cwd),
+        )
+        let m = loaded.mode or permissions.Mode.Default
+        if let some(v) = ch.val {
+            let want = permissions.Mode.parse(v.as_str() or "")
+            if want.is_some() && want != some(m) {
+                self.notice(
+                    transcript.Level.Warn,
+                    "a project setting (permissions.mode in its settings file) wins: the mode stays {m.name()}",
+                )
+            }
+        }
+        self.set_permission_mode(m)
     }
 
     /// Compaction settings from `self.b.cfg` (and the flags) for the model in use, given to the
@@ -2860,6 +3012,12 @@ impl Ui {
                         transcript.Level.Dim,
                         "the orchestrator switches at the start of the next run (a run is going)",
                     )
+                }
+                if !r.notice.is_empty() {
+                    self.notice(transcript.Level.Warn, r.notice)
+                }
+                if key == "memory.reflect" && !self.b.parsed.flag("no-memory") {
+                    self.reflect_mode = reflect.effective_mode(self.b.cfg.memory_reflect, true)
                 }
                 // the `smol` role writes the summaries, the orchestrator bounds the window
                 self.refresh_compaction(true)
@@ -4676,6 +4834,7 @@ pub fn launch(wr: cli_app.Wiring) -> int {
             return 1
         }
     }
+    built.sandbox = wr.sandbox
     let code = run(built, ch)
     built.close()
     // A background job blocked in a request (the model catalog) would keep the program waiting

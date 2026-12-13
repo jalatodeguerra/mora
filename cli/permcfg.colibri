@@ -183,6 +183,41 @@ pub fn save_rule(file: str, kind: permissions.Kind, rule: str) -> Result[()] {
     return config.write_json_file(file, updated)
 }
 
+/// The mirror of `save_rule`: drops `rule` from the `permissions.<kind>` list of `file` (the rest of
+/// the file is kept; an invalid file is never overwritten; the key stays, with an empty list,
+/// when it was the last rule). `ok(false)` when the file does not hold the rule.
+pub fn remove_rule(file: str, kind: permissions.Kind, rule: str) -> Result[bool] {
+    if !fs.exists(file) {
+        return ok(false)
+    }
+    let doc = config.read_json_file(file)?
+    let existing = doc.get("permissions") or return ok(false)
+    if existing.kind() != "map" {
+        return err("{file}: `permissions` is not an object; fix it first")
+    }
+    let items: List[json.Value] = jsonx.get_list(existing, kind.name()) or return ok(false)
+    let kept = items.filter(fn(x) => (x.as_str() or "") != rule)
+    if kept.len() == items.len() {
+        return ok(false)
+    }
+    let perms = copy_with(existing, kind.name(), json.Value.list(kept))
+    config.write_json_file(file, copy_with(doc, "permissions", perms))?
+    return ok(true)
+}
+
+/// The settings file a rule with `source` (`Rule.source`) came from, when mora may edit it:
+/// `config.json` of `home` and the project's `.mora/settings.json` (under `root`). The rules of
+/// `.claude/settings.json`, the command line (`--allow`, `--deny`) and the session have none.
+pub fn editable_file(home: str, root: str, source: str) -> str? {
+    if source == "config.json" {
+        return some("{home}/config.json")
+    }
+    if source == ".mora/settings.json" {
+        return some("{root}/.mora/settings.json")
+    }
+    return none
+}
+
 fn copy_with(v: json.Value, key: str, val: json.Value) -> json.Value {
     let m = Map[str, json.Value]()
     for k in v.keys() {

@@ -5,11 +5,15 @@ import json
 import str
 import agent.budget
 import agent.compaction
+import agent.orchestrator
+import agent.permissions
 import ai.thinking
 import ai.types
 import cli.config
+import memory.store as memstore
 import tui.ansi
 import tui.viewkit
+import tools.web_search
 import util.jsonx
 
 /// How a row is edited.
@@ -64,6 +68,14 @@ pub const DEFAULT_ROUTING = "project"
 pub const DEFAULT_EVERY = "final"
 /// What an unset planner or executor shows: the `--model` chain is used.
 pub const SAME_AS_MODEL = "same as Model"
+/// What an unset review model shows.
+pub const SAME_AS_ADVISOR = "advisor, else Model"
+/// The permission modes `permissions.mode` takes, in the order the row cycles them.
+pub const PERMISSION_MODES = ["default", "accept_edits", "plan", "smart", "bypass"]
+/// What an unset `limits.time` shows.
+pub const NO_LIMIT = "no limit"
+pub const TOOL_PRESETS = ["lean", "full"]
+pub const REFLECT_MODES = ["suggest", "auto", "off"]
 pub const DEFAULT_RESERVE = 16384
 pub const DEFAULT_KEEP = 20000
 
@@ -114,6 +126,25 @@ fn nested_int(raw: json.Value, a: str, b: str) -> int? {
 fn nested_bool(raw: json.Value, a: str, b: str) -> bool? {
     let o = raw.get(a)?
     return jsonx.get_bool(o, b)
+}
+
+/// `limits.time` as written (a duration string or a number of seconds), none when unset or null.
+fn limit_time_text(raw: json.Value) -> str? {
+    let o = raw.get("limits")?
+    let v = o.get("time")?
+    if v.is_null() {
+        return none
+    }
+    if let some(t) = v.as_str() {
+        return some(t)
+    }
+    return v.to_json().ok()
+}
+
+/// The mode name of `permissions.mode` as stored (aliases such as `acceptEdits` normalized).
+fn stored_mode(raw: json.Value) -> str? {
+    let m = nested_str(raw, "permissions", "mode")?
+    return if let some(mode) = permissions.Mode.parse(m) { some(mode.name()) } else { some(m) }
 }
 
 fn on_off(b: bool) -> str => if b { "on" } else { "off" }
@@ -199,6 +230,7 @@ pub fn build_rows(raw: json.Value, env: Env) -> List[Row] {
     let planner = nested_str(raw, "orchestrator", "planner")
     let executor = nested_str(raw, "orchestrator", "executor")
     let vis = nested_str(raw, "vision", "model")
+    let revm = nested_str(raw, "review", "model")
     let orch_on = toggle_row(
         "orchestrator.enabled",
         "Orchestrator",
@@ -259,6 +291,16 @@ pub fn build_rows(raw: json.Value, env: Env) -> List[Row] {
             budget.DEFAULT_MAX_STEPS,
             "model calls per run; a run that reaches it stops",
         ),
+        Row {
+            key: "limits.time",
+            name: "Time limit",
+            value: limit_time_text(raw) or NO_LIMIT,
+            unset: limit_time_text(raw).is_none(),
+            desc: "wall-clock limit of a run: 90s, 15m, 1h30m; empty means no limit",
+            next: false,
+            kind: Kind.Text,
+            stored: limit_time_text(raw) or "",
+        },
         toggle_row(
             "compaction.enabled",
             "Compaction",
@@ -315,7 +357,140 @@ pub fn build_rows(raw: json.Value, env: Env) -> List[Row] {
             kind: Kind.Advisor,
             stored: appr or "",
         },
+        pick_row(
+            "permissions.mode",
+            "Permission mode",
+            stored_mode(raw),
+            "default",
+            PERMISSION_MODES,
+            "applies now; default asks, accept_edits allows workspace edits, plan reads only, smart has the approval model review, bypass allows everything. A project's .mora/settings.json can override it",
+        ),
+        toggle_row(
+            "sandbox.enabled",
+            "Sandbox",
+            nested_bool(raw, "sandbox", "enabled"),
+            false,
+            "run bash commands in an OS sandbox (bubblewrap, Seatbelt); the project stays writable",
+        ),
+        toggle_row(
+            "sandbox.network",
+            "Sandbox network",
+            nested_bool(raw, "sandbox", "network"),
+            false,
+            "let sandboxed commands reach the network",
+        ),
+        toggle_row(
+            "sandbox.required",
+            "Sandbox required",
+            nested_bool(raw, "sandbox", "required"),
+            false,
+            "bash fails when the sandbox is enabled but unavailable, instead of running unsandboxed",
+        ),
+        pick_row(
+            "tools.preset",
+            "Tool preset",
+            nested_str(raw, "tools", "preset"),
+            "lean",
+            TOOL_PRESETS,
+            "lean drops grep, find, ls and github (bash does them); full keeps every built-in tool",
+        ),
+        toggle_row(
+            "tools.github",
+            "GitHub tool",
+            nested_bool(raw, "tools", "github"),
+            (nested_str(raw, "tools", "preset") or "lean") == "full",
+            "the github tool; by default on with the full preset, off with lean",
+        ),
+        toggle_row(
+            "tools.report_problem",
+            "Report problem tool",
+            nested_bool(raw, "tools", "report_problem"),
+            false,
+            "offer the report_problem tool (on by default in print and ACP mode)",
+        ),
+        toggle_row(
+            "web_fetch.allow_private",
+            "Fetch private hosts",
+            nested_bool(raw, "web_fetch", "allow_private"),
+            false,
+            "let web_fetch reach loopback, private and metadata addresses",
+        ),
+        toggle_row(
+            "web_fetch.sites",
+            "Fetch site APIs",
+            nested_bool(raw, "web_fetch", "sites"),
+            true,
+            "read well-known sites (GitHub, npm, ...) through their APIs",
+        ),
+        toggle_row(
+            "web_search.enabled",
+            "Web search",
+            nested_bool(raw, "web_search", "enabled"),
+            true,
+            "offer the web_search tool",
+        ),
+        pick_row(
+            "web_search.provider",
+            "Search provider",
+            nested_str(raw, "web_search", "provider"),
+            "auto",
+            web_search.PROVIDERS,
+            "backend of web_search; auto picks the first one that is set up",
+        ),
+        Row {
+            key: "review.model",
+            name: "Review model",
+            value: revm or SAME_AS_ADVISOR,
+            unset: revm.is_none(),
+            desc: "model of /review and mora review (provider/model[,fallback]); off uses the advisor model, else Model",
+            next: false,
+            kind: Kind.Advisor,
+            stored: revm or "",
+        },
+        pick_row(
+            "memory.reflect",
+            "Memory reflection",
+            nested_str(raw, "memory", "reflect"),
+            "suggest",
+            REFLECT_MODES,
+            "after a session: suggest notes and skills, save them on its own (auto), or off",
+        ),
+        number_row(
+            "memory.max_chars",
+            "Memory characters",
+            nested_int(raw, "memory", "max_chars"),
+            memstore.DEFAULT_MAX_CHARS,
+            "characters of saved notes injected per scope; counts from the next conversation (/new, /resume)",
+        ),
         orch_on,
+        toggle_row(
+            "orchestrator.review",
+            "Orchestrator review",
+            nested_bool(raw, "orchestrator", "review"),
+            orchestrator.DEFAULT_REVIEW,
+            "the planner verifies the work when the executor says it is done",
+        ),
+        number_row(
+            "orchestrator.max_reviews",
+            "Max reviews",
+            nested_int(raw, "orchestrator", "max_reviews"),
+            orchestrator.DEFAULT_MAX_REVIEWS,
+            "most planner reviews per run",
+        ),
+        number_row(
+            "orchestrator.check_every",
+            "Check every",
+            nested_int(raw, "orchestrator", "check_every"),
+            orchestrator.DEFAULT_CHECK_EVERY,
+            "executor tool batches between progress checks by the planner (0: never)",
+        ),
+        number_row(
+            "orchestrator.escalate_after",
+            "Escalate after",
+            nested_int(raw, "orchestrator", "escalate_after"),
+            orchestrator.DEFAULT_ESCALATE_AFTER,
+            "consecutive executor batches with an error that hand control back to the planner (0: never)",
+        ),
         Row {
             key: "orchestrator.planner",
             name: "Planner model",
@@ -489,6 +664,14 @@ pub fn step_number(key: str, cur: int, dir: int, big: bool, lim: Limits) -> int 
         let d = if big { 100 } else { 10 }
         return (cur + dir * d).max(1).min(config.MAX_TURNS)
     }
+    if key.starts_with("orchestrator.") {
+        return (cur + dir * (if big { 5 } else { 1 })).max(0).min(MAX_COUNT)
+    }
+    if key == "memory.max_chars" {
+        return (cur + dir * (if big { 5000 } else { 500 }))
+            .max(MIN_MEMORY_CHARS)
+            .min(MAX_MEMORY_CHARS)
+    }
     if key == "context_window" {
         let floor = (lim.reserve + lim.keep + 1).max(MIN_WINDOW)
         let mut out = cur
@@ -642,6 +825,9 @@ pub const MIN_ROWS = 4
 
 /// What the `off` row of the model picker of row `key` stands for.
 pub fn off_desc(key: str) -> str {
+    if key == "review.model" {
+        return "use the advisor model, else Model"
+    }
     if key.starts_with("orchestrator.") {
         return "use Model"
     }
@@ -676,6 +862,24 @@ pub fn section(r: Row) -> str {
     }
     if r.key.starts_with("orchestrator.") {
         return "Orchestrator"
+    }
+    if r.key.starts_with("permissions.") {
+        return "Permissions"
+    }
+    if r.key.starts_with("sandbox.") {
+        return "Sandbox"
+    }
+    if r.key.starts_with("tools.") {
+        return "Tools"
+    }
+    if r.key.starts_with("web_fetch.") || r.key.starts_with("web_search.") {
+        return "Web"
+    }
+    if r.key.starts_with("review.") {
+        return "Review"
+    }
+    if r.key.starts_with("memory.") {
+        return "Memory"
     }
     if r.key.starts_with("vision.") {
         return "Vision"
@@ -911,6 +1115,18 @@ pub struct Change {
 
 /// Smallest context window the number editor accepts.
 const MIN_WINDOW = 1024
+/// Bounds of `memory.max_chars` (the config needs at least 200) and of the orchestrator's counts.
+const MIN_MEMORY_CHARS = 200
+const MAX_MEMORY_CHARS = 1000000
+const MAX_COUNT = 1000
+
+/// The smallest value of the number row `key`: the orchestrator's counts take 0 (never).
+fn min_of(key: str) -> int {
+    if key.starts_with("orchestrator.") {
+        return 0
+    }
+    return if key == "memory.max_chars" { MIN_MEMORY_CHARS } else { 1 }
+}
 
 /// `text` as a positive whole number, `none` when empty (unset the key). `window` is the context
 /// window in effect: the reserve and the kept tokens must stay below it, and a new window must
@@ -929,8 +1145,14 @@ pub fn parse_number(key: str, text: str, window: int, reserve: int, keep: int) -
         return err("that number is too large")
     }
     let n = str.parse_int(t) or return err("not a number: {t}")
-    if n < 1 {
-        return err("the number must be at least 1")
+    if n < min_of(key) {
+        return err("the number must be at least {min_of(key)}")
+    }
+    if key.starts_with("orchestrator.") && n > MAX_COUNT {
+        return err("at most {MAX_COUNT}")
+    }
+    if key == "memory.max_chars" && n > MAX_MEMORY_CHARS {
+        return err("at most {MAX_MEMORY_CHARS} characters")
     }
     if key == "limits.turns" && n > config.MAX_TURNS {
         return err("at most {config.MAX_TURNS} steps")
@@ -981,10 +1203,24 @@ fn set_str(path: List[str], v: str) -> Change {
 
 /// Whether `key` is one the agent takes over from its next model call by being rebuilt in part
 /// (`Built.reload_live`): the edit mode, the shell, the routing, the advisor, vision and
-/// orchestrator settings and the model roles. The others apply on their own (model, compaction,
-/// the display).
+/// orchestrator settings, the model roles, the sandbox, the tool lists, the review model, the time
+/// limit and the memory settings. The others apply on their own (model, compaction, the display,
+/// `permissions.mode`).
 pub fn live_agent_key(key: str) -> bool {
-    return ["edit_mode", "routing", "shell", "vision.model", "limits.turns"].contains(key)
+    return [
+        "edit_mode",
+        "routing",
+        "shell",
+        "vision.model",
+        "limits.turns",
+        "limits.time",
+    ].contains(key)
+        || key.starts_with("sandbox.")
+        || key.starts_with("tools.")
+        || key.starts_with("web_fetch.")
+        || key.starts_with("web_search.")
+        || key.starts_with("review.")
+        || key.starts_with("memory.")
         || key.starts_with("thinking.")
         || key.starts_with("advisor.")
         || key.starts_with("approval.")
@@ -1022,7 +1258,7 @@ pub fn change_for(
                 set_str(["advisor", "every"], one_of(t, ["final", "turn", "tool_batch"])?),
             )
         }
-        "compaction.enabled" | "tui.show_thinking" | "tui.diff_preview" | "tui.group_tools" | "orchestrator.enabled" => {
+        "compaction.enabled" | "tui.show_thinking" | "tui.diff_preview" | "tui.group_tools" | "orchestrator.enabled" | "orchestrator.review" | "sandbox.enabled" | "sandbox.network" | "sandbox.required" | "tools.github" | "tools.report_problem" | "web_fetch.allow_private" | "web_fetch.sites" | "web_search.enabled" => {
             let v = one_of(t, ["on", "off"])?
             return ok(
                 Change {
@@ -1032,7 +1268,34 @@ pub fn change_for(
                 },
             )
         }
-        "compaction.reserve_tokens" | "compaction.keep_recent_tokens" | "context_window" => {
+        "permissions.mode" => {
+            let m = permissions.Mode.parse(t) or return err(
+                "use one of: {PERMISSION_MODES.join(", ")}",
+            )
+            return ok(set_str(["permissions", "mode"], m.name()))
+        }
+        "tools.preset" => {
+            return ok(set_str(["tools", "preset"], one_of(t, TOOL_PRESETS)?))
+        }
+        "web_search.provider" => {
+            return ok(set_str(["web_search", "provider"], one_of(t, web_search.PROVIDERS)?))
+        }
+        "memory.reflect" => {
+            return ok(set_str(["memory", "reflect"], one_of(t, REFLECT_MODES)?))
+        }
+        "limits.time" => {
+            if t.is_empty() {
+                return ok(Change { path: ["limits", "time"], val: none, shown: NO_LIMIT })
+            }
+            if budget.parse_duration(t).is_none() {
+                return err(
+                    "not a duration: use seconds or units such as 90s, 15m, 1h30m (empty means no limit)",
+                )
+            }
+            return ok(set_str(["limits", "time"], t))
+        }
+        "review.model" => return chain_change(key, t, ids)
+        "compaction.reserve_tokens" | "compaction.keep_recent_tokens" | "context_window" | "orchestrator.max_reviews" | "orchestrator.check_every" | "orchestrator.escalate_after" | "memory.max_chars" => {
             let n = parse_number(key, t, window, reserve, keep)?
             return ok(
                 Change {
@@ -1105,7 +1368,13 @@ pub fn change_for(
 fn chain_change(key: str, t: str, ids: List[str]) -> Result[Change] {
     let path = key.split(".")
     if t.is_empty() || t == "off" {
-        let shown = if key.starts_with("models.") { ROLE_UNSET } else { SAME_AS_MODEL }
+        let shown = if key.starts_with("models.") {
+            ROLE_UNSET
+        } else if key == "review.model" {
+            "off"
+        } else {
+            SAME_AS_MODEL
+        }
         return ok(Change { path: path, val: none, shown: shown })
     }
     // a fallback chain: provider/model[,provider/model...]
@@ -1119,7 +1388,11 @@ fn chain_change(key: str, t: str, ids: List[str]) -> Result[Change] {
 /// The question above the editor for a text or number row.
 pub fn input_header(r: Row) -> str {
     return match r.kind {
-        Kind.Number => if r.key == "limits.turns" {
+        Kind.Number => if r.key == "memory.max_chars" {
+            "{r.name}: characters ({MIN_MEMORY_CHARS} to {MAX_MEMORY_CHARS}; empty restores the default; Esc cancels)"
+        } else if r.key.starts_with("orchestrator.") {
+            "{r.name}: a whole number (0 means never where it says so; empty restores the default; Esc cancels)"
+        } else if r.key == "limits.turns" {
             "{r.name}: model calls per run (1 to {config.MAX_TURNS}; empty restores the default; Esc cancels)"
         } else {
             "{r.name}: tokens (a positive number; empty restores the default; Esc cancels)"
@@ -1183,8 +1456,8 @@ test "rows show defaults dim and stored values, and none waits for the next star
 test "selection skips the info rows and wraps" {
     let rows = build_rows(json.parse("{{}}").expect("p"), env())
     assert_eq(step(rows, 0, 1), 1)
-    assert_eq(step(rows, 0, -1), 34)
-    assert_eq(step(rows, 34, 1), 0)
+    assert_eq(step(rows, 0, -1), 53)
+    assert_eq(step(rows, 53, 1), 0)
 }
 
 test "number editor takes positive whole numbers, empty unsets, reserve stays below the window" {
@@ -1393,6 +1666,12 @@ test "rows sit under section headers in the documented order" {
             "Compaction",
             "Advisor",
             "Approval",
+            "Permissions",
+            "Sandbox",
+            "Tools",
+            "Web",
+            "Review",
+            "Memory",
             "Orchestrator",
             "Vision",
             "Roles",
@@ -1435,10 +1714,10 @@ test "the panel never exceeds the rows it is given and scrolls with the selectio
     assert(small[small.len() - 1].contains("Esc close"))
     assert(small[small.len() - 2].contains("start with the thinking expanded"))
     assert(small.join("\n").contains("Show thinking"))
-    // everything fits: title, 11 headers, 34 rows, description and hint
-    let all = render(rows, 0, 80, 70, st, View {})
+    // everything fits: title, 17 headers, every row, description and hint
+    let all = render(rows, 0, 80, 100, st, View {})
     // plus the top and bottom border of the box
-    assert_eq(all.len(), rows.len() + 11 + 3 + 2)
+    assert_eq(all.len(), rows.len() + 17 + 3 + 2)
     assert(all[0].starts_with("╭"))
     assert(all[all.len() - 1].starts_with("╰"))
     assert(all[2].starts_with("│ MODEL ─"))
@@ -1666,4 +1945,216 @@ test "a Thinking row per role: default, off, low, medium, high" {
     let d = change_for("thinking.planner", "default", 128000, 16384, 20000, []).expect("ok")
     assert(d.val.is_none())
     assert(change_for("thinking.planner", "extreme", 128000, 16384, 20000, []).is_err())
+}
+
+fn cf(key: str, text: str) -> Result[Change] => change_for(
+    key,
+    text,
+    128000,
+    16384,
+    20000,
+    ["local"],
+)
+
+test "Time limit is a text row of limits.time: durations, empty means no limit" {
+    let r = row_of(rows_of("{{}}"), "limits.time")
+    assert_eq(r.kind, Kind.Text)
+    assert(r.unset)
+    assert_eq(shown_value(r), "default (no limit)")
+    assert_eq(section(r), "Agent")
+    let set = row_of(rows_of(r#"{"limits":{"time":"15m"}}"#), "limits.time")
+    assert_eq(set.value, "15m")
+    assert_eq(set.stored, "15m")
+    assert(!set.unset)
+    assert_eq(row_of(rows_of(r#"{"limits":{"time":90}}"#), "limits.time").value, "90")
+    assert(row_of(rows_of(r#"{"limits":{"time":null}}"#), "limits.time").unset)
+    let c = cf("limits.time", " 1h30m ").expect("ok")
+    assert_eq(c.path, ["limits", "time"])
+    assert_eq(c.val, some(json.Value.str("1h30m")))
+    assert(cf("limits.time", "90").is_ok())
+    assert(cf("limits.time", "soon").is_err())
+    assert(cf("limits.time", "0").is_err())
+    assert(cf("limits.time", "10x").is_err())
+    let off = cf("limits.time", "").expect("ok")
+    assert(off.val.is_none())
+    assert_eq(off.shown, NO_LIMIT)
+    assert(live_agent_key("limits.time"))
+    // the saved text is what config.parse accepts
+    let w = config.with_path(json.parse("{{}}").expect("p"), c.path, c.val).expect("w")
+    let parsed = config.parse(w.to_json().expect("j")).expect("cfg")
+    assert_eq(parsed.limits_time, some(5400.0))
+}
+
+test "Permission mode is a choice row of permissions.mode in a Permissions section" {
+    let r = row_of(rows_of("{{}}"), "permissions.mode")
+    assert_eq(r.kind, Kind.Pick)
+    assert_eq(r.options, ["default", "accept_edits", "plan", "smart", "bypass"])
+    assert_eq(shown_value(r), "default (default)")
+    assert_eq(section(r), "Permissions")
+    let alias = row_of(
+        rows_of(r#"{"permissions":{"mode":"acceptEdits","allow":["Bash(ls)"]}}"#),
+        "permissions.mode",
+    )
+    assert_eq(alias.value, "accept_edits")
+    assert_eq(save_of(react(alias, Input.Right, lim())), "plan")
+    assert_eq(
+        save_of(react(row_of(rows_of("{{}}"), "permissions.mode"), Input.Left, lim())),
+        "bypass",
+    )
+    let c = cf("permissions.mode", "smart").expect("ok")
+    assert_eq(c.path, ["permissions", "mode"])
+    assert_eq(c.val, some(json.Value.str("smart")))
+    assert_eq(cf("permissions.mode", "acceptEdits").expect("alias").shown, "accept_edits")
+    assert(cf("permissions.mode", "auto").is_err())
+    // saving keeps the rules next to it
+    let w = config.with_path(
+        json.parse(r#"{"permissions":{"allow":["Bash(ls)"]}}"#).expect("p"),
+        c.path,
+        c.val,
+    )
+        .expect("w")
+    assert_eq(jsonx.get_list(w.get("permissions").expect("p"), "allow").expect("l").len(), 1)
+    // the session's mode follows from the TUI, not by rebuilding the agent
+    assert(!live_agent_key("permissions.mode"))
+}
+
+test "Sandbox rows are toggles that apply live" {
+    let rows = rows_of(r#"{"sandbox":{"enabled":true,"allow_write":["/x"]}}"#)
+    assert_eq(row_of(rows, "sandbox.enabled").value, "on")
+    assert_eq(shown_value(row_of(rows, "sandbox.network")), "default (off)")
+    assert_eq(section(row_of(rows, "sandbox.network")), "Sandbox")
+    for k in ["sandbox.enabled", "sandbox.network", "sandbox.required"] {
+        assert_eq(row_of(rows, k).kind, Kind.Toggle)
+        assert_eq(cf(k, "on").expect("ok").path, k.split("."))
+        assert(live_agent_key(k), k)
+    }
+    assert(cf("sandbox.network", "yes").is_err())
+}
+
+test "Tools and Web rows: preset, github default follows the preset, live" {
+    let lean = rows_of("{{}}")
+    let p = row_of(lean, "tools.preset")
+    assert_eq(shown_value(p), "default (lean)")
+    assert_eq(p.options, ["lean", "full"])
+    assert_eq(shown_value(row_of(lean, "tools.github")), "default (off)")
+    assert_eq(
+        shown_value(row_of(rows_of(r#"{"tools":{"preset":"full"}}"#), "tools.github")),
+        "default (on)",
+    )
+    assert_eq(shown_value(row_of(lean, "tools.report_problem")), "default (off)")
+    assert_eq(row_of(lean, "tools.report_problem").kind, Kind.Toggle)
+    assert_eq(section(p), "Tools")
+    assert_eq(shown_value(row_of(lean, "web_fetch.allow_private")), "default (off)")
+    assert_eq(shown_value(row_of(lean, "web_fetch.sites")), "default (on)")
+    assert_eq(shown_value(row_of(lean, "web_search.enabled")), "default (on)")
+    let sp = row_of(lean, "web_search.provider")
+    assert_eq(sp.value, "auto")
+    assert(sp.options.contains("duckduckgo") || sp.options.len() > 1)
+    assert_eq(section(sp), "Web")
+    assert(cf("tools.preset", "slim").is_err())
+    assert_eq(cf("tools.preset", "full").expect("ok").path, ["tools", "preset"])
+    assert(cf("web_search.provider", "nowhere").is_err())
+    assert_eq(cf("web_search.provider", "auto").expect("ok").path, ["web_search", "provider"])
+    for k in [
+        "tools.preset",
+        "tools.github",
+        "tools.report_problem",
+        "web_fetch.allow_private",
+        "web_fetch.sites",
+        "web_search.enabled",
+        "web_search.provider",
+    ] {
+        assert(live_agent_key(k), k)
+    }
+}
+
+test "Review model is a picker row that falls back to the advisor, then Model" {
+    let r = row_of(rows_of("{{}}"), "review.model")
+    assert_eq(r.kind, Kind.Advisor)
+    assert_eq(shown_value(r), "default (advisor, else Model)")
+    assert_eq(section(r), "Review")
+    assert_eq(off_desc("review.model"), "use the advisor model, else Model")
+    assert_eq(
+        row_of(rows_of(r#"{"review":{"model":"local/a,local/b"}}"#), "review.model").stored,
+        "local/a,local/b",
+    )
+    assert_eq(cf("review.model", "local/a,local/b").expect("ok").path, ["review", "model"])
+    assert(cf("review.model", "ghost/a").is_err())
+    let off = cf("review.model", "off").expect("ok")
+    assert(off.val.is_none())
+    assert_eq(off.shown, "off")
+    assert(live_agent_key("review.model"))
+}
+
+test "Memory rows: reflect mode and the characters of notes, at least 200" {
+    let rows = rows_of("{{}}")
+    assert_eq(shown_value(row_of(rows, "memory.reflect")), "default (suggest)")
+    assert_eq(row_of(rows, "memory.reflect").options, ["suggest", "auto", "off"])
+    assert_eq(shown_value(row_of(rows, "memory.max_chars")), "default (2000)")
+    assert_eq(section(row_of(rows, "memory.max_chars")), "Memory")
+    assert_eq(cf("memory.reflect", "auto").expect("ok").path, ["memory", "reflect"])
+    assert(cf("memory.reflect", "always").is_err())
+    assert_eq(cf("memory.max_chars", "3000").expect("ok").val, some(json.Value.int(3000)))
+    assert(cf("memory.max_chars", "199").is_err())
+    assert(cf("memory.max_chars", "200").is_ok())
+    assert(cf("memory.max_chars", "9999999").is_err())
+    assert(cf("memory.max_chars", "").expect("ok").val.is_none())
+    assert_eq(step_number("memory.max_chars", 2000, 1, false, lim()), 2500)
+    assert_eq(step_number("memory.max_chars", 2000, -1, true, lim()), 200)
+    assert_eq(step_number("memory.max_chars", 300, -1, false, lim()), 200)
+    assert(live_agent_key("memory.reflect"))
+    assert(live_agent_key("memory.max_chars"))
+}
+
+test "Orchestrator extras: review toggle and counts that may be 0, with the orchestrator's defaults" {
+    let rows = rows_of("{{}}")
+    assert_eq(shown_value(row_of(rows, "orchestrator.review")), "default (on)")
+    assert_eq(shown_value(row_of(rows, "orchestrator.max_reviews")), "default (2)")
+    assert_eq(shown_value(row_of(rows, "orchestrator.check_every")), "default (15)")
+    assert_eq(shown_value(row_of(rows, "orchestrator.escalate_after")), "default (2)")
+    for k in [
+        "orchestrator.review",
+        "orchestrator.max_reviews",
+        "orchestrator.check_every",
+        "orchestrator.escalate_after",
+    ] {
+        assert_eq(section(row_of(rows, k)), "Orchestrator")
+        assert(live_agent_key(k), k)
+    }
+    assert_eq(cf("orchestrator.check_every", "0").expect("ok").val, some(json.Value.int(0)))
+    assert_eq(
+        cf("orchestrator.max_reviews", "3").expect("ok").path,
+        ["orchestrator", "max_reviews"],
+    )
+    assert(cf("orchestrator.max_reviews", "-1").is_err())
+    assert(cf("orchestrator.max_reviews", "1001").is_err())
+    assert(cf("orchestrator.escalate_after", "").expect("ok").val.is_none())
+    assert_eq(cf("orchestrator.review", "off").expect("ok").val, some(json.Value.bool(false)))
+    assert_eq(step_number("orchestrator.check_every", 15, -1, true, lim()), 10)
+    assert_eq(step_number("orchestrator.check_every", 0, -1, false, lim()), 0)
+    assert_eq(step_number("orchestrator.max_reviews", 2, 1, false, lim()), 3)
+    // the saved values reach the orchestrator settings of the config
+    let c = config.parse(
+        r#"{"orchestrator":{"review":false,"max_reviews":4,"check_every":0,"escalate_after":3}}"#,
+    )
+        .expect("cfg")
+    assert_eq(c.orchestrator_review, some(false))
+    assert_eq(c.orchestrator_max_reviews, some(4))
+    assert_eq(c.orchestrator_check_every, some(0))
+    assert_eq(c.orchestrator_escalate_after, some(3))
+}
+
+test "every editable row has an editor that accepts the values the row offers" {
+    let rows = rows_of("{{}}")
+    for r in rows {
+        if r.kind == Kind.Info || r.kind == Kind.Providers || r.kind == Kind.Model {
+            continue
+        }
+        for o in r.options {
+            assert(cf(r.key, o).is_ok(), "{r.key} = {o}")
+        }
+        if r.kind == Kind.Number || r.kind == Kind.Text || r.kind == Kind.Advisor {
+            assert(cf(r.key, "").is_ok(), "{r.key} empty")
+        }
+    }
 }
