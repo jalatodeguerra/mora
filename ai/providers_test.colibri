@@ -337,3 +337,128 @@ test "probe_key tests only the given key and notices a public catalog" {
     assert(!down.error.is_empty())
     assert(!down.verified())
 }
+
+test "opencode and direct built-in providers are registered with expected URLs and auth" {
+    let r = providers.Registry.new()
+    let oc = r.get("opencode").expect("opencode")
+    assert_eq(
+        providers.endpoint_url(oc, providers.Wire.OpenAi),
+        "https://opencode.ai/inference/openai/v1/chat/completions",
+    )
+    assert_eq(
+        providers.endpoint_url(oc, providers.Wire.Anthropic),
+        "https://opencode.ai/inference/anthropic/v1/messages",
+    )
+    assert_eq(oc.models_url, "https://opencode.ai/inference/v1/models")
+    assert(oc.discover_wire)
+    assert(oc.public_catalog)
+    assert(r.get("opencode-go").expect("opencode-go").discover_wire)
+    assert(r.get("opencode-go").expect("opencode-go").public_catalog)
+    assert(r.get("command-code").expect("command-code").public_catalog)
+    assert(r.get("openrouter").expect("openrouter").public_catalog)
+
+    let ant = r.get("anthropic").expect("anthropic")
+    assert_eq(
+        providers.endpoint_url(ant, providers.Wire.Anthropic),
+        "https://api.anthropic.com/v1/messages",
+    )
+    assert_eq(ant.models_url, "https://api.anthropic.com/v1/models")
+    assert_eq(ant.key_envs, ["ANTHROPIC_API_KEY"])
+    assert_eq(ant.default_wire, providers.Wire.Anthropic)
+    assert(!ant.public_catalog)
+    let ah = providers.build_headers(ant, providers.Wire.Anthropic, some("sk-ant"), "s")
+    assert_eq(ah["x-api-key"], "sk-ant")
+    assert_eq(ah["anthropic-version"], "2023-06-01")
+    assert(!ah.contains_key("authorization"))
+
+    let expected = [
+        ("openai", "https://api.openai.com/v1/chat/completions", "OPENAI_API_KEY"),
+        (
+            "gemini",
+            "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+            "GEMINI_API_KEY",
+        ),
+        ("deepseek", "https://api.deepseek.com/v1/chat/completions", "DEEPSEEK_API_KEY"),
+        ("xai", "https://api.x.ai/v1/chat/completions", "XAI_API_KEY"),
+        ("groq", "https://api.groq.com/openai/v1/chat/completions", "GROQ_API_KEY"),
+        ("mistral", "https://api.mistral.ai/v1/chat/completions", "MISTRAL_API_KEY"),
+        ("zai", "https://api.z.ai/api/paas/v4/chat/completions", "ZAI_API_KEY"),
+        ("moonshot", "https://api.moonshot.ai/v1/chat/completions", "MOONSHOT_API_KEY"),
+        ("minimax", "https://api.minimax.io/v1/chat/completions", "MINIMAX_API_KEY"),
+        (
+            "fireworks",
+            "https://api.fireworks.ai/inference/v1/chat/completions",
+            "FIREWORKS_API_KEY",
+        ),
+        ("together", "https://api.together.xyz/v1/chat/completions", "TOGETHER_API_KEY"),
+        ("cerebras", "https://api.cerebras.ai/v1/chat/completions", "CEREBRAS_API_KEY"),
+    ]
+    for (id, url, env) in expected {
+        let s = r.get(id).expect(id)
+        assert_eq(providers.endpoint_url(s, providers.Wire.OpenAi), url)
+        assert_eq(s.key_envs[0], env)
+        assert(!s.public_catalog)
+        let h = providers.build_headers(s, providers.Wire.OpenAi, some("k"), "s")
+        assert_eq(h["authorization"], "Bearer k")
+    }
+}
+
+test "parse_models handles OpenCode api/limit/MIME modalities and Anthropic fields" {
+    let oc = r#"{"data":[
+        {"id":"qwen3.8-max","name":"Qwen 3.8 Max","type":"chat","limit":{"context":1000000},"modalities":{"input":["text","image/png"]},"api":{"messages":{}}},
+        {"id":"minimax-m4","name":"MiniMax M4","type":"chat","limit":{"context":500000},"modalities":{"input":["text"]},"api":{"chat-completions":{},"messages":{}}},
+        {"id":"img-1","type":"image"},
+        {"id":"vid-1","type":"video"},
+        {"id":"dec-1","type":"decision"},
+        {"id":"emb-1","type":"embedding"}
+    ]}"#
+    let ms = providers.parse_models(oc).expect("parses opencode")
+    assert_eq(ms[0].context_length, 1000000)
+    assert_eq(ms[0].images, some(true))
+    assert_eq(ms[0].endpoints, ["/messages"])
+    assert_eq(
+        providers.pick_wire(providers.opencode_go(), "qwen3.8-max", ms),
+        providers.Wire.Anthropic,
+    )
+    assert_eq(ms[1].images, some(false))
+    assert_eq(ms[1].endpoints, ["/chat/completions", "/messages"])
+    assert_eq(
+        providers.pick_wire(providers.opencode_go(), "minimax-m4", ms),
+        providers.Wire.OpenAi,
+    )
+    assert(!providers.is_non_chat(ms[0]))
+    assert(!providers.is_non_chat(ms[1]))
+    assert(providers.is_non_chat(ms[2]))
+    assert(providers.is_non_chat(ms[3]))
+    assert(providers.is_non_chat(ms[4]))
+    assert(providers.is_non_chat(ms[5]))
+
+    let ant = r#"{"data":[{"id":"claude-sonnet-5","display_name":"Claude Sonnet 5","type":"model","max_input_tokens":1000000}]}"#
+    let am = providers.parse_models(ant).expect("parses anthropic")
+    assert_eq(am[0].name, "Claude Sonnet 5")
+    assert_eq(am[0].context_length, 1000000)
+    assert_eq(am[0].model_type, "model")
+    assert(!providers.is_non_chat(am[0]))
+
+    let or_cat = r#"{"data":[{"id":"x/y","top_provider":{"context_length":131072},"endpoints":["/api/v1/chat/completions"]}]}"#
+    let om = providers.parse_models(or_cat).expect("parses openrouter")
+    assert_eq(om[0].context_length, 131072)
+    assert_eq(om[0].endpoints, ["/api/v1/chat/completions"])
+}
+
+test "in_global_picker includes public, local, and keyed private providers" {
+    let r = providers.Registry.new()
+    for id in ["opencode-go", "opencode", "command-code", "openrouter", "ollama"] {
+        assert(r.in_global_picker(r.get(id).expect(id)))
+    }
+    let test_spec = providers.ProviderSpec {
+        id: "priv-test",
+        openai_base: "https://example.invalid/v1",
+        models_url: "https://example.invalid/v1/models",
+        key_envs: ["MORA_TEST_UNSET_PRIV_KEY"],
+    }
+    r.add(test_spec)
+    assert(!r.in_global_picker(test_spec))
+    r.set_keys("priv-test", ["sk-test"])
+    assert(r.in_global_picker(test_spec))
+}

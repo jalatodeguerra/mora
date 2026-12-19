@@ -84,6 +84,9 @@ pub struct ProviderSpec {
     pub api_root: str = ""
     /// Context window (tokens) the user set for this provider in config.json, 0 for none.
     pub window: int = 0
+    /// Whether `GET models_url` works without an API key (true for aggregators/gateways whose
+    /// catalogs are public; false for direct API-key providers so `/model` skips unkeyed ones).
+    pub public_catalog: bool = false
 }
 
 /// OpenCode Go: OpenAI and Anthropic wires, mandatory `User-Agent`, sticky session header.
@@ -98,7 +101,27 @@ pub fn opencode_go() -> ProviderSpec {
         headers: {"User-Agent": USER_AGENT},
         session_header: "x-opencode-session",
         claude_on_anthropic: true,
+        discover_wire: true,
         explicit_cache: true,
+        public_catalog: true,
+    }
+}
+
+/// OpenCode Console (formerly Zen): pay-as-you-go and free models on OpenAI and Anthropic wires.
+pub fn opencode() -> ProviderSpec {
+    return ProviderSpec {
+        id: "opencode",
+        openai_base: "https://opencode.ai/inference/openai/v1",
+        anthropic_base: "https://opencode.ai/inference/anthropic",
+        models_url: "https://opencode.ai/inference/v1/models",
+        key_envs: ["OPENCODE_API_KEY"],
+        opencode_auth_ids: ["opencode"],
+        headers: {"User-Agent": USER_AGENT},
+        session_header: "x-opencode-session",
+        claude_on_anthropic: true,
+        discover_wire: true,
+        explicit_cache: true,
+        public_catalog: true,
     }
 }
 
@@ -116,6 +139,7 @@ pub fn command_code() -> ProviderSpec {
         claude_on_anthropic: true,
         discover_wire: true,
         explicit_cache: true,
+        public_catalog: true,
     }
 }
 
@@ -138,7 +162,134 @@ pub fn openrouter() -> ProviderSpec {
             "X-Title": "mora",
         },
         explicit_cache: true,
+        public_catalog: true,
     }
+}
+
+fn openai_provider(
+    id: str,
+    base: str,
+    key_envs: List[str],
+    opencode_auth_ids: List[str],
+) -> ProviderSpec {
+    return ProviderSpec {
+        id: id,
+        openai_base: base,
+        models_url: "{base}/models",
+        key_envs: key_envs,
+        opencode_auth_ids: opencode_auth_ids,
+        headers: {"User-Agent": USER_AGENT},
+    }
+}
+
+/// Anthropic Messages API (direct API key, `x-api-key` auth).
+pub fn anthropic() -> ProviderSpec {
+    return ProviderSpec {
+        id: "anthropic",
+        anthropic_base: "https://api.anthropic.com",
+        models_url: "https://api.anthropic.com/v1/models",
+        key_envs: ["ANTHROPIC_API_KEY"],
+        opencode_auth_ids: ["anthropic"],
+        headers: {"User-Agent": USER_AGENT},
+        anthropic_auth: "x-api-key",
+        default_wire: Wire.Anthropic,
+        explicit_cache: true,
+    }
+}
+
+/// OpenAI Chat Completions API (direct API key).
+pub fn openai() -> ProviderSpec {
+    return openai_provider("openai", "https://api.openai.com/v1", ["OPENAI_API_KEY"], ["openai"])
+}
+
+/// Google Gemini via its OpenAI-compatible endpoint.
+pub fn gemini() -> ProviderSpec {
+    return openai_provider(
+        "gemini",
+        "https://generativelanguage.googleapis.com/v1beta/openai",
+        ["GEMINI_API_KEY", "GOOGLE_API_KEY"],
+        ["google", "gemini"],
+    )
+}
+
+/// DeepSeek API (direct API key).
+pub fn deepseek() -> ProviderSpec {
+    return openai_provider(
+        "deepseek",
+        "https://api.deepseek.com/v1",
+        ["DEEPSEEK_API_KEY"],
+        ["deepseek"],
+    )
+}
+
+/// xAI (Grok) API (direct API key).
+pub fn xai() -> ProviderSpec {
+    return openai_provider("xai", "https://api.x.ai/v1", ["XAI_API_KEY"], ["xai"])
+}
+
+/// Groq API (direct API key).
+pub fn groq() -> ProviderSpec {
+    return openai_provider("groq", "https://api.groq.com/openai/v1", ["GROQ_API_KEY"], ["groq"])
+}
+
+/// Mistral AI API (direct API key).
+pub fn mistral() -> ProviderSpec {
+    return openai_provider("mistral", "https://api.mistral.ai/v1", ["MISTRAL_API_KEY"], ["mistral"])
+}
+
+/// Z.ai (GLM) API (direct API key).
+pub fn zai() -> ProviderSpec {
+    return openai_provider(
+        "zai",
+        "https://api.z.ai/api/paas/v4",
+        ["ZAI_API_KEY", "ZHIPU_API_KEY"],
+        ["zai", "zhipuai"],
+    )
+}
+
+/// Moonshot AI (Kimi) API (direct API key).
+pub fn moonshot() -> ProviderSpec {
+    return openai_provider(
+        "moonshot",
+        "https://api.moonshot.ai/v1",
+        ["MOONSHOT_API_KEY"],
+        ["moonshot", "moonshotai"],
+    )
+}
+
+/// MiniMax API (direct API key).
+pub fn minimax() -> ProviderSpec {
+    return openai_provider("minimax", "https://api.minimax.io/v1", ["MINIMAX_API_KEY"], ["minimax"])
+}
+
+/// Fireworks AI API (direct API key).
+pub fn fireworks() -> ProviderSpec {
+    return openai_provider(
+        "fireworks",
+        "https://api.fireworks.ai/inference/v1",
+        ["FIREWORKS_API_KEY"],
+        ["fireworks", "fireworks-ai"],
+    )
+}
+
+/// Together AI API (direct API key).
+pub fn together() -> ProviderSpec {
+    return openai_provider(
+        "together",
+        "https://api.together.xyz/v1",
+        ["TOGETHER_API_KEY"],
+        ["together", "togetherai"],
+    )
+}
+
+/// Cerebras Inference API (direct API key).
+pub fn cerebras() -> ProviderSpec {
+    return openai_provider(
+        "cerebras",
+        "https://api.cerebras.ai/v1",
+        ["CEREBRAS_API_KEY"],
+        ["cerebras"],
+    )
 }
 
 /// Ids of the built-in local model server presets.
@@ -362,7 +513,25 @@ pub fn parse_show_context(text: str, server_default: int) -> int {
 
 /// All built-in providers: the hosted ones and the local server presets.
 pub fn builtin() -> List[ProviderSpec] {
-    let out = [opencode_go(), command_code(), openrouter()]
+    let out = [
+        opencode_go(),
+        opencode(),
+        command_code(),
+        openrouter(),
+        anthropic(),
+        openai(),
+        gemini(),
+        deepseek(),
+        xai(),
+        groq(),
+        mistral(),
+        zai(),
+        moonshot(),
+        minimax(),
+        fireworks(),
+        together(),
+        cerebras(),
+    ]
     out.extend(local_presets())
     return out
 }
@@ -408,6 +577,24 @@ pub struct ModelInfo {
     /// modalities (OpenRouter: `architecture.input_modalities`; also a top-level
     /// `input_modalities` or `modalities.input`), `none` when it says nothing.
     pub images: bool? = none
+    /// Model type reported by the catalog (e.g. `chat`, `embedding`, `image`, `video`, `speech`,
+    /// `transcription`, `realtime`, `decision`, `model`), or empty when absent.
+    pub model_type: str = ""
+}
+
+const NON_CHAT_TYPES = [
+    "embedding", "embeddings", "image", "images", "video", "videos", "speech", "audio",
+    "transcription", "transcriptions", "realtime", "decision", "moderation", "rerank",
+]
+
+/// Whether `m` is an embedding or other non-chat model (hidden unless `--all`).
+/// Note: Anthropic's `/v1/models` sets `"type": "model"`, which is NOT in `NON_CHAT_TYPES`.
+pub fn is_non_chat(m: ModelInfo) -> bool {
+    let t = m.model_type.to_lower()
+    if !t.is_empty() && NON_CHAT_TYPES.contains(t) {
+        return true
+    }
+    return m.id.to_lower().contains("embedding")
 }
 
 /// The input modalities a catalog entry lists, or `none` when it lists none.
@@ -757,25 +944,60 @@ pub fn parse_models(text: str) -> Result[List[ModelInfo]] {
             continue
         }
         let eps: List[str] = []
-        for e in jsonx.get_list(it, "supported_endpoints") or [] {
+        let raw_eps = jsonx.get_list(it, "supported_endpoints")
+            or (jsonx.get_list(it, "endpoints") or [])
+        for e in raw_eps {
             if let some(s) = e.as_str() {
                 eps.push(s)
+            }
+        }
+        if eps.is_empty() {
+            if let some(api) = it.get("api") {
+                if api.kind() == "map" {
+                    let ks = api.keys()
+                    ks.sort()
+                    for k in ks {
+                        let ep = match k {
+                            "chat-completions" => "/chat/completions"
+                            "messages"         => "/messages"
+                            _                  => "/{k}"
+                        }
+                        eps.push(ep)
+                    }
+                }
+            }
+        }
+        let mut ctx = jsonx.get_int(it, "context_length")
+            or (
+                jsonx.get_int(it, "context_window")
+                    or (
+                        jsonx.get_int(it, "max_model_len")
+                            or (
+                                jsonx.get_int(it, "max_context_length")
+                                    or (jsonx.get_int(it, "max_input_tokens") or 0)
+                            )
+                    )
+            )
+        if ctx <= 0 {
+            if let some(lim) = it.get("limit") {
+                ctx = jsonx.get_int(lim, "context") or 0
+            }
+        }
+        if ctx <= 0 {
+            if let some(tp) = it.get("top_provider") {
+                ctx = jsonx.get_int(tp, "context_length") or 0
             }
         }
         out.push(
             ModelInfo {
                 id: id,
-                name: jsonx.get_str(it, "name") or id,
-                context_length: jsonx.get_int(it, "context_length")
-                    or (
-                        jsonx.get_int(it, "context_window")
-                            or (
-                                jsonx.get_int(it, "max_model_len")
-                                    or (jsonx.get_int(it, "max_context_length") or 0)
-                            )
-                    ),
+                name: jsonx.get_str(it, "name") or (jsonx.get_str(it, "display_name") or id),
+                context_length: ctx,
                 endpoints: eps,
-                images: input_modalities(it).map(fn(m) => m.contains("image")),
+                images: input_modalities(it).map(
+                    fn(m) => m.any(fn(x) => x == "image" || x.starts_with("image/")),
+                ),
+                model_type: jsonx.get_str(it, "type") or "",
             },
         )
     }
@@ -1144,6 +1366,15 @@ impl Registry {
 
     /// Provider ids, sorted.
     pub fn ids(self) -> List[str] => self.specs.keys().sorted()
+
+    /// Whether `spec` should be queried and shown in the global `/model` picker (every provider):
+    /// local servers, providers with a public catalog, or providers with at least one key configured.
+    pub fn in_global_picker(self, spec: ProviderSpec) -> bool {
+        if !spec.requires_key || spec.public_catalog {
+            return true
+        }
+        return !self.keys_for(spec).is_empty()
+    }
 
     /// Pre-seeds the catalog of a provider (used by tests, and after `models`).
     pub fn set_catalog(self, id: str, catalog: List[ModelInfo]) {
