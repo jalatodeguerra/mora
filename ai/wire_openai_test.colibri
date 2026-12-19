@@ -336,3 +336,36 @@ test "openai usage: provider-reported cost is parsed" {
     let w = json.parse(r#"{"prompt_tokens":10,"completion_tokens":2}"#).expect("json")
     assert_eq(wire_openai.parse_usage(w).cost, 0.0)
 }
+
+test "openai provider sends max_completion_tokens and omits reasoning_content" {
+    let req = request.Request {
+        model: types.ModelRef { provider: "openai", model: "gpt-5" },
+        system: "You are mora.",
+        messages: [
+            types.Message.user("hi"),
+            types.Message.Assistant(
+                msg: types.AssistantMessage {
+                    text: "hello",
+                    thinking: "internal thought",
+                    model: "openai/gpt-5",
+                },
+            ),
+        ],
+        max_tokens: some(512),
+    }
+    let body = json.parse(wire_openai.build_request(req)).expect("valid json")
+    assert(body.get("max_tokens").is_none())
+    assert_eq(jsonx.get_int(body, "max_completion_tokens"), some(512))
+    let msgs = jsonx.get_list(body, "messages").expect("messages")
+    assert(msgs[2].get("reasoning_content").is_none())
+
+    let other = request.Request {
+        model: types.ModelRef { provider: "deepseek", model: "deepseek-chat" },
+        ..req
+    }
+    let other_body = json.parse(wire_openai.build_request(other)).expect("valid json")
+    assert_eq(jsonx.get_int(other_body, "max_tokens"), some(512))
+    assert(other_body.get("max_completion_tokens").is_none())
+    let other_msgs = jsonx.get_list(other_body, "messages").expect("messages")
+    assert(other_msgs[2].get("reasoning_content").is_none())
+}

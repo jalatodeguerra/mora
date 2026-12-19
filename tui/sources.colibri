@@ -286,7 +286,7 @@ pub fn mode_items() -> List[commands.MenuItem] {
 }
 
 /// Rows for one provider's catalog: `provider/id`, with the context window as the description
-/// and in `windows`. Embedding models are left out.
+/// and in `windows`. Embedding and other non-chat models are left out.
 pub fn catalog_items(
     id: str,
     cat: List[providers.ModelInfo],
@@ -294,7 +294,7 @@ pub fn catalog_items(
 ) -> List[commands.MenuItem] {
     let out: List[commands.MenuItem] = []
     for m in cat {
-        if m.id.to_lower().contains("embedding") {
+        if providers.is_non_chat(m) {
             continue
         }
         let v = "{id}/{m.id}"
@@ -312,12 +312,15 @@ pub fn catalog_items(
     return out
 }
 
-/// Model rows from the registry catalogs (see `catalog_items`). Providers that fail to list are
-/// skipped.
+/// Model rows from the registry catalogs (see `catalog_items`). Unkeyed private providers and
+/// providers that fail to list are skipped.
 pub fn model_items(reg: providers.Registry, windows: Map[str, int]) -> List[commands.MenuItem] {
     let out: List[commands.MenuItem] = []
     for id in reg.ids() {
         let spec = reg.get(id) or continue
+        if !reg.in_global_picker(spec) {
+            continue
+        }
         let cat = reg.catalog(spec) or continue
         out.extend(catalog_items(id, cat, windows))
     }

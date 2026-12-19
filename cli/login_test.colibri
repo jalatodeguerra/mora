@@ -310,11 +310,13 @@ test "browser sign-in: cancelling ends the wait" {
 }
 
 test "subscription logins are explained, not implemented" {
-    for id in ["anthropic", "openai", "claude", "ChatGPT", "codex"] {
+    for id in ["claude", "claude-code", "ChatGPT", "codex"] {
         let note = login.subscription_note(id).expect("note")
         assert(note.contains("API key"))
         assert(note.contains("subscription"))
     }
+    assert(login.subscription_note("anthropic").is_none())
+    assert(login.subscription_note("openai").is_none())
     assert(login.subscription_note("openrouter").is_none())
     assert(login.subscription_note("ollama").is_none())
     assert(login.has_oauth("openrouter"))
@@ -344,10 +346,15 @@ test "mora logout and login name their providers" {
     assert_eq(login.logout_command(dir, reg, ["logout", "openrouter"]), 0)
     assert_eq(keystore.get(keystore.path_in(dir), "openrouter"), none)
     assert_eq(login.logout_command(dir, reg, ["logout", "nope"]), 1)
-    assert_eq(login.logout_command(dir, reg, ["logout", "anthropic"]), 1)
+    assert_eq(login.save_key(dir, "anthropic", "sk-ant-1").is_ok(), true)
+    assert_eq(login.logout_command(dir, reg, ["logout", "anthropic"]), 0)
+    assert_eq(keystore.get(keystore.path_in(dir), "anthropic"), none)
+    assert_eq(login.save_key(dir, "openai", "sk-oa-1").is_ok(), true)
+    assert_eq(login.logout_command(dir, reg, ["logout", "openai"]), 0)
+    assert_eq(keystore.get(keystore.path_in(dir), "openai"), none)
     assert_eq(login.logout_command(dir, reg, ["logout"]), 2)
-    assert_eq(login.login_command(dir, reg, ["login", "anthropic"], login.LoginOptions {}), 1)
-    assert_eq(login.login_command(dir, reg, ["login", "openai"], login.LoginOptions {}), 1)
+    assert_eq(login.login_command(dir, reg, ["login", "claude"], login.LoginOptions {}), 1)
+    assert_eq(login.login_command(dir, reg, ["login", "chatgpt"], login.LoginOptions {}), 1)
     assert_eq(login.login_command(dir, reg, ["login", "ghost"], login.LoginOptions {}), 1)
 }
 

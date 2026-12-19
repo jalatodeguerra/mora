@@ -67,7 +67,11 @@ pub fn build_request(req: request.Request) -> str {
     so.bool("include_usage", true)
     root.val("stream_options", so.build())
     if let some(n) = req.max_tokens {
-        root.int("max_tokens", n)
+        if req.model.provider == "openai" {
+            root.int("max_completion_tokens", n)
+        } else {
+            root.int("max_tokens", n)
+        }
     }
     // Thinking effort: OpenRouter has its own unified object, everything else the OpenAI field.
     if let some(e) = thinking.openai_effort(req.effort) {
@@ -156,7 +160,9 @@ pub fn build_request(req: request.Request) -> str {
                 } else {
                     o.str("content", a.text)
                 }
-                if !a.thinking.is_empty() {
+                if !a.thinking.is_empty()
+                    && req.model.provider != "openai"
+                    && (a.model.is_empty() || a.model == req.model.to_str()) {
                     o.str("reasoning_content", a.thinking)
                 }
                 if !a.tool_calls.is_empty() {

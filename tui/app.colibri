@@ -3295,7 +3295,11 @@ impl Ui {
         self.pick = some(spec)
         self.pick_cb = on_pick
         self.menu = none
-        let ids = if spec.scope.is_empty() { self.b.registry.ids() } else { [spec.scope] }
+        let ids = if spec.scope.is_empty() {
+            self.b.registry.ids().filter(fn(id) => self.in_global_picker(id))
+        } else {
+            [spec.scope]
+        }
         for id in ids {
             // one provider is always asked again (it doubles as the check of a new one); in the
             // list of all, the ones that answered stay
@@ -3312,10 +3316,13 @@ impl Ui {
     /// The picker's menu from the catalogs so far; a selection the user moved stays on its row.
     fn rebuild_picker(self, query: str) {
         let spec = self.pick or return
-        // a local server that is not running is left out of the list of all models
+        // a local server that is not running or an unkeyed private provider is left out of the
+        // list of all models
         let ids = self.b.registry.ids().filter(
             fn(id) => !(
-                spec.scope.is_empty() && self.cat_err.contains_key(id) && self.is_local(id)
+                spec.scope.is_empty()
+                    && (!self.in_global_picker(id)
+                        || (self.cat_err.contains_key(id) && self.is_local(id)))
             ),
         )
         let rows = picker.rows(
@@ -3809,6 +3816,11 @@ impl Ui {
     fn is_local(self, id: str) -> bool {
         let spec = self.b.registry.get(id) or return false
         return spec.local
+    }
+
+    fn in_global_picker(self, id: str) -> bool {
+        let spec = self.b.registry.get(id) or return false
+        return self.b.registry.in_global_picker(spec)
     }
 
     fn is_custom(self, id: str) -> bool {
