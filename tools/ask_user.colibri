@@ -78,7 +78,7 @@ pub fn parse_question(args: json.Value) -> Result[ask.Question, tool.ToolResult]
     let mut items: List[json.Value] = []
     if let some(r) = raw {
         if !r.is_null() {
-            items = r.as_list() or {
+            items = jsonx.parse_list(r) or {
                 return bad("`options` must be an array of {{label, description}}.")
             }
             has_options = !items.is_empty()
@@ -212,6 +212,32 @@ test "bad arguments are tool errors" {
         ),
     )
     assert(message(r#"{"question":"x","options":"a,b"}"#).contains("must be an array"))
+}
+
+test "stringified and GLM-mangled options arrays are accepted" {
+    let o1 = jsonx.obj()
+    o1.str("question", "Stack?")
+    o1.str("options", r#"[{"label":"A","description":"d1"},{"label":"B"}]"#)
+    let q1 = parse_question(o1.build()).expect("encoded options")
+    assert_eq(q1.kind, ask.Kind.Single)
+    assert_eq(q1.options.len(), 2)
+    assert_eq(q1.options[0].label, "A")
+    assert_eq(q1.options[0].description, "d1")
+    assert_eq(q1.options[1].label, "B")
+
+    let o2 = jsonx.obj()
+    o2.str("question", "Tech stack preference?")
+    o2.str(
+        "options",
+        r#"[description": "Next.js + Postgres", "label": "Next.js full-stack"}, {"description": "Supabase or similar", "label": "Next.js + Supabase"}]"#,
+    )
+    let q2 = parse_question(o2.build()).expect("GLM-mangled options")
+    assert_eq(q2.kind, ask.Kind.Single)
+    assert_eq(q2.options.len(), 2)
+    assert_eq(q2.options[0].label, "Next.js full-stack")
+    assert_eq(q2.options[0].description, "Next.js + Postgres")
+    assert_eq(q2.options[1].label, "Next.js + Supabase")
+    assert_eq(q2.options[1].description, "Supabase or similar")
 }
 
 class Scripted {
