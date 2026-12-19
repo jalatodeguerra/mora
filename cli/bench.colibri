@@ -38,7 +38,7 @@ import util.jsonx
 import tools.sandbox
 import util.platform
 import util.proc
-import util.text
+import util.text as textutil
 import tools.readhelp
 
 /// Seconds a run may overrun its own time limit before the child is killed.
@@ -464,26 +464,45 @@ pub fn make_home(src: str) -> Result[str] {
     return ok(home)
 }
 
+const HASH_CHUNK = 65536
+
+/// SHA-256 hex digest of the file at `p`, streamed in chunks so large files do not load into memory.
+fn hash_file(p: str) -> Result[str] {
+    let f = fs.open(p)?
+    defer {
+        let _ = f.close()
+    }
+    let hasher = hash.Sha256.new()
+    while true {
+        let chunk = f.read(HASH_CHUNK)?
+        if chunk.is_empty() {
+            break
+        }
+        hasher.update(chunk)
+    }
+    return ok(hasher.finish_hex())
+}
+
 /// What the files of a folder add up to, as one hash (`-` for a folder that cannot be read).
 pub fn fingerprint(dir: str) -> str {
     let names = match fs.walk(dir) {
         ok(n)  => n
         err(_) => return "-"
     }
-    let sb = StrBuilder()
+    let hasher = hash.Sha256.new()
     for n in names {
         let f = path.join(dir, n)
         if fs.is_file(f) {
-            let h = match fs.read_bytes(f) {
-                ok(b)  => hash.sha256_hex(b)
+            let h = match hash_file(f) {
+                ok(d)  => d
                 err(_) => "?"
             }
-            sb.push("{n}={h}\n")
+            hasher.update("{n}={h}\n".to_bytes())
         } else {
-            sb.push("{n}/\n")
+            hasher.update("{n}/\n".to_bytes())
         }
     }
-    return hash.sha256_hex(sb.to_str().to_bytes())
+    return hasher.finish_hex()
 }
 
 /// A fresh copy of the task folder (with `repo/`) for `check` to use as `$TASK_DIR`.
@@ -509,14 +528,7 @@ pub fn tail_bytes(text: str) -> str {
         let l = ls[i]
         if size + l.len() + 1 > TAIL_BYTES {
             if kept.is_empty() {
-                let cs = l.chars().to_list()
-                let mut part = ""
-                let mut n = cs.len()
-                while n > 0 && part.len() + 4 < TAIL_BYTES {
-                    n -= 1
-                    part = "{cs[n]}{part}"
-                }
-                kept.push(part)
+                kept.push(textutil.tail_bytes(l, TAIL_BYTES))
             }
             break
         }
@@ -758,7 +770,7 @@ pub fn last_event(out: str) -> str? {
         return some(k)
     }
     let (_, name, args) = open[open.len() - 1]
-    let cut = text.truncate_bytes(args, LAST_EVENT_ARGS)
+    let cut = textutil.truncate_bytes(args, LAST_EVENT_ARGS)
     let more = if cut.len() < args.len() { "..." } else { "" }
     return some("{k}; tool {name} started, no end: {cut}{more}")
 }

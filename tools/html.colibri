@@ -14,37 +14,46 @@ const BLOCKS = [
     "tbody", "tfoot", "blockquote", "center",
 ]
 
-fn entity_table() -> Map[str, str] {
-    let m = Map[str, str]()
-    m["amp"] = "&"
-    m["lt"] = "<"
-    m["gt"] = ">"
-    m["quot"] = "\""
-    m["apos"] = "'"
-    m["nbsp"] = " "
-    m["ndash"] = "–"
-    m["mdash"] = "—"
-    m["hellip"] = "…"
-    m["copy"] = "©"
-    m["reg"] = "®"
-    m["trade"] = "™"
-    m["laquo"] = "«"
-    m["raquo"] = "»"
-    m["lsquo"] = "‘"
-    m["rsquo"] = "’"
-    m["ldquo"] = "“"
-    m["rdquo"] = "”"
-    m["bull"] = "•"
-    m["middot"] = "·"
-    m["euro"] = "€"
-    m["pound"] = "£"
-    m["yen"] = "¥"
-    m["times"] = "×"
-    m["rarr"] = "→"
-    m["larr"] = "←"
-    m["deg"] = "°"
-    m["sect"] = "§"
-    return m
+const TITLE_RE = regex.compile(r"(?is)<title[^>]*>(.*?)</title>").expect("title pattern")
+const MAIN_OPEN_RE = regex.compile(r"(?i)<main[\s>]").expect("main pattern")
+const HREF_RE = attr_re("href")
+const SRC_RE = attr_re("src")
+const ALT_RE = attr_re("alt")
+const SCRIPT_END_RE = regex.compile(r"(?i)</script\s*>").expect("script end")
+const STYLE_END_RE = regex.compile(r"(?i)</style\s*>").expect("style end")
+
+fn lookup_entity(name: str) -> str? {
+    return match name {
+        "amp"    => some("&")
+        "lt"     => some("<")
+        "gt"     => some(">")
+        "quot"   => some("\"")
+        "apos"   => some("'")
+        "nbsp"   => some(" ")
+        "ndash"  => some("–")
+        "mdash"  => some("—")
+        "hellip" => some("…")
+        "copy"   => some("©")
+        "reg"    => some("®")
+        "trade"  => some("™")
+        "laquo"  => some("«")
+        "raquo"  => some("»")
+        "lsquo"  => some("‘")
+        "rsquo"  => some("’")
+        "ldquo"  => some("“")
+        "rdquo"  => some("”")
+        "bull"   => some("•")
+        "middot" => some("·")
+        "euro"   => some("€")
+        "pound"  => some("£")
+        "yen"    => some("¥")
+        "times"  => some("×")
+        "rarr"   => some("→")
+        "larr"   => some("←")
+        "deg"    => some("°")
+        "sect"   => some("§")
+        _        => none
+    }
 }
 
 /// Decodes the common named entities and all numeric ones (`&amp;`, `&#39;`, `&#x1F600;`).
@@ -53,7 +62,6 @@ pub fn decode_entities(s: str) -> str {
     if !s.contains("&") {
         return s
     }
-    let table = entity_table()
     let sb = StrBuilder()
     let mut i = 0
     let n = s.len()
@@ -93,7 +101,7 @@ pub fn decode_entities(s: str) -> str {
                 }
             }
         } else {
-            rep = table.get(name)
+            rep = lookup_entity(name)
         }
         if let some(r) = rep {
             sb.push(r)
@@ -107,33 +115,10 @@ pub fn decode_entities(s: str) -> str {
 }
 
 fn parse_hex(s: str) -> int? {
-    if s.is_empty() || s.len() > 6 {
+    if s.is_empty() || s.len() > 6 || s.starts_with("+") || s.starts_with("-") {
         return none
     }
-    let mut v = 0
-    for c in s.chars() {
-        let d = match c {
-            '0'       => 0
-            '1'       => 1
-            '2'       => 2
-            '3'       => 3
-            '4'       => 4
-            '5'       => 5
-            '6'       => 6
-            '7'       => 7
-            '8'       => 8
-            '9'       => 9
-            'a' | 'A' => 10
-            'b' | 'B' => 11
-            'c' | 'C' => 12
-            'd' | 'D' => 13
-            'e' | 'E' => 14
-            'f' | 'F' => 15
-            _         => return none
-        }
-        v = v * 16 + d
-    }
-    return some(v)
+    return str.parse_int_radix(s, 16).ok()
 }
 
 fn collapse(s: str) -> str {
@@ -143,8 +128,7 @@ fn collapse(s: str) -> str {
 
 /// The text of the `<title>` element, if there is one.
 pub fn title(html: str) -> str? {
-    let re = regex.compile(r"(?is)<title[^>]*>(.*?)</title>").ok()?
-    let caps = re.captures(html)?
+    let caps = TITLE_RE.captures(html)?
     let t = collapse(decode_entities(caps.get(1)?))
     return if t.is_empty() { none } else { some(t) }
 }
@@ -153,8 +137,7 @@ pub fn title(html: str) -> str? {
 /// bytes), else the whole page: documentation sites (MDN, docs.rs) put navigation, sidebars and
 /// footers around `<main>`. The title is read from the whole page.
 pub fn main_content(page: str) -> str {
-    let open_re = regex.compile(r"(?i)<main[\s>]").expect("main pattern")
-    let m = open_re.find(page) or return page
+    let m = MAIN_OPEN_RE.find(page) or return page
     let start_tag = text.find_near(page, ">", m.start) or return page
     let close = page.rfind("</main") or return page
     if close <= start_tag + 1 || close - start_tag < 500 {
@@ -316,9 +299,6 @@ fn heading_level(name: str) -> int {
 /// Converts an HTML document or fragment to readable markdown-ish text.
 pub fn to_markdown(html: str) -> str {
     let cv = Conv {}
-    let href_re = attr_re("href")
-    let src_re = attr_re("src")
-    let alt_re = attr_re("alt")
     // End tags of raw-text elements are found with one scan each, on first use, then walked in
     // order, so a page with thousands of scripts is not rescanned (or copied) per script.
     let mut script_ends: List[regex.Match] = []
@@ -396,10 +376,7 @@ pub fn to_markdown(html: str) -> str {
                 let mut end_at = n
                 if name == "script" {
                     if !script_scanned {
-                        script_ends = regex
-                            .compile(r"(?i)</script\s*>")
-                            .expect("script end")
-                            .find_all(html)
+                        script_ends = SCRIPT_END_RE.find_all(html)
                         script_scanned = true
                     }
                     while script_pos < script_ends.len() && script_ends[script_pos].start < i {
@@ -410,10 +387,7 @@ pub fn to_markdown(html: str) -> str {
                     }
                 } else {
                     if !style_scanned {
-                        style_ends = regex
-                            .compile(r"(?i)</style\s*>")
-                            .expect("style end")
-                            .find_all(html)
+                        style_ends = STYLE_END_RE.find_all(html)
                         style_scanned = true
                     }
                     while style_pos < style_ends.len() && style_ends[style_pos].start < i {
@@ -435,20 +409,12 @@ pub fn to_markdown(html: str) -> str {
         if is_end && contains_name(SKIPPED, name) {
             continue
         }
-        handle_tag(cv, name, is_end, rest, href_re, src_re, alt_re)
+        handle_tag(cv, name, is_end, rest)
     }
     return cv.out.to_str().trim()
 }
 
-fn handle_tag(
-    cv: Conv,
-    name: str,
-    is_end: bool,
-    rest: str,
-    href_re: regex.Regex,
-    src_re: regex.Regex,
-    alt_re: regex.Regex,
-) {
+fn handle_tag(cv: Conv, name: str, is_end: bool, rest: str) {
     let level = heading_level(name)
     if level > 0 {
         cv.block_break()
@@ -535,7 +501,7 @@ fn handle_tag(
                 }
             }
         } else {
-            let h = attr(href_re, rest) or ""
+            let h = attr(HREF_RE, rest) or ""
             let bad = h.is_empty() || h.starts_with("#") || h.to_lower().starts_with("javascript:")
             cv.hrefs.push(if bad { "" } else { h })
             if !bad {
@@ -561,9 +527,9 @@ fn handle_tag(
             cv.marker("`")
         }
     } else if name == "img" {
-        let alt = attr(alt_re, rest) or ""
+        let alt = attr(ALT_RE, rest) or ""
         if !alt.trim().is_empty() {
-            let src = attr(src_re, rest) or ""
+            let src = attr(SRC_RE, rest) or ""
             cv.marker("![{collapse(alt)}]({src})")
             cv.glue = false
         }
@@ -576,6 +542,8 @@ test "named and numeric entities are decoded, unknown ones kept" {
     assert_eq(decode_entities("fish &chips; & more &"), "fish &chips; & more &")
     assert_eq(decode_entities("caf&eacute;"), "caf&eacute;")
     assert_eq(decode_entities("1&nbsp;2 &mdash; 3"), "1 2 — 3")
+    // signed, empty or overly long hex numeric entities are not decoded
+    assert_eq(decode_entities("&#x+41;&#x-41;&#x;&#x1234567;"), "&#x+41;&#x-41;&#x;&#x1234567;")
 }
 
 test "headings, paragraphs and emphasis" {

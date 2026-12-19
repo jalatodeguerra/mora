@@ -320,3 +320,34 @@ test "hashline_edit restores redacted lines and refuses unrestorable ones" {
     assert(r2.is_error)
     assert_eq(fs.read("{dir}/f.txt").expect("r"), "A\nkey=hunter2hunter2\nb\n")
 }
+
+test "single-pass apply handles mixed inserts, deletes, and range replacements in any order" {
+    let t = "1\n2\n3\n4\n5\n6\n7\n8\n"
+    let edits = [
+        // out of order: end insert, range replace, multiple inserts at same pos + replace at same pos,
+        // range delete with adjacent inserts, start inserts
+        after("end", "tail1"),
+        after("end", "tail2"),
+        rep(a(5, "5"), some(a(6, "6")), "FIVE\nSIX-A\nSIX-B"),
+        after(a(6, "6"), "after6"),
+        before(a(5, "5"), "before5-a"),
+        before(a(5, "5"), "before5-b"),
+        del(a(2, "2"), some(a(3, "3"))),
+        after(a(1, "1"), "after1"),
+        before(a(4, "4"), "before4"),
+        before("start", "head1"),
+        after("start", "head2"),
+        rep(a(8, "8"), none, "EIGHT"),
+    ]
+    let (out, report) = hashline.apply_text(t, edits).expect("apply")
+    assert_eq(
+        out,
+        "head1\nhead2\n1\nafter1\nbefore4\n4\nbefore5-a\nbefore5-b\nFIVE\nSIX-A\nSIX-B\nafter6\n7\nEIGHT\ntail1\ntail2\n",
+    )
+    // Verify report anchors match the actual output lines
+    assert(report.contains("1:{hashline.line_hash("head1")}|head1"))
+    assert(report.contains("9:{hashline.line_hash("FIVE")}|FIVE"))
+    assert(report.contains("14:{hashline.line_hash("EIGHT")}|EIGHT"))
+    // Deleting the entire file produces empty output cleanly
+    assert_eq(run("x\ny\nz\n", [del(a(1, "x"), some(a(3, "z")))]), ok(""))
+}
