@@ -20,20 +20,17 @@ pub fn apply_edit(content: str, old: str, new: str) -> Result[str, str] {
     if old == new {
         return err("old_string and new_string are identical; nothing to change.")
     }
-    let parts = content.split(old)
-    let count = parts.len() - 1
-    if count == 0 {
-        return err(
-            "old_string was not found. It must match the file exactly, including whitespace.",
-        )
-    }
-    if count > 1 {
+    let at = content.find(old) or return err(
+        "old_string was not found. It must match the file exactly, including whitespace.",
+    )
+    let rest = content[(at + old.len())..content.len()]
+    if rest.contains(old) {
+        let count = rest.split(old).len()
         return err(
             "old_string occurs {count} times; include more surrounding context so it matches exactly once.",
         )
     }
-    let at = content.find(old).expect("counted one occurrence")
-    return ok("{content[0..at]}{new}{content[(at + old.len())..content.len()]}")
+    return ok("{content[0..at]}{new}{rest}")
 }
 
 impl tool.Tool for EditTool {

@@ -303,6 +303,14 @@ const HOME_FILES = [
     ".zlogout",
 ]
 
+/// Pre-compiled WebFetch domain rule (`domain:example.com`, `domain:*.example.com`, `domain:*`).
+enum CompiledDomain {
+    Any
+    Exact(want: str)
+    Regex(re: regex.Regex)
+    Invalid
+}
+
 /// The rules and the mode of one session. A class: the TUI changes the mode and adds session
 /// rules while the agent holds the same engine, and subagents share their parent's.
 pub class Engine {
@@ -312,8 +320,16 @@ pub class Engine {
     windows: bool
     /// Workspace directories in comparison form.
     dirs: List[str]
+    root_norm: str
     mora_home: str
     home: str
+    home_guarded: str
+    mora_home_guarded: str
+    path_cache: Map[str, (str, regex.Regex?, regex.Regex?)] = Map[str, (str, regex.Regex?, regex.Regex?)]()
+    bash_cache: Map[str, permbash.CompiledPattern] = Map[str, permbash.CompiledPattern]()
+    exact_cache: Map[str, permbash.CompiledExact] = Map[str, permbash.CompiledExact]()
+    tool_glob_cache: Map[str, regex.Regex?] = Map[str, regex.Regex?]()
+    domain_cache: Map[str, CompiledDomain] = Map[str, CompiledDomain]()
     /// Applies a `hashline_edit` patch (its `edits` argument) to a text and gives the result; set
     /// by the program (the tool lives in a package this one cannot import). `none`: not known.
     pub hash_patch: fn(str, json.Value) -> str? = fn(t, e) => none
@@ -333,8 +349,9 @@ impl Engine {
         // the workspace: the working directory, the project root and the additional directories.
         // The home directory, `/` and anything above the home are never a workspace (a session
         // started there has no project): writes there ask.
+        let root_norm = permpath.norm(s.root, s.windows)
         let dirs: List[str] = []
-        let wanted = [permpath.norm(s.cwd, s.windows), permpath.norm(s.root, s.windows)]
+        let wanted = [permpath.norm(s.cwd, s.windows), root_norm]
         for d in s.additional {
             wanted.push(permpath.resolve(a, d))
         }
@@ -343,14 +360,18 @@ impl Engine {
                 dirs.push(d)
             }
         }
+        let mora_home = permpath.norm(s.mora_home, s.windows)
         return Engine {
             mode: mode,
             rules: rules,
             a: a,
             windows: s.windows,
             dirs: dirs,
-            mora_home: permpath.norm(s.mora_home, s.windows),
+            root_norm: root_norm,
+            mora_home: mora_home,
             home: a.home,
+            home_guarded: permpath.guard(a.home),
+            mora_home_guarded: permpath.guard(mora_home),
         }
     }
 
@@ -386,7 +407,7 @@ impl Engine {
     /// lower case and without trailing dots, spaces and `::$` streams (see `permpath.guard`).
     pub fn protected(self, p0: str) -> str? {
         let p = permpath.guard(p0)
-        let home = permpath.guard(self.home)
+        let home = self.home_guarded
         let mut segs = p.split("/")
         // a task worktree (`.mora/worktrees/<id>/...`) is a checkout of the project: judge what is
         // inside it as the project's own files
@@ -423,7 +444,7 @@ impl Engine {
                 return some("it is ~/{f} (a shell start-up file)")
             }
         }
-        let mora = permpath.guard(self.mora_home)
+        let mora = self.mora_home_guarded
         for f in ["config.json", "trust.json", "hooks.json", "auth.json", "mcp.json"] {
             if p == "{mora}/{f}" {
                 return some("it is mora's own {f}")
@@ -437,12 +458,145 @@ impl Engine {
     /// The rules of `kind` that name this tool.
     fn tool_rules(self, kind: Kind, c: Call) -> List[Rule] {
         let out: List[Rule] = []
+        let restrictive = kind.name() != "allow"
         for r in self.rules {
-            if r.kind.name() == kind.name() && c.covered_by(r.tool, kind.name() != "allow") {
+            if r.kind.name() == kind.name() && self.covered_by(c, r.tool, restrictive) {
                 out.push(r)
             }
         }
         return out
+    }
+
+    fn tool_glob_match(self, glob: str, name: str) -> bool {
+        let rx = if let some(cached) = self.tool_glob_cache.get(glob) {
+            cached
+        } else {
+            let compiled = compile_glob_name(glob)
+            self.tool_glob_cache[glob] = compiled
+            compiled
+        }
+        return match rx {
+            some(re) => re.is_match(name)
+            none     => false
+        }
+    }
+
+    fn covered_by(self, c: Call, t: str, restrictive: bool) -> bool {
+        if c.names.contains(t) {
+            return true
+        }
+        if t.starts_with("mcp__") {
+            if !c.name.starts_with("mcp__") {
+                return false
+            }
+            if !t.contains("*") {
+                // `mcp__server` covers every tool of the server
+                return t == c.name || c.name.starts_with("{t}__")
+            }
+            if !restrictive {
+                // an allow glob must name its server: `mcp__server__get_*`
+                let rest = t[5..t.len()]
+                let server_end = rest.find("__") or return false
+                if rest[0..server_end].contains("*") {
+                    return false
+                }
+            }
+            return self.tool_glob_match(t, c.name)
+        }
+        if t.contains("*") && restrictive {
+            return c.names.any(fn(n) => self.tool_glob_match(t, n))
+        }
+        return false
+    }
+
+    fn exact_match(self, pat: str, text: str) -> bool {
+        let c = if let some(cached) = self.exact_cache.get(pat) {
+            cached
+        } else {
+            let compiled = permbash.compile_exact(pat)
+            self.exact_cache[pat] = compiled
+            compiled
+        }
+        return c.is_match(text)
+    }
+
+    fn spec_matches(self, c: Call, s: str) -> bool {
+        if let some(colon) = s.find(":") {
+            let key = s[0..colon].trim()
+            let want = s[colon + 1..s.len()].trim()
+            let have = c.args.get(key) or return false
+            let text = match have.kind() {
+                "string" => have.as_str() or ""
+                "int"    => "{have.as_int() or 0}"
+                "bool"   => if have.as_bool() or false { "true" } else { "false" }
+                _        => return false
+            }
+            return self.exact_match(want, text)
+        }
+        if c.cat == Cat.Task {
+            let agent = jsonx.get_str(c.args, "agent") or "general"
+            return self.exact_match(s, agent)
+        }
+        return false
+    }
+
+    fn domain_matches(self, spec: str, host: str) -> bool {
+        let c = if let some(cached) = self.domain_cache.get(spec) {
+            cached
+        } else {
+            let compiled = compile_domain_rule(spec)
+            self.domain_cache[spec] = compiled
+            compiled
+        }
+        return compiled_domain_matches(c, host)
+    }
+
+    fn bash_pattern(self, spec: str) -> permbash.CompiledPattern {
+        if let some(cached) = self.bash_cache.get(spec) {
+            return cached
+        }
+        let compiled = permbash.compile_pattern(spec)
+        self.bash_cache[spec] = compiled
+        return compiled
+    }
+
+    fn part_rule_matches(self, spec: str, part: permbash.Part, allow: bool) -> bool {
+        let pat = self.bash_pattern(spec)
+        for t in permbash.candidates(part, !allow) {
+            if pat.is_match(t) {
+                return true
+            }
+        }
+        return false
+    }
+
+    fn bash_rule_matches(self, spec: str, cmd: str, parsed: permbash.Parsed, allow: bool) -> bool {
+        if !allow {
+            let pat = self.bash_pattern(spec)
+            if pat.is_match(cmd) {
+                return true
+            }
+            for part in parsed.parts {
+                for t in permbash.candidates(part, true) {
+                    if pat.is_match(t) {
+                        return true
+                    }
+                }
+            }
+            if parsed.broken {
+                // the line could not be split reliably: look at every piece it might contain
+                for piece in permbash.crude_parts(cmd) {
+                    if pat.is_match(piece) {
+                        return true
+                    }
+                }
+            }
+            return false
+        }
+        return parsed.parts.len() == 1
+            && !parsed.subst
+            && !parsed.broken
+            && self.part_rule_matches(spec, parsed.parts[0], true)
     }
 
     /// The first rule of `kind` for the call whose specifier accepts it (`accept` gets the
@@ -461,15 +615,40 @@ impl Engine {
         return none
     }
 
+    fn compiled_path(self, spec: str, restrictive: bool) -> (str, regex.Regex?, regex.Regex?) {
+        let key = "{if restrictive { "1:" } else { "0:" }}{spec}"
+        if let some(entry) = self.path_cache.get(key) {
+            return entry
+        }
+        let g = permpath.pattern_glob(self.a, spec, restrictive)
+        let re = permpath.compile_glob(g)
+        let re_guard = if restrictive {
+            let gl = g.to_lower()
+            if gl == g { re } else { permpath.compile_glob(gl) }
+        } else {
+            none
+        }
+        let entry = (g, re, re_guard)
+        self.path_cache[key] = entry
+        return entry
+    }
+
     fn path_accept(self, p: str, r: Rule, spec: str) -> bool {
         let restrictive = r.kind.name() != "allow"
-        let g = permpath.pattern_glob(self.a, spec, restrictive)
-        if permpath.glob_match(g, p) {
-            return true
+        let (_, re, re_guard) = self.compiled_path(spec, restrictive)
+        if let some(rx) = re {
+            if rx.is_match(p) {
+                return true
+            }
         }
         // a deny or ask rule also covers the other spellings of a path: other case, trailing
         // dots and spaces, alternate data streams
-        return restrictive && permpath.glob_match(g.to_lower(), permpath.guard(p))
+        if restrictive {
+            if let some(rx) = re_guard {
+                return rx.is_match(permpath.guard(p))
+            }
+        }
+        return false
     }
 
     /// The first symbolic link on the way to `p` (comparison form) below the workspace directory
@@ -534,8 +713,11 @@ impl Engine {
             a: self.a,
             windows: self.windows,
             dirs: self.dirs,
+            root_norm: self.root_norm,
             mora_home: self.mora_home,
             home: self.home,
+            home_guarded: self.home_guarded,
+            mora_home_guarded: self.mora_home_guarded,
             hash_patch: self.hash_patch,
         }
     }
@@ -564,7 +746,7 @@ impl Engine {
                     let hit = self.first_rule(
                         Kind.Allow,
                         c,
-                        fn(r, sp) => part_rule_matches(sp, part, true),
+                        fn(r, sp) => self.part_rule_matches(sp, part, true),
                     )
                     if hit.is_none() {
                         return false
@@ -574,13 +756,13 @@ impl Engine {
             }
             Fetch => {
                 let host = domain_of(c.url or "")
-                self.first_rule(Kind.Allow, c, fn(r, sp) => domain_rule_matches(sp, host)).is_some()
+                self.first_rule(Kind.Allow, c, fn(r, sp) => self.domain_matches(sp, host)).is_some()
             }
             Write | Read => {
                 let p = self.resolve(c.path or ".")
                 self.first_rule(Kind.Allow, c, fn(r, sp) => self.path_accept(p, r, sp)).is_some()
             }
-            _ => self.first_rule(Kind.Allow, c, fn(r, sp) => c.spec_matches(sp)).is_some()
+            _ => self.first_rule(Kind.Allow, c, fn(r, sp) => self.spec_matches(c, sp)).is_some()
         }
     }
 
@@ -682,14 +864,14 @@ impl Engine {
 
     /// Deny and ask rules for a tool with no path or command to look at (the tool name decides).
     fn decide_plain(self, call: types.ToolCall, c: Call, allowed: bool) -> Verdict {
-        if let some(r) = self.first_rule(Kind.Deny, c, fn(r, s) => c.spec_matches(s)) {
+        if let some(r) = self.first_rule(Kind.Deny, c, fn(r, s) => self.spec_matches(c, s)) {
             return Verdict.Deny(reason: self.deny_text(r))
         }
         if !allowed {
             return self.read_only_denial("`{call.name}`")
         }
         if self.mode.name() != "bypass" {
-            if let some(r) = self.first_rule(Kind.Ask, c, fn(r, s) => c.spec_matches(s)) {
+            if let some(r) = self.first_rule(Kind.Ask, c, fn(r, s) => self.spec_matches(c, s)) {
                 return Verdict.Ask(why: "the rule {r.describe()} asks", suggestion: "")
             }
         }
@@ -711,7 +893,7 @@ impl Engine {
         if let Allow = v {
             let all = jsonx.get_bool(c.args, "all") or false
             if call.name == "session_search" && all && self.mode.name() != "bypass" {
-                let allowed = self.first_rule(Kind.Allow, c, fn(r, s) => c.spec_matches(s))
+                let allowed = self.first_rule(Kind.Allow, c, fn(r, s) => self.spec_matches(c, s))
                 if allowed.map(fn(r) => r.spec.is_some()) != some(true) {
                     return Verdict.Ask(
                         why: "this searches the past sessions of every project",
@@ -730,7 +912,7 @@ impl Engine {
         if let Allow = v {
             let global = jsonx.get_str(c.args, "scope") == some("global")
             if call.name == "memory_save" && global && self.mode.name() != "bypass" {
-                let allowed = self.first_rule(Kind.Allow, c, fn(r, s) => c.spec_matches(s))
+                let allowed = self.first_rule(Kind.Allow, c, fn(r, s) => self.spec_matches(c, s))
                 if allowed.map(fn(r) => r.spec.is_some()) != some(true) {
                     return Verdict.Ask(
                         why: "global memory is shown to every project",
@@ -747,7 +929,7 @@ impl Engine {
     /// an explicit `Python` rule written by the user allows it (that is as wide as allowing every
     /// bash command). In `smart` mode the approval model reviews the code.
     fn decide_python(self, call: types.ToolCall, c: Call) -> Verdict {
-        if let some(r) = self.first_rule(Kind.Deny, c, fn(r, s) => c.spec_matches(s)) {
+        if let some(r) = self.first_rule(Kind.Deny, c, fn(r, s) => self.spec_matches(c, s)) {
             return Verdict.Deny(reason: self.deny_text(r))
         }
         if self.mode.name() == "plan" {
@@ -755,11 +937,11 @@ impl Engine {
         }
         let bypass = self.mode.name() == "bypass"
         if !bypass {
-            if let some(r) = self.first_rule(Kind.Ask, c, fn(r, s) => c.spec_matches(s)) {
+            if let some(r) = self.first_rule(Kind.Ask, c, fn(r, s) => self.spec_matches(c, s)) {
                 return Verdict.Ask(why: "the rule {r.describe()} asks", suggestion: "")
             }
         }
-        if bypass || self.first_rule(Kind.Allow, c, fn(r, s) => c.spec_matches(s)).is_some() {
+        if bypass || self.first_rule(Kind.Allow, c, fn(r, s) => self.spec_matches(c, s)).is_some() {
             return Verdict.Allow
         }
         return Verdict.Ask(why: "`python` runs arbitrary code and {NEEDS_APPROVAL}", suggestion: "")
@@ -767,21 +949,21 @@ impl Engine {
 
     /// MCP tools and tools mora does not know: ask unless a rule allows them.
     fn decide_other(self, call: types.ToolCall, c: Call) -> Verdict {
-        if let some(r) = self.first_rule(Kind.Deny, c, fn(r, s) => c.spec_matches(s)) {
+        if let some(r) = self.first_rule(Kind.Deny, c, fn(r, s) => self.spec_matches(c, s)) {
             return Verdict.Deny(reason: self.deny_text(r))
         }
         if self.mode.name() == "plan" {
-            if self.first_rule(Kind.Allow, c, fn(r, s) => c.spec_matches(s)).is_none() {
+            if self.first_rule(Kind.Allow, c, fn(r, s) => self.spec_matches(c, s)).is_none() {
                 return self.read_only_denial("`{call.name}`")
             }
         }
         let bypass = self.mode.name() == "bypass"
         if !bypass {
-            if let some(r) = self.first_rule(Kind.Ask, c, fn(r, s) => c.spec_matches(s)) {
+            if let some(r) = self.first_rule(Kind.Ask, c, fn(r, s) => self.spec_matches(c, s)) {
                 return Verdict.Ask(why: "the rule {r.describe()} asks", suggestion: call.name)
             }
         }
-        if bypass || self.first_rule(Kind.Allow, c, fn(r, s) => c.spec_matches(s)).is_some() {
+        if bypass || self.first_rule(Kind.Allow, c, fn(r, s) => self.spec_matches(c, s)).is_some() {
             return Verdict.Allow
         }
         return Verdict.Ask(why: "`{call.name}` {NEEDS_APPROVAL}", suggestion: call.name)
@@ -848,7 +1030,7 @@ impl Engine {
 
     fn decide_fetch(self, call: types.ToolCall, c: Call) -> Verdict {
         let host = domain_of(c.url or "")
-        let accept = fn(r: Rule, s: str) => domain_rule_matches(s, host)
+        let accept = fn(r: Rule, s: str) => self.domain_matches(s, host)
         if let some(r) = self.first_rule(Kind.Deny, c, accept) {
             return Verdict.Deny(reason: self.deny_text(r))
         }
@@ -948,7 +1130,7 @@ impl Engine {
 
     /// `p` relative to the project root when it is inside, else absolute.
     pub fn show(self, p: str) -> str {
-        let root = permpath.norm(self.a.root, self.windows)
+        let root = self.root_norm
         if p == root {
             return "."
         }
@@ -960,7 +1142,7 @@ impl Engine {
 
     /// `Edit(/dir/**)` for the directory of `p`: relative to the project root when inside it.
     fn suggest_edit(self, p: str) -> str {
-        let root = permpath.norm(self.a.root, self.windows)
+        let root = self.root_norm
         let dir = match p.rsplit_once("/") {
             some(pair) => pair.0
             none       => ""
@@ -1028,7 +1210,7 @@ impl Engine {
         }
         let parsed = permbash.parse(cmd)
         let mode = self.mode.name()
-        let accept_text = fn(r: Rule, s: str) => bash_rule_matches(
+        let accept_text = fn(r: Rule, s: str) => self.bash_rule_matches(
             s,
             cmd,
             parsed,
@@ -1161,7 +1343,7 @@ impl Engine {
             let by_rule = self.first_rule(
                 Kind.Allow,
                 c,
-                fn(r, s) => part_rule_matches(s, part, true),
+                fn(r, s) => self.part_rule_matches(s, part, true),
             )
             if by_rule.is_some() {
                 continue
@@ -1219,7 +1401,7 @@ impl Engine {
         let deny_globs: List[str] = []
         for r in self.tool_rules(Kind.Deny, read_rule) {
             if let some(s) = r.spec {
-                deny_globs.push(permpath.pattern_glob(self.a, s, true))
+                deny_globs.push(self.compiled_path(s, true).0)
             }
         }
         for pr in paths {
@@ -1612,61 +1794,9 @@ impl Call {
             },
         }
     }
-
-    /// Whether the rule tool `t` names this call. A glob in the tool name is honoured for deny
-    /// and ask rules (`restrictive`), and for allow rules only after a literal `mcp__server__`.
-    fn covered_by(self, t: str, restrictive: bool) -> bool {
-        if self.names.contains(t) {
-            return true
-        }
-        if t.starts_with("mcp__") {
-            if !self.name.starts_with("mcp__") {
-                return false
-            }
-            if !t.contains("*") {
-                // `mcp__server` covers every tool of the server
-                return t == self.name || self.name.starts_with("{t}__")
-            }
-            if !restrictive {
-                // an allow glob must name its server: `mcp__server__get_*`
-                let rest = t[5..t.len()]
-                let server_end = rest.find("__") or return false
-                if rest[0..server_end].contains("*") {
-                    return false
-                }
-            }
-            return glob_name(t, self.name)
-        }
-        if t.contains("*") && restrictive {
-            return self.names.any(fn(n) => glob_name(t, n))
-        }
-        return false
-    }
-
-    /// Whether a specifier that is not a path, command or domain matches: `Task(agent)`, or
-    /// `Tool(param:value)` on a top-level scalar argument.
-    fn spec_matches(self, s: str) -> bool {
-        if let some(colon) = s.find(":") {
-            let key = s[0..colon].trim()
-            let want = s[colon + 1..s.len()].trim()
-            let have = self.args.get(key) or return false
-            let text = match have.kind() {
-                "string" => have.as_str() or ""
-                "int"    => "{have.as_int() or 0}"
-                "bool"   => if have.as_bool() or false { "true" } else { "false" }
-                _        => return false
-            }
-            return permbash.pattern_match_exact(want, text)
-        }
-        if self.cat == Cat.Task {
-            let agent = jsonx.get_str(self.args, "agent") or "general"
-            return permbash.pattern_match_exact(s, agent)
-        }
-        return false
-    }
 }
 
-fn glob_name(glob: str, name: str) -> bool {
+fn compile_glob_name(glob: str) -> regex.Regex? {
     let sb = StrBuilder()
     sb.push("^")
     for (i, piece) in glob.split("*").iter().enumerate() {
@@ -1676,8 +1806,7 @@ fn glob_name(glob: str, name: str) -> bool {
         sb.push(regex.escape(piece))
     }
     sb.push("$")
-    let re = regex.compile(sb.to_str()) or return false
-    return re.is_match(name)
+    return regex.compile(sb.to_str()).ok()
 }
 
 /// The host of `url`, lower case, without port, user info or trailing dot.
@@ -1704,16 +1833,16 @@ pub fn domain_of(url: str) -> str {
     return rest.to_lower().trim_end_matches(".")
 }
 
-/// Whether the WebFetch specifier `spec` (`domain:example.com`, `domain:*.example.com`,
-/// `domain:*`) covers `host`. `*.x` covers subdomains at any depth but not `x`; any other `*`
-/// stays between dots.
-pub fn domain_rule_matches(spec: str, host: str) -> bool {
+fn compile_domain_rule(spec: str) -> CompiledDomain {
     if !spec.starts_with("domain:") {
-        return false
+        return CompiledDomain.Invalid
     }
     let want = spec[7..spec.len()].trim().to_lower().trim_end_matches(".")
     if want == "*" {
-        return true
+        return CompiledDomain.Any
+    }
+    if !want.contains("*") {
+        return CompiledDomain.Exact(want: want)
     }
     let sb = StrBuilder()
     sb.push("^")
@@ -1729,9 +1858,28 @@ pub fn domain_rule_matches(spec: str, host: str) -> bool {
         sb.push(regex.escape(piece))
     }
     sb.push("$")
-    let re = regex.compile(sb.to_str()) or return false
-    return re.is_match(host)
+    return match regex.compile(sb.to_str()) {
+        ok(re) => CompiledDomain.Regex(re: re)
+        err(_) => CompiledDomain.Invalid
+    }
 }
+
+fn compiled_domain_matches(c: CompiledDomain, host: str) -> bool {
+    return match c {
+        Any         => true
+        Exact(want) => want == host
+        Regex(re)   => re.is_match(host)
+        Invalid     => false
+    }
+}
+
+/// Whether the WebFetch specifier `spec` (`domain:example.com`, `domain:*.example.com`,
+/// `domain:*`) covers `host`. `*.x` covers subdomains at any depth but not `x`; any other `*`
+/// stays between dots.
+pub fn domain_rule_matches(spec: str, host: str) -> bool => compiled_domain_matches(
+    compile_domain_rule(spec),
+    host,
+)
 
 /// Whether `part` is read-only given that a `cd` ran before it (`moved`): `git` is then not,
 /// because the directory may hold a repository planted for the purpose (its config can name a
@@ -1741,44 +1889,4 @@ fn ro_after(part: permbash.Part, moved: bool) -> bool {
         return false
     }
     return !(moved && permbash.is_git(part))
-}
-
-/// Whether one rule pattern covers `part`: against the text as written and the text with
-/// wrappers removed.
-fn part_rule_matches(spec: str, part: permbash.Part, allow: bool) -> bool {
-    for t in permbash.candidates(part, !allow) {
-        if permbash.pattern_match(spec, t) {
-            return true
-        }
-    }
-    return false
-}
-
-/// Whether a Bash rule specifier matches the command: for deny and ask rules any simple command
-/// of it (or the whole line) is enough; for allow rules the line is judged part by part in
-/// `decide_bash`, so only the whole line as a single part matches here.
-fn bash_rule_matches(spec: str, cmd: str, parsed: permbash.Parsed, allow: bool) -> bool {
-    if !allow {
-        if permbash.pattern_match(spec, cmd) {
-            return true
-        }
-        for part in parsed.parts {
-            if part_rule_matches(spec, part, false) {
-                return true
-            }
-        }
-        if parsed.broken {
-            // the line could not be split reliably: look at every piece it might contain
-            for piece in permbash.crude_parts(cmd) {
-                if permbash.pattern_match(spec, piece) {
-                    return true
-                }
-            }
-        }
-        return false
-    }
-    return parsed.parts.len() == 1
-        && !parsed.subst
-        && !parsed.broken
-        && part_rule_matches(spec, parsed.parts[0], true)
 }

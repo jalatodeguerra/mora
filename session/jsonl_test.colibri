@@ -214,3 +214,26 @@ test "masking works inside the value tree: quotes and backslashes in a secret, n
     assert_eq(jsonx.get_str(back[0].data, "text"), some("the pass is [REDACTED]!"))
     assert_eq(jsonx.get_int(back[0].data, "count"), some(12345678))
 }
+
+test "open_file reads only the header line and handles empty or CRLF files" {
+    let dir = fs.make_temp_dir("mora-open-").expect("tmp")
+    defer fs.remove_tree(dir)
+    let good = "{dir}/good.jsonl"
+    // header with CRLF followed by invalid trailing lines: open_file reads only line 1
+    fs.write(
+        good,
+        "\{\"type\":\"session\",\"version\":1,\"id\":\"abc12345\",\"cwd\":\"/proj\"\}\r\nnot-json-on-line-2\r\n",
+    )
+        .expect("write")
+    let st = jsonl.JsonlStore.open_file(good).expect("open")
+    assert_eq(st.id, "abc12345")
+    assert_eq(st.cwd, "/proj")
+
+    let empty = "{dir}/empty.jsonl"
+    fs.write(empty, "").expect("write")
+    assert(jsonl.JsonlStore.open_file(empty).is_err())
+
+    let wrong = "{dir}/wrong.jsonl"
+    fs.write(wrong, "\{\"type\":\"message\"\}\n").expect("write")
+    assert(jsonl.JsonlStore.open_file(wrong).is_err())
+}

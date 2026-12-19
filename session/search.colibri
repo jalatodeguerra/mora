@@ -47,16 +47,21 @@ pub fn terms(query: str) -> List[str] {
     return out
 }
 
-/// Occurrences of `needle` in `hay` (both lower-case), not overlapping.
-fn count_in(hay: str, needle: str) -> int {
+/// `(occurrences, first_offset)` of `needle` in `hay` (both lower-case), not overlapping.
+/// `first_offset` is `-1` when there are no occurrences.
+fn count_in(hay: str, needle: str) -> (int, int) {
     let mut n = 0
+    let mut first = -1
     let mut from = 0
     while from < hay.len() {
         let at = text.find_near(hay, needle, from) or break
+        if first < 0 {
+            first = at
+        }
         n += 1
         from = at + needle.len()
     }
-    return n
+    return (n, first)
 }
 
 /// What one session file contributes: its searchable messages as `(role, text)`.
@@ -111,12 +116,11 @@ pub fn scan(msgs: List[(str, str)], words: List[str]) -> (int, List[str]) {
         let mut here = 0
         let mut first = -1
         for w in words {
-            let n = count_in(low, w)
+            let (n, at) = count_in(low, w)
             if n > 0 {
                 found.add(w)
                 score += n
                 here += 1
-                let at = text.find_near(low, w, 0) or 0
                 if first < 0 || at < first {
                     first = at
                 }
@@ -206,7 +210,11 @@ pub fn search(
         if score == 0 {
             continue
         }
-        let header = json.parse(contents.lines().first() or "") or jsonx.empty_obj()
+        let first_line = match contents.find("\n") {
+            some(i) => contents[0..i]
+            none    => contents
+        }
+        let header = json.parse(first_line.trim_end_matches("\r")) or jsonx.empty_obj()
         let mut title = ""
         for (role, t) in msgs {
             if role == "user" {

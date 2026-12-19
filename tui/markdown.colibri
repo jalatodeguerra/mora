@@ -143,13 +143,13 @@ fn inline_range(
             if let some(cl) = find_close(g, i + n, end, "`", n, true) {
                 let inner = Fmt { bold: f.bold, italic: f.italic, code: true, link: f.link }
                 out.push(open(st, inner))
+                let body = StrBuilder()
                 let mut k = i + n
-                let mut body = ""
                 while k < cl {
-                    body = "{body}{g[k]}"
+                    body.push(g[k])
                     k += 1
                 }
-                out.push(body.trim())
+                out.push(body.to_str().trim())
                 out.push(open(st, f))
                 i = cl + n
                 continue
@@ -185,14 +185,14 @@ fn inline_range(
             if let some(rb) = find_text(g, i + 1, end, "]") {
                 if rb + 1 < end && g[rb + 1] == "(" {
                     if let some(rp) = find_text(g, rb + 2, end, ")") {
-                        let mut url = ""
+                        let url = StrBuilder()
                         let mut k = rb + 2
                         while k < rp {
-                            url = "{url}{g[k]}"
+                            url.push(g[k])
                             k += 1
                         }
                         let nf = Fmt { bold: f.bold, italic: f.italic, code: f.code, link: true }
-                        out.push("{viewkit.ESC}]8;;{url.trim()}{viewkit.ESC}\\")
+                        out.push("{viewkit.ESC}]8;;{url.to_str().trim()}{viewkit.ESC}\\")
                         out.push(open(st, nf))
                         inline_range(g, i + 1, rb, nf, st, out)
                         out.push(open(st, f))
@@ -317,8 +317,8 @@ fn is_table_sep(line: str) -> bool {
     return true
 }
 
-/// Whether line `i` begins something other than a paragraph continuation.
-fn starts_block(lines: List[str], i: int) -> bool {
+/// Whether line `i` begins something other than a paragraph continuation within `lines[0..limit]`.
+fn starts_block_in(lines: List[str], i: int, limit: int) -> bool {
     let l = lines[i]
     if fence_of(l).is_some() || heading_of(l).is_some() || l.trim().starts_with(">") {
         return true
@@ -329,7 +329,7 @@ fn starts_block(lines: List[str], i: int) -> bool {
     if item_marker(l).is_some() {
         return true
     }
-    if l.contains("|") && i + 1 < lines.len() && is_table_sep(lines[i + 1]) {
+    if l.contains("|") && i + 1 < limit && is_table_sep(lines[i + 1]) {
         return true
     }
     return false
@@ -337,23 +337,24 @@ fn starts_block(lines: List[str], i: int) -> bool {
 
 fn table_row_line(l: str) -> bool => l.contains("|") && !l.trim().is_empty()
 
-/// Splits markdown source into blocks.
-pub fn parse(src: str) -> List[Block] {
-    let lines = src.lines()
-    let out: List[Block] = []
-    let mut i = 0
-    while i < lines.len() {
+/// Parses `lines[from..limit]` into `out`, returning the start line index of the last pushed
+/// block (or `-1` if none was pushed).
+fn parse_lines_into(lines: List[str], from: int, limit: int, out: List[Block]) -> int {
+    let mut i = from
+    let mut last_start = -1
+    while i < limit {
         let line = lines[i]
         if line.trim().is_empty() {
             i += 1
             continue
         }
+        last_start = i
         if let some(fence) = fence_of(line) {
             let lang = line.trim().trim_start_matches(fence).trim()
             let body: List[str] = []
             let mut closed = false
             i += 1
-            while i < lines.len() {
+            while i < limit {
                 let t = lines[i].trim()
                 if t.starts_with(fence) && t.trim_start_matches(fence).trim().is_empty() {
                     closed = true
@@ -378,7 +379,7 @@ pub fn parse(src: str) -> List[Block] {
         }
         if line.trim().starts_with(">") {
             let body: List[str] = []
-            while i < lines.len() && lines[i].trim().starts_with(">") {
+            while i < limit && lines[i].trim().starts_with(">") {
                 let t = lines[i].trim_start()
                 let r = t[1..t.len()]
                 body.push(if r.starts_with(" ") { r[1..r.len()] } else { r })
@@ -389,20 +390,22 @@ pub fn parse(src: str) -> List[Block] {
         }
         if let some((m, text)) = item_marker(line) {
             let ind = indent_of(line)
-            let mut t = text
+            let t = StrBuilder()
+            t.push(text)
             i += 1
-            while i < lines.len() && !lines[i].trim().is_empty() && !starts_block(lines, i) {
-                t = "{t} {lines[i].trim()}"
+            while i < limit && !lines[i].trim().is_empty() && !starts_block_in(lines, i, limit) {
+                t.push(" ")
+                t.push(lines[i].trim())
                 i += 1
             }
             let depth = (ind + 1) / 2
-            out.push(Block { kind: Kind.Item, lines: [t], level: depth, label: m })
+            out.push(Block { kind: Kind.Item, lines: [t.to_str()], level: depth, label: m })
             continue
         }
-        if line.contains("|") && i + 1 < lines.len() && is_table_sep(lines[i + 1]) {
+        if line.contains("|") && i + 1 < limit && is_table_sep(lines[i + 1]) {
             let rows: List[str] = [line]
             i += 2
-            while i < lines.len() && table_row_line(lines[i]) {
+            while i < limit && table_row_line(lines[i]) {
                 rows.push(lines[i])
                 i += 1
             }
@@ -411,12 +414,20 @@ pub fn parse(src: str) -> List[Block] {
         }
         let body: List[str] = [line.trim()]
         i += 1
-        while i < lines.len() && !lines[i].trim().is_empty() && !starts_block(lines, i) {
+        while i < limit && !lines[i].trim().is_empty() && !starts_block_in(lines, i, limit) {
             body.push(lines[i].trim())
             i += 1
         }
         out.push(Block { kind: Kind.Para, lines: body })
     }
+    return last_start
+}
+
+/// Splits markdown source into blocks.
+pub fn parse(src: str) -> List[Block] {
+    let lines = src.lines()
+    let out: List[Block] = []
+    let _ = parse_lines_into(lines, 0, lines.len(), out)
     return out
 }
 
@@ -594,10 +605,27 @@ pub fn render_from(text: str, w: int, st: viewkit.Style, from: int) -> List[str]
 /// out. Stable lines are handed out once: pass back `committed` next time. The rest (the last
 /// block and the unfinished line) is the `tail`, rendered from the whole text.
 pub fn split_stream(text: str, w: int, st: viewkit.Style, committed: int) -> Stream {
+    let lines = text.lines()
     let cut = if let some(k) = text.rfind("\n") { k + 1 } else { 0 }
-    let done = parse(text[0..cut])
-    let n_stable = if done.len() > 1 { done.len() - 1 } else { 0 }
-    let blocks = parse(text)
+    let blocks: List[Block] = []
+    let mut n_stable = 0
+    if cut == 0 {
+        let _ = parse_lines_into(lines, 0, lines.len(), blocks)
+    } else if cut == text.len() {
+        let _ = parse_lines_into(lines, 0, lines.len(), blocks)
+        n_stable = if blocks.len() > 1 { blocks.len() - 1 } else { 0 }
+    } else {
+        let complete = lines.len() - 1
+        let last_start = parse_lines_into(lines, 0, complete, blocks)
+        n_stable = if blocks.len() > 1 { blocks.len() - 1 } else { 0 }
+        let tail_from = if !blocks.is_empty() {
+            let _ = blocks.pop()
+            last_start
+        } else {
+            complete
+        }
+        let _ = parse_lines_into(lines, tail_from, lines.len(), blocks)
+    }
     let n_stable2 = n_stable.min(blocks.len())
     let from = committed.min(n_stable2)
     let stable = render_range(blocks, from, n_stable2, w, st)

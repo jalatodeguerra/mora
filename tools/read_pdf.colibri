@@ -145,12 +145,16 @@ struct Obj {
     stream: Bytes? = none
 }
 
+const DIGITS_BEFORE_RE = regex.compile(r"(\d+)\s+(\d+)\s*$").expect("regex")
+const REFS_IN_RE = regex.compile(r"(\d+)\s+\d+\s+R").expect("regex")
+const IS_PAGE_RE = regex.compile(r"/Type\s*/Page([^s]|$)").expect("regex")
+const IS_PAGES_NODE_RE = regex.compile(r"/Type\s*/Pages").expect("regex")
+
 fn digits_before(data: Bytes, at: int) -> (int, int)? {
     // "N G obj": `at` is the index of "obj"
     let from = (at - 24).max(0)
     let head = data[from..at].to_str_lossy()
-    let re = regex.compile(r"(\d+)\s+(\d+)\s*$").expect("regex")
-    let m = re.captures(head) or return none
+    let m = DIGITS_BEFORE_RE.captures(head) or return none
     return some(
         (str.parse_int(m.get(1) or "0").ok() or 0, str.parse_int(m.get(2) or "0").ok() or 0),
     )
@@ -212,20 +216,13 @@ pub fn objects(data: Bytes) -> List[Obj] {
 }
 
 fn refs_in(text: str) -> List[int] {
-    let re = regex.compile(r"(\d+)\s+\d+\s+R").expect("regex")
-    return re.find_all(text)
+    return REFS_IN_RE.find_all(text)
         .map(fn(m) => str.parse_int(text[m.start..m.end].split(" ")[0]).ok() or 0)
 }
 
-fn is_page(dict: str) -> bool {
-    let re = regex.compile(r"/Type\s*/Page([^s]|$)").expect("regex")
-    return re.is_match(dict)
-}
+fn is_page(dict: str) -> bool => IS_PAGE_RE.is_match(dict)
 
-fn is_pages_node(dict: str) -> bool {
-    let re = regex.compile(r"/Type\s*/Pages").expect("regex")
-    return re.is_match(dict)
-}
+fn is_pages_node(dict: str) -> bool => IS_PAGES_NODE_RE.is_match(dict)
 
 /// Page objects in document order: the tree under the root `/Pages` node, else file order.
 pub fn page_objects(objs: List[Obj]) -> List[Obj] {

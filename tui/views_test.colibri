@@ -1347,3 +1347,59 @@ test "the details view of a batch lists each call with its result lines and diff
     assert(ls.any(fn(l) => l.contains("1:a|x")))
     assert(ls.any(fn(l) => l.contains("error: boom")))
 }
+
+test "streaming cache: render_live before drain_stable, repaint reset and width change" {
+    let live = transcript.Live.new()
+    live.group_tools = false
+    let _ = transcript.apply(live, events.Event.TextDelta(text: "First block.\n\nSecond block\n"), 0.0)
+    // render_live before drain_stable must still let drain_stable emit the completed block
+    assert_eq(plain(transcript.render_live(live, 40, ST, 0, 1.0)), ["", "Second block▍"])
+    assert_eq(plain(transcript.drain_stable(live, 40, ST)), ["First block."])
+    assert_eq(transcript.drain_stable(live, 40, ST), [])
+    assert_eq(plain(transcript.render_live(live, 40, ST, 1, 1.1)), ["", "Second block▍"])
+    // repaint resets live.committed to 0 and changes width: cache must invalidate cleanly
+    live.committed = 0
+    assert_eq(plain(transcript.render_live(live, 20, ST, 2, 1.2)), ["", "Second block▍"])
+    assert_eq(plain(transcript.drain_stable(live, 20, ST)), ["First block."])
+    assert_eq(transcript.drain_stable(live, 20, ST), [])
+    // new delta without trailing newline keeps Second block in the tail until Third block completes a line
+    let _ = transcript.apply(live, events.Event.TextDelta(text: "\nThird block"), 2.0)
+    assert_eq(transcript.drain_stable(live, 20, ST), [])
+    assert_eq(plain(transcript.render_live(live, 20, ST, 3, 2.1)), ["", "Second block", "", "Third block▍"])
+    // completing the line makes Second block stable and leaves Third block in the tail
+    let _ = transcript.apply(live, events.Event.TextDelta(text: "\n"), 2.2)
+    assert_eq(plain(transcript.drain_stable(live, 20, ST)), ["", "Second block"])
+    assert_eq(plain(transcript.render_live(live, 20, ST, 4, 2.3)), ["", "Third block▍"])
+}
+
+test "streaming thinking keeps the last 4 wrapped lines even on traces over 4 KB" {
+    let live = transcript.Live.new()
+    let mut i = 0
+    while i < 250 {
+        let _ = transcript.apply(
+            live,
+            events.Event.ThinkingDelta(text: "thought paragraph number {i} with 日本語 padding\n"),
+            float(i) * 0.01,
+        )
+        i += 1
+    }
+    let ls = plain(transcript.render_live(live, 60, ST, 0, 5.0))
+    assert_eq(ls.len(), 4)
+    assert(ls[0].starts_with("∴ "))
+    assert(ls[0].contains("246"))
+    assert(ls[3].contains("249"))
+    assert_fits(transcript.render_live(live, 24, ST, 0, 5.0), 24)
+
+    // single huge paragraph with multi-byte UTF-8 around the 4 KB slice point
+    let live2 = transcript.Live.new()
+    let _ = transcript.apply(
+        live2,
+        events.Event.ThinkingDelta(text: "日本語 ".repeat(900) + "tail-end-marker"),
+        0.0,
+    )
+    let ls2 = plain(transcript.render_live(live2, 40, ST, 0, 1.0))
+    assert_eq(ls2.len(), 4)
+    assert(ls2[0].starts_with("∴ "))
+    assert(ls2[3].contains("tail-end-marker"))
+    assert_fits(transcript.render_live(live2, 40, ST, 0, 1.0), 40)
+}

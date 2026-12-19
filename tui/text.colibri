@@ -8,7 +8,11 @@ import str
 const ESC_CH = '\u{1b}'
 
 /// The columns `s` takes on a terminal, ignoring escape sequences.
-pub fn visible_width(s: str) -> int => s.strip_ansi().display_width()
+pub fn visible_width(s: str) -> int => if s.contains("\u{1b}") {
+    s.strip_ansi().display_width()
+} else {
+    s.display_width()
+}
 
 /// One piece of a line: a grapheme cluster or a whole escape sequence (width 0).
 pub struct Tok {
@@ -74,6 +78,18 @@ fn push_run(run: StrBuilder, out: List[Tok]) {
 /// Splits a line into graphemes and escape sequences. Tabs become four spaces.
 pub fn tokens(line: str) -> List[Tok] {
     let out: List[Tok] = []
+    if !line.contains("\u{1b}") {
+        for g in line.graphemes() {
+            if g == "\t" {
+                for _ in 0..4 {
+                    out.push(Tok { text: " ", width: 1, esc: false })
+                }
+            } else {
+                out.push(Tok { text: g, width: g.display_width(), esc: false })
+            }
+        }
+        return out
+    }
     let cs = line.chars().to_list()
     let run = StrBuilder()
     let mut i = 0
@@ -230,6 +246,10 @@ impl Rows {
 fn is_space(t: Tok) -> bool => !t.esc && t.text == " "
 
 fn wrap_line(logical: str, width: int, out: List[str]) {
+    if !logical.contains("\u{1b}") && !logical.contains("\t") && logical.display_width() <= width {
+        out.push(logical)
+        return
+    }
     let toks = tokens(logical)
     let total = toks.fold(0, fn(a, t) => a + t.width)
     if total <= width {
@@ -346,7 +366,43 @@ pub fn pad_left_to(line: str, width: int) -> str {
 }
 
 /// `line` cut with `truncate` then padded with `pad_to`: exactly `width` columns.
-pub fn fit(line: str, width: int) -> str => pad_to(truncate(line, width), width)
+pub fn fit(line: str, width: int) -> str {
+    if width <= 0 {
+        return ""
+    }
+    let vw = visible_width(line)
+    if vw == width {
+        return line
+    }
+    if vw < width {
+        return line + " ".repeat(width - vw)
+    }
+    let ellipsis = "…"
+    let ew = ellipsis.display_width()
+    let (budget, tail, tail_w) = if ew <= width { (width - ew, ellipsis, ew) } else { (width, "", 0) }
+    let state = SgrState.new()
+    let b = StrBuilder()
+    let mut used = 0
+    for t in tokens(line) {
+        if t.esc {
+            b.push(t.text)
+            state.apply(t.text)
+        } else {
+            if used + t.width > budget {
+                break
+            }
+            b.push(t.text)
+            used += t.width
+        }
+    }
+    b.push(tail)
+    b.push(state.suffix())
+    let final_w = used + tail_w
+    if final_w < width {
+        b.push(" ".repeat(width - final_w))
+    }
+    return b.to_str()
+}
 
 /// Splits the graphemes `gs` (plain text, no newline) into rows of at most `width` columns for
 /// soft-wrapping with a cursor: returns `(start, end)` grapheme index ranges, each row ending
@@ -359,6 +415,7 @@ pub fn wrap_spans(gs: List[str], width: int) -> List[(int, int)] {
     let mut start = 0
     let mut rw = 0
     let mut last_break = 0
+    let mut rw_after_break = 0
     for i in 0..gs.len() {
         let g = gs[i]
         let gw = g.display_width()
@@ -366,10 +423,7 @@ pub fn wrap_spans(gs: List[str], width: int) -> List[(int, int)] {
             if g != " " && last_break > start {
                 rows.push((start, last_break))
                 start = last_break
-                rw = 0
-                for k in start..i {
-                    rw += gs[k].display_width()
-                }
+                rw = rw_after_break
             } else {
                 rows.push((start, i))
                 start = i
@@ -379,6 +433,9 @@ pub fn wrap_spans(gs: List[str], width: int) -> List[(int, int)] {
         rw += gw
         if g == " " {
             last_break = i + 1
+            rw_after_break = 0
+        } else {
+            rw_after_break += gw
         }
     }
     rows.push((start, gs.len()))

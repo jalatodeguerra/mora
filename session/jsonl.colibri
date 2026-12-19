@@ -153,8 +153,11 @@ impl JsonlStore {
 
     /// Opens an existing session file, reading its id and cwd from the header.
     pub fn open_file(file: str) -> Result[JsonlStore] {
-        let text = fs.read(file)?
-        let first = text.lines().first() or return err("empty session file `{file}`")
+        let f = fs.open(file)?
+        defer {
+            let _ = f.close()
+        }
+        let first = f.read_line()? or return err("empty session file `{file}`")
         let v = json.parse(first)?
         if (jsonx.get_str(v, "type") or "") != "session" {
             return err("`{file}` has no session header")
@@ -223,7 +226,7 @@ impl store.SessionStore for JsonlStore {
     fn load(self) -> Result[List[store.Entry]] {
         let text = if self.started { fs.read(self.path)? } else { self.pending.join("") }
         let lines = text.lines()
-        let out: List[store.Entry] = []
+        let out = List[store.Entry](capacity: lines.len())
         for (i, line) in lines.iter().enumerate() {
             if line.trim().is_empty() {
                 continue

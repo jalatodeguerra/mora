@@ -75,8 +75,11 @@ pub fn unsafe_name(name: str) -> str? {
     return none
 }
 
+const USTAR = "ustar".to_bytes()
+const NUL_BYTE = Bytes([0])
+
 fn c_string(b: Bytes) -> str {
-    let end = b.find(Bytes([0])) or b.len()
+    let end = b.find(NUL_BYTE) or b.len()
     return b[0..end].to_str_lossy()
 }
 
@@ -147,7 +150,7 @@ fn tar_headers(data: Bytes) -> Result[List[Header], str] {
         }
         let flag = int(block[156])
         let mut name = c_string(block[0..100])
-        if block[257..262] == "ustar".to_bytes() {
+        if block[257..262] == USTAR {
             let prefix = c_string(block[345..500])
             if !prefix.is_empty() {
                 name = "{prefix}/{name}"
@@ -295,5 +298,5 @@ pub fn read_entry(full: str, kind: Kind, name: str) -> Result[Bytes, str] {
 /// Whether `data` looks like binary content (a NUL byte early on).
 pub fn is_binary(data: Bytes) -> bool {
     let head = if data.len() > 8000 { data[0..8000] } else { data }
-    return head.contains(Bytes([0]))
+    return head.contains(NUL_BYTE)
 }

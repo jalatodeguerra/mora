@@ -60,6 +60,11 @@ impl tool.Tool for GrepTool {
         }
         let p = jsonx.get_str(args, "path") or "."
         let glob = jsonx.get_str(args, "glob")
+        let compiled_glob: support.CompiledGlob? = match glob {
+            some(g) => support.compile_glob(g).ok()
+            none    => none
+        }
+        let invalid_glob = glob.is_some() && compiled_glob.is_none()
         let root = support.resolve(ctx.cwd, p)
         let files: List[(str, str)] = []
         if fs.is_file(root) {
@@ -76,35 +81,31 @@ impl tool.Tool for GrepTool {
                 ok(w)  => w
                 err(e) => return ok(tool.ToolResult.error("Cannot search `{p}`: {e.message()}"))
             }
-            for rel in all {
-                if support.is_ignored(rel) || !fs.is_file("{root}/{rel}") {
-                    continue
-                }
-                if ctx.read_hidden("{root}/{rel}") {
-                    continue
-                }
-                if let some(g) = glob {
-                    if !support.glob_match(g, rel) {
+            if !invalid_glob {
+                for rel in all {
+                    if support.is_ignored(rel) {
                         continue
                     }
+                    if let some(cg) = compiled_glob {
+                        if !cg.is_match(rel) {
+                            continue
+                        }
+                    }
+                    let full = "{root}/{rel}"
+                    if !fs.is_file(full) || ctx.read_hidden(full) {
+                        continue
+                    }
+                    files.push((rel, full))
                 }
-                files.push((rel, "{root}/{rel}"))
             }
         }
         let hits: List[str] = []
         let mut more = 0
         for (rel, full) in files {
-            let size = (
-                fs.stat(full) or |_| => fs.Stat {
-                    kind: "file",
-                    size: 0,
-                    modified: 0.0,
-                    created: none,
-                    readonly: false,
+            if let ok(st) = fs.stat(full) {
+                if st.size > MAX_FILE_BYTES {
+                    continue
                 }
-            ).size
-            if size > MAX_FILE_BYTES {
-                continue
             }
             let text = fs.read(full) or continue
             for h in grep_text(rel, text, re) {

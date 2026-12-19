@@ -109,11 +109,21 @@ pub class Live {
     pub closed: List[List[ToolRec]] = []
     /// Collapse a run of 2+ calls into one line (`tui.group_tools`).
     pub group_tools: bool = true
-    pub thinking: str = ""
+    thinking_buf: StrBuilder = StrBuilder()
     pub think_start: float = 0.0
-    pub text: str = ""
+    text_buf: StrBuilder = StrBuilder()
     /// Blocks of `text` already committed by `drain_stable`.
     pub committed: int = 0
+    /// Cached streaming markdown split so `drain_stable` and `render_live` share one parse per
+    /// delta and skip re-parsing on idle animation ticks.
+    stream_gen: int = 0
+    stream_cached_gen: int = -1
+    stream_cached_w: int = 0
+    stream_cached_color: bool = true
+    stream_cached_tc: bool = true
+    stream_cached_committed: int = -1
+    stream_drained: bool = false
+    stream_cached_tail: List[str] = []
     pub subs: List[SubRec] = []
     pub todos: List[todo.Item] = []
     /// Commit thinking in full instead of one collapsed line (Ctrl+T).
@@ -134,6 +144,12 @@ pub class Live {
 impl Live {
     /// An idle state.
     pub fn new() -> Live => Live {}
+
+    /// The streaming answer text accumulated so far.
+    pub fn current_text(self) -> str => self.text_buf.to_str()
+
+    /// The streaming thinking text accumulated so far.
+    pub fn current_thinking(self) -> str => self.thinking_buf.to_str()
 }
 
 // ---- summaries ----------------------------------------------------------------------------
@@ -389,29 +405,41 @@ pub fn batches(live: Live) -> List[List[ToolRec]] {
     return out
 }
 
+fn reset_text(live: Live) {
+    live.text_buf.clear()
+    live.committed = 0
+    live.stream_gen += 1
+    live.stream_cached_gen = -1
+    live.stream_drained = false
+    live.stream_cached_tail = []
+}
+
 fn close_thinking(live: Live, now: float, out: List[Item]) {
-    if live.thinking.is_empty() {
+    if live.thinking_buf.is_empty() {
         return
     }
     let secs = int(now - live.think_start + 0.5)
-    if !live.thinking.trim().is_empty() {
+    let trimmed = live.thinking_buf.to_str().trim()
+    if !trimmed.is_empty() {
         out.push(
             Item.Thinking(
-                text: live.thinking.trim(),
+                text: trimmed,
                 secs: secs,
                 expanded: live.show_thinking,
             ),
         )
     }
-    live.thinking = ""
+    live.thinking_buf.clear()
 }
 
 fn close_text(live: Live, out: List[Item]) {
-    if !live.text.trim().is_empty() {
-        out.push(Item.Assistant(text: live.text, skip: live.committed))
+    if !live.text_buf.is_empty() {
+        let full = live.text_buf.to_str()
+        if !full.trim().is_empty() {
+            out.push(Item.Assistant(text: full, skip: live.committed))
+        }
     }
-    live.text = ""
-    live.committed = 0
+    reset_text(live)
 }
 
 fn close_all(live: Live, now: float, out: List[Item], final: bool) {
@@ -485,17 +513,18 @@ pub fn apply(live: Live, ev: events.Event, now: float) -> List[Item] {
             if !t.is_empty() {
                 close_thinking(live, now, out)
                 close_group(live, out, false)
-                live.text = "{live.text}{t}"
+                live.text_buf.push(t)
+                live.stream_gen += 1
             }
         }
         ThinkingDelta(t) => {
             if !t.is_empty() {
                 close_text(live, out)
                 close_group(live, out, false)
-                if live.thinking.is_empty() {
+                if live.thinking_buf.is_empty() {
                     live.think_start = now
                 }
-                live.thinking = "{live.thinking}{t}"
+                live.thinking_buf.push(t)
             }
         }
         ToolCallStart(id, name) => {
@@ -594,9 +623,8 @@ pub fn apply(live: Live, ev: events.Event, now: float) -> List[Item] {
         }
         TodoUpdate(items) => live.todos = items
         RuleTriggered(name) => {
-            live.text = ""
-            live.committed = 0
-            live.thinking = ""
+            reset_text(live)
+            live.thinking_buf.clear()
             live.group.retain(fn(r) => r.status != Status.Pending)
             notice(live, now, out, Level.Dim, "rule `{name}` matched, trying again")
         }
@@ -757,13 +785,35 @@ pub fn set_tail(live: Live, id: str, text: str) {
     }
 }
 
+fn stream_cache_hit(live: Live, w: int, st: viewkit.Style) -> bool {
+    return live.stream_cached_gen == live.stream_gen
+        && live.stream_cached_w == w
+        && live.stream_cached_color == st.color
+        && live.stream_cached_tc == st.tc
+        && live.stream_cached_committed == live.committed
+}
+
+fn cache_stream(live: Live, w: int, st: viewkit.Style, tail: List[str], drained: bool) {
+    live.stream_cached_gen = live.stream_gen
+    live.stream_cached_w = w
+    live.stream_cached_color = st.color
+    live.stream_cached_tc = st.tc
+    live.stream_cached_committed = live.committed
+    live.stream_drained = drained
+    live.stream_cached_tail = tail
+}
+
 /// Lines of the streaming answer that are complete and safe to print once; marks them committed.
 pub fn drain_stable(live: Live, w: int, st: viewkit.Style) -> List[str] {
-    if live.text.is_empty() {
+    if live.text_buf.is_empty() {
         return []
     }
-    let s = markdown.split_stream(live.text, w, st, live.committed)
+    if stream_cache_hit(live, w, st) && live.stream_drained {
+        return []
+    }
+    let s = markdown.split_stream(live.text_buf.to_str(), w, st, live.committed)
     live.committed = s.committed
+    cache_stream(live, w, st, s.tail, true)
     return s.stable
 }
 
@@ -1285,6 +1335,53 @@ fn tail_lines(st: viewkit.Style, text: str, w: int) -> List[str] {
 /// Maximum lines of the streaming answer tail shown in the live area.
 pub const LIVE_TEXT_MAX = 30
 
+fn thinking_tail_lines(raw: str, w: int) -> List[str] {
+    let wrap_w = w - 2
+    let cap = (wrap_w.max(2) * 16).max(4096)
+    let mut src = ""
+    let mut sliced = false
+    if raw.len() <= cap {
+        src = raw.trim()
+    } else {
+        let mut from = raw.len() - cap
+        while from < raw.len() && !raw.is_char_boundary(from) {
+            from += 1
+        }
+        let tail = raw[from..raw.len()].trim_end()
+        if tail.is_empty() {
+            src = raw.trim()
+        } else {
+            src = tail
+            sliced = true
+        }
+    }
+    let paras = src.split("\n")
+    let start_idx = if sliced && paras.len() > 1 { 1 } else { 0 }
+    let chunks: List[List[str]] = []
+    let mut total = 0
+    let mut idx = paras.len() - 1
+    while idx >= start_idx && total < 4 {
+        let wrapped = viewkit.wrap(paras[idx], wrap_w)
+        chunks.push(wrapped)
+        total += wrapped.len()
+        idx -= 1
+    }
+    if total < 4 && start_idx == 1 {
+        let wrapped = viewkit.wrap(paras[0], wrap_w)
+        chunks.push(wrapped)
+    }
+    let ls: List[str] = []
+    let mut ci = chunks.len() - 1
+    while ci >= 0 {
+        for l in chunks[ci] {
+            ls.push(l)
+        }
+        ci -= 1
+    }
+    let from_line = if ls.len() > 4 { ls.len() - 4 } else { 0 }
+    return ls[from_line..ls.len()]
+}
+
 /// The live area above the editor: running group, subagents, streaming thinking and answer.
 pub fn render_live(live: Live, w: int, st: viewkit.Style, frame: int, now: float) -> List[str] {
     let out: List[str] = []
@@ -1324,24 +1421,22 @@ pub fn render_live(live: Live, w: int, st: viewkit.Style, frame: int, now: float
             ),
         )
     }
-    if !live.thinking.is_empty() {
-        let ls: List[str] = []
-        for para in live.thinking.trim().split("\n") {
-            for l in viewkit.wrap(para, w - 2) {
-                ls.push(l)
-            }
-        }
-        let from = if ls.len() > 4 { ls.len() - 4 } else { 0 }
+    if !live.thinking_buf.is_empty() {
         let mut k = 0
-        for l in ls[from..ls.len()] {
+        for l in thinking_tail_lines(live.thinking_buf.to_str(), w) {
             let lead = if k == 0 { "∴ " } else { "  " }
             out.push("{viewkit.paint(st, viewkit.Tone.DimItalic, "{lead}{l}")}")
             k += 1
         }
     }
-    if !live.text.is_empty() {
-        let s = markdown.split_stream(live.text, w, st, live.committed)
-        let tail = s.tail
+    if !live.text_buf.is_empty() {
+        let tail = if stream_cache_hit(live, w, st) {
+            live.stream_cached_tail
+        } else {
+            let s = markdown.split_stream(live.text_buf.to_str(), w, st, live.committed)
+            cache_stream(live, w, st, s.tail, false)
+            s.tail
+        }
         let from = if tail.len() > LIVE_TEXT_MAX { tail.len() - LIVE_TEXT_MAX } else { 0 }
         let shown = tail[from..tail.len()]
         let last = shown.len() - 1
@@ -1400,10 +1495,10 @@ fn doing(live: Live) -> str {
             " ",
         )
     }
-    if !live.text.is_empty() {
+    if !live.text_buf.is_empty() {
         return "writing"
     }
-    if !live.thinking.is_empty() {
+    if !live.thinking_buf.is_empty() {
         return "thinking"
     }
     return "working"
