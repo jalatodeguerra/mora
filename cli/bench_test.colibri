@@ -2,6 +2,7 @@
 /// agent (a shell script that prints the `--json` events a real run would), and the arithmetic
 /// of the table and of `compare`. No model, no network.
 import fs
+import hash
 import json
 import path
 import process
@@ -762,6 +763,10 @@ test "the tail of a check output keeps the last lines within about 2 KB" {
     // one huge line is cut from the front
     let big = bench.tail_bytes("x".repeat(5000))
     assert(big.len() <= 2048 && big.len() > 1000)
+    // multi-byte UTF-8 single long line cuts cleanly on a character boundary
+    let utf8_big = bench.tail_bytes("é".repeat(2000))
+    assert(utf8_big.len() <= 2048 && utf8_big.len() >= 2046)
+    assert(utf8_big.starts_with("é") && utf8_big.ends_with("é"))
 }
 
 fn fs_lines(n: int) -> str {
@@ -893,4 +898,35 @@ test "keep: the child's output is saved in the kept workspace, after the check r
     defer fs.remove_tree(ws)
     assert(fs.read(path.join(ws, "events.jsonl")).expect("events").contains("agent_end"))
     assert(fs.exists(path.join(ws, "stderr.txt")))
+}
+
+test "fingerprint streams files across chunk boundaries and matches whole-buffer SHA-256" {
+    let root = temp()
+    defer fs.remove_tree(root)
+    let sub = path.join(root, "sub")
+    fs.create_dir(sub).expect("sub")
+    fs.write(path.join(root, "empty.txt"), "").expect("empty")
+    fs.write(path.join(root, "small.txt"), "hello\n").expect("small")
+    // larger than one 64 KiB chunk so hash_file reads multiple chunks
+    let large = "0123456789abcdef".repeat(9000)
+    fs.write(path.join(sub, "large.txt"), large).expect("large")
+
+    // Compute the exact reference digest using single-shot sha256_hex
+    let names = fs.walk(root).expect("walk")
+    let sb = StrBuilder()
+    for n in names {
+        let f = path.join(root, n)
+        if fs.is_file(f) {
+            let h = hash.sha256_hex(fs.read_bytes(f).expect("bytes"))
+            sb.push("{n}={h}\n")
+        } else {
+            sb.push("{n}/\n")
+        }
+    }
+    let expected = hash.sha256_hex(sb.to_str().to_bytes())
+    assert_eq(bench.fingerprint(root), expected)
+    // modifying a byte in the second chunk changes the fingerprint
+    fs.write(path.join(sub, "large.txt"), "{large}!").expect("large2")
+    assert(bench.fingerprint(root) != expected)
+    assert_eq(bench.fingerprint(path.join(root, "no-such-dir")), "-")
 }

@@ -48,7 +48,7 @@ pub fn blocked_host(host: str) -> str? {
 
 /// The names this machine goes by: `HOSTNAME`, `COMPUTERNAME` and `/etc/hostname` (Colibri has
 /// no hostname call).
-fn own_names() -> List[str] {
+fn load_own_names() -> List[str] {
     let out: List[str] = []
     for n in [
         os.env("HOSTNAME") or "",
@@ -63,9 +63,11 @@ fn own_names() -> List[str] {
     return out
 }
 
+const OWN_NAMES = load_own_names()
+
 /// Whether `h` (lower case) is the machine's own host name, alone or as `NAME.local`.
 fn own_name(h: str) -> bool {
-    for n in own_names() {
+    for n in OWN_NAMES {
         if h == n || h == "{n}.local" {
             return true
         }
@@ -103,29 +105,14 @@ fn num(s: str) -> int? {
 }
 
 fn parse_radix(s: str, base: int) -> int? {
-    let mut v = 0
-    for c in s.chars() {
-        let d = digit(c) or return none
-        if d >= base {
-            return none
-        }
-        v = v * base + d
-        if v > 4294967295 * 16 {
-            return none
-        }
+    if s.is_empty() || s.starts_with("+") || s.starts_with("-") {
+        return none
+    }
+    let v = str.parse_int_radix(s, base).ok()?
+    if v < 0 || v > 4294967295 * 16 {
+        return none
     }
     return some(v)
-}
-
-fn digit(c: char) -> int? {
-    let o = str.ord(c)
-    if o >= 48 && o <= 57 {
-        return some(o - 48)
-    }
-    if o >= 97 && o <= 102 {
-        return some(o - 97 + 10)
-    }
-    return none
 }
 
 /// The four bytes of an IPv4 literal in `inet_aton` forms (1 to 4 parts, the last one filling the
@@ -425,4 +412,34 @@ test "more special ranges, names and embedded addresses" {
         assert(blocked_host(myname.trim()).is_some(), myname)
         assert(blocked_host("{myname.trim().to_upper()}.local").is_some(), myname)
     }
+}
+
+test "parse_radix rejects signs, empty strings, invalid digits and overflow" {
+    for bad in [
+        "-1",
+        "+1",
+        "-127.0.0.1",
+        "+127.0.0.1",
+        "127.0.0.-1",
+        "127.0.0.+1",
+        "0x-7f.0.0.1",
+        "0x+7f.0.0.1",
+        "0-177.0.0.1",
+        "0+177.0.0.1",
+        "08.0.0.1",
+        "0x100000000",
+        "999999999999999999999999999999",
+        "0x7fffffffffffffff",
+        "127..0.1",
+        "127.0.0.",
+    ] {
+        assert(parse_v4(bad).is_none(), bad)
+    }
+    assert_eq(parse_v4("0x.0.0.1"), some([0, 0, 0, 1]))
+    assert_eq(parse_v4("0x7f.0.0.1"), some([127, 0, 0, 1]))
+    assert_eq(parse_v4("0177.0.0.1"), some([127, 0, 0, 1]))
+    for bad6 in ["::-1", "::+1", "+1::1", "-1::1", "12345::1", "1::g"] {
+        assert(parse_v6(bad6).is_none(), bad6)
+    }
+    assert_eq(parse_v6("::1"), some([0, 0, 0, 0, 0, 0, 0, 1]))
 }

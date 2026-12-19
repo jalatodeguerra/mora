@@ -259,7 +259,7 @@ pub fn commit(changes: List[FileChange]) -> Result[(), str] {
 pub fn apply_workspace_edit(
     edit: json.Value,
     synced: fn(str) -> int?,
-    before_write: fn(str) = fn(p) {},
+    before_write: fn(str) = fn(_) {},
 ) -> Result[List[FileChange], str] {
     let changes = plan(edit, platform.is_windows(), synced)?
     for c in changes {
@@ -334,7 +334,7 @@ test "workspace edit: the changes form" {
     changes.list("{uri_of("{dir}/b.txt")}", [te(0, 0, 0, 2, "yy")])
     let we = jsonx.obj()
     we.val("changes", changes.build())
-    let done = apply_workspace_edit(we.build(), fn(p) => none).expect("applied")
+    let done = apply_workspace_edit(we.build(), fn(_) => none).expect("applied")
     assert_eq(done.len(), 2)
     assert_eq(fs.read("{dir}/a.txt").expect("read"), "one\nTWO\n")
     assert_eq(fs.read("{dir}/b.txt").expect("read"), "yy\n")
@@ -355,7 +355,7 @@ test "workspace edit: documentChanges with a rename and a failed file changes no
     rn.str("newUri", uri_of("{dir}/sub/c.txt"))
     let we = jsonx.obj()
     we.list("documentChanges", [ch1.build(), rn.build()])
-    let done = apply_workspace_edit(we.build(), fn(p) => none).expect("applied")
+    let done = apply_workspace_edit(we.build(), fn(_) => none).expect("applied")
     assert_eq(done.len(), 2)
     assert(!fs.exists("{dir}/a.txt"))
     assert_eq(fs.read("{dir}/sub/c.txt").expect("read"), "bye\n")
@@ -368,7 +368,7 @@ test "workspace edit: documentChanges with a rename and a failed file changes no
     c.list("{uri_of("{dir}/q.txt")}", [te(0, 0, 0, 2, "x"), te(0, 1, 0, 3, "y")])
     let bad = jsonx.obj()
     bad.val("changes", c.build())
-    assert(apply_workspace_edit(bad.build(), fn(p) => none).is_err())
+    assert(apply_workspace_edit(bad.build(), fn(_) => none).is_err())
     assert_eq(fs.read("{dir}/p.txt").expect("read"), "p\n")
 }
 
@@ -384,12 +384,12 @@ test "workspace edit: a versioned edit for another version than the synced one i
     ch.list("edits", [te(0, 0, 0, 5, "bye")])
     let we = jsonx.obj()
     we.list("documentChanges", [ch.build()])
-    let stale = apply_workspace_edit(we.build(), fn(p) => some(4))
+    let stale = apply_workspace_edit(we.build(), fn(_) => some(4))
     assert(stale.is_err())
     assert((stale.err() or "").contains("stale edit"))
     assert_eq(fs.read("{dir}/a.txt").expect("read"), "hello\n")
     // same version, or a file the server has not got open: applied
-    assert(apply_workspace_edit(we.build(), fn(p) => none).is_ok())
+    assert(apply_workspace_edit(we.build(), fn(_) => none).is_ok())
     fs.write("{dir}/a.txt", "hello\n").expect("write")
-    assert(apply_workspace_edit(we.build(), fn(p) => some(3)).is_ok())
+    assert(apply_workspace_edit(we.build(), fn(_) => some(3)).is_ok())
 }

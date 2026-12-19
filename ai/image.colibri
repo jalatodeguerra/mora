@@ -25,8 +25,6 @@ fn be32(d: Bytes, i: int) -> int {
 
 fn be16(d: Bytes, i: int) -> int => (int(d[i]) << 8) | int(d[i + 1])
 
-fn le16(d: Bytes, i: int) -> int => int(d[i]) | (int(d[i + 1]) << 8)
-
 fn le24(d: Bytes, i: int) -> int => int(d[i]) | (int(d[i + 1]) << 8) | (int(d[i + 2]) << 16)
 
 /// Width and height of `data` (as detected by `media_type`) read from the header; `none` when the
@@ -40,7 +38,7 @@ pub fn dimensions(data: Bytes, media_type: str) -> (int, int)? {
     }
     if media_type == "image/gif" {
         if data.len() >= 10 {
-            return some((le16(data, 6), le16(data, 8)))
+            return some((int(data.u16_le(6)), int(data.u16_le(8))))
         }
         return none
     }
@@ -51,11 +49,11 @@ pub fn dimensions(data: Bytes, media_type: str) -> (int, int)? {
                 return some((le24(data, 24) + 1, le24(data, 27) + 1))
             }
             if fourcc == "VP8L".to_bytes() && data[20] == 47 {
-                let b = le24(data, 21) | (int(data[24]) << 24)
+                let b = int(data.u32_le(21))
                 return some(((b & 16383) + 1, ((b >> 14) & 16383) + 1))
             }
             if fourcc == "VP8 ".to_bytes() {
-                return some((le16(data, 26) & 16383, le16(data, 28) & 16383))
+                return some((int(data.u16_le(26)) & 16383, int(data.u16_le(28)) & 16383))
             }
         }
         return none
@@ -218,6 +216,25 @@ test "dimensions from headers" {
         ],
     )
     assert_eq(dimensions(webp, "image/webp"), some((100, 200)))
+    // WebP VP8L: signature 0x2F at 20, packed (width-1=15, height-1=31) at 21..25
+    let packed = 15 | (31 << 14)
+    let vp8l = BytesBuilder()
+    vp8l.push_bytes("RIFF\u{0}\u{0}\u{0}\u{0}WEBPVP8L\u{0}\u{0}\u{0}\u{0}".to_bytes())
+    vp8l.push(47)
+    vp8l.push_u32_le(u32(packed))
+    for _ in 0..5 {
+        vp8l.push(0)
+    }
+    assert_eq(dimensions(vp8l.to_bytes(), "image/webp"), some((16, 32)))
+    // WebP VP8 (lossy): width=320, height=240 at offsets 26 and 28 (with scale bits in top 2 bits)
+    let vp8 = BytesBuilder()
+    vp8.push_bytes("RIFF\u{0}\u{0}\u{0}\u{0}WEBPVP8 ".to_bytes())
+    for _ in 0..10 {
+        vp8.push(0)
+    }
+    vp8.push_u16_le(u16(320 | (1 << 14)))
+    vp8.push_u16_le(u16(240 | (2 << 14)))
+    assert_eq(dimensions(vp8.to_bytes(), "image/webp"), some((320, 240)))
     assert_eq(dimensions(Bytes([1, 2]), "image/png"), none)
 }
 
