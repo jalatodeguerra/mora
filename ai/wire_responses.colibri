@@ -1,0 +1,615 @@
+/// OpenAI Responses API wire (`/responses`): request JSON building and streaming SSE parsing.
+import json
+import rand
+import ai.errors
+import ai.parser
+import ai.request
+import ai.sse
+import ai.thinking
+import ai.types
+import util.jsonx
+
+fn input_text(text: str) -> json.Value {
+    let b = jsonx.obj()
+    b.str("type", "input_text")
+    b.str("text", text)
+    return b.build()
+}
+
+fn output_text(text: str) -> json.Value {
+    let b = jsonx.obj()
+    b.str("type", "output_text")
+    b.str("text", text)
+    return b.build()
+}
+
+fn input_image(im: types.Image) -> json.Value {
+    let b = jsonx.obj()
+    b.str("type", "input_image")
+    b.str("image_url", "data:{im.media_type};base64,{im.data}")
+    return b.build()
+}
+
+/// Images returned by the tool calls of one batch. A Responses `function_call_output` holds
+/// text only, so the images follow the batch in one user message, each group labeled with its call.
+class PendingImages {
+    labels: List[str]
+    images: List[List[types.Image]]
+}
+
+fn images_message(p: PendingImages) -> json.Value {
+    let parts: List[json.Value] = []
+    for (i, label) in p.labels.iter().enumerate() {
+        parts.push(input_text(label))
+        for im in p.images[i] {
+            parts.push(input_image(im))
+        }
+    }
+    let o = jsonx.obj()
+    o.str("role", "user")
+    o.list("content", parts)
+    return o.build()
+}
+
+/// Builds the JSON body of a streaming Responses API request (sorted keys, sorted tools).
+/// Requests are stateless (`store: false`) and ask for encrypted reasoning content so multi-turn
+/// tool loops can replay reasoning items without server-side state.
+pub fn build_request(req: request.Request) -> str {
+    let root = jsonx.obj()
+    root.str("model", req.model.model)
+    root.bool("stream", true)
+    root.bool("store", false)
+    if !req.system.is_empty() {
+        root.str("instructions", req.system)
+    }
+    if let some(n) = req.max_tokens {
+        root.int("max_output_tokens", n)
+    }
+    if !req.session_id.is_empty() {
+        root.str("prompt_cache_key", req.session_id)
+    }
+    if let some(e) = thinking.openai_effort(req.effort) {
+        let r = jsonx.obj()
+        r.str("effort", e)
+        root.val("reasoning", r.build())
+    }
+    if req.effort != "off" {
+        root.list("include", [json.Value.str("reasoning.encrypted_content")])
+    }
+    if !req.tools.is_empty() {
+        let tools = List[json.Value](capacity: req.tools.len())
+        for t in request.sorted_tools(req.tools) {
+            let o = jsonx.obj()
+            o.str("type", "function")
+            o.str("name", t.name)
+            o.str("description", t.description)
+            o.val("parameters", t.input_schema)
+            tools.push(o.build())
+        }
+        root.list("tools", tools)
+    }
+
+    let items = List[json.Value](capacity: req.messages.len())
+    let pending = PendingImages { labels: [], images: [] }
+    for m in req.messages {
+        if !pending.labels.is_empty() && m.role() != "tool_result" {
+            items.push(images_message(pending))
+            pending.labels = []
+            pending.images = []
+        }
+        match m {
+            User(text, images) => {
+                let o = jsonx.obj()
+                o.str("role", "user")
+                if images.is_empty() {
+                    o.str("content", text)
+                } else {
+                    let parts: List[json.Value] = []
+                    if !text.is_empty() {
+                        parts.push(input_text(text))
+                    }
+                    for im in images {
+                        parts.push(input_image(im))
+                    }
+                    o.list("content", parts)
+                }
+                items.push(o.build())
+            }
+            Assistant(a) => {
+                let mut emitted_reasoning = false
+                if req.effort != "off" && a.model == req.model.to_str() {
+                    for tb in a.thinking_blocks {
+                        if !tb.signature.is_empty() {
+                            let ro = jsonx.obj()
+                            ro.str("type", "reasoning")
+                            if !tb.id.is_empty() {
+                                ro.str("id", tb.id)
+                            }
+                            ro.str("encrypted_content", tb.signature)
+                            let summary: List[json.Value] = if tb.text.is_empty() {
+                                []
+                            } else {
+                                let s = jsonx.obj()
+                                s.str("type", "summary_text")
+                                s.str("text", tb.text)
+                                [s.build()]
+                            }
+                            ro.list("summary", summary)
+                            items.push(ro.build())
+                            emitted_reasoning = true
+                        }
+                    }
+                }
+                if !a.text.is_empty() || (a.tool_calls.is_empty() && !emitted_reasoning) {
+                    let mo = jsonx.obj()
+                    mo.str("type", "message")
+                    mo.str("role", "assistant")
+                    mo.list("content", [output_text(a.text)])
+                    items.push(mo.build())
+                }
+                for c in a.tool_calls {
+                    let fc = jsonx.obj()
+                    fc.str("type", "function_call")
+                    fc.str("call_id", c.id)
+                    fc.str("name", c.name)
+                    fc.str("arguments", c.arguments)
+                    items.push(fc.build())
+                }
+            }
+            ToolResult(id, name, content, is_error, images) => {
+                if !images.is_empty() {
+                    let n = images.len()
+                    pending.labels.push(
+                        "Image{if n == 1 { "" } else { "s" }} returned by tool call {id} ({name}):",
+                    )
+                    pending.images.push(images)
+                }
+                let fo = jsonx.obj()
+                fo.str("type", "function_call_output")
+                fo.str("call_id", id)
+                fo.str("output", if is_error { "Error: {content}" } else { content })
+                items.push(fo.build())
+            }
+        }
+    }
+    if !pending.labels.is_empty() {
+        items.push(images_message(pending))
+    }
+    root.list("input", items)
+    return jsonx.stable_encode_first(root.build(), request.BODY_ORDER)
+}
+
+/// Reads a Responses API `usage` object. `input` is uncached prompt tokens, matching `ai.types.Usage`.
+pub fn parse_usage(u: json.Value) -> types.Usage {
+    let input = jsonx.get_int(u, "input_tokens") or 0
+    let output = jsonx.get_int(u, "output_tokens") or 0
+    let cost = jsonx.get_float(u, "cost") or 0.0
+    let details = u.get("input_tokens_details")
+    let cache_read = jsonx.get_int(u, "cached_tokens")
+        or (
+            match details {
+                some(d) => jsonx.get_int(d, "cached_tokens")
+                none    => none
+            }
+                or 0
+        )
+    let cache_write = jsonx.get_int(u, "cache_write_tokens")
+        or (
+            match details {
+                some(d) => jsonx.get_int(d, "cache_write_tokens")
+                none    => none
+            }
+                or 0
+        )
+    return types.Usage {
+        input: (input - cache_read - cache_write).max(0),
+        output: output,
+        cache_read: cache_read,
+        cache_write: cache_write,
+        cost: cost,
+    }
+}
+
+class CallAcc {
+    id: str = ""
+    name: str = ""
+    args: StrBuilder
+    started: bool = false
+}
+
+class ReasonAcc {
+    id: str = ""
+    text: StrBuilder
+    encrypted: str = ""
+}
+
+fn summary_text_of(item: json.Value) -> str {
+    let parts = jsonx.get_list(item, "summary") or return ""
+    let sb = StrBuilder()
+    for p in parts {
+        if let some(t) = jsonx.get_str(p, "text") {
+            sb.push(t)
+        }
+    }
+    return sb.to_str()
+}
+
+fn message_text_of(item: json.Value) -> str {
+    let parts = jsonx.get_list(item, "content") or return ""
+    let sb = StrBuilder()
+    for p in parts {
+        let kind = jsonx.get_str(p, "type") or ""
+        if kind == "output_text" || kind == "text" {
+            if let some(t) = jsonx.get_str(p, "text") {
+                sb.push(t)
+            }
+        }
+    }
+    return sb.to_str()
+}
+
+/// Incremental parser for the Responses API SSE stream (`response.*` events).
+pub class Parser {
+    model: str
+    on_event: fn(types.StreamEvent)
+    text: StrBuilder
+    thinking: StrBuilder
+    calls: Map[int, CallAcc]
+    reasons: Map[int, ReasonAcc]
+    item_to_idx: Map[str, int]
+    status: str = ""
+    incomplete_reason: str = ""
+    usage: types.Usage = types.Usage {}
+    /// Makes the ids invented for calls without one differ from stream to stream.
+    nonce: str = "{rand.int(0, 16777215):06x}"
+}
+
+impl Parser {
+    /// A parser that reports `model` (as `provider/model`) in the final message.
+    pub fn new(model: str, on_event: fn(types.StreamEvent)) -> Parser {
+        return Parser {
+            model: model,
+            on_event: on_event,
+            text: StrBuilder(),
+            thinking: StrBuilder(),
+            calls: Map[int, CallAcc](),
+            reasons: Map[int, ReasonAcc](),
+            item_to_idx: Map[str, int](),
+        }
+    }
+
+    fn emit(self, ev: types.StreamEvent) {
+        self.on_event(ev)
+    }
+
+    fn call_id(self, a: CallAcc, index: int) -> str {
+        return if a.id.is_empty() { "call_{self.nonce}_{index}" } else { a.id }
+    }
+
+    fn ensure_call(self, idx: int) -> CallAcc {
+        if let some(a) = self.calls.get(idx) {
+            return a
+        }
+        let a = CallAcc { args: StrBuilder() }
+        self.calls[idx] = a
+        return a
+    }
+
+    fn ensure_reason(self, idx: int) -> ReasonAcc {
+        if let some(r) = self.reasons.get(idx) {
+            return r
+        }
+        let r = ReasonAcc { text: StrBuilder() }
+        self.reasons[idx] = r
+        return r
+    }
+
+    fn index_of(self, v: json.Value) -> int {
+        if let some(i) = jsonx.get_int(v, "output_index") {
+            return i
+        }
+        if let some(item_id) = jsonx.get_str(v, "item_id") {
+            if let some(i) = self.item_to_idx.get(item_id) {
+                return i
+            }
+        }
+        return 0
+    }
+
+    fn start_call_if_ready(self, acc: CallAcc, idx: int) {
+        if !acc.started && !acc.name.is_empty() {
+            acc.started = true
+            self.emit(
+                types.StreamEvent.ToolCallStart(
+                    index: idx,
+                    id: self.call_id(acc, idx),
+                    name: acc.name,
+                ),
+            )
+        }
+    }
+
+    fn apply_error(self, err_obj: json.Value) -> Result[bool] {
+        let msg = jsonx.get_str(err_obj, "message")
+            or (err_obj.as_str() or err_obj.to_json() or "stream error")
+        let code = jsonx.get_str(err_obj, "code") or (jsonx.get_str(err_obj, "type") or "")
+        return err(errors.from_stream(msg, code))
+    }
+
+    fn record_item_added(self, idx: int, item: json.Value) {
+        let item_id = jsonx.get_str(item, "id") or ""
+        if !item_id.is_empty() {
+            self.item_to_idx[item_id] = idx
+        }
+        match jsonx.get_str(item, "type") or "" {
+            "function_call" => {
+                let acc = self.ensure_call(idx)
+                let cid = jsonx.get_str(item, "call_id") or item_id
+                if !cid.is_empty() {
+                    acc.id = cid
+                }
+                if let some(n) = jsonx.get_str(item, "name") {
+                    if !n.is_empty() {
+                        acc.name = n
+                    }
+                }
+                self.start_call_if_ready(acc, idx)
+                if let some(a) = jsonx.get_str(item, "arguments") {
+                    if !a.is_empty() && acc.args.to_str().is_empty() {
+                        acc.args.push(a)
+                        self.emit(types.StreamEvent.ToolCallDelta(index: idx, arguments: a))
+                    }
+                }
+            }
+            "reasoning" => {
+                let r = self.ensure_reason(idx)
+                if !item_id.is_empty() {
+                    r.id = item_id
+                }
+                if let some(enc) = jsonx.get_str(item, "encrypted_content") {
+                    if !enc.is_empty() {
+                        r.encrypted = enc
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn record_item_done(self, idx: int, item: json.Value) {
+        let item_id = jsonx.get_str(item, "id") or ""
+        if !item_id.is_empty() {
+            self.item_to_idx[item_id] = idx
+        }
+        match jsonx.get_str(item, "type") or "" {
+            "function_call" => {
+                let acc = self.ensure_call(idx)
+                let cid = jsonx.get_str(item, "call_id") or item_id
+                if !cid.is_empty() && acc.id.is_empty() {
+                    acc.id = cid
+                }
+                if let some(n) = jsonx.get_str(item, "name") {
+                    if !n.is_empty() && acc.name.is_empty() {
+                        acc.name = n
+                    }
+                }
+                self.start_call_if_ready(acc, idx)
+                if let some(a) = jsonx.get_str(item, "arguments") {
+                    if !a.is_empty() && acc.args.to_str().is_empty() {
+                        acc.args.push(a)
+                        self.emit(types.StreamEvent.ToolCallDelta(index: idx, arguments: a))
+                    }
+                }
+            }
+            "reasoning" => {
+                let r = self.ensure_reason(idx)
+                if !item_id.is_empty() {
+                    r.id = item_id
+                }
+                if let some(enc) = jsonx.get_str(item, "encrypted_content") {
+                    if !enc.is_empty() {
+                        r.encrypted = enc
+                    }
+                }
+                if r.text.to_str().is_empty() {
+                    let s = summary_text_of(item)
+                    if !s.is_empty() {
+                        r.text.push(s)
+                        if self.thinking.to_str().is_empty() {
+                            self.thinking.push(s)
+                        }
+                    }
+                }
+            }
+            "message" => {
+                if self.text.to_str().is_empty() {
+                    let t = message_text_of(item)
+                    if !t.is_empty() {
+                        self.text.push(t)
+                        self.emit(types.StreamEvent.TextDelta(text: t))
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn apply_response(self, resp: json.Value) {
+        if let some(st) = jsonx.get_str(resp, "status") {
+            if !st.is_empty() {
+                self.status = st
+            }
+        }
+        if let some(inc) = resp.get("incomplete_details") {
+            if let some(reason) = jsonx.get_str(inc, "reason") {
+                if !reason.is_empty() {
+                    self.incomplete_reason = reason
+                }
+            }
+        }
+        if let some(u) = resp.get("usage") {
+            if u.kind() == "map" {
+                self.usage = parse_usage(u)
+            }
+        }
+        for (i, item) in (jsonx.get_list(resp, "output") or []).iter().enumerate() {
+            self.record_item_done(i, item)
+        }
+    }
+
+    /// Handles one SSE event. `ok(true)` means the stream is finished (`response.completed` /
+    /// `response.incomplete` / `[DONE]`).
+    pub fn handle(self, ev: sse.SseEvent) -> Result[bool] {
+        let data = ev.data.trim()
+        if data.is_empty() {
+            return ok(false)
+        }
+        if data == "[DONE]" {
+            return ok(true)
+        }
+        let v = json.parse(data) or |e| {
+            return err(errors.from_stream("malformed stream chunk: {e}", ""))
+        }
+        let kind = if ev.event.is_empty() { jsonx.get_str(v, "type") or "" } else { ev.event }
+        match kind {
+            "error" => {
+                let err_obj = v.get("error") or v
+                return self.apply_error(err_obj)
+            }
+            "response.failed" => {
+                let resp = v.get("response") or v
+                if let some(u) = resp.get("usage") {
+                    if u.kind() == "map" {
+                        self.usage = parse_usage(u)
+                    }
+                }
+                self.status = "failed"
+                let err_obj = resp.get("error") or (v.get("error") or resp)
+                return self.apply_error(err_obj)
+            }
+            "response.output_item.added" => {
+                if let some(item) = v.get("item") {
+                    self.record_item_added(self.index_of(v), item)
+                }
+            }
+            "response.output_text.delta" => {
+                if let some(t) = jsonx.get_str(v, "delta") {
+                    if !t.is_empty() {
+                        self.text.push(t)
+                        self.emit(types.StreamEvent.TextDelta(text: t))
+                    }
+                }
+            }
+            "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" | "response.reasoning.delta" => {
+                if let some(t) = jsonx.get_str(v, "delta") {
+                    if !t.is_empty() {
+                        self.thinking.push(t)
+                        let idx = self.index_of(v)
+                        if let some(r) = self.reasons.get(idx) {
+                            r.text.push(t)
+                        }
+                        self.emit(types.StreamEvent.ThinkingDelta(text: t))
+                    }
+                }
+            }
+            "response.function_call_arguments.delta" => {
+                if let some(a) = jsonx.get_str(v, "delta") {
+                    if !a.is_empty() {
+                        let idx = self.index_of(v)
+                        let acc = self.ensure_call(idx)
+                        acc.args.push(a)
+                        self.emit(types.StreamEvent.ToolCallDelta(index: idx, arguments: a))
+                    }
+                }
+            }
+            "response.function_call_arguments.done" => {
+                let idx = self.index_of(v)
+                let acc = self.ensure_call(idx)
+                if let some(n) = jsonx.get_str(v, "name") {
+                    if !n.is_empty() && acc.name.is_empty() {
+                        acc.name = n
+                    }
+                }
+                self.start_call_if_ready(acc, idx)
+                if let some(a) = jsonx.get_str(v, "arguments") {
+                    if !a.is_empty() && acc.args.to_str().is_empty() {
+                        acc.args.push(a)
+                        self.emit(types.StreamEvent.ToolCallDelta(index: idx, arguments: a))
+                    }
+                }
+            }
+            "response.output_item.done" => {
+                if let some(item) = v.get("item") {
+                    self.record_item_done(self.index_of(v), item)
+                }
+            }
+            "response.completed" | "response.incomplete" => {
+                let resp = v.get("response") or v
+                if kind == "response.incomplete" {
+                    self.status = "incomplete"
+                }
+                self.apply_response(resp)
+                return ok(true)
+            }
+            _ => {}
+        }
+        return ok(false)
+    }
+
+    /// The assembled assistant message (call after the stream ended).
+    pub fn assemble(self) -> types.AssistantMessage {
+        let keys = self.calls.keys()
+        keys.sort()
+        let calls = List[types.ToolCall](capacity: keys.len())
+        for k in keys {
+            let a = self.calls[k]
+            let args = a.args.to_str()
+            calls.push(
+                types.ToolCall {
+                    id: self.call_id(a, k),
+                    name: a.name,
+                    arguments: if args.is_empty() { "{{}}" } else { args },
+                },
+            )
+        }
+        let rkeys = self.reasons.keys()
+        rkeys.sort()
+        let blocks: List[types.ThinkingBlock] = []
+        for k in rkeys {
+            let r = self.reasons[k]
+            if !r.encrypted.is_empty() {
+                blocks.push(
+                    types.ThinkingBlock {
+                        text: r.text.to_str(),
+                        signature: r.encrypted,
+                        id: r.id,
+                    },
+                )
+            }
+        }
+        let stop = if self.incomplete_reason == "content_filter" || self.status == "failed" {
+            types.StopReason.Error
+        } else if self.status == "incomplete" || self.incomplete_reason == "max_output_tokens" {
+            types.StopReason.Length
+        } else if !calls.is_empty() {
+            types.StopReason.ToolUse
+        } else {
+            types.StopReason.Stop
+        }
+        return types.AssistantMessage {
+            text: self.text.to_str(),
+            thinking: self.thinking.to_str(),
+            thinking_blocks: blocks,
+            tool_calls: calls,
+            stop: stop,
+            usage: self.usage,
+            model: self.model,
+        }
+    }
+}
+
+impl parser.StreamParser for Parser {
+    fn feed(self, ev: sse.SseEvent) -> Result[bool] => self.handle(ev)
+
+    fn finish(self) -> types.AssistantMessage => self.assemble()
+}

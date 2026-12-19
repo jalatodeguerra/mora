@@ -1,0 +1,302 @@
+import json
+import ai.request
+import ai.sse
+import ai.types
+import ai.wire_responses
+import util.jsonx
+
+fn feed_text(p: wire_responses.Parser, raw: str) -> Result[bool] {
+    let d = sse.SseDecoder.new()
+    let mut done = false
+    for line in raw.split("\n") {
+        if let some(ev) = d.feed(line) {
+            if p.feed(ev)? {
+                done = true
+            }
+        }
+    }
+    return ok(done)
+}
+
+fn png(name: str) -> types.Image {
+    return types.Image { media_type: "image/png", data: "QUJD", name: name }
+}
+
+fn sample_request(effort: str = "default") -> request.Request {
+    return request.Request {
+        model: types.ModelRef { provider: "openai", model: "gpt-5" },
+        system: "You are mora.",
+        messages: [
+            types.Message.user("list files"),
+            types.Message.Assistant(
+                msg: types.AssistantMessage {
+                    text: "ok",
+                    thinking: "sum",
+                    thinking_blocks: [
+                        types.ThinkingBlock { text: "sum", signature: "enc_abc", id: "rs_1" },
+                    ],
+                    tool_calls: [
+                        types.ToolCall { id: "c1", name: "ls", arguments: r#"{"path":"."}"# },
+                    ],
+                    model: "openai/gpt-5",
+                },
+            ),
+            types.Message.ToolResult(
+                call_id: "c1",
+                name: "ls",
+                content: "a\nb",
+                is_error: false,
+                images: [],
+            ),
+            types.Message.ToolResult(
+                call_id: "c2",
+                name: "read",
+                content: "missing",
+                is_error: true,
+                images: [],
+            ),
+        ],
+        tools: [
+            types.ToolDef { name: "zed", description: "z", input_schema: jsonx.empty_obj() },
+            types.ToolDef { name: "alpha", description: "a", input_schema: jsonx.empty_obj() },
+        ],
+        max_tokens: some(1000),
+        session_id: "sess-1",
+        effort: effort,
+    }
+}
+
+test "responses request: flat sorted tools, stateless, instructions, cache key, reasoning and byte-stable" {
+    let raw = wire_responses.build_request(sample_request("high"))
+    assert_eq(raw, wire_responses.build_request(sample_request("high")))
+    let body = json.parse(raw).expect("valid json")
+    assert_eq(jsonx.get_str(body, "model"), some("gpt-5"))
+    assert_eq(jsonx.get_bool(body, "stream"), some(true))
+    assert_eq(jsonx.get_bool(body, "store"), some(false))
+    assert_eq(jsonx.get_str(body, "instructions"), some("You are mora."))
+    assert_eq(jsonx.get_int(body, "max_output_tokens"), some(1000))
+    assert_eq(jsonx.get_str(body, "prompt_cache_key"), some("sess-1"))
+    let reasoning = body.get("reasoning").expect("reasoning")
+    assert_eq(jsonx.get_str(reasoning, "effort"), some("high"))
+    assert(reasoning.get("summary").is_none())
+    assert_eq(
+        jsonx.get_list(body, "include").expect("include").map(fn(v) => v.as_str() or ""),
+        ["reasoning.encrypted_content"],
+    )
+    let tools = jsonx.get_list(body, "tools").expect("tools")
+    assert_eq(tools.len(), 2)
+    assert_eq(jsonx.get_str(tools[0], "type"), some("function"))
+    assert_eq(jsonx.get_str(tools[0], "name"), some("alpha"))
+    assert(tools[0].get("function").is_none())
+
+    let input = jsonx.get_list(body, "input").expect("input")
+    assert_eq(input.len(), 6)
+    assert_eq(jsonx.get_str(input[0], "role"), some("user"))
+    assert_eq(jsonx.get_str(input[1], "type"), some("reasoning"))
+    assert_eq(jsonx.get_str(input[1], "id"), some("rs_1"))
+    assert_eq(jsonx.get_str(input[1], "encrypted_content"), some("enc_abc"))
+    assert_eq(jsonx.get_str(input[2], "type"), some("message"))
+    assert_eq(jsonx.get_str(input[2], "role"), some("assistant"))
+    assert_eq(
+        jsonx.get_str(jsonx.get_list(input[2], "content").expect("content")[0], "type"),
+        some("output_text"),
+    )
+    assert_eq(jsonx.get_str(input[3], "type"), some("function_call"))
+    assert_eq(jsonx.get_str(input[3], "call_id"), some("c1"))
+    assert_eq(jsonx.get_str(input[4], "type"), some("function_call_output"))
+    assert_eq(jsonx.get_str(input[4], "output"), some("a\nb"))
+    assert_eq(jsonx.get_str(input[5], "output"), some("Error: missing"))
+
+    // default omits reasoning but keeps include; off sends effort="none", omits include, and skips replay
+    let def_body = json.parse(wire_responses.build_request(sample_request("default"))).expect("json")
+    assert(def_body.get("reasoning").is_none())
+    assert(def_body.get("include").is_some())
+    let off_body = json.parse(wire_responses.build_request(sample_request("off"))).expect("json")
+    assert_eq(jsonx.get_str(off_body.get("reasoning").expect("reasoning"), "effort"), some("none"))
+    assert(off_body.get("include").is_none())
+    let off_in = jsonx.get_list(off_body, "input").expect("input")
+    assert(off_in.all(fn(it) => (jsonx.get_str(it, "type") or "") != "reasoning"))
+}
+
+test "responses request: images in user message and flushed after tool results" {
+    let req = request.Request {
+        model: types.ModelRef { provider: "openai", model: "gpt-5" },
+        system: "",
+        messages: [
+            types.Message.user_with("look", [png("u.png")]),
+            types.Message.Assistant(
+                msg: types.AssistantMessage {
+                    tool_calls: [types.ToolCall { id: "c1", name: "read", arguments: "{{}}" }],
+                    model: "openai/gpt-5",
+                },
+            ),
+            types.Message.ToolResult(
+                call_id: "c1",
+                name: "read",
+                content: "ok",
+                is_error: false,
+                images: [png("t.png")],
+            ),
+            types.Message.user("next"),
+        ],
+    }
+    let body = json.parse(wire_responses.build_request(req)).expect("json")
+    assert(body.get("instructions").is_none())
+    let input = jsonx.get_list(body, "input").expect("input")
+    assert_eq(input.len(), 5)
+    let u_parts = jsonx.get_list(input[0], "content").expect("parts")
+    assert_eq(jsonx.get_str(u_parts[0], "type"), some("input_text"))
+    assert_eq(jsonx.get_str(u_parts[1], "type"), some("input_image"))
+    assert_eq(jsonx.get_str(u_parts[1], "image_url"), some("data:image/png;base64,QUJD"))
+    let flushed = jsonx.get_list(input[3], "content").expect("flushed")
+    assert_eq(jsonx.get_str(input[3], "role"), some("user"))
+    assert(jsonx.get_str(flushed[0], "text").expect("label").contains("tool call c1 (read)"))
+    assert_eq(jsonx.get_str(flushed[1], "type"), some("input_image"))
+}
+
+test "responses request: encrypted reasoning replays only for same model and non-empty signature" {
+    let req = request.Request {
+        model: types.ModelRef { provider: "openai", model: "gpt-5" },
+        system: "",
+        messages: [
+            types.Message.Assistant(
+                msg: types.AssistantMessage {
+                    text: "a",
+                    thinking_blocks: [
+                        types.ThinkingBlock { text: "no sig", signature: "", id: "rs_empty" },
+                        types.ThinkingBlock { text: "other", signature: "enc_o", id: "rs_other" },
+                    ],
+                    model: "opencode-go/grok-4.7",
+                },
+            ),
+            types.Message.Assistant(
+                msg: types.AssistantMessage {
+                    text: "b",
+                    thinking_blocks: [
+                        types.ThinkingBlock { text: "no sig", signature: "", id: "rs_none" },
+                        types.ThinkingBlock { text: "kept", signature: "enc_ok", id: "rs_ok" },
+                    ],
+                    model: "openai/gpt-5",
+                },
+            ),
+        ],
+    }
+    let input = jsonx.get_list(json.parse(wire_responses.build_request(req)).expect("json"), "input")
+        .expect("input")
+    let rs = input.filter(fn(it) => (jsonx.get_str(it, "type") or "") == "reasoning")
+    assert_eq(rs.len(), 1)
+    assert_eq(jsonx.get_str(rs[0], "id"), some("rs_ok"))
+    assert_eq(jsonx.get_str(rs[0], "encrypted_content"), some("enc_ok"))
+}
+
+test "responses stream: text deltas and completed usage" {
+    let events: List[types.StreamEvent] = []
+    let p = wire_responses.Parser.new("openai/gpt-5", fn(e) { events.push(e) })
+    let raw = "event: response.output_text.delta\n" +
+        r#"data: {"type":"response.output_text.delta","output_index":0,"delta":"Hel"}"# +
+        "\n\n" +
+        "event: response.output_text.delta\n" +
+        r#"data: {"type":"response.output_text.delta","output_index":0,"delta":"lo"}"# +
+        "\n\n" +
+        "event: response.completed\n" +
+        r#"data: {"type":"response.completed","response":{"status":"completed","output":[],"usage":{"input_tokens":100,"output_tokens":12,"input_tokens_details":{"cached_tokens":40},"cost":0.02}}}"# +
+        "\n\n"
+    assert_eq(feed_text(p, raw).expect("ok"), true)
+    let m = p.assemble()
+    assert_eq(m.text, "Hello")
+    assert_eq(m.stop, types.StopReason.Stop)
+    assert_eq(m.usage, types.Usage { input: 60, output: 12, cache_read: 40, cache_write: 0, cost: 0.02 })
+    assert_eq(events.len(), 2)
+}
+
+test "responses stream: parallel function calls and reasoning round-trip" {
+    let events: List[types.StreamEvent] = []
+    let p = wire_responses.Parser.new("openai/gpt-5", fn(e) { events.push(e) })
+    let raw = r#"data: {"type":"response.output_item.added","output_index":0,"item":{"id":"rs_9","type":"reasoning"}}"# +
+        "\n\n" +
+        r#"data: {"type":"response.reasoning_summary_text.delta","output_index":0,"item_id":"rs_9","delta":"Plan "}"# +
+        "\n\n" +
+        r#"data: {"type":"response.output_item.done","output_index":0,"item":{"id":"rs_9","type":"reasoning","encrypted_content":"enc_9","summary":[{"type":"summary_text","text":"Plan "}]}}"# +
+        "\n\n" +
+        r#"data: {"type":"response.output_item.added","output_index":1,"item":{"id":"fc_1","call_id":"call_a","type":"function_call","name":"read"}}"# +
+        "\n\n" +
+        r#"data: {"type":"response.function_call_arguments.delta","output_index":1,"item_id":"fc_1","delta":"{\"p\":"}"# +
+        "\n\n" +
+        r#"data: {"type":"response.output_item.added","output_index":2,"item":{"id":"fc_2","call_id":"call_b","type":"function_call","name":"ls"}}"# +
+        "\n\n" +
+        r#"data: {"type":"response.function_call_arguments.delta","item_id":"fc_1","delta":"\"x\"}"}"# +
+        "\n\n" +
+        r#"data: {"type":"response.output_item.done","output_index":2,"item":{"id":"fc_2","call_id":"call_b","type":"function_call","name":"ls","arguments":"{}"}}"# +
+        "\n\n" +
+        r#"data: {"type":"response.completed","response":{"status":"completed","output":[]}}"# +
+        "\n\n"
+    assert_eq(feed_text(p, raw).expect("ok"), true)
+    let m = p.assemble()
+    assert_eq(m.stop, types.StopReason.ToolUse)
+    assert_eq(m.thinking, "Plan ")
+    assert_eq(
+        m.thinking_blocks,
+        [types.ThinkingBlock { text: "Plan ", signature: "enc_9", id: "rs_9" }],
+    )
+    assert_eq(
+        m.tool_calls,
+        [
+            types.ToolCall { id: "call_a", name: "read", arguments: r#"{"p":"x"}"# },
+            types.ToolCall { id: "call_b", name: "ls", arguments: "{{}}" },
+        ],
+    )
+    // round-trip into next request replays rs_9 with encrypted_content
+    let next = request.Request {
+        model: types.ModelRef { provider: "openai", model: "gpt-5" },
+        system: "",
+        messages: [types.Message.Assistant(msg: m)],
+    }
+    let next_in = jsonx.get_list(json.parse(wire_responses.build_request(next)).expect("json"), "input")
+        .expect("input")
+    assert_eq(jsonx.get_str(next_in[0], "type"), some("reasoning"))
+    assert_eq(jsonx.get_str(next_in[0], "id"), some("rs_9"))
+    assert_eq(jsonx.get_str(next_in[0], "encrypted_content"), some("enc_9"))
+}
+
+test "responses stream: fallback from arguments.done and completed output" {
+    let events: List[types.StreamEvent] = []
+    let p = wire_responses.Parser.new("openai/gpt-5", fn(e) { events.push(e) })
+    let raw = r#"data: {"type":"response.function_call_arguments.done","output_index":0,"name":"ls","arguments":"{\"d\":\".\"}"}"# +
+        "\n\n" +
+        r#"data: {"type":"response.completed","response":{"status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Done."}]}]}}"# +
+        "\n\n"
+    assert_eq(feed_text(p, raw).expect("ok"), true)
+    let m = p.assemble()
+    assert_eq(m.text, "Done.")
+    assert_eq(m.tool_calls.len(), 1)
+    assert_eq(m.tool_calls[0].name, "ls")
+    assert_eq(m.tool_calls[0].arguments, r#"{"d":"."}"#)
+    assert_eq(m.stop, types.StopReason.ToolUse)
+}
+
+test "responses stream: incomplete, failed, error and malformed chunks" {
+    let p1 = wire_responses.Parser.new("openai/gpt-5", fn(e) {})
+    let inc = r#"data: {"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"}}}"# +
+        "\n\n"
+    assert_eq(feed_text(p1, inc).expect("ok"), true)
+    assert_eq(p1.assemble().stop, types.StopReason.Length)
+
+    let p2 = wire_responses.Parser.new("openai/gpt-5", fn(e) {})
+    let cf = r#"data: {"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"content_filter"}}}"# +
+        "\n\n"
+    assert_eq(feed_text(p2, cf).expect("ok"), true)
+    assert_eq(p2.assemble().stop, types.StopReason.Error)
+
+    let p3 = wire_responses.Parser.new("openai/gpt-5", fn(e) {})
+    let fail = r#"data: {"type":"response.failed","response":{"status":"failed","error":{"code":"server_error","message":"boom"}}}"# +
+        "\n\n"
+    assert(feed_text(p3, fail).is_err())
+
+    let p4 = wire_responses.Parser.new("openai/gpt-5", fn(e) {})
+    let e = r#"data: {"type":"error","error":{"type":"invalid_request_error","message":"bad"}}"# +
+        "\n\n"
+    assert(feed_text(p4, e).is_err())
+
+    let p5 = wire_responses.Parser.new("openai/gpt-5", fn(e) {})
+    assert(feed_text(p5, "data: {{bad\n\n").is_err())
+}

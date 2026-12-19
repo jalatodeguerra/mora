@@ -23,22 +23,25 @@ pub const USER_AGENT = "mora/0.1.0"
 pub enum Wire {
     OpenAi
     Anthropic
+    Responses
 }
 
 impl Wire {
-    /// `openai` or `anthropic`.
+    /// `openai`, `anthropic` or `responses`.
     pub fn to_str(self) -> str {
         return match self {
             OpenAi    => "openai"
             Anthropic => "anthropic"
+            Responses => "responses"
         }
     }
 
-    /// Parses `openai` / `anthropic` (also `openai-compatible`, `messages`, ...).
+    /// Parses `openai` / `anthropic` / `responses` (also `openai-compatible`, `messages`, ...).
     pub fn parse(s: str) -> Wire? {
         return match s.to_lower() {
             "openai" | "openai-compatible" | "chat" | "chat-completions" => some(Wire.OpenAi)
             "anthropic" | "anthropic-compatible" | "messages"            => some(Wire.Anthropic)
+            "responses" | "openai-responses"                             => some(Wire.Responses)
             _                                                            => none
         }
     }
@@ -197,9 +200,17 @@ pub fn anthropic() -> ProviderSpec {
     }
 }
 
-/// OpenAI Chat Completions API (direct API key).
+/// OpenAI API (direct API key; defaults to the Responses wire).
 pub fn openai() -> ProviderSpec {
-    return openai_provider("openai", "https://api.openai.com/v1", ["OPENAI_API_KEY"], ["openai"])
+    return ProviderSpec {
+        id: "openai",
+        openai_base: "https://api.openai.com/v1",
+        models_url: "https://api.openai.com/v1/models",
+        key_envs: ["OPENAI_API_KEY"],
+        opencode_auth_ids: ["openai"],
+        headers: {"User-Agent": USER_AGENT},
+        default_wire: Wire.Responses,
+    }
 }
 
 /// Google Gemini via its OpenAI-compatible endpoint.
@@ -538,7 +549,7 @@ pub fn builtin() -> List[ProviderSpec] {
 
 fn trim_slashes(s: str) -> str => s.trim().trim_end_matches("/")
 
-/// A generic provider for an OpenAI-compatible or Anthropic-compatible endpoint.
+/// A generic provider for an OpenAI-compatible, Responses, or Anthropic-compatible endpoint.
 /// `key_env` may be empty for servers that need no key.
 pub fn custom(id: str, wire: Wire, base_url: str, key_env: str = "") -> ProviderSpec {
     let base = trim_slashes(base_url)
@@ -550,6 +561,19 @@ pub fn custom(id: str, wire: Wire, base_url: str, key_env: str = "") -> Provider
             models_url: "{base}/models",
             key_envs: envs,
             headers: {"User-Agent": USER_AGENT},
+            requires_key: !key_env.is_empty(),
+        }
+        Responses => ProviderSpec {
+            id: id,
+            openai_base: base,
+            models_url: if base.ends_with("/responses") {
+                "{base[0..base.len() - 10]}/models"
+            } else {
+                "{base}/models"
+            },
+            key_envs: envs,
+            headers: {"User-Agent": USER_AGENT},
+            default_wire: Wire.Responses,
             requires_key: !key_env.is_empty(),
         }
         Anthropic => ProviderSpec {
@@ -819,8 +843,8 @@ pub fn key_source(spec: ProviderSpec) -> KeySource {
     return key_source_in(spec, fn(n) => os.env(n), platform.user_home(), "")
 }
 
-/// Chooses the wire for a model. Order: the catalog's `supported_endpoints` (when it names
-/// exactly one wire the provider can speak), then the `claude` naming rule, then the default.
+/// Chooses the wire for a model. Order: the catalog's `supported_endpoints` (or `api` map),
+/// then the `claude` naming rule, then the provider default.
 pub fn pick_wire(spec: ProviderSpec, model: str, catalog: List[ModelInfo]) -> Wire {
     for m in catalog {
         if m.id != model || m.endpoints.is_empty() {
@@ -828,11 +852,21 @@ pub fn pick_wire(spec: ProviderSpec, model: str, catalog: List[ModelInfo]) -> Wi
         }
         let chat = m.endpoints.any(fn(e) => e.ends_with("/chat/completions"))
         let msgs = m.endpoints.any(fn(e) => e.ends_with("/messages"))
-        if msgs && !chat && !spec.anthropic_base.is_empty() {
+        let resp = m.endpoints.any(fn(e) => e.ends_with("/responses"))
+        if msgs && !chat && !resp && !spec.anthropic_base.is_empty() {
             return Wire.Anthropic
+        }
+        if resp && !chat && !msgs && !spec.openai_base.is_empty() {
+            return Wire.Responses
         }
         if chat && !spec.openai_base.is_empty() {
             return Wire.OpenAi
+        }
+        if msgs && !spec.anthropic_base.is_empty() {
+            return Wire.Anthropic
+        }
+        if resp && !spec.openai_base.is_empty() {
+            return Wire.Responses
         }
     }
     if spec.claude_on_anthropic
@@ -842,6 +876,9 @@ pub fn pick_wire(spec: ProviderSpec, model: str, catalog: List[ModelInfo]) -> Wi
     }
     if spec.default_wire == Wire.Anthropic && !spec.anthropic_base.is_empty() {
         return Wire.Anthropic
+    }
+    if spec.default_wire == Wire.Responses && !spec.openai_base.is_empty() {
+        return Wire.Responses
     }
     if spec.openai_base.is_empty() && !spec.anthropic_base.is_empty() {
         return Wire.Anthropic
@@ -855,6 +892,10 @@ pub fn endpoint_url(spec: ProviderSpec, wire: Wire) -> str {
         OpenAi => {
             let b = trim_slashes(spec.openai_base)
             if b.ends_with("/chat/completions") { b } else { "{b}/chat/completions" }
+        }
+        Responses => {
+            let b = trim_slashes(spec.openai_base)
+            if b.ends_with("/responses") { b } else { "{b}/responses" }
         }
         Anthropic => {
             let b = trim_slashes(spec.anthropic_base)
@@ -895,6 +936,12 @@ pub fn routing_id(session_id: str, override: str?) -> str {
     }
     return session_id
 }
+
+/// `routing_id` using `$MORA_SESSION_HEADER` from the process environment.
+pub fn effective_routing_id(session_id: str) -> str => routing_id(
+    session_id,
+    os.env(SESSION_OVERRIDE_ENV),
+)
 
 /// Request headers: provider defaults, content negotiation, auth, and the session header
 /// (`$MORA_SESSION_HEADER` wins over `session_id`).

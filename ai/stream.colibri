@@ -10,6 +10,7 @@ import ai.thinking
 import ai.types
 import ai.wire_anthropic
 import ai.wire_openai
+import ai.wire_responses
 import util.abort
 
 /// Seconds a stream may stay silent before it counts as a (retryable) timeout.
@@ -89,10 +90,12 @@ pub fn prepare(reg: providers.Registry, req: request.Request) -> Result[Prepared
             },
         )
     }
-    let r = request.Request { cache_control: spec.explicit_cache, ..req }
+    let sid = if spec.local { "" } else { providers.effective_routing_id(req.session_id) }
+    let r = request.Request { cache_control: spec.explicit_cache, session_id: sid, ..req }
     let body = match wire {
         OpenAi    => wire_openai.build_request(r)
         Anthropic => wire_anthropic.build_request(r)
+        Responses => wire_responses.build_request(r)
     }
     let alts: List[Alt] = []
     for (i, k) in keys.enumerate() {
@@ -127,6 +130,7 @@ fn make_parser(
     return match wire {
         OpenAi    => wire_openai.Parser.new(model, on_event)
         Anthropic => wire_anthropic.Parser.new(model, on_event)
+        Responses => wire_responses.Parser.new(model, on_event)
     }
 }
 

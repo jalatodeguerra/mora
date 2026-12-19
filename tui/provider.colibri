@@ -177,7 +177,7 @@ impl Form {
     pub fn prompt(self) -> str {
         return match self.step {
             Id      => "provider id (letters, digits, - _)"
-            Wire    => "wire: openai or anthropic"
+            Wire    => "wire: openai, anthropic or responses"
             BaseUrl => "base URL (http:// or https://, e.g. http://localhost:11434/v1)"
             KeyEnv  => "API key, or $ENV_VAR to read one from the environment; hidden as typed (empty: none)"
             Model   => "default model id (optional, Enter to skip)"
@@ -189,7 +189,7 @@ impl Form {
     pub fn placeholder(self) -> str {
         return match self.step {
             Id      => "provider id"
-            Wire    => "openai or anthropic"
+            Wire    => "openai, anthropic or responses"
             BaseUrl => "base URL"
             KeyEnv  => "API key or $VAR name, or empty"
             Model   => "model id, or empty"
@@ -221,7 +221,7 @@ impl Form {
             }
             Wire => {
                 let w = providers.Wire.parse(t) or {
-                    return some("the wire is `openai` or `anthropic`")
+                    return some("the wire is `openai`, `anthropic` or `responses`")
                 }
                 self.wire = w
                 self.step = Step.BaseUrl
@@ -297,14 +297,17 @@ pub fn short_url(url: str, max: int) -> str {
     return "{gs[0..max - 1].join("")}…"
 }
 
-/// `openai`, `anthropic` or `openai+anthropic`.
+/// `openai`, `anthropic`, `responses` or `openai+anthropic`.
 pub fn wires_of(spec: providers.ProviderSpec) -> str {
     let a = !spec.openai_base.is_empty()
     let b = !spec.anthropic_base.is_empty()
     if a && b {
         return "openai+anthropic"
     }
-    return if b { "anthropic" } else { "openai" }
+    if b {
+        return "anthropic"
+    }
+    return if spec.default_wire == providers.Wire.Responses { "responses" } else { "openai" }
 }
 
 /// What a provider row says about the key: `key from $X_API_KEY`, `key saved in mora`, `key from
@@ -647,6 +650,7 @@ test "provider rows show the key state, id, wire and short url" {
     assert(by["openrouter"].desc.starts_with("no key"))
     assert(by["opencode"].desc.contains("openai+anthropic"))
     assert(by["anthropic"].desc.contains("anthropic"))
+    assert(by["openai"].desc.contains("responses"))
     assert(by["openai"].desc.contains("api.openai.com/v1"))
     assert(by["gemini"].desc.contains("generativelanguage.googleapis.com"))
     // the real registry lookup does not fail either

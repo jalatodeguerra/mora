@@ -154,18 +154,21 @@ pub struct ToolCall {
     pub arguments: str
 }
 
-/// One signed thinking block of the Anthropic wire. Sent back unmodified before the tool calls
-/// of the same message (extended thinking with tools requires it).
+/// One signed thinking block (Anthropic) or encrypted reasoning item (OpenAI Responses).
+/// Sent back unmodified before the tool calls of the same message (required for extended thinking
+/// with tools and stateless multi-turn reasoning).
 pub struct ThinkingBlock {
     pub text: str
     pub signature: str
+    /// Optional provider item id (e.g. `rs_...` on the Responses wire); empty for Anthropic.
+    pub id: str = ""
 }
 
 /// What the assistant produced in one model call.
 pub struct AssistantMessage {
     pub text: str = ""
     pub thinking: str = ""
-    /// The thinking blocks with their signatures (only the Anthropic wire has them).
+    /// Signed thinking blocks (Anthropic) or encrypted reasoning items (OpenAI Responses).
     pub thinking_blocks: List[ThinkingBlock] = []
     pub tool_calls: List[ToolCall] = []
     pub stop: StopReason = StopReason.Stop
@@ -292,6 +295,9 @@ impl Message {
                         let bo = jsonx.obj()
                         bo.str("text", b.text)
                         bo.str("signature", b.signature)
+                        if !b.id.is_empty() {
+                            bo.str("id", b.id)
+                        }
                         bs.push(bo.build())
                     }
                     o.list("thinking_blocks", bs)
@@ -357,6 +363,7 @@ impl Message {
                         ThinkingBlock {
                             text: jsonx.get_str(b, "text") or "",
                             signature: jsonx.get_str(b, "signature") or "",
+                            id: jsonx.get_str(b, "id") or "",
                         },
                     )
                 }
@@ -421,6 +428,19 @@ test "messages round trip through JSON" {
         images: [],
     )
     assert_eq(Message.from_value(r.to_value()).expect("decodes"), r)
+    // ThinkingBlock.id is omitted when empty and round-trips when set
+    let raw_msg = m.to_value()
+    let tb0 = jsonx.get_list(raw_msg, "thinking_blocks").expect("blocks")[0]
+    assert(tb0.get("id").is_none())
+    let with_id = Message.Assistant(
+        msg: AssistantMessage {
+            text: "ok",
+            thinking_blocks: [ThinkingBlock { text: "sum", signature: "enc==", id: "rs_123" }],
+            model: "openai/gpt-5",
+        },
+    )
+    let id_json = with_id.to_value().to_json().expect("encodes")
+    assert_eq(Message.from_value(json.parse(id_json).expect("parses")).expect("decodes"), with_id)
 }
 
 test "images round trip through JSON in user messages and tool results" {

@@ -334,3 +334,27 @@ test "a cooling key comes back when the clock passes its deadline" {
     reg.remember_key("p", "k")
     assert_eq(reg.cool_key("p", "k", 0.0), 30.0)
 }
+
+test "responses-only model routes through /responses with prompt_cache_key; local omits it" {
+    os.set_env("OPENCODE_API_KEY", "oc-key")
+    let reg = providers.Registry.new()
+    reg.set_catalog(
+        "opencode-go",
+        [providers.ModelInfo { id: "grok-4.7", name: "Grok", endpoints: ["/responses"] }],
+    )
+    let p = stream.prepare(reg, req("opencode-go/grok-4.7")).expect("prepared")
+    assert_eq(p.wire, providers.Wire.Responses)
+    assert_eq(p.url, "https://opencode.ai/inference/go/openai/v1/responses")
+    let body = json.parse(p.body).expect("json")
+    assert_eq(jsonx.get_str(body, "prompt_cache_key"), some("sess-42"))
+    assert_eq(jsonx.get_bool(body, "store"), some(false))
+
+    reg.add(providers.local_with_base("ollama", "http://127.0.0.1:11434").expect("ollama"))
+    reg.set_catalog(
+        "ollama",
+        [providers.ModelInfo { id: "r-model", name: "R", endpoints: ["/responses"] }],
+    )
+    let lp = stream.prepare(reg, req("ollama/r-model")).expect("local prepared")
+    assert_eq(lp.wire, providers.Wire.Responses)
+    assert(json.parse(lp.body).expect("json").get("prompt_cache_key").is_none())
+}
