@@ -98,11 +98,20 @@ pub struct Hit {
     pub snippet: str = ""
 }
 
-fn tags_re() -> regex.Regex => regex.compile(r"(?s)<[^>]*>").expect("tag pattern")
+const TAGS_RE = regex.compile(r"(?s)<[^>]*>").expect("tag pattern")
+const ATTR_HREF_RE = regex.compile(r#"href\s*=\s*"([^"]*)""#).expect("href pattern")
+const DDG_TITLE_RE = regex.compile(
+    r#"(?is)<a\b[^>]*class="[^"]*\bresult__a\b[^"]*"[^>]*>.*?</a>"#,
+)
+    .expect("title pattern")
+const DDG_SNIP_RE = regex.compile(
+    r#"(?is)<(a|td|div)\b[^>]*class="[^"]*\bresult__snippet\b[^"]*"[^>]*>.*?</(a|td|div)>"#,
+)
+    .expect("snippet pattern")
 
 /// Text of an HTML fragment: tags removed, entities decoded, whitespace collapsed.
 pub fn plain(fragment: str) -> str {
-    let no_tags = tags_re().replace_all(fragment, "")
+    let no_tags = TAGS_RE.replace_all(fragment, "")
     return html
         .decode_entities(no_tags)
         .replace("\n", " ")
@@ -274,24 +283,15 @@ pub fn ddg_target(href: str) -> str? {
 }
 
 fn attr_href(tag: str) -> str {
-    let re = regex.compile(r#"href\s*=\s*"([^"]*)""#).expect("href pattern")
-    let caps = re.captures(tag) or return ""
+    let caps = ATTR_HREF_RE.captures(tag) or return ""
     return caps.get(1) or ""
 }
 
 /// Parses DuckDuckGo's HTML results page: `<a class="result__a" href=...>title</a>` followed by
 /// `<a class="result__snippet" ...>snippet</a>`.
 pub fn parse_ddg(page: str) -> List[Hit] {
-    let title_re = regex.compile(
-        r#"(?is)<a\b[^>]*class="[^"]*\bresult__a\b[^"]*"[^>]*>.*?</a>"#,
-    )
-        .expect("title pattern")
-    let snip_re = regex.compile(
-        r#"(?is)<(a|td|div)\b[^>]*class="[^"]*\bresult__snippet\b[^"]*"[^>]*>.*?</(a|td|div)>"#,
-    )
-        .expect("snippet pattern")
-    let titles = title_re.find_all(page)
-    let snips = snip_re.find_all(page)
+    let titles = DDG_TITLE_RE.find_all(page)
+    let snips = DDG_SNIP_RE.find_all(page)
     let out: List[Hit] = []
     for (i, t) in titles.iter().enumerate() {
         let limit = if i + 1 < titles.len() { titles[i + 1].start } else { page.len() }

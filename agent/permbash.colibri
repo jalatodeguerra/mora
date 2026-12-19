@@ -706,19 +706,38 @@ fn read_heredocs(cs: List[char], from: int, docs: List[Heredoc], res: Parsed) ->
 
 // ---- rule patterns --------------------------------------------------------------------------------
 
-/// Whether the Bash rule pattern `pat` matches the command text `cmd`. `*` matches any text; a
-/// trailing ` *` (or the older `:*`) also matches the bare command (`git log *` matches `git log`);
-/// without `*` the match is exact.
-pub fn pattern_match(pat: str, cmd: str) -> bool {
+/// A pre-compiled Bash rule pattern (`npm run *`, `git push:*`, `*`, exact).
+pub enum CompiledPattern {
+    Any
+    Exact(want: str)
+    Regex(re: regex.Regex)
+    Invalid
+}
+
+impl CompiledPattern {
+    /// Whether this pattern matches the command text `cmd`.
+    pub fn is_match(self, cmd: str) -> bool {
+        let t = cmd.trim()
+        return match self {
+            Any         => true
+            Exact(want) => want == t
+            Regex(re)   => re.is_match(t)
+            Invalid     => false
+        }
+    }
+}
+
+/// Compiles a Bash rule pattern once for repeated matching.
+pub fn compile_pattern(pat: str) -> CompiledPattern {
     let mut p = pat.trim()
     if p.ends_with(":*") {
         p = "{p[0..p.len() - 2]} *"
     }
     if p == "*" {
-        return true
+        return CompiledPattern.Any
     }
     if !p.contains("*") {
-        return p == cmd.trim()
+        return CompiledPattern.Exact(want: p)
     }
     let stars = p.split("*").len() - 1
     let sb = StrBuilder()
@@ -736,15 +755,39 @@ pub fn pattern_match(pat: str, cmd: str) -> bool {
         }
         sb.push("$")
     }
-    let re = regex.compile(sb.to_str()) or return false
-    return re.is_match(cmd.trim())
+    return match regex.compile(sb.to_str()) {
+        ok(re) => CompiledPattern.Regex(re: re)
+        err(_) => CompiledPattern.Invalid
+    }
 }
 
-/// `pat` against `text` with `*` standing for any text and no other special meaning (the whole text
-/// must match).
-pub fn pattern_match_exact(pat: str, text: str) -> bool {
+/// Whether the Bash rule pattern `pat` matches the command text `cmd`. `*` matches any text; a
+/// trailing ` *` (or the older `:*`) also matches the bare command (`git log *` matches `git log`);
+/// without `*` the match is exact.
+pub fn pattern_match(pat: str, cmd: str) -> bool => compile_pattern(pat).is_match(cmd)
+
+/// A pre-compiled exact/wildcard pattern (`*` stands for any text, whole text must match).
+pub enum CompiledExact {
+    Exact(want: str)
+    Regex(re: regex.Regex)
+    Invalid
+}
+
+impl CompiledExact {
+    /// Whether this pattern matches `text`.
+    pub fn is_match(self, text: str) -> bool {
+        return match self {
+            Exact(want) => want == text
+            Regex(re)   => re.is_match(text)
+            Invalid     => false
+        }
+    }
+}
+
+/// Compiles an exact/wildcard pattern once for repeated matching.
+pub fn compile_exact(pat: str) -> CompiledExact {
     if !pat.contains("*") {
-        return pat == text
+        return CompiledExact.Exact(want: pat)
     }
     let sb = StrBuilder()
     sb.push("(?s)^")
@@ -755,9 +798,15 @@ pub fn pattern_match_exact(pat: str, text: str) -> bool {
         sb.push(regex.escape(piece))
     }
     sb.push("$")
-    let re = regex.compile(sb.to_str()) or return false
-    return re.is_match(text)
+    return match regex.compile(sb.to_str()) {
+        ok(re) => CompiledExact.Regex(re: re)
+        err(_) => CompiledExact.Invalid
+    }
 }
+
+/// `pat` against `text` with `*` standing for any text and no other special meaning (the whole text
+/// must match).
+pub fn pattern_match_exact(pat: str, text: str) -> bool => compile_exact(pat).is_match(text)
 
 /// Variables whose assignment in front of a command changes nothing about what it can do: they
 /// may be stripped when matching allow rules and when judging a command read-only. Anything else

@@ -37,20 +37,24 @@ impl tool.Tool for FindTool {
             ok(w)  => w
             err(e) => return ok(tool.ToolResult.error("Cannot search `{p}`: {e.message()}"))
         }
+        let matcher = support.compile_glob(pattern).ok()
         let hits: List[str] = []
         let mut more = 0
-        for rel in all {
-            if support.is_ignored(rel) || !support.glob_match(pattern, rel) {
-                continue
+        if let some(cg) = matcher {
+            for rel in all {
+                if support.is_ignored(rel) || !cg.is_match(rel) {
+                    continue
+                }
+                let full = "{root}/{rel}"
+                if ctx.read_hidden(full) {
+                    continue
+                }
+                if hits.len() >= MAX_RESULTS {
+                    more += 1
+                    continue
+                }
+                hits.push(if fs.is_dir(full) { "{rel}/" } else { rel })
             }
-            if ctx.read_hidden("{root}/{rel}") {
-                continue
-            }
-            if hits.len() >= MAX_RESULTS {
-                more += 1
-                continue
-            }
-            hits.push(if fs.is_dir("{root}/{rel}") { "{rel}/" } else { rel })
         }
         if hits.is_empty() {
             return ok(tool.ToolResult.text("No files match `{pattern}`."))

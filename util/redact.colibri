@@ -26,25 +26,33 @@ const PATTERNS = [
     r"\bxox[abprs]-[A-Za-z0-9\-]{10,}",
     r"\bAKIA[0-9A-Z]{16}",
     // the body is base64, whitespace, or the escapes `\n` / `\r` of a JSON string
-    r"-----BEGIN [A-Z ]*PRIVATE KEY-----[A-Za-z0-9+/=\s\\nrt]*(-----END [A-Z ]*PRIVATE KEY-----)?",
+    r"-----BEGIN [A-Z ]*PRIVATE KEY-----[A-Za-z0-9+/=\s\\nrt]*(?:-----END [A-Z ]*PRIVATE KEY-----)?",
 ]
+
+fn compile_patterns() -> List[regex.Regex] {
+    let out = List[regex.Regex](capacity: PATTERNS.len())
+    for p in PATTERNS {
+        out.push(regex.compile(p).expect("redaction pattern"))
+    }
+    return out
+}
+
+/// Single-pass alternation used to skip all per-pattern scans when text contains no secret shape.
+const COMBINED_RE = regex.compile("(?:{PATTERNS.join("|")})")
+    .expect("combined redaction pattern")
+
+/// Module-level compiled patterns, applied in order only when `COMBINED_RE` matches.
+const PATTERN_RX = compile_patterns()
 
 /// The known secrets and the compiled patterns. A class: the same one is shared by the agent
 /// loop, the session store and the front ends, and values can be added while mora runs.
 pub class Redactor {
     values: List[str] = []
-    rx: List[regex.Regex] = []
 }
 
 impl Redactor {
     /// A redactor with the key patterns and no known values.
-    pub fn new() -> Redactor {
-        let rx: List[regex.Regex] = []
-        for p in PATTERNS {
-            rx.push(regex.compile(p).expect("redaction pattern"))
-        }
-        return Redactor { rx: rx }
-    }
+    pub fn new() -> Redactor => Redactor {}
 
     /// A redactor that also knows `values`.
     pub fn with_values(values: List[str]) -> Redactor {
@@ -66,8 +74,16 @@ impl Redactor {
 
     /// `add` for each of `values`.
     pub fn add_all(self, values: List[str]) {
-        for v in values {
-            self.add(v)
+        let mut added = false
+        for raw in values {
+            let v = raw.trim()
+            if v.len() >= MIN_LEN && !self.values.contains(v) {
+                self.values.push(v)
+                added = true
+            }
+        }
+        if added {
+            self.values = self.values.sorted_by(fn(a, b) => b.len() - a.len())
         }
     }
 
@@ -82,8 +98,10 @@ impl Redactor {
                 out = out.replace(v, MASK)
             }
         }
-        for r in self.rx {
-            out = r.replace_all(out, MASK)
+        if COMBINED_RE.is_match(out) {
+            for r in PATTERN_RX {
+                out = r.replace_all(out, MASK)
+            }
         }
         return out
     }
@@ -141,4 +159,28 @@ test "private key blocks are masked, raw and inside a JSON string" {
     assert_eq(r.apply(enc), r#"{"t":"[REDACTED]\n"}"#)
     // a truncated block (no END line) is masked to the end of the base64
     assert_eq(r.apply("-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaA=="), "[REDACTED]")
+}
+
+test "adjacent secret shapes and batch add_all sort longest first" {
+    let r = Redactor.new()
+    // multiple distinct shapes in one string, including adjacent tokens and truncated PEM + token
+    assert_eq(
+        r.apply("a=AKIAIOSFODNN7EXAMPLE b=sk-ant-api03-abcdefghijklmnopqrstuvwxyz"),
+        "a=[REDACTED] b=[REDACTED]",
+    )
+    let adj = r.apply("xoxb-1234567890-ghp_abcdefghijklmnopqrstuvwxyz0123456789")
+    assert(!adj.contains("ghp_"))
+    assert(!adj.contains("abcdefghijklmnopqrstuvwxyz"))
+    assert(!adj.contains("xoxb-"))
+    let pem_then_sk = r.apply(
+        "-----BEGIN PRIVATE KEY-----\nMIIE\nsk-ant-api03-abcdefghijklmnopqrstuvwxyz",
+    )
+    assert(!pem_then_sk.contains("abcdefghijklmnopqrstuvwxyz"))
+    assert(!pem_then_sk.contains("MIIE"))
+
+    // add_all ignores short/duplicate entries and sorts longest first in one pass
+    let r2 = Redactor.new()
+    r2.add_all(["short", "abcdefgh", "abcdefghijkl", "abcdefgh", "  abcdefghijkl  ", "abcdefghij"])
+    assert_eq(r2.count(), 3)
+    assert_eq(r2.apply("x abcdefghijkl y abcdefghij z abcdefgh"), "x [REDACTED] y [REDACTED] z [REDACTED]")
 }

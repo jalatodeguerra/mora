@@ -3,7 +3,8 @@
 /// Ported from the Flora project's `json_util`.
 import json
 
-/// Mutable builder for JSON objects. `none` optionals are omitted, keys are sorted on build.
+/// Mutable builder for JSON objects. `none` optionals are omitted; `to_json()` and
+/// `stable_encode(...)` emit deterministic key-sorted JSON.
 pub class Obj {
     entries: Map[str, json.Value]
 }
@@ -44,21 +45,15 @@ impl Obj {
         self.entries[k] = json.Value.list(v)
     }
 
-    /// Builds the object with keys in sorted order.
-    pub fn build(self) -> json.Value {
-        let sorted = Map[str, json.Value]()
-        let ks = self.entries.keys()
-        ks.sort()
-        for k in ks {
-            if let some(v) = self.entries.get(k) {
-                sorted[k] = v
-            }
-        }
-        return json.Value.map(sorted)
-    }
+    /// Builds the object. Use `to_json()` or `stable_encode(...)` for key-sorted JSON output.
+    pub fn build(self) -> json.Value => json.Value.map(self.entries)
 
     /// Builds and encodes with sorted keys.
-    pub fn to_json(self) -> str => stable_encode(self.build())
+    pub fn to_json(self) -> str {
+        let sb = StrBuilder()
+        encode_map_into(self.entries, sb)
+        return sb.to_str()
+    }
 }
 
 /// Convenience constructor for `Obj.new()`.
@@ -79,25 +74,47 @@ pub fn stable_encode_first(v: json.Value, first: List[str]) -> str {
     let sb = StrBuilder()
     sb.push("\{")
     let mut n = 0
+    for k in first {
+        if let some(x) = m.get(k) {
+            if n > 0 {
+                sb.push(",")
+            }
+            n += 1
+            sb.push(json.encode(k) or "\"\"")
+            sb.push(":")
+            encode_into(x, sb)
+        }
+    }
     let rest = m.keys()
     rest.sort()
-    let order: List[str] = []
-    for k in first {
-        if m.contains_key(k) {
-            order.push(k)
-        }
-    }
     for k in rest {
         if !first.contains(k) {
-            order.push(k)
+            if n > 0 {
+                sb.push(",")
+            }
+            n += 1
+            sb.push(json.encode(k) or "\"\"")
+            sb.push(":")
+            if let some(x) = m.get(k) {
+                encode_into(x, sb)
+            } else {
+                sb.push("null")
+            }
         }
     }
-    for k in order {
-        if n > 0 {
+    sb.push("\}")
+    return sb.to_str()
+}
+
+fn encode_map_into(m: Map[str, json.Value], sb: StrBuilder) {
+    sb.push("\{")
+    let ks = m.keys()
+    ks.sort()
+    for (i, k) in ks.iter().enumerate() {
+        if i > 0 {
             sb.push(",")
         }
-        n += 1
-        sb.push(json.Value.str(k).to_json() or "\"\"")
+        sb.push(json.encode(k) or "\"\"")
         sb.push(":")
         if let some(x) = m.get(k) {
             encode_into(x, sb)
@@ -106,7 +123,6 @@ pub fn stable_encode_first(v: json.Value, first: List[str]) -> str {
         }
     }
     sb.push("\}")
-    return sb.to_str()
 }
 
 fn encode_into(v: json.Value, sb: StrBuilder) {
@@ -122,26 +138,8 @@ fn encode_into(v: json.Value, sb: StrBuilder) {
             }
             sb.push("]")
         }
-        "map" => {
-            sb.push("\{")
-            let m = v.as_map() or Map[str, json.Value]()
-            let ks = m.keys()
-            ks.sort()
-            for (i, k) in ks.iter().enumerate() {
-                if i > 0 {
-                    sb.push(",")
-                }
-                sb.push(json.Value.str(k).to_json() or "\"\"")
-                sb.push(":")
-                if let some(x) = m.get(k) {
-                    encode_into(x, sb)
-                } else {
-                    sb.push("null")
-                }
-            }
-            sb.push("\}")
-        }
-        _ => sb.push(v.to_json() or "null")
+        "map" => encode_map_into(v.as_map() or Map[str, json.Value](), sb)
+        _     => sb.push(v.to_json() or "null")
     }
 }
 
@@ -201,4 +199,10 @@ test "stable_encode sorts nested keys" {
     o.str("a", "x\"y")
     o.str_opt("skip", none)
     assert_eq(o.to_json(), "\{\"a\":\"x\\\"y\",\"b\":\{\"a\":2,\"z\":1\}\}")
+    // keys with quotes/backslashes/newlines are still properly escaped
+    let special = obj()
+    special.int("b\\c", 2)
+    special.int("a\"k", 1)
+    assert_eq(special.to_json(), "\{\"a\\\"k\":1,\"b\\\\c\":2\}")
+    assert_eq(stable_encode(special.build()), "\{\"a\\\"k\":1,\"b\\\\c\":2\}")
 }

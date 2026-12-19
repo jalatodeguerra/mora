@@ -140,14 +140,33 @@ pub fn glob_to_regex(glob: str) -> str {
     return sb.to_str()
 }
 
+/// A pre-compiled glob pattern for repeated matching against many paths.
+pub struct CompiledGlob {
+    re: regex.Regex
+    match_path: bool
+}
+
+impl CompiledGlob {
+    /// Whether `rel_path` matches this glob. A glob without `/` is matched against the file name only.
+    pub fn is_match(self, rel_path: str) -> bool {
+        if self.match_path {
+            return self.re.is_match(rel_path)
+        }
+        let name = path.file_name(rel_path) or rel_path
+        return self.re.is_match(name)
+    }
+}
+
+/// Compiles `glob` once for repeated matching with `CompiledGlob.is_match`.
+pub fn compile_glob(glob: str) -> Result[CompiledGlob] {
+    let re = regex.compile(glob_to_regex(glob))?
+    return ok(CompiledGlob { re: re, match_path: glob.contains("/") })
+}
+
 /// Whether `rel_path` matches `glob`. A glob without `/` is matched against the file name only.
 pub fn glob_match(glob: str, rel_path: str) -> bool {
-    let re = regex.compile(glob_to_regex(glob)) or return false
-    if glob.contains("/") {
-        return re.is_match(rel_path)
-    }
-    let name = path.file_name(rel_path) or rel_path
-    return re.is_match(name)
+    let cg = compile_glob(glob) or return false
+    return cg.is_match(rel_path)
 }
 
 /// Whether any component of `rel_path` is a directory the search tools skip.
@@ -198,6 +217,12 @@ test "glob matching" {
     assert(glob_match("file?.txt", "file1.txt"))
     assert(glob_match("a.b", "a.b"))
     assert(!glob_match("a.b", "axb"))
+    let md = compile_glob("*.md").expect("compiles")
+    assert(md.is_match("docs/readme.md"))
+    assert(!md.is_match("docs/readme.txt"))
+    let nested = compile_glob("src/**/*.colibri").expect("compiles")
+    assert(nested.is_match("src/a/b/c.colibri"))
+    assert(!nested.is_match("other/a.colibri"))
 }
 
 test "tail truncation respects characters" {

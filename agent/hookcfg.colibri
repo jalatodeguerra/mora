@@ -37,11 +37,20 @@ pub struct Handler {
     pub source: str
 }
 
+/// Pre-parsed form of a hook matcher.
+enum CompiledMatcher {
+    Any
+    Names(names: List[str])
+    Regex(re: regex.Regex)
+    Invalid
+}
+
 /// The handlers of one `matcher` entry.
 pub struct Group {
     /// Empty, `*` or missing: every tool / source.
     pub matcher: str
     pub handlers: List[Handler]
+    compiled: CompiledMatcher? = none
 }
 
 /// Every configured hook, by event name, with what went wrong while reading.
@@ -77,7 +86,11 @@ impl Config {
         let out: List[Handler] = []
         let groups = self.events.get(event) or return out
         for g in groups {
-            if !matches(g.matcher, names) {
+            let ok_match = match g.compiled {
+                some(c) => compiled_matches(c, names)
+                none    => matches(g.matcher, names)
+            }
+            if !ok_match {
                 continue
             }
             for h in g.handlers {
@@ -137,13 +150,10 @@ pub fn call_names(name: str, arguments: str) -> List[str] {
 
 const PLAIN = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-, |"
 
-/// Whether `matcher` accepts one of `names`. Empty and `*` accept everything; a matcher of only
-/// letters, digits, `_`, `-` and the separators `|` / `,` is a list of exact names; anything else
-/// is an unanchored regular expression.
-pub fn matches(matcher: str, names: List[str]) -> bool {
+fn compile_matcher(matcher: str) -> CompiledMatcher {
     let m = matcher.trim()
     if m.is_empty() || m == "*" {
-        return true
+        return CompiledMatcher.Any
     }
     let mut plain = true
     for c in m.chars() {
@@ -153,17 +163,37 @@ pub fn matches(matcher: str, names: List[str]) -> bool {
         }
     }
     if plain {
+        let out: List[str] = []
         for part in m.replace(",", "|").split("|") {
             let p = part.trim()
-            if !p.is_empty() && names.contains(p) {
-                return true
+            if !p.is_empty() {
+                out.push(p)
             }
         }
-        return false
+        return CompiledMatcher.Names(names: out)
     }
-    let re = regex.compile(m) or return false
-    return names.any(fn(n) => re.is_match(n))
+    return match regex.compile(m) {
+        ok(re) => CompiledMatcher.Regex(re: re)
+        err(_) => CompiledMatcher.Invalid
+    }
 }
+
+fn compiled_matches(c: CompiledMatcher, names: List[str]) -> bool {
+    return match c {
+        Any           => true
+        Names(wanted) => wanted.any(fn(p) => names.contains(p))
+        Regex(re)     => names.any(fn(n) => re.is_match(n))
+        Invalid       => false
+    }
+}
+
+/// Whether `matcher` accepts one of `names`. Empty and `*` accept everything; a matcher of only
+/// letters, digits, `_`, `-` and the separators `|` / `,` is a list of exact names; anything else
+/// is an unanchored regular expression.
+pub fn matches(matcher: str, names: List[str]) -> bool => compiled_matches(
+    compile_matcher(matcher),
+    names,
+)
 
 fn number(v: json.Value) -> float? {
     if let some(f) = v.as_float() {
@@ -218,7 +248,13 @@ pub fn parse_into(cfg: Config, hooks: json.Value, source: str) {
             if !cfg.events.contains_key(event) {
                 cfg.events[event] = []
             }
-            cfg.events[event].push(Group { matcher: matcher, handlers: handlers })
+            cfg.events[event].push(
+                Group {
+                    matcher: matcher,
+                    handlers: handlers,
+                    compiled: some(compile_matcher(matcher)),
+                },
+            )
         }
     }
 }

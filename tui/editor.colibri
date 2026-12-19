@@ -73,7 +73,12 @@ pub const PASTE_MAX_LINES = 10
 /// Pastes of more than this many characters become a marker.
 pub const PASTE_MAX_CHARS = 1000
 
-fn first_char(u: str) -> char? => u.chars().to_list().first()
+fn first_char(u: str) -> char? {
+    for c in u.chars() {
+        return some(c)
+    }
+    return none
+}
 
 fn is_word_char(u: str) -> bool {
     let c = first_char(u) or return false
@@ -195,7 +200,8 @@ impl Editor {
         let line = self.lines[self.row]
         if self.col > 0 {
             let prev = line[self.col - 1]
-            if !self.pastes.contains_key(prev) {
+            if !(g.len() == 1 && g >= " " && g <= "~" && prev.len() == 1)
+                && !self.pastes.contains_key(prev) {
                 let merged = prev + g
                 if merged.graphemes().len() == 1 {
                     line[self.col - 1] = merged
@@ -231,7 +237,7 @@ impl Editor {
                     for _ in 0..4 {
                         self.put(" ")
                     }
-                } else if g.len() == 1 && (g.chars().to_list()[0] < ' ' || g == "\u{7f}") {
+                } else if g.len() == 1 && (g < " " || g == "\u{7f}") {
                     // dropped control character
                 } else {
                     self.put(g)
@@ -514,7 +520,7 @@ impl Editor {
         if self.wrap_w <= 0 {
             return [(0, units.len())]
         }
-        return text.wrap_spans(units.map(fn(u) => u), self.wrap_w)
+        return text.wrap_spans(units, self.wrap_w)
     }
 
     fn visual_rows(self) -> List[VRow] {
