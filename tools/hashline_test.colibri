@@ -237,6 +237,22 @@ test "parse_edits validates the argument" {
     assert_eq(ins[0].start, "end")
 }
 
+test "parse_edits accepts stringified and GLM-mangled arrays" {
+    let encoded = hashline.parse_edits(
+        json.Value.str(r#"[{"op":"delete","start":"1:abc"}]"#),
+    ).expect("encoded")
+    assert_eq(encoded.len(), 1)
+    assert_eq(encoded[0].op, "delete")
+    assert_eq(encoded[0].start, "1:abc")
+
+    let mangled = hashline.parse_edits(
+        json.Value.str(r#"[op": "delete", "start": "1:abc"}]"#),
+    ).expect("mangled")
+    assert_eq(mangled.len(), 1)
+    assert_eq(mangled[0].op, "delete")
+    assert_eq(mangled[0].start, "1:abc")
+}
+
 test "read in hashline mode, then hashline_edit end to end" {
     let dir = fs.make_temp_dir("mora-hl-").expect("tmp")
     defer fs.remove_tree(dir)

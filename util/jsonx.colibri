@@ -175,6 +175,34 @@ pub fn get_bool(v: json.Value, key: str) -> bool? => v.get(key)?.as_bool()
 /// Array field of an object.
 pub fn get_list(v: json.Value, key: str) -> List[json.Value]? => v.get(key)?.as_list()
 
+/// Reads a JSON array, also accepting an array sent as a JSON-encoded string (some models and
+/// gateways stringify nested array parameters) and repairing a dropped opening `{` or `{"` right
+/// after `[` (as seen from vLLM/GLM tool-call parsers, e.g. `[description": "..."}, ...]`).
+pub fn parse_list(v: json.Value) -> List[json.Value]? {
+    if let some(items) = v.as_list() {
+        return some(items)
+    }
+    let raw = v.as_str() or return none
+    let s = raw.trim()
+    if !s.starts_with("[") || !s.ends_with("]") {
+        return none
+    }
+    if let some(parsed) = json.parse(s).ok() {
+        if let some(items) = parsed.as_list() {
+            return some(items)
+        }
+    }
+    let rest = s[1..s.len()].trim()
+    for prefix in ["[\{", "[\{\""] {
+        if let some(parsed) = json.parse("{prefix}{rest}").ok() {
+            if let some(items) = parsed.as_list() {
+                return some(items)
+            }
+        }
+    }
+    return none
+}
+
 /// An empty JSON object value.
 pub fn empty_obj() -> json.Value => json.Value.map(Map[str, json.Value]())
 
@@ -205,4 +233,47 @@ test "stable_encode sorts nested keys" {
     special.int("a\"k", 1)
     assert_eq(special.to_json(), "\{\"a\\\"k\":1,\"b\\\\c\":2\}")
     assert_eq(stable_encode(special.build()), "\{\"a\\\"k\":1,\"b\\\\c\":2\}")
+}
+
+test "parse_list accepts arrays, JSON strings, and dropped opening brace" {
+    let arr = parse_list(json.parse("[1, 2]").expect("json")).expect("list")
+    assert_eq(arr.len(), 2)
+    assert_eq(arr[0].as_int(), some(1))
+    assert_eq(arr[1].as_int(), some(2))
+
+    let encoded = parse_list(json.Value.str(r#"[{"label":"A"},{"label":"B"}]"#)).expect("encoded")
+    assert_eq(encoded.len(), 2)
+    assert_eq(get_str(encoded[0], "label"), some("A"))
+    assert_eq(get_str(encoded[1], "label"), some("B"))
+
+    let empty = parse_list(json.Value.str("[]")).expect("empty")
+    assert(empty.is_empty())
+
+    let dropped_obj_quote = parse_list(
+        json.Value.str(r#"[description": "d1", "label": "A"}, {"description": "d2", "label": "B"}]"#),
+    ).expect("dropped obj quote")
+    assert_eq(dropped_obj_quote.len(), 2)
+    assert_eq(get_str(dropped_obj_quote[0], "label"), some("A"))
+    assert_eq(get_str(dropped_obj_quote[0], "description"), some("d1"))
+    assert_eq(get_str(dropped_obj_quote[1], "label"), some("B"))
+
+    let dropped_ws = parse_list(
+        json.Value.str(r#"[  description": "d1", "label": "A"}]"#),
+    ).expect("dropped obj quote with whitespace")
+    assert_eq(dropped_ws.len(), 1)
+    assert_eq(get_str(dropped_ws[0], "description"), some("d1"))
+
+    let dropped_brace = parse_list(
+        json.Value.str(r#"["label": "A"}, {"label": "B"}]"#),
+    ).expect("dropped brace")
+    assert_eq(dropped_brace.len(), 2)
+    assert_eq(get_str(dropped_brace[0], "label"), some("A"))
+    assert_eq(get_str(dropped_brace[1], "label"), some("B"))
+
+    assert(parse_list(json.Value.str("a,b")).is_none())
+    assert(parse_list(json.Value.str("[not json]")).is_none())
+    assert(parse_list(json.Value.str("{{}}")).is_none())
+    assert(parse_list(json.Value.int(3)).is_none())
+    assert(parse_list(json.Value.null()).is_none())
+    assert(parse_list(empty_obj()).is_none())
 }
