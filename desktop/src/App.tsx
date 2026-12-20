@@ -1130,11 +1130,28 @@ export default function App() {
             try {
               const updated = await api.updateMoraSetting(keyPath, value);
               setConfig(updated);
+              if (
+                keyPath.length === 1 &&
+                keyPath[0] === 'default_model' &&
+                typeof value === 'string' &&
+                value
+              ) {
+                setModelValue(value);
+                if (activeSessionId && isTauri) {
+                  try {
+                    const res = await api.acpSetConfigOption(activeSessionId, 'model', value);
+                    applyConfigOptions(res.configOptions);
+                  } catch {
+                    // ignore if ACP session is disconnected
+                  }
+                }
+              }
               showToast(`Saved ${keyPath.join('.')}`);
             } catch (e) {
               showToast(String(e));
             }
           }}
+          onFetchProviderModels={(pid) => void fetchProviderModels(pid)}
           onSetProviderKey={async (providerId, apiKey) => {
             try {
               await api.setProviderKey(providerId, apiKey);
