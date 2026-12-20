@@ -4,8 +4,10 @@ import type {
   AcpStatus,
   ArtifactMeta,
   CatalogModel,
+  CompactResult,
   FileEntry,
   GitChanges,
+  LaunchTarget,
   MemoryNote,
   ProjectEntry,
   PromptBlock,
@@ -27,6 +29,27 @@ export const api = {
   },
   async acpRestart(): Promise<AcpStatus> {
     return invoke<AcpStatus>('acp_restart');
+  },
+  async acpReloadConfig(): Promise<{ ok?: boolean; warnings?: string[] }> {
+    if (!isTauri) return { ok: true, warnings: [] };
+    return invoke('acp_reload_config');
+  },
+  async acpCompact(sessionId: string, focus?: string): Promise<CompactResult> {
+    return invoke<CompactResult>('acp_compact', {
+      sessionId,
+      focus: focus ?? null,
+    });
+  },
+  async acpForkSession(sessionId: string): Promise<{ sessionId: string; cwd: string }> {
+    return invoke<{ sessionId: string; cwd: string }>('acp_fork_session', { sessionId });
+  },
+  async takeLaunchTarget(): Promise<LaunchTarget | null> {
+    if (!isTauri) return null;
+    return invoke<LaunchTarget | null>('take_launch_target');
+  },
+  async openInTui(cwd: string, sessionId?: string): Promise<void> {
+    if (!isTauri) return;
+    return invoke('open_in_tui', { cwd, sessionId: sessionId ?? null });
   },
   async acpListSessions(cwd?: string): Promise<{ sessions: Array<{ sessionId: string; cwd: string; title: string; updatedAt?: string }> }> {
     if (!isTauri) return { sessions: [] };

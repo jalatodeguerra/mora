@@ -20,6 +20,7 @@ import type {
   DynamicTab,
   FileEntry,
   GitChanges,
+  LaunchTarget,
   MemoryNote,
   OverviewSectionState,
   PlanItem,
@@ -30,12 +31,23 @@ import type {
   ReviewResult,
   SessionMeta,
   SessionSummary,
+  SlashCommand,
   SubagentEntry,
   TerminalOutput,
   ToolCallItem,
   TranscriptBlock,
   WorkspaceResources,
 } from './types';
+
+const BUILTIN_SLASH_COMMANDS: SlashCommand[] = [
+  { name: 'compact', description: 'Compact conversation history [focus]', source: 'builtin' },
+  { name: 'review', description: 'Review changes [main]', source: 'builtin' },
+  { name: 'commit', description: 'Commit changes [message]', source: 'builtin' },
+  { name: 'fork', description: 'Fork current session into a new copy', source: 'builtin' },
+  { name: 'new', description: 'Start a new session', source: 'builtin' },
+  { name: 'settings', description: 'Open settings', source: 'builtin' },
+  { name: 'tui', description: 'Open this project and session in mora TUI', source: 'builtin' },
+];
 
 function makeId(prefix: string): string {
   return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
@@ -131,8 +143,10 @@ export default function App() {
     skills: [],
   });
   const [toast, setToast] = useState<string | null>(null);
+  const [acpCommands, setAcpCommands] = useState<SlashCommand[]>([]);
 
   const toastTimer = useRef<number | null>(null);
+  const lastFocusSyncRef = useRef<number>(0);
   const scrollRef = useRef<HTMLDivElement>(null);
   const activeSessionRef = useRef<string | null>(null);
   activeSessionRef.current = activeSessionId;
@@ -245,15 +259,27 @@ export default function App() {
     }
   }, []);
 
+  const applyLaunchTargetRef = useRef<((target: LaunchTarget) => Promise<void>) | null>(null);
+
+  const reloadAcpConfig = useCallback(async () => {
+    if (!isTauri) return;
+    try {
+      await api.acpReloadConfig();
+    } catch {
+      // ignore if ACP process is not running yet
+    }
+  }, []);
+
   // Initial load
   useEffect(() => {
     void (async () => {
-      const [st, projs, cfg, arts, smeta] = await Promise.all([
+      const [st, projs, cfg, arts, smeta, initialTarget] = await Promise.all([
         api.acpStatus(),
         api.listProjects(),
         api.readMoraConfig(),
         api.listArtifacts(),
         api.getSessionMeta(),
+        api.takeLaunchTarget(),
       ]);
       setAcpStatus(st);
       setProjects(projs);
@@ -261,7 +287,9 @@ export default function App() {
       setArtifacts(arts);
       setSessionMeta(smeta);
       if (st.connected) void refreshProviders();
-      if (projs.length > 0) {
+      if (initialTarget && (initialTarget.cwd || initialTarget.session_id) && applyLaunchTargetRef.current) {
+        await applyLaunchTargetRef.current(initialTarget);
+      } else if (projs.length > 0) {
         const first = projs[0].path;
         setActiveProjectPath(first);
         void refreshGitAndFiles(first);
@@ -271,6 +299,20 @@ export default function App() {
       }
     })();
   }, [refreshGitAndFiles, refreshMemories, refreshProviders, refreshResources, refreshSessionsFor]);
+
+  // Refresh sessions and artifacts when switching back to Desktop from TUI
+  useEffect(() => {
+    if (!isTauri) return;
+    const onFocus = () => {
+      const now = Date.now();
+      if (now - lastFocusSyncRef.current < 2000) return;
+      lastFocusSyncRef.current = now;
+      if (activeProjectPath) void refreshSessionsFor(activeProjectPath);
+      void api.listArtifacts().then(setArtifacts).catch(() => {});
+    };
+    window.addEventListener('focus', onFocus);
+    return () => window.removeEventListener('focus', onFocus);
+  }, [activeProjectPath, refreshSessionsFor]);
 
   // ACP Event Listeners
   useEffect(() => {
@@ -477,9 +519,31 @@ export default function App() {
               }));
             } else if (kind === 'current_mode_update') {
               if (update.currentModeId) setMode(String(update.currentModeId));
+            } else if (kind === 'available_commands_update') {
+              const rawCmds = Array.isArray(update.availableCommands) ? update.availableCommands : [];
+              const parsed: SlashCommand[] = [];
+              for (const c of rawCmds) {
+                const obj = c as { name?: unknown; description?: unknown };
+                const name = String(obj.name ?? '').trim();
+                if (!name) continue;
+                parsed.push({
+                  name,
+                  description: String(obj.description ?? ''),
+                  source: 'acp',
+                });
+              }
+              setAcpCommands(parsed);
             }
           },
         ),
+      );
+
+      unlisteners.push(
+        await api.on<LaunchTarget>('mora:open-target', (target) => {
+          if (applyLaunchTargetRef.current) {
+            void applyLaunchTargetRef.current(target);
+          }
+        }),
       );
 
       unlisteners.push(
@@ -701,6 +765,96 @@ export default function App() {
     [applyConfigOptions, refreshGitAndFiles, refreshMemories, refreshResources, sessionsByProject, showToast],
   );
 
+  const applyLaunchTarget = useCallback(
+    async (target: LaunchTarget) => {
+      const targetCwd = target.cwd?.trim() || activeProjectPath;
+      if (targetCwd && isTauri) {
+        try {
+          const nextProjects = await api.addProject(targetCwd);
+          setProjects(nextProjects);
+        } catch (e) {
+          showToast(String(e));
+        }
+      }
+      if (!targetCwd) return;
+      setActiveProjectPath(targetCwd);
+      if (target.session_id?.trim()) {
+        await handleSelectSession(targetCwd, target.session_id.trim());
+        void refreshSessionsFor(targetCwd);
+      } else {
+        await Promise.all([
+          refreshGitAndFiles(targetCwd),
+          refreshMemories(targetCwd),
+          refreshResources(targetCwd),
+          refreshSessionsFor(targetCwd),
+        ]);
+      }
+    },
+    [activeProjectPath, handleSelectSession, refreshGitAndFiles, refreshMemories, refreshResources, refreshSessionsFor, showToast],
+  );
+  applyLaunchTargetRef.current = applyLaunchTarget;
+
+  const handleOpenInTui = useCallback(async () => {
+    if (!activeProjectPath) {
+      showToast('Select a project first');
+      return;
+    }
+    try {
+      await api.openInTui(activeProjectPath, activeSessionId ?? undefined);
+      showToast('Opened mora TUI');
+    } catch (e) {
+      showToast(String(e));
+    }
+  }, [activeProjectPath, activeSessionId, showToast]);
+
+  const handleCompact = useCallback(
+    async (focus?: string) => {
+      if (!activeSessionId || !isTauri) {
+        showToast('No active session to compact');
+        return;
+      }
+      if (running) {
+        showToast('Wait for the current turn to finish before compacting');
+        return;
+      }
+      try {
+        const res = await api.acpCompact(activeSessionId, focus);
+        if (res.compacted) {
+          const before = res.tokensBefore ?? 0;
+          const after = res.tokensAfter ?? 0;
+          const msg = `Compacted context: ${before.toLocaleString()} → ${after.toLocaleString()} tokens.`;
+          setBlocks((prev) => [...prev, { id: makeId('cmp'), type: 'assistant', text: msg }]);
+          showToast(msg);
+          scrollBottom();
+        } else {
+          const reason = res.reason || 'Nothing to compact yet';
+          setBlocks((prev) => [...prev, { id: makeId('cmp'), type: 'assistant', text: `Compact: ${reason}` }]);
+          showToast(reason);
+          scrollBottom();
+        }
+      } catch (e) {
+        showToast(String(e));
+      }
+    },
+    [activeSessionId, running, scrollBottom, showToast],
+  );
+
+  const handleForkSession = useCallback(async () => {
+    if (!activeSessionId || !activeProjectPath || !isTauri) {
+      showToast('No active session to fork');
+      return;
+    }
+    try {
+      const res = await api.acpForkSession(activeSessionId);
+      const cwd = res.cwd || activeProjectPath;
+      await refreshSessionsFor(cwd);
+      await handleSelectSession(cwd, res.sessionId);
+      showToast(`Forked session ${res.sessionId.slice(0, 8)}`);
+    } catch (e) {
+      showToast(String(e));
+    }
+  }, [activeProjectPath, activeSessionId, handleSelectSession, refreshSessionsFor, showToast]);
+
   const handleAddProject = useCallback(async () => {
     if (!isTauri) return;
     const picked = await openDialog({ directory: true, multiple: false });
@@ -720,8 +874,81 @@ export default function App() {
     }
   }, [refreshGitAndFiles, refreshMemories, refreshResources, refreshSessionsFor, showToast]);
 
+  const handleCommit = useCallback(
+    async (message: string) => {
+      if (!activeProjectPath) return;
+      try {
+        const res = await api.gitCommit(activeProjectPath, message, true);
+        await refreshGitAndFiles(activeProjectPath);
+        showToast(`Committed: ${res}`);
+      } catch (e) {
+        showToast(String(e));
+      }
+    },
+    [activeProjectPath, refreshGitAndFiles, showToast],
+  );
+
+  const handleRunReview = useCallback(
+    async (target: 'uncommitted' | 'main') => {
+      if (!activeProjectPath || reviewRunning) return;
+      setReviewRunning(true);
+      try {
+        const res = await api.runMoraReview(activeProjectPath, target);
+        setReviewResult(res);
+        showToast(`Review verdict: ${res.verdict}`);
+      } catch (e) {
+        showToast(String(e));
+      } finally {
+        setReviewRunning(false);
+      }
+    },
+    [activeProjectPath, reviewRunning, showToast],
+  );
+
   const handleSend = useCallback(
     async (text: string, attachments: PromptAttachment[]) => {
+      const trimmed = text.trim();
+      if (trimmed.startsWith('/') && attachments.length === 0) {
+        const spaceIdx = trimmed.indexOf(' ');
+        const cmd = (spaceIdx >= 0 ? trimmed.slice(1, spaceIdx) : trimmed.slice(1)).toLowerCase();
+        const arg = spaceIdx >= 0 ? trimmed.slice(spaceIdx + 1).trim() : '';
+        if (cmd === 'compact') {
+          await handleCompact(arg || undefined);
+          return;
+        }
+        if (cmd === 'review') {
+          setPanelTab('review');
+          setPanelOpen(true);
+          await handleRunReview(arg === 'main' ? 'main' : 'uncommitted');
+          return;
+        }
+        if (cmd === 'commit') {
+          if (arg) {
+            await handleCommit(arg);
+          } else {
+            setPanelTab('changes');
+            setPanelOpen(true);
+          }
+          return;
+        }
+        if (cmd === 'fork') {
+          await handleForkSession();
+          return;
+        }
+        if (cmd === 'new') {
+          await handleNewSession();
+          return;
+        }
+        if (cmd === 'settings') {
+          setSettingsOpen(true);
+          return;
+        }
+        if (cmd === 'tui') {
+          await handleOpenInTui();
+          return;
+        }
+      }
+
       const attMeta = attachments.map((a) => ({ name: a.name, kind: a.kind }));
       if (!isTauri) {
         setBlocks((prev) => [
@@ -775,7 +1002,21 @@ export default function App() {
         setRunning(false);
       }
     },
-    [activeProjectPath, activeSessionId, applyConfigOptions, refreshGitAndFiles, refreshSessionsFor, scrollBottom, showToast],
+    [
+      activeProjectPath,
+      activeSessionId,
+      applyConfigOptions,
+      handleCommit,
+      handleCompact,
+      handleForkSession,
+      handleNewSession,
+      handleOpenInTui,
+      handleRunReview,
+      refreshGitAndFiles,
+      refreshSessionsFor,
+      scrollBottom,
+      showToast,
+    ],
   );
 
   const handleReplyApproval = useCallback(async (req: ApprovalRequest, optionId: string) => {
@@ -877,37 +1118,6 @@ export default function App() {
     [openDynamicTab, subagents],
   );
 
-  const handleCommit = useCallback(
-    async (message: string) => {
-      if (!activeProjectPath) return;
-      try {
-        const res = await api.gitCommit(activeProjectPath, message, true);
-        await refreshGitAndFiles(activeProjectPath);
-        showToast(`Committed: ${res}`);
-      } catch (e) {
-        showToast(String(e));
-      }
-    },
-    [activeProjectPath, refreshGitAndFiles, showToast],
-  );
-
-  const handleRunReview = useCallback(
-    async (target: 'uncommitted' | 'main') => {
-      if (!activeProjectPath || reviewRunning) return;
-      setReviewRunning(true);
-      try {
-        const res = await api.runMoraReview(activeProjectPath, target);
-        setReviewResult(res);
-        showToast(`Review verdict: ${res.verdict}`);
-      } catch (e) {
-        showToast(String(e));
-      } finally {
-        setReviewRunning(false);
-      }
-    },
-    [activeProjectPath, reviewRunning, showToast],
-  );
-
   const handleRunTerminal = useCallback(
     async (command: string) => {
       if (!activeProjectPath || terminalRunning) return;
@@ -941,6 +1151,11 @@ export default function App() {
     setPanelOpen(true);
   }, []);
 
+  const slashCommands: SlashCommand[] = [
+    ...BUILTIN_SLASH_COMMANDS,
+    ...acpCommands.filter((c) => !BUILTIN_SLASH_COMMANDS.some((b) => b.name === c.name)),
+  ];
+
   const sessionArtifacts = artifacts.filter(
     (a) => !activeSessionId || !a.session_id || a.session_id === activeSessionId,
   );
@@ -960,6 +1175,7 @@ export default function App() {
         onToggleSidebar={() => setSidebarOpen((v) => !v)}
         onToggleOverview={() => setOverviewOpen((v) => !v)}
         onTogglePanel={() => setPanelOpen((v) => !v)}
+        onOpenInTui={() => void handleOpenInTui()}
         onReconnect={async () => {
           try {
             const st = await api.acpRestart();
@@ -1064,6 +1280,7 @@ export default function App() {
           <Composer
             modelValue={modelValue}
             providers={providers}
+            slashCommands={slashCommands}
             mode={mode}
             effort={effort}
             running={running}
@@ -1074,7 +1291,7 @@ export default function App() {
             onFetchProviderModels={(pid) => void fetchProviderModels(pid)}
             onSelectMode={(m) => void handleSelectMode(m)}
             onSelectEffort={(eff) => void handleSelectEffort(eff)}
-            onCompact={() => void handleSend('/compact', [])}
+            onCompact={() => void handleCompact()}
             onToast={showToast}
           />
         </main>
@@ -1130,6 +1347,7 @@ export default function App() {
             try {
               const updated = await api.updateMoraSetting(keyPath, value);
               setConfig(updated);
+              await reloadAcpConfig();
               if (
                 keyPath.length === 1 &&
                 keyPath[0] === 'default_model' &&
@@ -1155,6 +1373,7 @@ export default function App() {
           onSetProviderKey={async (providerId, apiKey) => {
             try {
               await api.setProviderKey(providerId, apiKey);
+              await reloadAcpConfig();
               await refreshProviders();
               showToast(`Saved key for ${providerId}`);
             } catch (e) {
@@ -1164,6 +1383,7 @@ export default function App() {
           onRemoveProviderKey={async (providerId) => {
             try {
               await api.removeProviderKey(providerId);
+              await reloadAcpConfig();
               await refreshProviders();
               showToast(`Removed key for ${providerId}`);
             } catch (e) {
@@ -1174,6 +1394,7 @@ export default function App() {
             if (!activeProjectPath) return;
             try {
               await api.setProjectTrust(activeProjectPath, trusted);
+              await reloadAcpConfig();
               await refreshResources(activeProjectPath);
               showToast(trusted ? 'Project marked trusted' : 'Project marked untrusted');
             } catch (e) {

@@ -42,6 +42,7 @@ import cli.attach
 import cli.bench
 import cli.completions
 import cli.config
+import cli.desktop
 import cli.listing
 import cli.login
 import cli.notify
@@ -90,7 +91,7 @@ pub const MAX_STEPS_DEFAULT = budget.DEFAULT_MAX_STEPS
 pub fn make_parser() -> args.Parser {
     let p = args.parser(
         "mora",
-        about: "A minimal coding agent. Usage: mora [-p PROMPT | PROMPT...] | mora models [PROVIDER] | mora login [PROVIDER] | mora logout PROVIDER | mora review [TARGET] [-- INSTRUCTIONS] | mora commit [--dry-run] [--all] [--single] [-- INSTRUCTIONS] | mora bench [SUITE] | mora acp",
+        about: "A minimal coding agent. Usage: mora [-p PROMPT | PROMPT...] | mora desktop [PATH] | mora models [PROVIDER] | mora login [PROVIDER] | mora logout PROVIDER | mora review [TARGET] [-- INSTRUCTIONS] | mora commit [--dry-run] [--all] [--single] [-- INSTRUCTIONS] | mora bench [SUITE] | mora acp",
     )
     p.option("prompt", short: "p", help: "Prompt to run in print mode")
     p.option(
@@ -147,6 +148,7 @@ pub fn make_parser() -> args.Parser {
     p.flag("paste-key", help: "With `login openrouter`: paste an API key instead of signing in")
     p.flag("no-compact", help: "Never compact the conversation")
     p.flag("continue", short: "c", help: "Resume the latest session of this directory")
+    p.option("session", help: "Resume a session by id, prefix, or file path (also with `mora desktop`)")
     p.flag(
         "fork",
         help: "With --continue: copy the latest session into a new one and continue there",
@@ -521,6 +523,30 @@ pub fn run(front: fn(Wiring) -> int) -> int {
             err(e) => fail("{e.message()}")
         }
     }
+    if is_subcommand(early, parsed.option("prompt"), "desktop", 2) {
+        let home_d = jsonl.mora_home()
+        let base_cwd = os.cwd() or "."
+        let raw_dir = early.get(1) or (parsed.option("cwd") or base_cwd)
+        let norm_dir = platform.normalize(raw_dir)
+        let target_cwd = if path.is_absolute(norm_dir) {
+            path.normalize(norm_dir)
+        } else {
+            path.normalize(path.join(platform.normalize(base_cwd), norm_dir))
+        }
+        let mut sid = parsed.option("session")
+        if sid.is_none() && parsed.flag("continue") {
+            if let ok(some(latest)) = jsonl.JsonlStore.latest(home_d, target_cwd) {
+                sid = some(latest.id)
+            }
+        }
+        return match desktop.launch(target_cwd, sid) {
+            ok(bin) => {
+                io.write("opened mora-desktop ({bin})\n")
+                0
+            }
+            err(e) => fail("{e}")
+        }
+    }
     let home = jsonl.mora_home()
     let cfg = match config.load(home).and_then(fn(c) => with_role_flags(c, args.list())) {
         ok(c)  => c
@@ -701,74 +727,87 @@ pub fn run(front: fn(Wiring) -> int) -> int {
     }
 
     if is_subcommand(positional, parsed.option("prompt"), "acp", 99) {
-        let advisor_cfg = match advisor_settings(parsed, cfg) {
-            ok(a)  => a
-            err(e) => return fail("{e}")
+        let make_acp_options = fn(cur_cfg: config.Config) -> Result[acp_cmd.Options] {
+            let ms_spec = parsed.option("model")
+                or (
+                    os.env("MORA_MODEL")
+                        or (cur_cfg.default_model or (cur_cfg.roles.get(roles.DEFAULT) or config.DEFAULT_MODEL))
+                )
+            let cur_models = roles.expand(cur_cfg.roles, ms_spec).and_then(fn(m) => parse_models(m))?
+            let cur_adv = advisor_settings(parsed, cur_cfg)?
+            let cur_appr = approval_settings(parsed, cur_cfg)?
+            let cur_orch = orchestrator_settings(parsed, cur_cfg, cur_models)?
+            let cur_settings = compaction_settings(parsed, cur_cfg, window_model(cur_cfg, cur_models, cur_orch))?
+            let cur_levels = thinking_levels(parsed, cur_cfg)?
+            let cur_limits = limit_settings(parsed, cur_cfg)?
+            let cur_vision = vision_settings(parsed, cur_cfg, reg)?
+            return ok(
+                acp_cmd.Options {
+                    home: home,
+                    models: cur_models,
+                    registry: reg,
+                    edit_mode: edit_mode,
+                    tools_preset: tools_preset,
+                    settings: cur_settings,
+                    max_steps: max_steps_of(parsed, cur_cfg),
+                    effort: thinking.level_of(cur_levels, "model"),
+                    subagent_effort: config.effort_for(cur_cfg, "subagents"),
+                    limits: cur_limits,
+                    report_problem: report_problem.enabled(cur_cfg.tools_report_problem, false),
+                    no_session: parsed.flag("no-session"),
+                    no_mcp: parsed.flag("no-mcp"),
+                    no_skills: parsed.flag("no-skills"),
+                    subagent_depth: parsed.int_option("subagent-depth") or 1,
+                    verbose: parsed.flag("verbose"),
+                    no_lsp: parsed.flag("no-lsp"),
+                    no_memory: parsed.flag("no-memory"),
+                    no_rules: parsed.flag("no-rules"),
+                    no_hooks: parsed.flag("no-hooks"),
+                    lsp: cur_cfg.lsp,
+                    web_search: cur_cfg.web_search,
+                    sandbox: sb,
+                    advisor: cur_adv,
+                    approval: cur_appr,
+                    policy: fn(c) => approval_policy(c, cur_cfg),
+                    roles: cur_cfg.roles,
+                    vision: cur_vision,
+                    orchestrator: cur_orch,
+                    argv: args.list(),
+                    permission_mode: parsed.option("permission-mode"),
+                    redactor: redactor,
+                    pricing: cur_cfg.pricing,
+                    memory_max_chars: cur_cfg.memory_max_chars or memstore.DEFAULT_MAX_CHARS,
+                    python: py_settings,
+                    no_python: parsed.flag("no-python"),
+                },
+            )
         }
-        let approval_cfg = match approval_settings(parsed, cfg) {
-            ok(a)  => a
-            err(e) => return fail("{e}")
-        }
-        let orch = match orchestrator_settings(parsed, cfg, models) {
-            ok(o)  => o
-            err(e) => return fail("{e}")
-        }
-        if orch.is_some() && advisor_cfg.is_some() {
-            io.eprintln("mora: warning: the advisor is ignored in orchestrator mode")
-        }
-        let settings = match compaction_settings(parsed, cfg, window_model(cfg, models, orch)) {
+        let mut initial_opts = match make_acp_options(cfg) {
             ok(x)  => x
             err(e) => return fail("{e}")
         }
-        return acp_cmd.run(
-            acp_cmd.Options {
-                home: home,
-                models: models,
-                registry: reg,
-                edit_mode: edit_mode,
-                tools_preset: tools_preset,
-                settings: settings,
-                max_steps: max_steps_of(parsed, cfg),
-                effort: match thinking_levels(parsed, cfg) {
-                    ok(l)  => thinking.level_of(l, "model")
-                    err(e) => return fail("{e}")
-                },
-                subagent_effort: config.effort_for(cfg, "subagents"),
-                limits: match limit_settings(parsed, cfg) {
-                    ok(l)  => l
-                    err(e) => return fail("{e}")
-                },
-                report_problem: report_problem.enabled(cfg.tools_report_problem, false),
-                no_session: parsed.flag("no-session"),
-                no_mcp: parsed.flag("no-mcp"),
-                no_skills: parsed.flag("no-skills"),
-                subagent_depth: parsed.int_option("subagent-depth") or 1,
-                verbose: parsed.flag("verbose"),
-                no_lsp: parsed.flag("no-lsp"),
-                no_memory: parsed.flag("no-memory"),
-                no_rules: parsed.flag("no-rules"),
-                no_hooks: parsed.flag("no-hooks"),
-                lsp: cfg.lsp,
-                web_search: cfg.web_search,
-                sandbox: sb,
-                advisor: advisor_cfg,
-                approval: approval_cfg,
-                policy: fn(c) => approval_policy(c, cfg),
-                roles: cfg.roles,
-                vision: match vision_settings(parsed, cfg, reg) {
-                    ok(v)  => v
-                    err(e) => return fail("{e}")
-                },
-                orchestrator: orch,
-                argv: args.list(),
-                permission_mode: parsed.option("permission-mode"),
-                redactor: redactor,
-                pricing: cfg.pricing,
-                memory_max_chars: cfg.memory_max_chars or memstore.DEFAULT_MAX_CHARS,
-                python: py_settings,
-                no_python: parsed.flag("no-python"),
-            },
-        )
+        if initial_opts.orchestrator.is_some() && initial_opts.advisor.is_some() {
+            io.eprintln("mora: warning: the advisor is ignored in orchestrator mode")
+        }
+        let reload_fn = fn() -> Result[acp_cmd.Options] {
+            let fresh_cfg = config.load(home).and_then(fn(c) => with_role_flags(c, args.list()))?
+            for id in reg.ids() {
+                reg.refresh_key(id)
+            }
+            for s in fresh_cfg.providers {
+                reg.add(s)
+            }
+            return make_acp_options(fresh_cfg)
+        }
+        let rec_reload: List[fn() -> Result[acp_cmd.Options]] = []
+        let self_reload = fn() -> Result[acp_cmd.Options] {
+            let mut next = reload_fn()?
+            next.reload = rec_reload[0]
+            return ok(next)
+        }
+        rec_reload.push(self_reload)
+        initial_opts.reload = self_reload
+        return acp_cmd.run(initial_opts)
     }
 
     if is_subcommand(
@@ -848,7 +887,7 @@ pub fn run(front: fn(Wiring) -> int) -> int {
         models,
         tool_list,
         fn(e) { renderer.show(e) },
-        parsed.flag("continue"),
+        parsed.flag("continue") || parsed.option("session").is_some(),
         none,
     ) {
         ok(b)  => b
@@ -1873,7 +1912,13 @@ pub fn build(
         if parsed.flag("fork") && !resume {
             return err("--fork needs --continue")
         }
-        let js = match open_session(home, cwd, resume, parsed.flag("fork")) {
+        let js = match open_session(
+            home,
+            cwd,
+            resume,
+            parsed.flag("fork"),
+            parsed.option("session"),
+        ) {
             ok(s)  => s
             err(e) => return err("cannot open session: {e}")
         }
@@ -2500,7 +2545,20 @@ pub fn ephemeral_session_id() -> str {
     return sb.to_str()
 }
 
-fn open_session(home: str, cwd: str, resume: bool, fork: bool) -> Result[jsonl.JsonlStore] {
+fn open_session(
+    home: str,
+    cwd: str,
+    resume: bool,
+    fork: bool,
+    session_id: str? = none,
+) -> Result[jsonl.JsonlStore] {
+    if let some(id) = session_id {
+        let trimmed = id.trim()
+        if !trimmed.is_empty() {
+            let s = export.locate(home, cwd, trimmed)?
+            return if fork { s.fork() } else { ok(s) }
+        }
+    }
     if resume {
         if let some(s) = jsonl.JsonlStore.latest(home, cwd)? {
             return if fork { s.fork() } else { ok(s) }

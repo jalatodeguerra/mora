@@ -6,6 +6,8 @@ import json
 import os
 import regex
 import agent.advisor
+import agent.budget
+import agent.compaction
 import agent.events
 import agent.hooks
 import agent.permissions
@@ -2111,5 +2113,67 @@ test "subagent events emit mora_subagent_text and mora_subagent_tool" {
     let ks = kinds(r)
     assert(ks.contains("mora_subagent_text"))
     assert(ks.contains("mora_subagent_tool"))
+    finish(r)
+}
+
+test "_mora/reload_config updates server defaults and active sessions live" {
+    let r = rig(Script { steps: [] }, [])
+    let sid = open(r, here())
+    let reloaded = server.Reloaded {
+        models: [types.ModelRef.parse("p/m2").expect("m")],
+        effort: "high",
+        advisor: none,
+        limits: budget.Limits { turns: some(7) },
+        max_steps: 7,
+        compaction: compaction.Settings { context_window: 32000 },
+        judge_settings: none,
+        warnings: ["note"],
+    }
+    r.srv.env.reload_config = fn() => some(reloaded)
+    req(r, 10, "_mora/reload_config", "\{\}")
+    let res = response(r, 10)
+    assert(res.get("error").is_none())
+    assert_eq(jsonx.get_bool(result_of(res), "ok"), some(true))
+    assert_eq(r.srv.env.effort, "high")
+    assert_eq(r.srv.env.max_steps, 7)
+    let s = r.srv.sessions.get(sid).expect("session")
+    assert_eq(s.effort, "high")
+    assert_eq(s.agent.compaction_settings().context_window, 32000)
+    finish(r)
+}
+
+test "_mora/compact runs on an idle session and returns a structured result" {
+    let r = rig(Script { steps: [say("hello")] }, [])
+    let sid = open(r, here())
+    prompt(r, 3, sid, "hi")
+    assert_eq(stop_reason(response(r, 3)), "end_turn")
+    req(r, 4, "_mora/compact", "\{\"sessionId\":\"{sid}\",\"focus\":\"keep key facts\"\}")
+    let res = response(r, 4)
+    assert(res.get("error").is_none())
+    let out = result_of(res)
+    // Short session returns compacted: false with reason or compacted: true with token counts
+    assert(jsonx.get_bool(out, "compacted").is_some())
+    finish(r)
+}
+
+test "_mora/fork creates a new persisted session file with the same conversation" {
+    let home = fs.make_temp_dir("mora-acp-fork-").expect("temp home")
+    defer {
+        let _ = fs.remove_tree(home)
+    }
+    let work = here()
+    let r = rig(Script { steps: [say("hello")] }, [], home: some(home))
+    let sid = open(r, work)
+    prompt(r, 3, sid, "hi")
+    assert_eq(stop_reason(response(r, 3)), "end_turn")
+    req(r, 4, "_mora/fork", "\{\"sessionId\":\"{sid}\"\}")
+    let res = response(r, 4)
+    assert(res.get("error").is_none())
+    let forked_id = jsonx.get_str(result_of(res), "sessionId").expect("forked id")
+    assert(forked_id != sid)
+    assert_eq(jsonx.get_str(result_of(res), "cwd"), some(work))
+    // Forked session can be loaded
+    req(r, 5, "session/resume", "\{\"sessionId\":\"{forked_id}\",\"cwd\":\"{work}\",\"mcpServers\":[]\}")
+    assert(response(r, 5).get("error").is_none())
     finish(r)
 }
