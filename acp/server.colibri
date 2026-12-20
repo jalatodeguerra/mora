@@ -23,6 +23,7 @@ import agent.tool
 import acp.proto
 import acp.sessions
 import ai.image
+import ai.thinking
 import ai.types
 import resources.skills
 import resources.templates
@@ -62,6 +63,10 @@ pub struct BuildArgs {
     pub wrap: fn(tool.Tool) -> tool.Tool
     /// Puts the `ask_user` tool's questions to the client.
     pub asker: ask.Asker
+    /// Whether the client opted into `publish_artifact` (`mora.artifacts`).
+    pub artifacts: bool = false
+    /// Called when `publish_artifact` saves a version.
+    pub on_artifact: fn(json.Value) = fn(_) {}
 }
 
 /// A session's tools and system prompt.
@@ -104,6 +109,8 @@ pub struct Env {
     /// Whether a provider id is one the backend can call (`session/set_config_option` refuses a
     /// model of an unknown provider instead of failing at the first prompt).
     pub known_provider: fn(str) -> bool = fn(id) => true
+    /// Lists providers (when `provider` is empty) or fetches one provider's model catalog (`_mora/models`).
+    pub catalog: fn(str) -> json.Value = fn(p) => jsonx.empty_obj()
     pub build: fn(BuildArgs) -> Built
     /// The permission engine of a new session in `cwd` (rules and mode); every session has its own
     /// engine so that `session/set_mode` and "always" answers stay per session.
@@ -216,6 +223,12 @@ class Session {
     reviewer: approval.Reviewer? = none
     /// Whether the advisor (`built.advisor`) is on; `session/set_config_option` toggles it.
     advisor_on: bool = true
+    /// Current thinking effort of this session (`default`, `off`, `low`, `medium`, `high`).
+    effort: str = "default"
+    /// Cumulative token counters for this session (reported in `usage_update._meta`).
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cache_read: int = 0
     /// ACP tool call id of the running `bash` call by the model's call id.
     bash_tid: Map[str, str] = Map[str, str]()
     /// Client terminals embedded in a tool call (by ACP tool call id), released when the call ends.
@@ -426,6 +439,10 @@ pub class Server {
     client_elicit: bool = false
     /// The client opted in to mora's `_mora/ask_user` extension (`mora.askUser` in `_meta`).
     client_ask_ext: bool = false
+    /// The client opted in to live `mora_subagent_*` notifications (`mora.subagents` in `_meta`).
+    client_subagents: bool = false
+    /// The client opted in to `publish_artifact` (`mora.artifacts` in `_meta`).
+    client_artifacts: bool = false
     /// The client opted in to answering single-choice questions as permission requests
     /// (`mora.askUserViaPermission` in `_meta`); every option is `allow_once`, so a client that
     /// auto-approves would answer for the user.
@@ -621,6 +638,7 @@ impl Server {
             "session/set_mode"          => self.on_set_mode(id, params)
             "session/close"             => self.on_close(id, params)
             "session/list"              => self.on_list(id, params)
+            "_mora/models"              => self.on_models(id, params)
             _ => self.reply_err(
                 id,
                 proto.METHOD_NOT_FOUND,
@@ -642,6 +660,10 @@ impl Server {
         let caps_meta = caps.get("_meta") or jsonx.empty_obj()
         self.client_ask_ext = (jsonx.get_bool(meta, "mora.askUser") or false)
             || (jsonx.get_bool(caps_meta, "mora.askUser") or false)
+        self.client_subagents = (jsonx.get_bool(meta, "mora.subagents") or false)
+            || (jsonx.get_bool(caps_meta, "mora.subagents") or false)
+        self.client_artifacts = (jsonx.get_bool(meta, "mora.artifacts") or false)
+            || (jsonx.get_bool(caps_meta, "mora.artifacts") or false)
         self.client_ask_perm = (jsonx.get_bool(meta, "mora.askUserViaPermission") or false)
             || (jsonx.get_bool(caps_meta, "mora.askUserViaPermission") or false)
         if let some(el) = caps.get("elicitation") {
@@ -719,6 +741,8 @@ impl Server {
                 hooks: hk,
                 wrap: fn(t) => self.wrap_tool(sid, t),
                 asker: AcpAsker { server: self, sid: sid },
+                artifacts: self.client_artifacts,
+                on_artifact: fn(m) { self.notify(sid, proto.artifact_published_update(m)) },
             },
         )
         for w in built.warnings {
@@ -768,6 +792,7 @@ impl Server {
             models: self.env.models,
             engine: self.env.engine(cwd),
             advisor_on: built.advisor.is_some(),
+            effort: self.env.effort,
         }
         s.used = self.tick()
         self.sessions[sid] = s
@@ -1038,10 +1063,27 @@ impl Server {
         self.announce_usage(s)
     }
 
-    /// The context size, as `usage_update`.
+    /// `_mora/models`: lists providers with seeded models, or fetches one provider's live catalog.
+    fn on_models(self, id: json.Value, params: json.Value) {
+        let prov = jsonx.get_str(params, "provider") or ""
+        let cat = self.env.catalog
+        self.reply_ok(id, cat(prov))
+    }
+
+    /// The context size, as `usage_update` (with cost and cache telemetry in `_meta`).
     fn announce_usage(self, s: Session) {
         let used = s.agent.context_tokens()
-        self.notify(s.id, proto.usage_update(used, s.agent.compaction_settings().context_window))
+        self.notify(
+            s.id,
+            proto.usage_update(
+                used,
+                s.agent.compaction_settings().context_window,
+                cost_usd: some(s.agent.cost_total()),
+                cache_read: s.cache_read,
+                input_tokens: s.input_tokens,
+                output_tokens: s.output_tokens,
+            ),
+        )
     }
 
     /// The session's configuration options: the model, as `provider/model`. Any model of a known
@@ -1067,6 +1109,20 @@ impl Server {
                 "mode",
                 s.engine.mode.name(),
                 modes,
+            ),
+        )
+        let effort_opts: List[(str, str, str)] = []
+        for lv in thinking.LEVELS {
+            effort_opts.push((lv, lv, ""))
+        }
+        out.push(
+            proto.select_config_option(
+                "effort",
+                "Thinking effort",
+                "Reasoning effort level for the main model",
+                "",
+                s.effort,
+                effort_opts,
             ),
         )
         if s.built.advisor.is_some() {
@@ -1100,6 +1156,20 @@ impl Server {
             u.str("sessionUpdate", "current_mode_update")
             u.str("currentModeId", mode.name())
             self.notify(sid, u.build())
+            let r = jsonx.obj()
+            r.list("configOptions", self.config_options(s))
+            return self.reply_ok(id, r.build())
+        }
+        if config_id == "effort" {
+            if !thinking.valid(value) {
+                return self.reply_err(
+                    id,
+                    proto.INVALID_PARAMS,
+                    "unknown effort `{value}` (use {thinking.LEVELS.join(", ")})",
+                )
+            }
+            s.effort = value
+            s.agent.set_effort(value)
             let r = jsonx.obj()
             r.list("configOptions", self.config_options(s))
             return self.reply_ok(id, r.build())
@@ -1280,6 +1350,9 @@ impl Server {
             none => outcome = s.agent.run_with_images(text, images)
         }
         s.running = false
+        s.input_tokens += outcome.usage.input
+        s.output_tokens += outcome.usage.output
+        s.cache_read += outcome.usage.cache_read
         // After `session/cancel` the answer is always `cancelled` (what the client asked for),
         // whatever way the run ended.
         let stop = if s.cancelled {
@@ -1716,11 +1789,21 @@ impl Server {
     }
 
     /// `prefix` / `label` name the subagent a nested event belongs to (empty at the top level).
-    fn map_event(self, s: Session, prefix: str, label: str, e: events.Event) {
+    fn map_event(
+        self,
+        s: Session,
+        prefix: str,
+        label: str,
+        e: events.Event,
+        sub_id: str = "",
+        sub_agent: str = "",
+    ) {
         match e {
             TextDelta(t) => {
                 if prefix.is_empty() {
                     self.notify(s.id, proto.text_chunk("agent_message_chunk", t))
+                } else if !sub_id.is_empty() && self.client_subagents {
+                    self.notify(s.id, proto.subagent_text_update(sub_id, sub_agent, t))
                 }
             }
             ThinkingDelta(t) => {
@@ -1732,6 +1815,19 @@ impl Server {
                 // a call made from a python cell is announced as its own tool call
                 let tag = if hooks.is_nested(call.id) { "python: " } else { "" }
                 self.announce(s, prefix, "{label}{tag}", call)
+                if !sub_id.is_empty() && self.client_subagents {
+                    self.notify(
+                        s.id,
+                        proto.subagent_tool_update(
+                            sub_id,
+                            sub_agent,
+                            call.id,
+                            call.name,
+                            proto.tool_title(call),
+                            "in_progress",
+                        ),
+                    )
+                }
             }
             ToolEnd(call, result) => {
                 let tid = self.call_tid(s, prefix, call)
@@ -1748,6 +1844,29 @@ impl Server {
                         term,
                     ),
                 )
+                if !sub_id.is_empty() && self.client_subagents {
+                    self.notify(
+                        s.id,
+                        proto.subagent_tool_update(
+                            sub_id,
+                            sub_agent,
+                            call.id,
+                            call.name,
+                            proto.tool_title(call),
+                            if result.is_error { "failed" } else { "completed" },
+                            proto.limited(result.content),
+                        ),
+                    )
+                } else if call.name == "task" && self.client_subagents {
+                    self.notify(
+                        s.id,
+                        proto.subagent_done_update(
+                            call.id,
+                            proto.limited(result.content),
+                            result.is_error,
+                        ),
+                    )
+                }
                 if let some(t) = term {
                     // the terminal was embedded above, so it may go now
                     let rp = jsonx.obj()
@@ -1772,7 +1891,7 @@ impl Server {
                 }
             }
             Subagent(task_id, agent, inner) => {
-                self.map_event(s, "{prefix}{task_id}:", "{label}[{agent}] ", inner)
+                self.map_event(s, "{prefix}{task_id}:", "{label}[{agent}] ", inner, sub_id: task_id, sub_agent: agent)
             }
             // Rule and advisor notices are the agent talking about itself: shown to the client as
             // thoughts (never as message text, which would pollute the answer). Subagent

@@ -1,0 +1,66 @@
+import fs
+import json
+import agent.tool
+import tools.artifact
+import util.abort
+import util.jsonx
+
+fn ctx_at(dir: str) -> tool.ToolContext {
+    return tool.ToolContext { cwd: dir, call_id: "c1", abort: abort.Abort.new() }
+}
+
+test "safe_id rejects traversal and empty ids" {
+    assert(artifact.safe_id("my-chart_01"))
+    assert(!artifact.safe_id(""))
+    assert(!artifact.safe_id("../evil"))
+    assert(!artifact.safe_id("a/b"))
+}
+
+test "infer_kind detects html, svg, and markdown" {
+    assert_eq(artifact.infer_kind("", "<!doctype html><html></html>"), "html")
+    assert_eq(artifact.infer_kind("", "<svg viewBox='0 0 10 10'></svg>"), "svg")
+    assert_eq(artifact.infer_kind("", "# Hello\n\nBody"), "markdown")
+    assert_eq(artifact.infer_kind("html", "# override"), "html")
+}
+
+test "publish_artifact creates v1, appends v2, and fires callback" {
+    let tmp = fs.make_temp_dir("mora-art-").expect("tmp")
+    defer fs.remove_tree(tmp)
+    let seen: List[json.Value] = []
+    let t = artifact.PublishArtifactTool {
+        home: tmp,
+        session_id: "sess1",
+        on_published: fn(m) { seen.push(m) },
+    }
+    let r1 = t.run(
+        json.parse(r#"{"title":"Tier Flow","content":"<div>v1</div>","folder":"Arch","note":"init"}"#).expect("j"),
+        ctx_at(tmp),
+    ).expect("run")
+    assert(!r1.is_error)
+    assert_eq(seen.len(), 1)
+    let id = jsonx.get_str(seen[0], "id").expect("id")
+    assert_eq(jsonx.get_str(seen[0], "kind"), some("html"))
+    assert_eq(jsonx.get_str(seen[0], "folder"), some("Arch"))
+    assert(fs.is_file("{tmp}/artifacts/{id}/v1.html"))
+
+    let r2 = t.run(
+        json.parse(r#"{"id":""# + id + r#"","title":"Tier Flow","content":"<div>v2</div>","note":"update"}"#).expect("j2"),
+        ctx_at(tmp),
+    ).expect("run2")
+    assert(!r2.is_error)
+    assert_eq(seen.len(), 2)
+    assert(fs.is_file("{tmp}/artifacts/{id}/v2.html"))
+    let vers = jsonx.get_list(seen[1], "versions") or []
+    assert_eq(vers.len(), 2)
+}
+
+test "publish_artifact rejects unsafe explicit id" {
+    let tmp = fs.make_temp_dir("mora-art-bad-").expect("tmp")
+    defer fs.remove_tree(tmp)
+    let t = artifact.PublishArtifactTool { home: tmp, session_id: "s1" }
+    let r = t.run(
+        json.parse(r#"{"id":"../escape","title":"Bad","content":"<p>x</p>"}"#).expect("j"),
+        ctx_at(tmp),
+    ).expect("run")
+    assert(r.is_error)
+}

@@ -573,12 +573,82 @@ pub fn available_commands_update(commands: List[Command]) -> json.Value {
     return u.build()
 }
 
-/// The `usage_update`: `used` tokens in the context of `size`.
-pub fn usage_update(used: int, size: int) -> json.Value {
+/// The `usage_update`: `used` tokens in the context of `size`, with optional cost and cache
+/// telemetry in `_meta`.
+pub fn usage_update(
+    used: int,
+    size: int,
+    cost_usd: float? = none,
+    cache_read: int = 0,
+    input_tokens: int = 0,
+    output_tokens: int = 0,
+) -> json.Value {
     let u = jsonx.obj()
     u.str("sessionUpdate", "usage_update")
     u.int("used", used)
     u.int("size", size)
+    if cost_usd.is_some() || cache_read > 0 || input_tokens > 0 || output_tokens > 0 {
+        let m = jsonx.obj()
+        if let some(c) = cost_usd {
+            m.val("costUsd", json.Value.float(c))
+        }
+        m.int("cacheRead", cache_read)
+        m.int("inputTokens", input_tokens)
+        m.int("outputTokens", output_tokens)
+        u.val("_meta", m.build())
+    }
+    return u.build()
+}
+
+/// A streamed text chunk emitted by a subagent (`task` child).
+pub fn subagent_text_update(subagent_id: str, agent: str, text: str) -> json.Value {
+    let u = jsonx.obj()
+    u.str("sessionUpdate", "mora_subagent_text")
+    u.str("subagentId", subagent_id)
+    u.str("agent", agent)
+    u.str("text", text)
+    return u.build()
+}
+
+/// A tool call start/end notification emitted by a subagent (`task` child).
+pub fn subagent_tool_update(
+    subagent_id: str,
+    agent: str,
+    tool_call_id: str,
+    name: str,
+    title: str,
+    status: str,
+    output: str = "",
+) -> json.Value {
+    let u = jsonx.obj()
+    u.str("sessionUpdate", "mora_subagent_tool")
+    u.str("subagentId", subagent_id)
+    u.str("agent", agent)
+    u.str("toolCallId", tool_call_id)
+    u.str("name", name)
+    u.str("title", title)
+    u.str("status", status)
+    if !output.is_empty() {
+        u.str("output", output)
+    }
+    return u.build()
+}
+
+/// Marks a `task` tool call finished with its summary.
+pub fn subagent_done_update(tool_call_id: str, summary: str, is_error: bool) -> json.Value {
+    let u = jsonx.obj()
+    u.str("sessionUpdate", "mora_subagent_done")
+    u.str("toolCallId", tool_call_id)
+    u.str("summary", summary)
+    u.bool("isError", is_error)
+    return u.build()
+}
+
+/// Announces an artifact published by `publish_artifact`.
+pub fn artifact_published_update(meta: json.Value) -> json.Value {
+    let u = jsonx.obj()
+    u.str("sessionUpdate", "mora_artifact_published")
+    u.val("artifact", meta)
     return u.build()
 }
 
