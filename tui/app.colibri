@@ -5,7 +5,9 @@
 import args
 import fs
 import io
+import json
 import os
+import path
 import process
 import rand
 import term
@@ -27,6 +29,7 @@ import ai.usage
 import cli.app as cli_app
 import cli.attach
 import cli.config
+import cli.desktop
 import cli.learn
 import cli.notify
 import cli.permcfg
@@ -38,6 +41,7 @@ import subagent.commit
 import subagent.review
 import session.export
 import session.jsonl
+import tools.artifact
 import tools.bash
 import tools.conflicts
 import tui.agents
@@ -2486,6 +2490,8 @@ impl Ui {
             "login"    => self.login_command(args)
             "logout"   => self.logout_command(args)
             "agents"   => self.open_agents()
+            "desktop"  => self.open_desktop()
+            "artifacts" => self.artifacts_command(args)
             // also while a run is going: a change applies at once (a new model from the next
             // model call of the run)
             "settings" => self.open_settings()
@@ -4742,6 +4748,141 @@ impl Ui {
         )
     }
 
+    fn open_desktop(self) {
+        let cwd = platform.normalize(self.b.cwd)
+        let sid: str? = if !self.b.no_session && !self.session_path.is_empty() && fs.exists(self.session_path) {
+            some(self.agent.session_id())
+        } else {
+            none
+        }
+        match desktop.launch(cwd, sid) {
+            ok(bin) => self.notice(
+                transcript.Level.Dim,
+                if let some(s) = sid {
+                    "opened mora desktop ({bin}) for session {s}"
+                } else {
+                    "opened mora desktop ({bin}) for {cwd}"
+                },
+            )
+            err(e) => self.notice(transcript.Level.Warn, "/desktop: {e}")
+        }
+    }
+
+    fn artifacts_command(self, raw_args: str) {
+        let root = "{self.b.home}/artifacts"
+        let trimmed = raw_args.trim()
+        if trimmed.starts_with("open ") {
+            let target_id = (trimmed.get(5..trimmed.len()) or "").trim()
+            if !artifact.safe_id(target_id) {
+                self.notice(transcript.Level.Warn, "/artifacts: invalid artifact id `{target_id}`")
+                return
+            }
+            let dir = "{root}/{target_id}"
+            let meta_path = "{dir}/meta.json"
+            if !fs.is_file(meta_path) {
+                self.notice(transcript.Level.Warn, "/artifacts: not found: {target_id}")
+                return
+            }
+            let raw = match fs.read(meta_path) {
+                ok(r)  => r
+                err(e) => {
+                    self.notice(transcript.Level.Error, "/artifacts: {e}")
+                    return
+                }
+            }
+            let meta = match json.parse(raw) {
+                ok(m)  => m
+                err(e) => {
+                    self.notice(transcript.Level.Error, "/artifacts: invalid meta.json: {e}")
+                    return
+                }
+            }
+            let kind = jsonx.get_str(meta, "kind") or "html"
+            let ext = match kind {
+                "markdown" => "md"
+                "svg"      => "svg"
+                _          => "html"
+            }
+            let mut latest_n = 0
+            for v in jsonx.get_list(meta, "versions") or [] {
+                let vn = jsonx.get_int(v, "n") or 0
+                if vn > latest_n {
+                    latest_n = vn
+                }
+            }
+            if latest_n <= 0 {
+                self.notice(transcript.Level.Warn, "/artifacts: no versions for {target_id}")
+                return
+            }
+            let file = "{dir}/v{latest_n}.{ext}"
+            if !fs.is_file(file) {
+                self.notice(transcript.Level.Warn, "/artifacts: missing file {file}")
+                return
+            }
+            let opened = if platform.is_windows() {
+                let native = path.to_native(file)
+                let script = "Start-Process -FilePath '{native.replace("'", "''")}'"
+                process.run("powershell", ["-NoProfile", "-WindowStyle", "Hidden", "-Command", script])
+            } else if os.platform() == "macos" {
+                process.run("open", [file])
+            } else {
+                process.run("xdg-open", [file])
+            }
+            match opened {
+                ok(res) => {
+                    if res.status == 0 {
+                        self.notice(transcript.Level.Dim, "opened artifact {target_id} v{latest_n} ({file})")
+                    } else {
+                        self.notice(transcript.Level.Warn, "/artifacts: failed to open {file} (exit {res.status})")
+                    }
+                }
+                err(e) => self.notice(transcript.Level.Warn, "/artifacts: failed to open: {e}")
+            }
+            return
+        }
+        if !fs.is_dir(root) {
+            self.notice(transcript.Level.Dim, "no artifacts published yet")
+            return
+        }
+        let entries = match fs.list(root) {
+            ok(l)  => l
+            err(e) => {
+                self.notice(transcript.Level.Error, "/artifacts: {e}")
+                return
+            }
+        }
+        let lines: List[str] = []
+        for name in entries.sorted() {
+            let meta_path = "{root}/{name}/meta.json"
+            if !fs.is_file(meta_path) {
+                continue
+            }
+            let raw = fs.read(meta_path).ok() or continue
+            let meta = json.parse(raw).ok() or continue
+            let id = jsonx.get_str(meta, "id") or name
+            let title = jsonx.get_str(meta, "title") or id
+            let kind = jsonx.get_str(meta, "kind") or "html"
+            let sid = jsonx.get_str(meta, "session_id") or ""
+            let mut latest_n = 0
+            for v in jsonx.get_list(meta, "versions") or [] {
+                let vn = jsonx.get_int(v, "n") or 0
+                if vn > latest_n {
+                    latest_n = vn
+                }
+            }
+            let sess_part = if sid.is_empty() { "" } else { "  session:{sid}" }
+            lines.push("{id}  v{latest_n}  [{kind}]  {title}{sess_part}")
+        }
+        if lines.is_empty() {
+            self.notice(transcript.Level.Dim, "no artifacts published yet")
+            return
+        }
+        self.notice(
+            transcript.Level.Dim,
+            "artifacts ({lines.len()}):\n{lines.join("\n")}\nuse `/artifacts open <id>` to open",
+        )
+    }
+
     /// Prints the last `max` user and assistant messages of a resumed conversation.
     fn replay(self, msgs: List[types.Message], max: int) {
         let items: List[transcript.Item] = []
@@ -4885,7 +5026,7 @@ pub fn launch(wr: cli_app.Wiring) -> int {
         wr.models,
         wr.tool_list,
         fn(e) { ch.send(Msg.Agent(ev: e.clone())) },
-        wr.parsed.flag("continue"),
+        wr.parsed.flag("continue") || wr.parsed.option("session").is_some(),
         some(ChannelAsker { ch: ch.clone() }),
     ) {
         ok(b) => b

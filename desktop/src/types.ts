@@ -247,3 +247,22 @@ export interface WorkspaceResources {
   mcp_servers: ResourceItem[];
   skills: ResourceItem[];
 }
+
+export interface LaunchTarget {
+  cwd?: string | null;
+  session_id?: string | null;
+}
+
+export interface SlashCommand {
+  name: string;
+  description: string;
+  source: 'builtin' | 'acp';
+}
+
+export interface CompactResult {
+  compacted: boolean;
+  tokensBefore?: number;
+  tokensAfter?: number;
+  summary?: string;
+  reason?: string;
+}

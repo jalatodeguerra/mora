@@ -108,6 +108,13 @@ pub struct Options {
     /// The `python` section of config.json, and `--no-python`.
     pub python: pytool.Settings = pytool.Settings {}
     pub no_python: bool = false
+    /// Optional reload hook invoked by `_mora/reload_config`.
+    pub reload: fn() -> Result[Options] = fn() => err("reload not configured")
+}
+
+/// Mutable holder so `_mora/reload_config` updates the options seen by `build_session` and `_mora/models`.
+class OptionsCell {
+    pub cur: Options
 }
 
 /// The line source of the transport: the next line of stdin. `io.read_line` suspends only the
@@ -389,23 +396,59 @@ fn catalog_json(o: Options, provider_id: str) -> json.Value {
 
 /// Runs the server until the client closes stdin. Returns the exit code.
 pub fn run(o: Options) -> int {
+    let cell = OptionsCell { cur: o }
     let env = server.Env {
-        models: o.models,
-        backend: provider.RegistryBackend { registry: o.registry },
-        home: if o.no_session { none } else { some(o.home) },
-        compaction: o.settings,
-        max_steps: o.limits.turns or o.max_steps,
-        effort: o.effort,
-        limits: o.limits,
+        models: cell.cur.models,
+        backend: provider.RegistryBackend { registry: cell.cur.registry },
+        home: if cell.cur.no_session { none } else { some(cell.cur.home) },
+        compaction: cell.cur.settings,
+        max_steps: cell.cur.limits.turns or cell.cur.max_steps,
+        effort: cell.cur.effort,
+        limits: cell.cur.limits,
         version: providers.VERSION,
-        known_provider: fn(id) => o.registry.get(id).is_some(),
-        catalog: fn(prov) => catalog_json(o, prov),
-        redactor: o.redactor,
-        env_policy: o.sandbox.env,
-        local_bash: o.sandbox.active() || o.sandbox.mode == sandbox.Mode.Refuse,
-        build: fn(a) => build_session(o, a),
+        known_provider: fn(id) => cell.cur.registry.get(id).is_some(),
+        catalog: fn(prov) => catalog_json(cell.cur, prov),
+        reload_config: fn() -> server.Reloaded? {
+            let reload = cell.cur.reload
+            match reload() {
+                ok(next) => {
+                    cell.cur = next
+                    return some(
+                        server.Reloaded {
+                            models: next.models,
+                            effort: next.effort,
+                            advisor: next.advisor,
+                            limits: next.limits,
+                            max_steps: next.limits.turns or next.max_steps,
+                            compaction: next.settings,
+                            judge_settings: judge_settings(next),
+                            warnings: [],
+                        },
+                    )
+                }
+                err(e) => {
+                    return some(
+                        server.Reloaded {
+                            models: cell.cur.models,
+                            effort: cell.cur.effort,
+                            advisor: cell.cur.advisor,
+                            limits: cell.cur.limits,
+                            max_steps: cell.cur.limits.turns or cell.cur.max_steps,
+                            compaction: cell.cur.settings,
+                            judge_settings: judge_settings(cell.cur),
+                            warnings: [e.message()],
+                        },
+                    )
+                }
+            }
+        },
+        redactor: cell.cur.redactor,
+        env_policy: cell.cur.sandbox.env,
+        local_bash: cell.cur.sandbox.active() || cell.cur.sandbox.mode == sandbox.Mode.Refuse,
+        build: fn(a) => build_session(cell.cur, a),
         engine: fn(cwd) {
-            return match permcfg.build_engine(o.home, cwd, o.argv, o.permission_mode) {
+            let cur = cell.cur
+            return match permcfg.build_engine(cur.home, cwd, cur.argv, cur.permission_mode) {
                 ok(b) => {
                     for w in b.warnings {
                         io.eprintln("mora acp: warning: permissions: {w}")
@@ -419,7 +462,7 @@ pub fn run(o: Options) -> int {
                             cwd: cwd,
                             root: cwd,
                             home: platform.user_home(),
-                            mora_home: o.home,
+                            mora_home: cur.home,
                         },
                         permissions.Mode.Default,
                         [],
@@ -427,11 +470,11 @@ pub fn run(o: Options) -> int {
                 }
             }
         },
-        judge_settings: judge_settings(o),
-        policy: o.policy,
+        judge_settings: judge_settings(cell.cur),
+        policy: cell.cur.policy,
     }
     let srv = server.Server.new(env, fn(line) { io.write("{line}\n") }, stdin_source())
-    if o.verbose {
+    if cell.cur.verbose {
         io.eprintln("mora acp: ready")
     }
     srv.run()

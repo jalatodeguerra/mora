@@ -1,0 +1,239 @@
+/// Launches the mora desktop app (`mora-desktop`) with an optional project directory and session.
+import fs
+import os
+import path
+import process
+import util.platform
+
+/// Returns the desktop executable name for this platform.
+fn desktop_exe_name(windows: bool) -> str {
+    return if windows { "mora-desktop.exe" } else { "mora-desktop" }
+}
+
+/// Checks whether a command exists on `PATH`.
+fn find_on_path(name: str) -> str? {
+    let raw = os.env("PATH") or return none
+    let sep = if platform.is_windows() { ";" } else { ":" }
+    for dir in raw.split(sep) {
+        let d = dir.trim()
+        if d.is_empty() {
+            continue
+        }
+        let cand = "{platform.normalize(d)}/{name}"
+        if fs.exists(cand) {
+            return some(cand)
+        }
+    }
+    return none
+}
+
+/// Resolves the `mora-desktop` binary using the lookup order:
+/// 1. `MORA_DESKTOP_BIN`
+/// 2. Sibling of the running `mora` executable
+/// 3. `<user_home>/bin/mora-desktop(.exe)`
+/// 4. `%LOCALAPPDATA%/mora/mora-desktop.exe` (Windows NSIS default)
+/// 5. `<cwd>/desktop/src-tauri/target/release/mora-desktop(.exe)` (dev fallback)
+/// 6. `mora-desktop` on `PATH`
+pub fn resolve_desktop_bin_with(
+    exe_path: str,
+    cwd: str,
+    windows: bool,
+    lookup: fn(str) -> str?,
+    exists: fn(str) -> bool,
+    on_path: fn(str) -> str?,
+) -> str? {
+    let exe_name = desktop_exe_name(windows)
+    if let some(env_bin) = lookup("MORA_DESKTOP_BIN") {
+        let trimmed = env_bin.trim()
+        if !trimmed.is_empty() && exists(platform.normalize_for(trimmed, windows)) {
+            return some(platform.normalize_for(trimmed, windows))
+        }
+    }
+    if !exe_path.trim().is_empty() {
+        let norm_exe = platform.normalize_for(exe_path.trim(), windows)
+        if let some(dir) = path.parent(norm_exe) {
+            let sibling = "{dir}/{exe_name}"
+            if exists(sibling) {
+                return some(sibling)
+            }
+        }
+    }
+    let home = platform.normalize_for(platform.home_with(lookup), windows)
+    if !home.is_empty() {
+        let user_bin = "{home}/bin/{exe_name}"
+        if exists(user_bin) {
+            return some(user_bin)
+        }
+    }
+    if windows {
+        if let some(local_app) = lookup("LOCALAPPDATA") {
+            let norm_la = platform.normalize_for(local_app.trim(), true)
+            if !norm_la.is_empty() {
+                let nsis = "{norm_la}/mora/{exe_name}"
+                if exists(nsis) {
+                    return some(nsis)
+                }
+            }
+        }
+    }
+    if !cwd.trim().is_empty() {
+        let norm_cwd = platform.normalize_for(cwd.trim(), windows)
+        let dev = "{norm_cwd}/desktop/src-tauri/target/release/{exe_name}"
+        if exists(dev) {
+            return some(dev)
+        }
+    }
+    if let some(found) = on_path(exe_name) {
+        return some(found)
+    }
+    return none
+}
+
+/// Resolves the `mora-desktop` binary in the live process environment.
+pub fn resolve_desktop_bin(exe_path: str = "", cwd: str = "") -> str? {
+    let eff_exe = if exe_path.is_empty() { os.exe_path() or "" } else { exe_path }
+    let eff_cwd = if cwd.is_empty() { os.cwd() or "" } else { cwd }
+    return resolve_desktop_bin_with(
+        eff_exe,
+        eff_cwd,
+        platform.is_windows(),
+        fn(n) => os.env(n),
+        fn(p) => fs.exists(p),
+        find_on_path,
+    )
+}
+
+/// Builds the CLI arguments passed to `mora-desktop`.
+pub fn build_launch_args(cwd: str, session_id: str?) -> List[str] {
+    let out: List[str] = ["--cwd", cwd]
+    if let some(sid) = session_id {
+        let s = sid.trim()
+        if !s.is_empty() {
+            out.push("--session")
+            out.push(s)
+        }
+    }
+    return out
+}
+
+/// Escapes a string as a PowerShell single-quoted literal.
+fn ps_quote(s: str) -> str {
+    return "'{s.replace("'", "''")}'"
+}
+
+/// Launches `mora-desktop` detached so the CLI or TUI returns immediately and closing it does
+/// not terminate the desktop window. Returns the resolved binary path on success.
+pub fn launch(cwd: str, session_id: str?) -> Result[str] {
+    let bin = resolve_desktop_bin(cwd: cwd) or {
+        return err(
+            "mora-desktop not found; run scripts/install-windows.ps1 or set MORA_DESKTOP_BIN",
+        )
+    }
+    let argv = build_launch_args(cwd, session_id)
+    if platform.is_windows() {
+        let quoted_args = argv.map(ps_quote).join(", ")
+        let native_bin = path.to_native(bin)
+        let script = "Start-Process -FilePath {ps_quote(native_bin)} -ArgumentList @({quoted_args})"
+        let res = process.run(
+            "powershell",
+            ["-NoProfile", "-WindowStyle", "Hidden", "-Command", script],
+        )?
+        if res.status != 0 {
+            let detail = res.stderr.trim()
+            return err(
+                if detail.is_empty() {
+                    "failed to launch mora-desktop (exit {res.status})"
+                } else {
+                    "failed to launch mora-desktop: {detail}"
+                },
+            )
+        }
+        return ok(bin)
+    }
+    // Unix: detach via `nohup ... &` so the launcher shell exits immediately and the GUI survives.
+    let sh_args: List[str] = ["-c", "nohup \"$0\" \"$@\" >/dev/null 2>&1 &", bin]
+    for a in argv {
+        sh_args.push(a)
+    }
+    let res = process.run("sh", sh_args)?
+    if res.status != 0 {
+        return err("failed to launch mora-desktop (exit {res.status})")
+    }
+    return ok(bin)
+}
+
+test "build_launch_args includes cwd and optional session id" {
+    assert_eq(build_launch_args("E:/repo", none), ["--cwd", "E:/repo"])
+    assert_eq(build_launch_args("E:/repo", some("")), ["--cwd", "E:/repo"])
+    assert_eq(build_launch_args("E:/repo", some("abc123")), ["--cwd", "E:/repo", "--session", "abc123"])
+}
+
+test "resolve_desktop_bin checks env, sibling, home/bin, localappdata, dev, and path in order" {
+    let dir = fs.make_temp_dir("mora-desktop-test-").expect("temp dir")
+    defer {
+        let _ = fs.remove_tree(dir)
+    }
+    let env_bin = "{dir}/env-desktop.exe"
+    let sib_dir = "{dir}/sib"
+    let sib_bin = "{sib_dir}/mora-desktop.exe"
+    let home_dir = "{dir}/home"
+    let home_bin = "{home_dir}/bin/mora-desktop.exe"
+    let la_dir = "{dir}/local"
+    let la_bin = "{la_dir}/mora/mora-desktop.exe"
+    let dev_bin = "{dir}/proj/desktop/src-tauri/target/release/mora-desktop.exe"
+
+    let existing: List[str] = [dev_bin]
+    let exists = fn(p: str) -> bool => existing.contains(p)
+    let env_map: Map[str, str] = Map[str, str]()
+    env_map["HOME"] = home_dir
+    env_map["LOCALAPPDATA"] = la_dir
+    let lookup = fn(k: str) -> str? => env_map.get(k)
+    let no_path = fn(_: str) -> str? => none
+
+    // 5. Dev fallback
+    assert_eq(
+        resolve_desktop_bin_with("{sib_dir}/mora.exe", "{dir}/proj", true, lookup, exists, no_path),
+        some(dev_bin),
+    )
+
+    // 4. LOCALAPPDATA (NSIS)
+    existing.push(la_bin)
+    assert_eq(
+        resolve_desktop_bin_with("{sib_dir}/mora.exe", "{dir}/proj", true, lookup, exists, no_path),
+        some(la_bin),
+    )
+
+    // 3. <home>/bin/
+    existing.push(home_bin)
+    assert_eq(
+        resolve_desktop_bin_with("{sib_dir}/mora.exe", "{dir}/proj", true, lookup, exists, no_path),
+        some(home_bin),
+    )
+
+    // 2. Sibling of mora executable
+    existing.push(sib_bin)
+    assert_eq(
+        resolve_desktop_bin_with("{sib_dir}/mora.exe", "{dir}/proj", true, lookup, exists, no_path),
+        some(sib_bin),
+    )
+
+    // 1. MORA_DESKTOP_BIN override
+    existing.push(env_bin)
+    env_map["MORA_DESKTOP_BIN"] = env_bin
+    assert_eq(
+        resolve_desktop_bin_with("{sib_dir}/mora.exe", "{dir}/proj", true, lookup, exists, no_path),
+        some(env_bin),
+    )
+
+    // 6. PATH fallback when none of the explicit files exist
+    let empty_exists = fn(_: str) -> bool => false
+    let path_hit = fn(n: str) -> str? => some("C:/tools/{n}")
+    assert_eq(
+        resolve_desktop_bin_with("", "", true, lookup, empty_exists, path_hit),
+        some("C:/tools/mora-desktop.exe"),
+    )
+    assert_eq(
+        resolve_desktop_bin_with("", "", true, lookup, empty_exists, no_path),
+        none,
+    )
+}

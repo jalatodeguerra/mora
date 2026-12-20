@@ -11,6 +11,7 @@ interface Props {
   onToggleSidebar: () => void;
   onToggleOverview: () => void;
   onTogglePanel: () => void;
+  onOpenInTui: () => void;
   onReconnect: () => void;
 }
 
@@ -23,6 +24,7 @@ export function TitleBar({
   onToggleSidebar,
   onToggleOverview,
   onTogglePanel,
+  onOpenInTui,
   onReconnect,
 }: Props) {
   const handleMin = () => {
@@ -80,6 +82,19 @@ export function TitleBar({
       </div>
 
       <div className="flex items-center gap-1 shrink-0">
+        <button
+          onClick={onOpenInTui}
+          className="m-btn-icon"
+          title="Open current project and session in mora TUI"
+          aria-label="Open in TUI"
+        >
+          <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+            <rect x="1.8" y="2.5" width="12.4" height="11" rx="2" />
+            <path d="M4.8 6.2L7.2 8l-2.4 1.8" />
+            <line x1="8.5" y1="10.2" x2="11.2" y2="10.2" />
+          </svg>
+        </button>
+
         {/* Two independent toggles: Overview card & Right side panel */}
         <button
           onClick={onToggleOverview}

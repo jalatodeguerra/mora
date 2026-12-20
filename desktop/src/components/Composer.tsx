@@ -1,11 +1,12 @@
 import { useEffect, useRef, useState } from 'react';
 import { open as openDialog } from '@tauri-apps/plugin-dialog';
 import { api, isTauri } from '../lib/ipc';
-import type { ContextUsage, PromptAttachment, ProviderCatalogEntry } from '../types';
+import type { ContextUsage, PromptAttachment, ProviderCatalogEntry, SlashCommand } from '../types';
 
 interface Props {
   modelValue: string;
   providers: ProviderCatalogEntry[];
+  slashCommands: SlashCommand[];
   mode: string;
   effort: string;
   running: boolean;
@@ -38,6 +39,7 @@ const EFFORT_LEVELS: Array<{ id: string; label: string }> = [
 export function Composer({
   modelValue,
   providers,
+  slashCommands,
   mode,
   effort,
   running,
@@ -57,6 +59,8 @@ export function Composer({
   const [search, setSearch] = useState('');
   const [hoveredProvider, setHoveredProvider] = useState<string>('');
   const [ctxOpen, setCtxOpen] = useState(false);
+  const [slashDismissed, setSlashDismissed] = useState(false);
+  const [slashIndex, setSlashIndex] = useState(0);
   const closeTimer = useRef<number | null>(null);
   const wrapRef = useRef<HTMLDivElement>(null);
   const searchedProvidersRef = useRef<Set<string>>(new Set());
@@ -169,6 +173,22 @@ export function Composer({
   const cacheHitPct = totalPrompt > 0 ? `${Math.round((context.cacheRead / totalPrompt) * 100)}%` : '—';
 
   const q = search.trim().toLowerCase();
+  const slashQuery =
+    text.startsWith('/') && !text.includes('\n') && !text.slice(1).includes(' ') && !slashDismissed
+      ? text.slice(1).toLowerCase()
+      : null;
+  const slashMatches =
+    slashQuery !== null
+      ? slashCommands.filter((c) => c.name.toLowerCase().includes(slashQuery) || c.description.toLowerCase().includes(slashQuery)).slice(0, 10)
+      : [];
+  const slashOpen = slashQuery !== null && slashMatches.length > 0;
+  const safeSlashIndex = slashOpen ? Math.min(slashIndex, slashMatches.length - 1) : 0;
+
+  const pickSlash = (cmd: SlashCommand) => {
+    setText(`/${cmd.name} `);
+    setSlashDismissed(true);
+    setSlashIndex(0);
+  };
   const flatMatches = q
     ? providers.flatMap((p) =>
         p.models
@@ -403,6 +423,45 @@ export function Composer({
           </div>
         )}
 
+        {/* Floating Slash-Command Palette */}
+        {slashOpen && (
+          <div
+            className="absolute bottom-[calc(100%+8px)] left-0 right-0 rounded-xl m-pop-shadow z-50 overflow-hidden"
+            style={{ background: 'var(--m-bg)', border: '1px solid var(--m-line-strong)' }}
+          >
+            <div className="p-1 max-h-60 overflow-y-auto m-scroll">
+              {slashMatches.map((cmd, idx) => {
+                const active = idx === safeSlashIndex;
+                return (
+                  <button
+                    key={`${cmd.source}-${cmd.name}`}
+                    onMouseDown={(e) => {
+                      e.preventDefault();
+                      pickSlash(cmd);
+                    }}
+                    onMouseEnter={() => setSlashIndex(idx)}
+                    className="w-full px-2.5 py-1.5 rounded-lg flex items-center gap-2.5 text-left cursor-pointer"
+                    style={{ background: active ? 'var(--m-raised)' : 'transparent' }}
+                  >
+                    <span className="m-mono text-[12.5px] shrink-0" style={{ color: 'var(--m-fg)' }}>
+                      /{cmd.name}
+                    </span>
+                    <span className="text-[12px] truncate" style={{ color: 'var(--m-muted)' }}>
+                      {cmd.description}
+                    </span>
+                    <span
+                      className="ml-auto text-[10.5px] uppercase tracking-wide shrink-0"
+                      style={{ color: 'var(--m-faint)' }}
+                    >
+                      {cmd.source === 'builtin' ? 'app' : 'skill'}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
         {/* Floating Composer Card — NO chips above, NO effort pill, NO Tasks/Subagents pills */}
         <div
           className="rounded-2xl m-shadow p-3 pb-2.5"
@@ -433,15 +492,49 @@ export function Composer({
           <textarea
             rows={2}
             value={text}
-            onChange={(e) => setText(e.target.value)}
+            onChange={(e) => {
+              setText(e.target.value);
+              setSlashDismissed(false);
+              setSlashIndex(0);
+            }}
             onPaste={handlePaste}
             onKeyDown={(e) => {
+              if (slashOpen) {
+                if (e.key === 'ArrowDown') {
+                  e.preventDefault();
+                  setSlashIndex((i) => (i + 1) % slashMatches.length);
+                  return;
+                }
+                if (e.key === 'ArrowUp') {
+                  e.preventDefault();
+                  setSlashIndex((i) => (i - 1 + slashMatches.length) % slashMatches.length);
+                  return;
+                }
+                if (e.key === 'Escape') {
+                  e.preventDefault();
+                  setSlashDismissed(true);
+                  return;
+                }
+                if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey)) {
+                  const chosen = slashMatches[safeSlashIndex];
+                  if (chosen) {
+                    e.preventDefault();
+                    if (e.key === 'Enter' && text.trim() === `/${chosen.name}`) {
+                      setSlashDismissed(true);
+                      submit();
+                    } else {
+                      pickSlash(chosen);
+                    }
+                    return;
+                  }
+                }
+              }
               if (e.key === 'Enter' && !e.shiftKey) {
                 e.preventDefault();
                 submit();
               }
             }}
-            placeholder="Ask mora to edit files, run tests, or paste an image… (Enter sends)"
+            placeholder="Ask mora to edit files, run tests, type / for commands, or paste an image… (Enter sends)"
             className="w-full resize-none bg-transparent outline-none text-[14.5px] leading-[1.5] max-h-36 m-scroll"
             style={{ color: 'var(--m-fg)' }}
           />

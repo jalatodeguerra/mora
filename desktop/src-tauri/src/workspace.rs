@@ -126,6 +126,56 @@ pub fn remove_project(path: String) -> Result<Vec<ProjectEntry>, String> {
     Ok(list)
 }
 
+#[tauri::command]
+pub fn open_in_tui(cwd: String, session_id: Option<String>) -> Result<(), String> {
+    let target_dir = cwd.trim();
+    if target_dir.is_empty() || !Path::new(target_dir).is_dir() {
+        return Err(format!("Directory does not exist: {cwd}"));
+    }
+    let mora_bin = crate::acp::AcpManager::resolve_binary();
+    let mut mora_args: Vec<String> = Vec::new();
+    if let Some(sid) = session_id {
+        let trimmed = sid.trim();
+        if !trimmed.is_empty() {
+            mora_args.push("--session".to_string());
+            mora_args.push(trimmed.to_string());
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        let mut wt = Command::new("wt.exe");
+        wt.arg("-d").arg(target_dir).arg(&mora_bin);
+        for a in &mora_args {
+            wt.arg(a);
+        }
+        if wt.spawn().is_ok() {
+            return Ok(());
+        }
+        let mut cmd = Command::new("cmd");
+        cmd.args(["/C", "start", "", "/D", target_dir])
+            .arg(&mora_bin);
+        for a in &mora_args {
+            cmd.arg(a);
+        }
+        cmd.spawn()
+            .map_err(|e| format!("Failed to open mora TUI: {e}"))?;
+        return Ok(());
+    }
+
+    #[cfg(not(windows))]
+    {
+        let mut cmd = Command::new(&mora_bin);
+        cmd.current_dir(target_dir);
+        for a in &mora_args {
+            cmd.arg(a);
+        }
+        cmd.spawn()
+            .map_err(|e| format!("Failed to open mora TUI: {e}"))?;
+        Ok(())
+    }
+}
+
 // ---------------- GIT CHANGES ----------------
 
 #[derive(Debug, Clone, Serialize)]

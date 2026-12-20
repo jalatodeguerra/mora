@@ -95,29 +95,52 @@ impl AcpManager {
         }
     }
 
-    pub fn resolve_binary() -> PathBuf {
-        if let Ok(env_bin) = std::env::var("MORA_BIN") {
-            let p = PathBuf::from(env_bin);
+    pub fn resolve_binary_with(
+        env_bin: Option<PathBuf>,
+        exe_path: Option<PathBuf>,
+        cwd: Option<PathBuf>,
+        home: Option<PathBuf>,
+    ) -> PathBuf {
+        let exe_name = if cfg!(windows) { "mora.exe" } else { "mora" };
+        if let Some(p) = env_bin {
             if p.exists() {
                 return p;
             }
         }
+        // Sibling of the running mora-desktop executable
+        if let Some(exe) = exe_path {
+            if let Some(dir) = exe.parent() {
+                let sibling = dir.join(exe_name);
+                if sibling.exists() {
+                    return sibling;
+                }
+            }
+        }
         // Repo root binary (when running from desktop/)
-        if let Ok(cwd) = std::env::current_dir() {
-            for candidate in [cwd.join("../mora.exe"), cwd.join("mora.exe")] {
+        if let Some(cwd) = cwd {
+            for candidate in [cwd.join("..").join(exe_name), cwd.join(exe_name)] {
                 if candidate.exists() {
                     return candidate;
                 }
             }
         }
         // Standard user install (%USERPROFILE%\bin\mora.exe)
-        if let Some(home) = dirs::home_dir() {
-            let installed = home.join("bin").join("mora.exe");
+        if let Some(home) = home {
+            let installed = home.join("bin").join(exe_name);
             if installed.exists() {
                 return installed;
             }
         }
         PathBuf::from("mora")
+    }
+
+    pub fn resolve_binary() -> PathBuf {
+        Self::resolve_binary_with(
+            std::env::var("MORA_BIN").ok().map(PathBuf::from),
+            std::env::current_exe().ok(),
+            std::env::current_dir().ok(),
+            dirs::home_dir(),
+        )
     }
 
     pub async fn status(&self) -> AcpStatus {
@@ -447,6 +470,45 @@ pub async fn acp_restart(app: AppHandle, state: State<'_, AcpManager>) -> Result
 }
 
 #[tauri::command]
+pub async fn acp_reload_config(
+    app: AppHandle,
+    state: State<'_, AcpManager>,
+) -> Result<Value, String> {
+    state.ensure_started(&app).await?;
+    state.call("_mora/reload_config", json!({})).await
+}
+
+#[tauri::command]
+pub async fn acp_compact(
+    app: AppHandle,
+    state: State<'_, AcpManager>,
+    session_id: String,
+    focus: Option<String>,
+) -> Result<Value, String> {
+    state.ensure_started(&app).await?;
+    let mut params = json!({ "sessionId": session_id });
+    if let Some(f) = focus {
+        let trimmed = f.trim();
+        if !trimmed.is_empty() {
+            params["focus"] = json!(trimmed);
+        }
+    }
+    state.call("_mora/compact", params).await
+}
+
+#[tauri::command]
+pub async fn acp_fork_session(
+    app: AppHandle,
+    state: State<'_, AcpManager>,
+    session_id: String,
+) -> Result<Value, String> {
+    state.ensure_started(&app).await?;
+    state
+        .call("_mora/fork", json!({ "sessionId": session_id }))
+        .await
+}
+
+#[tauri::command]
 pub async fn acp_list_sessions(
     app: AppHandle,
     state: State<'_, AcpManager>,
@@ -607,5 +669,70 @@ mod tests {
         assert_eq!(id_key(&json!(42)), "n:42");
         assert_eq!(id_key(&json!("42")), "s:42");
         assert_eq!(id_key(&Value::Null), "null");
+    }
+
+    #[test]
+    fn resolve_binary_prefers_env_then_sibling_then_cwd_then_home() {
+        let exe_name = if cfg!(windows) { "mora.exe" } else { "mora" };
+        let tmp = std::env::temp_dir().join(format!("mora-resolve-{}", std::process::id()));
+        let env_dir = tmp.join("env");
+        let sib_dir = tmp.join("sib");
+        let cwd_dir = tmp.join("cwd");
+        let home_dir = tmp.join("home");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&env_dir).unwrap();
+        std::fs::create_dir_all(&sib_dir).unwrap();
+        std::fs::create_dir_all(&cwd_dir).unwrap();
+        std::fs::create_dir_all(home_dir.join("bin")).unwrap();
+
+        let env_bin = env_dir.join(exe_name);
+        let sib_bin = sib_dir.join(exe_name);
+        let cwd_bin = cwd_dir.join(exe_name);
+        let home_bin = home_dir.join("bin").join(exe_name);
+        std::fs::write(&home_bin, b"").unwrap();
+        assert_eq!(
+            AcpManager::resolve_binary_with(
+                None,
+                Some(sib_dir.join("mora-desktop.exe")),
+                Some(cwd_dir.clone()),
+                Some(home_dir.clone()),
+            ),
+            home_bin
+        );
+
+        std::fs::write(&cwd_bin, b"").unwrap();
+        assert_eq!(
+            AcpManager::resolve_binary_with(
+                None,
+                Some(sib_dir.join("mora-desktop.exe")),
+                Some(cwd_dir.clone()),
+                Some(home_dir.clone()),
+            ),
+            cwd_bin
+        );
+
+        std::fs::write(&sib_bin, b"").unwrap();
+        assert_eq!(
+            AcpManager::resolve_binary_with(
+                None,
+                Some(sib_dir.join("mora-desktop.exe")),
+                Some(cwd_dir.clone()),
+                Some(home_dir.clone()),
+            ),
+            sib_bin
+        );
+
+        std::fs::write(&env_bin, b"").unwrap();
+        assert_eq!(
+            AcpManager::resolve_binary_with(
+                Some(env_bin.clone()),
+                Some(sib_dir.join("mora-desktop.exe")),
+                Some(cwd_dir),
+                Some(home_dir),
+            ),
+            env_bin
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

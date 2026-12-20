@@ -93,6 +93,18 @@ pub struct Built {
     pub skills: List[skills.Skill] = []
 }
 
+/// Fresh settings returned by `Env.reload_config` for `_mora/reload_config`.
+pub struct Reloaded {
+    pub models: List[types.ModelRef]
+    pub effort: str
+    pub advisor: advisor.Settings?
+    pub limits: budget.Limits
+    pub max_steps: int
+    pub compaction: compaction.Settings
+    pub judge_settings: approval.Settings?
+    pub warnings: List[str] = []
+}
+
 /// Everything the server needs from its host.
 pub struct Env {
     pub models: List[types.ModelRef]
@@ -111,6 +123,8 @@ pub struct Env {
     pub known_provider: fn(str) -> bool = fn(id) => true
     /// Lists providers (when `provider` is empty) or fetches one provider's model catalog (`_mora/models`).
     pub catalog: fn(str) -> json.Value = fn(p) => jsonx.empty_obj()
+    /// Re-reads config and auth from disk for `_mora/reload_config`.
+    pub reload_config: fn() -> Reloaded? = fn() => none
     pub build: fn(BuildArgs) -> Built
     /// The permission engine of a new session in `cwd` (rules and mode); every session has its own
     /// engine so that `session/set_mode` and "always" answers stay per session.
@@ -193,6 +207,7 @@ class Session {
     id: str
     cwd: str
     st: store.SessionStore
+    session_path: str = ""
     built: Built
     agent: loop.Agent
     /// Rules and mode (`session/set_mode`); "always" answers add session rules to it.
@@ -639,6 +654,9 @@ impl Server {
             "session/close"             => self.on_close(id, params)
             "session/list"              => self.on_list(id, params)
             "_mora/models"              => self.on_models(id, params)
+            "_mora/reload_config"       => self.on_reload_config(id, params)
+            "_mora/compact"             => self.on_compact(id, params)
+            "_mora/fork"                => self.on_fork(id, params)
             _ => self.reply_err(
                 id,
                 proto.METHOD_NOT_FOUND,
@@ -715,12 +733,12 @@ impl Server {
     }
 
     /// A new session store and its id (the session file's id, or a random one in memory).
-    fn make_store(self, cwd: str) -> Result[(store.SessionStore, str)] {
+    fn make_store(self, cwd: str) -> Result[(store.SessionStore, str, str)] {
         if let some(h) = self.env.home {
             let js = jsonl.JsonlStore.create_lazy(h, cwd)?
-            return ok((js, js.id))
+            return ok((js, js.id, js.path))
         }
-        return ok((store.MemoryStore.new(), random_hex()))
+        return ok((store.MemoryStore.new(), random_hex(), ""))
     }
 
     /// Builds a session around `st` and registers it.
@@ -730,6 +748,7 @@ impl Server {
         sid: str,
         cwd: str,
         mcp: List[mcp_config.ServerConfig],
+        session_path: str = "",
     ) -> Session {
         let hk = AcpHooks { server: self, sid: sid }
         let built = self.env.build(
@@ -786,6 +805,7 @@ impl Server {
             id: sid,
             cwd: cwd,
             st: st,
+            session_path: session_path,
             built: built,
             agent: agent,
             reviewer: reviewer,
@@ -886,7 +906,7 @@ impl Server {
         if !fs.is_dir(cwd) {
             return self.reply_err(id, proto.INVALID_PARAMS, "`cwd` is not a directory: {cwd}")
         }
-        let (st, sid) = match self.make_store(cwd) {
+        let (st, sid, spath) = match self.make_store(cwd) {
             ok(p) => p
             err(e) => return self.reply_err(
                 id,
@@ -894,7 +914,7 @@ impl Server {
                 "cannot create the session: {e.message()}",
             )
         }
-        let s = self.open_session(st, sid, cwd, self.mcp_from(params))
+        let s = self.open_session(st, sid, cwd, self.mcp_from(params), spath)
         let r = jsonx.obj()
         r.str("sessionId", sid)
         r.val("modes", modes_value(s.engine.mode.name(), true))
@@ -1032,7 +1052,7 @@ impl Server {
                         "cannot open the session: {e.message()}",
                     )
                 }
-                let made = self.open_session(st, sid, cwd, self.mcp_from(params))
+                let made = self.open_session(st, sid, cwd, self.mcp_from(params), file)
                 match made.agent.resume() {
                     ok(_) => {}
                     err(e) => {
@@ -1068,6 +1088,116 @@ impl Server {
         let prov = jsonx.get_str(params, "provider") or ""
         let cat = self.env.catalog
         self.reply_ok(id, cat(prov))
+    }
+
+    /// `_mora/reload_config`: re-reads config and auth from disk and applies live to active sessions.
+    fn on_reload_config(self, id: json.Value, _params: json.Value) {
+        let reload = self.env.reload_config
+        let warnings: List[json.Value] = []
+        if let some(reloaded) = reload() {
+            self.env.models = reloaded.models
+            self.env.effort = reloaded.effort
+            self.env.limits = reloaded.limits
+            self.env.max_steps = reloaded.max_steps
+            self.env.compaction = reloaded.compaction
+            self.env.judge_settings = reloaded.judge_settings
+            for w in reloaded.warnings {
+                warnings.push(json.Value.str(w))
+            }
+            for sid in self.sessions.keys() {
+                let s = self.sessions.get(sid) or continue
+                s.effort = reloaded.effort
+                s.agent.set_effort(reloaded.effort)
+                s.agent.set_advisor(if s.advisor_on { reloaded.advisor } else { none })
+                s.agent.set_limits(reloaded.limits)
+                s.agent.set_max_steps(some(reloaded.limits.turns or reloaded.max_steps))
+                s.agent.set_compaction(reloaded.compaction)
+                if let some(r) = s.reviewer {
+                    if !r.cell.is_empty() {
+                        r.cell[0] = reloaded.judge_settings
+                    }
+                }
+            }
+        }
+        let r = jsonx.obj()
+        r.bool("ok", true)
+        r.list("warnings", warnings)
+        self.reply_ok(id, r.build())
+    }
+
+    /// `_mora/compact`: compacts a session's conversation history and emits updated usage.
+    fn on_compact(self, id: json.Value, params: json.Value) {
+        let sid = jsonx.get_str(params, "sessionId") or ""
+        let s = self.sessions.get(sid) or {
+            return self.reply_err(id, proto.RESOURCE_NOT_FOUND, "session not found: {sid}")
+        }
+        if s.running {
+            return self.reply_err(
+                id,
+                proto.INVALID_REQUEST,
+                "a prompt turn is already running in this session",
+            )
+        }
+        let focus = jsonx.get_str(params, "focus") or ""
+        match s.agent.compact(focus) {
+            ok(info) => {
+                self.announce_usage(s)
+                let r = jsonx.obj()
+                r.bool("compacted", true)
+                r.int("tokensBefore", info.tokens_before)
+                r.int("tokensAfter", info.tokens_after)
+                r.str("summary", info.summary)
+                self.reply_ok(id, r.build())
+            }
+            err(e) => {
+                let r = jsonx.obj()
+                r.bool("compacted", false)
+                r.str("reason", e.message())
+                self.reply_ok(id, r.build())
+            }
+        }
+    }
+
+    /// `_mora/fork`: forks a persisted session into a new session file and returns the new id.
+    fn on_fork(self, id: json.Value, params: json.Value) {
+        let sid = jsonx.get_str(params, "sessionId") or ""
+        let s = self.sessions.get(sid) or {
+            return self.reply_err(id, proto.RESOURCE_NOT_FOUND, "session not found: {sid}")
+        }
+        if s.running {
+            return self.reply_err(
+                id,
+                proto.INVALID_REQUEST,
+                "a prompt turn is already running in this session",
+            )
+        }
+        if s.session_path.is_empty() || !fs.exists(s.session_path) {
+            return self.reply_err(
+                id,
+                proto.INVALID_REQUEST,
+                "session has no persisted file to fork",
+            )
+        }
+        let parent = match jsonl.JsonlStore.open_file(s.session_path) {
+            ok(p) => p
+            err(e) => return self.reply_err(
+                id,
+                proto.INTERNAL_ERROR,
+                "cannot open session to fork: {e.message()}",
+            )
+        }
+        let child = match parent.fork() {
+            ok(c) => c
+            err(e) => return self.reply_err(
+                id,
+                proto.INTERNAL_ERROR,
+                "cannot fork session: {e.message()}",
+            )
+        }
+        let r = jsonx.obj()
+        r.str("sessionId", child.id)
+        r.str("cwd", s.cwd)
+        self.reply_ok(id, r.build())
     }
 
     /// The context size, as `usage_update` (with cost and cache telemetry in `_meta`).
