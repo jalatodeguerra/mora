@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { ModelSelectRow } from './ModelSelectRow';
 import type { MemoryNote, ProviderCatalogEntry, WorkspaceResources } from '../types';
 
 interface Props {
@@ -15,6 +16,7 @@ interface Props {
   onSetTheme: (t: 'dark' | 'light') => void;
   onSetAccent: (a: 'blue' | 'violet') => void;
   onUpdateConfig: (keyPath: string[], value: unknown) => void;
+  onFetchProviderModels: (providerId: string) => void;
   onSetProviderKey: (providerId: string, apiKey: string) => Promise<void>;
   onRemoveProviderKey: (providerId: string) => Promise<void>;
   onSetProjectTrust: (trusted: boolean) => Promise<void>;
@@ -103,6 +105,7 @@ export function SettingsView({
   onSetTheme,
   onSetAccent,
   onUpdateConfig,
+  onFetchProviderModels,
   onSetProviderKey,
   onRemoveProviderKey,
   onSetProjectTrust,
@@ -389,19 +392,25 @@ export function SettingsView({
                 <div className="px-4 py-2.5 text-[12px] font-medium" style={{ color: 'var(--m-muted)' }}>
                   Model roles
                 </div>
-                <ConfigInputRow
+                <ModelSelectRow
                   label="default_model"
                   desc="Primary conversation model"
                   value={String(config.default_model ?? '')}
                   placeholder="opencode-go/glm-5.3"
-                  onSave={(v) => onUpdateConfig(['default_model'], v)}
+                  allowClear={false}
+                  providers={providers}
+                  onFetchProviderModels={onFetchProviderModels}
+                  onSelect={(v) => onUpdateConfig(['default_model'], v)}
                 />
-                <ConfigInputRow
+                <ModelSelectRow
                   label="advisor.model"
                   desc="Second model that reviews work"
                   value={String(advisorCfg.model ?? '')}
                   placeholder="opencode-go/glm-5.3"
-                  onSave={(v) => onUpdateConfig(['advisor', 'model'], v)}
+                  allowClear
+                  providers={providers}
+                  onFetchProviderModels={onFetchProviderModels}
+                  onSelect={(v) => onUpdateConfig(['advisor', 'model'], v)}
                 />
                 <div className="px-4 py-3 flex items-center justify-between gap-4" style={{ borderTop: '1px solid var(--m-line)' }}>
                   <div>
@@ -423,31 +432,45 @@ export function SettingsView({
                     <option value="tool_batch">tool_batch</option>
                   </select>
                 </div>
-                <ConfigInputRow
+                <ModelSelectRow
                   label="approval.model"
                   desc="Separate smart-mode reviewer"
                   value={String(approvalCfg.model ?? '')}
                   placeholder="command-code/deepseek/deepseek-v4.1-flash"
-                  onSave={(v) => onUpdateConfig(['approval', 'model'], v)}
+                  allowClear
+                  providers={providers}
+                  onFetchProviderModels={onFetchProviderModels}
+                  onSelect={(v) => onUpdateConfig(['approval', 'model'], v)}
                 />
-                <ConfigInputRow
+                <ModelSelectRow
                   label="review.model"
                   desc="Model used by /review"
                   value={String(reviewCfg.model ?? '')}
                   placeholder="opencode-go/glm-5.3"
-                  onSave={(v) => onUpdateConfig(['review', 'model'], v)}
+                  allowClear
+                  providers={providers}
+                  onFetchProviderModels={onFetchProviderModels}
+                  onSelect={(v) => onUpdateConfig(['review', 'model'], v)}
                 />
-                <ConfigInputRow
+                <ModelSelectRow
                   label="models.smol"
                   desc="Fast lightweight model"
                   value={String(modelsCfg.smol ?? '')}
-                  onSave={(v) => onUpdateConfig(['models', 'smol'], v)}
+                  placeholder="Not set"
+                  allowClear
+                  providers={providers}
+                  onFetchProviderModels={onFetchProviderModels}
+                  onSelect={(v) => onUpdateConfig(['models', 'smol'], v)}
                 />
-                <ConfigInputRow
+                <ModelSelectRow
                   label="vision.model"
                   desc="Describes images for text-only models"
                   value={String(visionCfg.model ?? '')}
-                  onSave={(v) => onUpdateConfig(['vision', 'model'], v)}
+                  placeholder="Not set"
+                  allowClear
+                  providers={providers}
+                  onFetchProviderModels={onFetchProviderModels}
+                  onSelect={(v) => onUpdateConfig(['vision', 'model'], v)}
                 />
               </div>
 
@@ -749,19 +772,25 @@ export function SettingsView({
                     aria-label="Toggle orchestrator"
                   />
                 </div>
-                <ConfigInputRow
+                <ModelSelectRow
                   label="orchestrator.planner"
                   desc="Model used for planning & review"
                   value={String(orchCfg.planner ?? '')}
                   placeholder="opencode-go/glm-5.3"
-                  onSave={(v) => onUpdateConfig(['orchestrator', 'planner'], v)}
+                  allowClear
+                  providers={providers}
+                  onFetchProviderModels={onFetchProviderModels}
+                  onSelect={(v) => onUpdateConfig(['orchestrator', 'planner'], v)}
                 />
-                <ConfigInputRow
+                <ModelSelectRow
                   label="orchestrator.executor"
                   desc="Model used for edits, builds & tests"
                   value={String(orchCfg.executor ?? '')}
                   placeholder="command-code/deepseek/deepseek-v4.1-flash"
-                  onSave={(v) => onUpdateConfig(['orchestrator', 'executor'], v)}
+                  allowClear
+                  providers={providers}
+                  onFetchProviderModels={onFetchProviderModels}
+                  onSelect={(v) => onUpdateConfig(['orchestrator', 'executor'], v)}
                 />
                 <div className="px-4 py-3.5 flex items-center justify-between gap-4" style={{ borderTop: '1px solid var(--m-line)' }}>
                   <div>

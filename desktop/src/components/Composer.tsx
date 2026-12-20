@@ -59,6 +59,7 @@ export function Composer({
   const [ctxOpen, setCtxOpen] = useState(false);
   const closeTimer = useRef<number | null>(null);
   const wrapRef = useRef<HTMLDivElement>(null);
+  const searchedProvidersRef = useRef<Set<string>>(new Set());
 
   const activeModel = modelValue || 'opencode-go/glm-5.3';
   const shortModel = activeModel.includes('/') ? activeModel.slice(activeModel.indexOf('/') + 1) : activeModel;
@@ -69,6 +70,20 @@ export function Composer({
   useEffect(() => {
     if (!hoveredProvider && providers.length > 0) setHoveredProvider(providers[0].id);
   }, [hoveredProvider, providers]);
+
+  useEffect(() => {
+    if (openMenu !== 'model') {
+      searchedProvidersRef.current = new Set();
+      return;
+    }
+    if (!search.trim()) return;
+    for (const p of providers) {
+      if (!p.local && p.hasKey && !p.loaded && !p.loading && !searchedProvidersRef.current.has(p.id)) {
+        searchedProvidersRef.current.add(p.id);
+        onFetchProviderModels(p.id);
+      }
+    }
+  }, [openMenu, search, providers, onFetchProviderModels]);
 
   useEffect(() => {
     const onDocClick = (e: MouseEvent) => {
