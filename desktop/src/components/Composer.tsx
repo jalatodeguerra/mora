@@ -63,7 +63,6 @@ export function Composer({
 
   const activeModel = modelValue || 'opencode-go/glm-5.3';
   const shortModel = activeModel.includes('/') ? activeModel.slice(activeModel.indexOf('/') + 1) : activeModel;
-  const glyph = activeModel.slice(0, 1).toUpperCase() || 'M';
   const modeLabel = MODE_LABELS.find((m) => m.id === mode)?.label ?? mode;
   const effortLabel = EFFORT_LEVELS.find((e) => e.id === effort)?.label ?? effort;
 
@@ -267,12 +266,6 @@ export function Composer({
                           color: 'var(--m-fg)',
                         }}
                       >
-                        <span
-                          className="w-4 h-4 rounded flex items-center justify-center text-[12px] font-semibold"
-                          style={{ background: 'var(--m-raised)', color: 'var(--m-fg)' }}
-                        >
-                          {p.id.slice(0, 1).toUpperCase()}
-                        </span>
                         <span className="truncate">{p.id}</span>
                         {!p.hasKey && (
                           <span className="text-[12px] m-mono" style={{ color: 'var(--m-faint)' }}>
@@ -471,12 +464,6 @@ export function Composer({
               style={{ color: 'var(--m-muted)' }}
               title="Select model & effort"
             >
-              <span
-                className="w-4 h-4 rounded flex items-center justify-center text-[12px] font-semibold"
-                style={{ background: 'var(--m-raised)', color: 'var(--m-fg)' }}
-              >
-                {glyph}
-              </span>
               <span className="m-mono text-[12px] max-w-[200px] truncate" style={{ color: 'var(--m-fg)' }}>
                 {shortModel}
               </span>

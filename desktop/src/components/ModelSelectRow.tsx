@@ -179,17 +179,9 @@ export function ModelSelector({
         style={{ background: 'var(--m-bg)', border: '1px solid var(--m-line-strong)' }}
       >
         {value ? (
-          <>
-            <span
-              className="w-4 h-4 rounded shrink-0 flex items-center justify-center text-[11px] font-semibold"
-              style={{ background: 'var(--m-raised)', color: 'var(--m-fg)' }}
-            >
-              {value.slice(0, 1).toUpperCase()}
-            </span>
-            <span className="m-mono text-[12px] truncate flex-1" style={{ color: 'var(--m-fg)' }}>
-              {value}
-            </span>
-          </>
+          <span className="m-mono text-[12px] truncate flex-1" style={{ color: 'var(--m-fg)' }}>
+            {value}
+          </span>
         ) : (
           <span className="m-mono text-[12px] truncate flex-1" style={{ color: 'var(--m-faint)' }}>
             {placeholder || 'Not set'}
@@ -329,12 +321,6 @@ export function ModelSelector({
                         color: 'var(--m-fg)',
                       }}
                     >
-                      <span
-                        className="w-4 h-4 rounded shrink-0 flex items-center justify-center text-[12px] font-semibold"
-                        style={{ background: 'var(--m-raised)', color: 'var(--m-fg)' }}
-                      >
-                        {p.id.slice(0, 1).toUpperCase()}
-                      </span>
                       <span className="truncate">{p.id}</span>
                       {!p.hasKey && (
                         <span className="text-[12px] m-mono shrink-0" style={{ color: 'var(--m-faint)' }}>
