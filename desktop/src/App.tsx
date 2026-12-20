@@ -150,6 +150,8 @@ export default function App() {
   const scrollRef = useRef<HTMLDivElement>(null);
   const activeSessionRef = useRef<string | null>(null);
   activeSessionRef.current = activeSessionId;
+  const activeProjectPathRef = useRef(activeProjectPath);
+  activeProjectPathRef.current = activeProjectPath;
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -316,32 +318,39 @@ export default function App() {
 
   // ACP Event Listeners
   useEffect(() => {
+    let cancelled = false;
     const unlisteners: Array<() => void> = [];
 
+    const add = async <T,>(event: string, handler: (payload: T) => void) => {
+      const unlisten = await api.on<T>(event, (payload) => {
+        if (!cancelled) handler(payload);
+      });
+      if (cancelled) {
+        unlisten();
+      } else {
+        unlisteners.push(unlisten);
+      }
+    };
+
     const setup = async () => {
-      unlisteners.push(
-        await api.on<AcpStatus>('acp:connected', (st) => {
+      await Promise.all([
+        add<AcpStatus>('acp:connected', (st) => {
           setAcpStatus(st);
           void refreshProviders();
-          if (activeProjectPath) void refreshSessionsFor(activeProjectPath);
+          const cwd = activeProjectPathRef.current;
+          if (cwd) void refreshSessionsFor(cwd);
         }),
-      );
 
-      unlisteners.push(
-        await api.on('acp:disconnected', () => {
+        add('acp:disconnected', () => {
           setAcpStatus((prev) => ({ ...prev, connected: false, error: 'mora acp disconnected' }));
           setRunning(false);
         }),
-      );
 
-      unlisteners.push(
-        await api.on<string>('acp:stderr', (line) => {
+        add<string>('acp:stderr', (line) => {
           if (line.includes('error')) showToast(line.slice(0, 120));
         }),
-      );
 
-      unlisteners.push(
-        await api.on<{ sessionId: string; update: Record<string, unknown> }>(
+        add<{ sessionId: string; update: Record<string, unknown> }>(
           'acp:update',
           ({ sessionId, update }) => {
             if (activeSessionRef.current && sessionId !== activeSessionRef.current) return;
@@ -536,18 +545,14 @@ export default function App() {
             }
           },
         ),
-      );
 
-      unlisteners.push(
-        await api.on<LaunchTarget>('mora:open-target', (target) => {
+        add<LaunchTarget>('mora:open-target', (target) => {
           if (applyLaunchTargetRef.current) {
             void applyLaunchTargetRef.current(target);
           }
         }),
-      );
 
-      unlisteners.push(
-        await api.on<{ id: unknown; method: string; params: Record<string, unknown> }>(
+        add<{ id: unknown; method: string; params: Record<string, unknown> }>(
           'acp:request',
           ({ id, method, params }) => {
             if (method === 'session/request_permission') {
@@ -578,14 +583,16 @@ export default function App() {
             }
           },
         ),
-      );
+      ]);
     };
 
     void setup();
     return () => {
+      cancelled = true;
       for (const u of unlisteners) u();
+      unlisteners.length = 0;
     };
-  }, [activeProjectPath, refreshProviders, refreshSessionsFor, scrollBottom, showToast]);
+  }, [refreshProviders, refreshSessionsFor, scrollBottom, showToast]);
 
   // Keyboard shortcuts
   useEffect(() => {
