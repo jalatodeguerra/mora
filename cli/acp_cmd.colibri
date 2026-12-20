@@ -36,8 +36,10 @@ import resources.templates
 import subagent.agents
 import subagent.task_tool
 import tools.all
+import tools.artifact
 import tools.ask_user
 import tools.report_problem
+import util.jsonx
 import util.platform
 import util.redact
 import ai.usage
@@ -264,6 +266,15 @@ fn build_session(o: Options, a: server.BuildArgs) -> server.Built {
     }
     // the client is asked through `Server.ask_client`; subagents (copied above) cannot ask
     tool_list.push(ask_user.AskUserTool { asker: a.asker })
+    if a.artifacts && !o.no_session {
+        tool_list.push(
+            artifact.PublishArtifactTool {
+                home: o.home,
+                session_id: a.session_id,
+                on_published: a.on_artifact,
+            },
+        )
+    }
     if o.report_problem {
         tool_list.push(report_problem.ReportProblemTool.for_project(o.home, a.cwd))
     }
@@ -299,6 +310,83 @@ fn build_session(o: Options, a: server.BuildArgs) -> server.Built {
     }
 }
 
+/// Answers `_mora/models`: lists providers with seeded models when `provider` is empty,
+/// or fetches one provider's model catalog over `Registry.catalog`.
+fn catalog_json(o: Options, provider_id: str) -> json.Value {
+    if !provider_id.is_empty() {
+        let out = jsonx.obj()
+        out.str("provider", provider_id)
+        let spec = o.registry.get(provider_id) or {
+            out.list("models", [])
+            out.str("error", "unknown provider `{provider_id}`")
+            return out.build()
+        }
+        match o.registry.catalog(spec) {
+            ok(list) => {
+                let items: List[json.Value] = []
+                for m in list {
+                    if providers.is_non_chat(m) {
+                        continue
+                    }
+                    let mo = jsonx.obj()
+                    mo.str("id", m.id)
+                    mo.str("name", m.name)
+                    mo.int("contextLength", m.context_length)
+                    items.push(mo.build())
+                }
+                out.list("models", items)
+            }
+            err(e) => {
+                out.list("models", [])
+                out.str("error", e.message())
+            }
+        }
+        return out.build()
+    }
+    let plist: List[json.Value] = []
+    for id in o.registry.ids() {
+        let spec = o.registry.get(id) or continue
+        if !o.registry.in_global_picker(spec) {
+            continue
+        }
+        let has_key = !spec.requires_key || !o.registry.keys_for(spec).is_empty()
+        let seen: List[str] = []
+        let models: List[json.Value] = []
+        for mr in o.models {
+            if mr.provider == spec.id && !seen.contains(mr.model) {
+                seen.push(mr.model)
+                let mo = jsonx.obj()
+                mo.str("id", mr.model)
+                mo.str("name", mr.model)
+                mo.int("contextLength", 0)
+                models.push(mo.build())
+            }
+        }
+        if let some(cached) = o.registry.cached_catalog(spec.id) {
+            for m in cached {
+                if providers.is_non_chat(m) || seen.contains(m.id) {
+                    continue
+                }
+                seen.push(m.id)
+                let mo = jsonx.obj()
+                mo.str("id", m.id)
+                mo.str("name", m.name)
+                mo.int("contextLength", m.context_length)
+                models.push(mo.build())
+            }
+        }
+        let po = jsonx.obj()
+        po.str("id", spec.id)
+        po.bool("hasKey", has_key)
+        po.bool("local", spec.local)
+        po.list("models", models)
+        plist.push(po.build())
+    }
+    let r = jsonx.obj()
+    r.list("providers", plist)
+    return r.build()
+}
+
 /// Runs the server until the client closes stdin. Returns the exit code.
 pub fn run(o: Options) -> int {
     let env = server.Env {
@@ -311,6 +399,7 @@ pub fn run(o: Options) -> int {
         limits: o.limits,
         version: providers.VERSION,
         known_provider: fn(id) => o.registry.get(id).is_some(),
+        catalog: fn(prov) => catalog_json(o, prov),
         redactor: o.redactor,
         env_policy: o.sandbox.env,
         local_bash: o.sandbox.active() || o.sandbox.mode == sandbox.Mode.Refuse,

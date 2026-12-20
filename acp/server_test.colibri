@@ -126,6 +126,7 @@ fn rig(
     adv: advisor.Settings? = none,
     local_bash: bool = false,
     kill_wait: float = 5.0,
+    catalog: fn(str) -> json.Value = fn(p) => jsonx.empty_obj(),
 ) -> Rig {
     let lines: List[str] = []
     let inbox = Channel[str]()
@@ -137,6 +138,7 @@ fn rig(
         kill_wait: kill_wait,
         max_steps: max_steps,
         known_provider: fn(id) => providers.is_empty() || providers.contains(id),
+        catalog: catalog,
         engine: fn(cwd) => permissions.Engine.new(
             permissions.Settings {
                 cwd: cwd,
@@ -2014,5 +2016,100 @@ test "reported problems come back in the _meta of the prompt response" {
     let ps = meta.get("mora.problems").expect("problems").as_list().expect("list")
     assert_eq(ps.len(), 1)
     assert_eq(jsonx.get_str(ps[0], "kind"), some("credential"))
+    finish(r)
+}
+
+test "session/set_config_option sets effort and rejects invalid values" {
+    let r = rig(Script { steps: [] }, [])
+    let sid = open(r, here())
+    req(
+        r,
+        3,
+        "session/set_config_option",
+        "\{\"sessionId\":\"{sid}\",\"configId\":\"effort\",\"value\":\"high\"\}",
+    )
+    let res = response(r, 3)
+    assert(res.get("error").is_none())
+    let opts = jsonx.get_list(result_of(res), "configOptions") or []
+    let mut found = ""
+    for o in opts {
+        if jsonx.get_str(o, "id") == some("effort") {
+            found = jsonx.get_str(o, "currentValue") or ""
+        }
+    }
+    assert_eq(found, "high")
+    req(
+        r,
+        4,
+        "session/set_config_option",
+        "\{\"sessionId\":\"{sid}\",\"configId\":\"effort\",\"value\":\"turbo\"\}",
+    )
+    assert_eq(error_code(response(r, 4)), -32602)
+    finish(r)
+}
+
+test "_mora/models invokes env.catalog" {
+    let seen: List[str] = []
+    let r = rig(
+        Script { steps: [] },
+        [],
+        catalog: fn(p) {
+            seen.push(p)
+            let o = jsonx.obj()
+            o.str("provider", p)
+            return o.build()
+        },
+    )
+    let _ = open(r, here())
+    req(r, 3, "_mora/models", "\{\"provider\":\"opencode-go\"\}")
+    let res = response(r, 3)
+    assert(res.get("error").is_none())
+    assert_eq(jsonx.get_str(result_of(res), "provider"), some("opencode-go"))
+    assert_eq(seen, ["opencode-go"])
+    finish(r)
+}
+
+test "usage_update includes _meta cost and token counters" {
+    let r = rig(Script { steps: [say("hello")] }, [])
+    let sid = open(r, here())
+    prompt(r, 3, sid, "hi")
+    assert_eq(stop_reason(response(r, 3)), "end_turn")
+    let mut has_meta = false
+    for u in updates(r) {
+        if jsonx.get_str(u, "sessionUpdate") == some("usage_update") {
+            if let some(m) = u.get("_meta") {
+                has_meta = m.get("costUsd").is_some()
+            }
+        }
+    }
+    assert(has_meta)
+    finish(r)
+}
+
+test "subagent events emit mora_subagent_text and mora_subagent_tool" {
+    let r = rig(Script { steps: [] }, [])
+    req(r, 1, "initialize", "\{\"protocolVersion\":1,\"_meta\":\{\"mora.subagents\":true\}\}")
+    let _ = response(r, 1)
+    req(r, 2, "session/new", "\{\"cwd\":\"{here()}\",\"mcpServers\":[]\}")
+    let sid = jsonx.get_str(result_of(response(r, 2)), "sessionId").expect("sid")
+    r.srv.on_event(
+        sid,
+        events.Event.Subagent(
+            task_id: "sa1",
+            agent: "reviewer",
+            event: events.Event.TextDelta(text: "checking diff"),
+        ),
+    )
+    r.srv.on_event(
+        sid,
+        events.Event.Subagent(
+            task_id: "sa1",
+            agent: "reviewer",
+            event: events.Event.ToolStart(call: call("tc1", "read", r#"{"path":"a.txt"}"#)),
+        ),
+    )
+    let ks = kinds(r)
+    assert(ks.contains("mora_subagent_text"))
+    assert(ks.contains("mora_subagent_tool"))
     finish(r)
 }
