@@ -326,3 +326,49 @@ test "a failed description becomes a note and is not cached" {
     assert(testkit.event_names(evs).contains("warning"))
     assert_eq(v.requests.len(), 1)
 }
+
+test "an opaque HTTP 400 on a request with images triggers one-shot vision fallback" {
+    let opaque_400 = errors.from_http(400, "The provider rejected this request (code: 400).")
+    let (backend, m, v) = routes(
+        [
+            testkit.Step.Fail(error: opaque_400),
+            testkit.Step.Reply(msg: testkit.reply("fine")),
+            testkit.Step.Reply(msg: testkit.reply("next")),
+        ],
+        [testkit.Step.Reply(msg: testkit.reply("A page"))],
+    )
+    let a = testkit.make_agent(
+        backend,
+        store.MemoryStore.new(),
+        [],
+        vis: vision.Settings { model: some(testkit.model("p/vis")) },
+    )
+    let out = a.run_with_images("look", [png("home.png")])
+    assert_eq(out.text, "fine")
+    assert_eq(m.requests.len(), 2)
+    assert(vision.has_images(m.requests[0].messages))
+    assert(!vision.has_images(m.requests[1].messages))
+    assert_eq(user_text(m.requests[1].messages[0]), "look\n[image: home.png] A page")
+    // remembered for the run: next turn converts at once without another 400
+    assert_eq(a.run("more").text, "next")
+    assert_eq(m.requests.len(), 3)
+    assert_eq(v.requests.len(), 1)
+
+    // if the retry also fails with HTTP 400, do not loop
+    let (b2, m2, _) = routes(
+        [
+            testkit.Step.Fail(error: opaque_400),
+            testkit.Step.Fail(error: opaque_400),
+        ],
+        [testkit.Step.Reply(msg: testkit.reply("A page"))],
+    )
+    let a2 = testkit.make_agent(
+        b2,
+        store.MemoryStore.new(),
+        [],
+        vis: vision.Settings { model: some(testkit.model("p/vis")) },
+    )
+    let out2 = a2.run_with_images("look", [png("home.png")])
+    assert_eq(out2.stop, types.StopReason.Error)
+    assert_eq(m2.requests.len(), 2)
+}

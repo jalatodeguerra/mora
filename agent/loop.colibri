@@ -1689,8 +1689,18 @@ impl Agent {
                         }
                         last = e
                         // the model refused the images: describe them with the vision model (or leave
-                        // a placeholder) and ask again (once per model, `reject` is false the second time)
-                        if vision.has_images(base) && errors.is_image_unsupported("{e}") {
+                        // a placeholder) and ask again (once per model, `reject` is false the second time).
+                        // Some gateways (e.g. Command Code) return an opaque HTTP 400 when a text-only model
+                        // receives an image, so a non-overflow 400 on a request that actually carried images
+                        // triggers the same one-shot fallback.
+                        let opaque_image_400 = match e.as[errors.ApiError]() {
+                            some(api) => api.status == 400
+                                && !api.context_overflow
+                                && vision.has_images(messages)
+                            none => false
+                        }
+                        if vision.has_images(base)
+                            && (errors.is_image_unsupported("{e}") || opaque_image_400) {
                             if self.describer.reject(model) {
                                 continue
                             }
