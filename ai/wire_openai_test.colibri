@@ -369,3 +369,26 @@ test "openai provider sends max_completion_tokens and omits reasoning_content" {
     let other_msgs = jsonx.get_list(other_body, "messages").expect("messages")
     assert(other_msgs[2].get("reasoning_content").is_none())
 }
+
+test "openai request: empty assistant after cross-model reasoning omission sends placeholder" {
+    let req = request.Request {
+        model: types.ModelRef { provider: "command-code", model: "zai-org/GLM-5.3" },
+        system: "sys",
+        messages: [
+            types.Message.user("hi"),
+            types.Message.Assistant(
+                msg: types.AssistantMessage {
+                    text: "",
+                    thinking: "partial",
+                    tool_calls: [],
+                    model: "command-code/deepseek/deepseek-v4.1-flash",
+                },
+            ),
+            types.Message.user("continue"),
+        ],
+    }
+    let body = json.parse(wire_openai.build_request(req)).expect("valid json")
+    let msgs = jsonx.get_list(body, "messages").expect("messages")
+    assert_eq(jsonx.get_str(msgs[2], "content"), some("(no content)"))
+    assert(msgs[2].get("reasoning_content").is_none())
+}
