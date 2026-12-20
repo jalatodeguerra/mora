@@ -4,6 +4,7 @@ import json
 import acp.proto
 import session.jsonl
 import util.jsonx
+import util.platform
 import util.text
 
 /// Sessions per page.
@@ -90,6 +91,24 @@ pub fn list(home: str, cwd: str, cursor: str) -> json.Value => list_page(
     PAGE_SIZE,
 )
 
+/// Normalizes a directory path for equality comparisons (slashes, trailing slash, and case on Windows).
+fn norm_cwd_for(raw: str, windows: bool) -> str {
+    let n = platform.normalize_for(raw.trim(), windows)
+    let stripped = if n.len() > 1 && !(windows && n.len() == 3 && n.ends_with(":/")) {
+        n.trim_end_matches("/")
+    } else {
+        n
+    }
+    return if windows { stripped.to_lower() } else { stripped }
+}
+
+/// Whether two working-directory paths refer to the same folder.
+pub fn same_cwd_for(a: str, b: str, windows: bool) -> bool {
+    return norm_cwd_for(a, windows) == norm_cwd_for(b, windows)
+}
+
+fn same_cwd(a: str, b: str) -> bool => same_cwd_for(a, b, platform.is_windows())
+
 /// `list` with the page size given.
 /// With `only` given and no `cwd`, just the sessions whose directory is in `only`.
 pub fn list_page(
@@ -133,10 +152,10 @@ pub fn list_page(
             break
         }
         let e = read_entry(d, n) or continue
-        if !cwd.is_empty() && e.cwd != cwd {
+        if !cwd.is_empty() && !same_cwd(e.cwd, cwd) {
             continue
         }
-        if cwd.is_empty() && only.is_some() && !(only or []).contains(e.cwd) {
+        if cwd.is_empty() && only.is_some() && !(only or []).any(fn(o) => same_cwd(o, e.cwd)) {
             continue
         }
         items.push(proto.session_info(e.id, e.cwd, e.title, e.updated))
@@ -148,4 +167,32 @@ pub fn list_page(
         o.str("nextCursor", last)
     }
     return o.build()
+}
+
+test "same_cwd_for matches slashes, trailing slash, and Windows case" {
+    assert(same_cwd_for("E:/desarrollo/squarecom", "E:\\desarrollo\\squarecom", true))
+    assert(same_cwd_for("E:/desarrollo/squarecom/", "e:\\Desarrollo\\Squarecom", true))
+    assert(same_cwd_for("C:/", "C:\\", true))
+    assert(!same_cwd_for("E:/desarrollo/a", "E:/desarrollo/b", true))
+    assert(same_cwd_for("/home/u/proj/", "/home/u/proj", false))
+    assert(!same_cwd_for("/home/u/Proj", "/home/u/proj", false))
+}
+
+test "list_page returns TUI sessions saved with forward slashes when queried with backslashes" {
+    if !platform.is_windows() {
+        return
+    }
+    let home = fs.make_temp_dir("mora-sessions-cwd-").expect("temp home")
+    defer {
+        let _ = fs.remove_tree(home)
+    }
+    let fwd = "E:/desarrollo/proj_test"
+    let back = "E:\\desarrollo\\proj_test"
+    let st = jsonl.JsonlStore.create(home, fwd).expect("create session")
+    let line = r#"{"type":"message","id":"m1","ts":"2026-12-20T12:00:00Z","message":{"role":"user","content":"hello from tui"}}"#
+    fs.append(st.path, "{line}\n").expect("append")
+    let res = list_page(home, back, "", 20)
+    let items = jsonx.get_list(res, "sessions") or []
+    assert_eq(items.len(), 1)
+    assert_eq(jsonx.get_str(items[0], "sessionId"), some(st.id))
 }

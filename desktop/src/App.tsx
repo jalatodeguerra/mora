@@ -152,6 +152,8 @@ export default function App() {
   activeSessionRef.current = activeSessionId;
   const activeProjectPathRef = useRef(activeProjectPath);
   activeProjectPathRef.current = activeProjectPath;
+  const projectsRef = useRef(projects);
+  projectsRef.current = projects;
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -297,7 +299,9 @@ export default function App() {
         void refreshGitAndFiles(first);
         void refreshMemories(first);
         void refreshResources(first);
-        void refreshSessionsFor(first);
+      }
+      for (const p of projs) {
+        void refreshSessionsFor(p.path);
       }
     })();
   }, [refreshGitAndFiles, refreshMemories, refreshProviders, refreshResources, refreshSessionsFor]);
@@ -337,8 +341,14 @@ export default function App() {
         add<AcpStatus>('acp:connected', (st) => {
           setAcpStatus(st);
           void refreshProviders();
-          const cwd = activeProjectPathRef.current;
-          if (cwd) void refreshSessionsFor(cwd);
+          const allProjects = projectsRef.current;
+          if (allProjects.length > 0) {
+            for (const p of allProjects) {
+              void refreshSessionsFor(p.path);
+            }
+          } else if (activeProjectPathRef.current) {
+            void refreshSessionsFor(activeProjectPathRef.current);
+          }
         }),
 
         add('acp:disconnected', () => {
