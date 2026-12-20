@@ -155,14 +155,20 @@ pub fn build_request(req: request.Request) -> str {
             }
             Assistant(a) => {
                 o.str("role", "assistant")
-                if cache {
-                    o.list("content", [text_block(a.text, true)])
-                } else {
-                    o.str("content", a.text)
-                }
-                if !a.thinking.is_empty()
+                let send_reasoning = !a.thinking.is_empty()
                     && req.model.provider != "openai"
-                    && (a.model.is_empty() || a.model == req.model.to_str()) {
+                    && (a.model.is_empty() || a.model == req.model.to_str())
+                let body = if a.text.is_empty() && a.tool_calls.is_empty() && !send_reasoning {
+                    "(no content)"
+                } else {
+                    a.text
+                }
+                if cache {
+                    o.list("content", [text_block(body, true)])
+                } else {
+                    o.str("content", body)
+                }
+                if send_reasoning {
                     o.str("reasoning_content", a.thinking)
                 }
                 if !a.tool_calls.is_empty() {
